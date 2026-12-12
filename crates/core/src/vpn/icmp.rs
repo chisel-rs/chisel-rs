@@ -2,7 +2,7 @@
 //! IP packet, the message the server sends for it on an unprivileged ICMP socket, the reply
 //! read back from that socket, and the IP packet that carries the reply to the client.
 
-use std::net::{IpAddr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 /// An echo request or reply: the addresses of the IP packet that carries it, and its ICMP
 /// identifier, sequence number and data.
@@ -166,6 +166,23 @@ fn echo_packet(echo: &Echo, request: bool) -> Vec<u8> {
         }
         _ => panic!("an echo's addresses are of one family"),
     }
+}
+
+/// The IPv4 packet from `src` to `dst` carrying the ICMP `message`, whose checksum (bytes 2 and
+/// 3, zero on the way in) and the header's are filled in. The message fits one packet.
+pub fn icmpv4_packet(src: Ipv4Addr, dst: Ipv4Addr, mut message: Vec<u8>) -> Vec<u8> {
+    let sum = checksum(&[&message]);
+    set_checksum(&mut message, sum);
+    let total = u16::try_from(20 + message.len()).expect("an ICMP message fits a packet");
+    let mut packet = vec![0x45, 0];
+    packet.extend_from_slice(&total.to_be_bytes());
+    packet.extend_from_slice(&[0, 0, 0, 0, TTL, ICMP, 0, 0]);
+    packet.extend_from_slice(&src.octets());
+    packet.extend_from_slice(&dst.octets());
+    let sum = checksum(&[&packet]);
+    packet[10..12].copy_from_slice(&sum.to_be_bytes());
+    packet.extend_from_slice(&message);
+    packet
 }
 
 /// The IPv6 packet from `src` to `dst` carrying the ICMPv6 `message`, whose checksum (bytes 2

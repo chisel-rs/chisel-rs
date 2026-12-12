@@ -5,8 +5,7 @@
 //! between the device and the network is the operator's.
 
 use std::collections::HashMap;
-use std::collections::hash_map::Entry;
-use std::net::{IpAddr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -33,14 +32,17 @@ type Peers = Arc<Mutex<HashMap<IpAddr, mpsc::Sender<Vec<u8>>>>>;
 /// A session's hold on its address: the device's packets for it queue here until its lane
 /// serves them.
 pub(crate) struct Claim {
-    address: IpAddr,
+    addresses: Vec<IpAddr>,
     queued: mpsc::Receiver<Vec<u8>>,
     peers: Peers,
 }
 
 impl Drop for Claim {
     fn drop(&mut self) {
-        self.peers.lock().unwrap().remove(&self.address);
+        let mut peers = self.peers.lock().unwrap();
+        for address in &self.addresses {
+            peers.remove(address);
+        }
     }
 }
 
@@ -251,17 +253,18 @@ impl Hub {
         Some(self.device.mtu()).filter(|mtu| *mtu > 0)
     }
 
-    /// Claim `addresses` for one session; `None` while another holds any of them.
+    /// Claim `addresses` for one session, all or none; `None` while another holds any of them.
     pub(crate) fn claim(&self, addresses: &[IpAddr]) -> Option<Claim> {
-        // Stub (slice L4's red): only the IPv6 address is claimed, as in slice L3.
-        let address = *addresses.iter().find(|a| a.is_ipv6())?;
         let (packets, queued) = mpsc::channel(SESSION_QUEUE);
-        match self.peers.lock().unwrap().entry(address) {
-            Entry::Occupied(_) => return None,
-            Entry::Vacant(free) => free.insert(packets),
-        };
+        let mut peers = self.peers.lock().unwrap();
+        if addresses.iter().any(|a| peers.contains_key(a)) {
+            return None;
+        }
+        for address in addresses {
+            peers.insert(*address, packets.clone());
+        }
         Some(Claim {
-            address,
+            addresses: addresses.to_vec(),
             queued,
             peers: self.peers.clone(),
         })
@@ -282,14 +285,15 @@ impl Hub {
         log: &Logger,
         prefix: &str,
     ) {
-        let sources = Sources::new(vec![Prefix::host(claim.address)]);
+        let sources = Sources::new(claim.addresses.iter().map(|a| Prefix::host(*a)).collect());
         let mut engine = Engine::new(sources, Protocols::default(), Limits::default());
         let (mut sent, mut received, mut dropped) = (0u64, 0u64, 0u64);
         let mut narrowing = Narrowing::default();
         let mut drops = DropLog::default();
         let mut seen = None;
         info!(log, "{prefix}: L3 lane open");
-        while policy.l3() {
+        // A reload that moves an address ends the lane: it may now be another identity's.
+        while policy.l3_at(&claim.addresses) {
             let mut refused = |reason: DropReason, now: Instant| {
                 if let Some(line) = drops.notice(reason, now) {
                     info!(log, "{prefix}: {line}");
@@ -299,7 +303,7 @@ impl Hub {
                 packet = lane.recv() => {
                     let Some(packet) = packet else { break };
                     // A reload that takes the mode away applies to the next packet too.
-                    if !policy.l3() {
+                    if !policy.l3_at(&claim.addresses) {
                         break;
                     }
                     let now = Instant::now();
@@ -315,7 +319,7 @@ impl Hub {
                 }
                 packet = claim.queued.recv() => {
                     let Some(packet) = packet else { break };
-                    if !policy.l3() {
+                    if !policy.l3_at(&claim.addresses) {
                         break;
                     }
                     let now = Instant::now();
@@ -418,10 +422,19 @@ async fn route(device: PacketDevice, peers: Peers) {
     }
 }
 
-/// The destination of an IPv6 packet.
+/// The destination of an IPv4 or IPv6 packet.
 fn destination(packet: &[u8]) -> Option<IpAddr> {
-    let bytes: [u8; 16] = packet.get(24..40)?.try_into().ok()?;
-    (packet[0] >> 4 == 6).then(|| IpAddr::V6(Ipv6Addr::from(bytes)))
+    match packet.first()? >> 4 {
+        4 => {
+            let bytes: [u8; 4] = packet.get(16..20)?.try_into().ok()?;
+            Some(IpAddr::V4(Ipv4Addr::from(bytes)))
+        }
+        6 => {
+            let bytes: [u8; 16] = packet.get(24..40)?.try_into().ok()?;
+            Some(IpAddr::V6(Ipv6Addr::from(bytes)))
+        }
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -462,7 +475,7 @@ mod tests {
     #[tokio::test]
     async fn a_claim_holds_both_addresses_of_a_session() {
         let (device, end) = packet_device(4);
-        let hub = Hub::start(device);
+        let hub = Hub::start(device, OwnSource::Fixed(Vec::new()));
         let mut both = hub.claim(&[address4(), address()]).expect("free");
         assert!(
             hub.claim(&[address4()]).is_none(),

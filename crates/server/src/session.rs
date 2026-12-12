@@ -1308,10 +1308,10 @@ impl ChiselHandler {
         }
     }
 
-    /// Grant the L3 mode to the session asking for it (decision 0019 §2, §8), when the server
-    /// has its flag and its device, the client's QUIC connection is attached and can carry
-    /// IPv6's minimum MTU, and the identity has an IPv6 address and route: `reply` is then
-    /// narrowed to IPv6, with the lane's MTU.
+    /// Grant the L3 mode to the session asking for it (decision 0019 §2, §4, §8), when the
+    /// server has its flag and its device, the client's QUIC connection is attached and can
+    /// carry IPv6's minimum MTU, and the identity has an address and a route of its family:
+    /// `reply` then keeps the families it has an address for, with the lane's MTU.
     async fn grant_l3(&self, reply: &mut vpn::SetupReply) -> bool {
         /// How long a QUIC attach, and then path-MTU discovery, are waited for.
         const WAIT: Duration = Duration::from_secs(1);
@@ -1328,17 +1328,22 @@ impl ChiselHandler {
             );
             false
         };
+        let addresses: Vec<IpAddr> = [reply.address4, reply.address6]
+            .into_iter()
+            .flatten()
+            .map(|a| a.addr())
+            .collect();
         let routes: Vec<_> = reply
             .routes
             .iter()
-            .filter(|r| r.addr().is_ipv6())
+            .filter(|r| addresses.iter().any(|a| a.is_ipv4() == r.addr().is_ipv4()))
             .copied()
             .collect();
-        let Some(IpAddr::V6(address)) = reply.address6.map(|a| a.addr()) else {
-            return refused("no IPv6 address");
-        };
+        if addresses.is_empty() {
+            return refused("no address");
+        }
         if routes.is_empty() {
-            return refused("no IPv6 route");
+            return refused("no route of an address's family");
         }
         if hub.own_unreadable(true) {
             return refused("the server's own IPv6 addresses cannot be read");
@@ -1352,12 +1357,11 @@ impl ChiselHandler {
         if budget < chisel_tunnel::l3::MIN_MTU {
             return refused("the path's datagrams are too small for IPv6");
         }
-        let Some(claim) = hub.claim(&[IpAddr::V6(address)]) else {
+        let Some(claim) = hub.claim(&addresses) else {
             return refused("another session has this identity's address");
         };
         reply.mtu = hub.mtu().map_or(budget, |mtu| mtu.min(budget));
         reply.routes = routes;
-        reply.address4 = None;
         self.l3.0.hold(claim);
         true
     }

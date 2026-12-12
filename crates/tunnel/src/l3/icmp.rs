@@ -1,11 +1,12 @@
-//! The ICMP errors a node writes itself (decision 0019 §7): ICMPv6 "packet too big" for a
-//! packet over its lane's budget, so the kernel that sent it lowers its path MTU. The error
-//! is generated at the TUN, so nothing on the way can filter it.
+//! The ICMP errors a node writes itself (decision 0019 §7): ICMPv6 "packet too big", or ICMP
+//! "fragmentation needed" for IPv4, for a packet over its lane's budget, so the kernel that sent
+//! it lowers its path MTU. The error is generated at the TUN, so nothing on the way can filter
+//! it.
 
-use std::net::{IpAddr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::{Duration, Instant};
 
-use chisel_core::vpn::icmp::icmpv6_packet;
+use chisel_core::vpn::icmp::{icmpv4_packet, icmpv6_packet};
 
 use super::MIN_MTU;
 use super::header::parse;
@@ -13,32 +14,52 @@ use crate::quic_flows::{Lane, Sent};
 
 const HEADER: usize = 40;
 const PACKET_TOO_BIG: u8 = 2;
-/// ICMPv6 types below this are errors.
-const FIRST_INFORMATIONAL: u8 = 128;
+const DESTINATION_UNREACHABLE: u8 = 3;
+const FRAGMENTATION_NEEDED: u8 = 4;
+/// The most an ICMPv4 error may be (RFC 1812 §4.3.2.3).
+const IPV4_ERROR_MAX: usize = 576;
 
-/// The "packet too big" answering `packet`, which is over `mtu`: from its destination to its
-/// source, quoting as much of it as 1280 bytes hold. `None` when there is to be no answer:
-/// `mtu` is under 1280, which a host ignores (RFC 8201 §4), or (RFC 4443 §2.4) it is not a
-/// valid IPv6 packet, it is itself an ICMPv6 error, or its source or destination is not one
-/// host. IPv4 is slice L4's.
+/// The error answering `packet`, which is over `mtu`, from its destination to its source: for
+/// IPv6 a "packet too big" quoting as much of it as 1280 bytes hold, for IPv4 a "fragmentation
+/// needed" (RFC 1191) within 576. `None` when there is to be no answer: `mtu` is under 1280,
+/// which the session's IPv6 cannot run with (RFC 8201 §4), or (RFC 4443 §2.4, RFC 1122
+/// §3.2.2) it is not a valid packet, it is itself an ICMP error, or its source or destination is
+/// not one host.
 pub fn too_big(packet: &[u8], mtu: u32) -> Option<Vec<u8>> {
     if (mtu as usize) < MIN_MTU {
         return None;
     }
     let parsed = parse(packet).ok()?;
-    let (IpAddr::V6(src), IpAddr::V6(dst)) = (parsed.src, parsed.dst) else {
-        return None;
-    };
-    let one_host = |a: Ipv6Addr| !a.is_unspecified() && !a.is_multicast();
-    let error = matches!(parsed.icmp, Some((kind, _)) if kind < FIRST_INFORMATIONAL);
-    if error || !one_host(src) || !one_host(dst) {
+    if parsed.is_icmp_error() {
         return None;
     }
-    let quoted = &packet[..packet.len().min(MIN_MTU - HEADER - 8)];
-    let mut body = vec![PACKET_TOO_BIG, 0, 0, 0];
-    body.extend_from_slice(&mtu.to_be_bytes());
-    body.extend_from_slice(quoted);
-    Some(icmpv6_packet(dst, src, body))
+    match (parsed.src, parsed.dst) {
+        (IpAddr::V6(src), IpAddr::V6(dst)) => {
+            let one_host = |a: Ipv6Addr| !a.is_unspecified() && !a.is_multicast();
+            if !one_host(src) || !one_host(dst) {
+                return None;
+            }
+            let quoted = &packet[..packet.len().min(MIN_MTU - HEADER - 8)];
+            let mut body = vec![PACKET_TOO_BIG, 0, 0, 0];
+            body.extend_from_slice(&mtu.to_be_bytes());
+            body.extend_from_slice(quoted);
+            Some(icmpv6_packet(dst, src, body))
+        }
+        (IpAddr::V4(src), IpAddr::V4(dst)) => {
+            let one_host =
+                |a: Ipv4Addr| !a.is_unspecified() && !a.is_broadcast() && !a.is_multicast();
+            if !one_host(src) || !one_host(dst) {
+                return None;
+            }
+            let quoted = &packet[..packet.len().min(IPV4_ERROR_MAX - 20 - 8)];
+            let mtu = u16::try_from(mtu).unwrap_or(u16::MAX);
+            let mut body = vec![DESTINATION_UNREACHABLE, FRAGMENTATION_NEEDED, 0, 0, 0, 0];
+            body.extend_from_slice(&mtu.to_be_bytes());
+            body.extend_from_slice(quoted);
+            Some(icmpv4_packet(dst, src, body))
+        }
+        _ => None,
+    }
 }
 
 /// How many ICMPv6 errors a node may write (RFC 4443 §2.4(f)): a token bucket, so a source of
