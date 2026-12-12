@@ -41,6 +41,9 @@ enum Command {
     /// Sends an existing public key to a server, with an invite token
     #[command(subcommand)]
     Key(cmd::join::KeyCommand),
+    /// Signs in to a control plane (decision 0023)
+    #[command(subcommand)]
+    Control(cmd::control_plane::ControlCommand),
     /// Changes a running client's dynamic mappings through its `--control` socket or pipe
     #[cfg(any(unix, windows))]
     Mapping(cmd::control::MappingArgs),
@@ -105,7 +108,11 @@ impl Command {
                 .and_then(|()| a.flags_need_domain()),
             Command::Client(a) => cmd::require_extended(a.extended, &a.extension_flags())
                 .and_then(|()| a.vpn_flags_need_vpn_socks()),
-            Command::Setup(_) | Command::Invite(_) | Command::Join(_) | Command::Key(_) => Ok(()),
+            Command::Setup(_)
+            | Command::Invite(_)
+            | Command::Join(_)
+            | Command::Key(_)
+            | Command::Control(_) => Ok(()),
             #[cfg(any(unix, windows))]
             Command::Mapping(_) => Ok(()),
         }
@@ -131,6 +138,7 @@ fn run(cli: Cli) -> Result<(), String> {
         Some(Command::Invite(args)) => cmd::invite::run(args),
         Some(Command::Join(args)) => cmd::join::run(args),
         Some(Command::Key(command)) => cmd::join::run_key(command),
+        Some(Command::Control(command)) => cmd::control_plane::run(command),
         #[cfg(any(unix, windows))]
         Some(Command::Mapping(args)) => cmd::control::run(args),
         None => Err("a command is required".into()),

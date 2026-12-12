@@ -42,6 +42,33 @@ pub fn security_key() -> PrivateKey {
     PrivateKey::new(KeypairData::SkEd25519(sk), "chisel-rs test key").expect("a key")
 }
 
+/// An OpenSSH user certificate (its one-line form) for `subject`, signed by `ca`, naming
+/// `principal` and valid from a minute ago for an hour.
+pub fn user_certificate(ca: &PrivateKey, subject: &PrivateKey, principal: &str) -> String {
+    use russh::keys::ssh_key::certificate::{Builder, CertType};
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("after 1970")
+        .as_secs();
+    let mut builder = Builder::new(
+        random_bytes(),
+        subject.public_key().key_data().clone(),
+        now - 60,
+        now + 3600,
+    )
+    .expect("a builder");
+    builder
+        .cert_type(CertType::User)
+        .and_then(|b| b.key_id("chisel-rs test certificate"))
+        .and_then(|b| b.valid_principal(principal))
+        .expect("certificate fields");
+    builder
+        .sign(ca)
+        .expect("signs")
+        .to_openssh()
+        .expect("encodes")
+}
+
 /// `contents` in a new file private to its owner, as a real key file is.
 fn write_private(path: &std::path::Path, contents: &str) {
     use std::io::Write;
