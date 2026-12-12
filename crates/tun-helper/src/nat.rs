@@ -8,10 +8,13 @@
 //! file before it is switched, and switched back when its last entry goes; a helper that starts
 //! after a crash removes the table and switches back what the file names ([`Host::cleanup`]).
 
+use std::collections::BTreeSet;
 use std::io;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard};
 
-use crate::protocol::Cidr;
+use crate::protocol::{self, Cidr};
 use crate::server::Backend;
 
 /// The nftables table (family `ip`) that holds every rule the helper adds.
@@ -35,45 +38,222 @@ pub struct Rules {
 }
 
 /// The `nft -f` script that makes the table hold `rules` and nothing else, in one transaction.
-pub fn script(_rules: &Rules) -> String {
-    String::new()
+/// Every name in it has passed [`protocol::valid_name`] or [`protocol::valid_iface`], and every
+/// prefix was parsed, so nothing in it is a word of nft's own.
+pub fn script(rules: &Rules) -> String {
+    let t = TABLE;
+    // Adding the table first makes the delete succeed when there is none.
+    let mut s = format!("add table ip {t}\ndelete table ip {t}\n");
+    if rules.entries.is_empty() {
+        return s;
+    }
+    let mut line = |text: String| {
+        s.push_str(&text);
+        s.push('\n');
+    };
+    line(format!("add table ip {t}"));
+    line(format!(
+        "add chain ip {t} postrouting {{ type nat hook postrouting priority srcnat; policy accept; }}"
+    ));
+    line(format!(
+        "add chain ip {t} forward {{ type filter hook forward priority filter; policy accept; }}"
+    ));
+    for e in &rules.entries {
+        line(format!(
+            "add rule ip {t} postrouting ip saddr {} oifname \"{}\" masquerade",
+            e.prefix, e.oif
+        ));
+    }
+    let mut pairs: Vec<(&str, &str)> = Vec::new();
+    for e in &rules.entries {
+        if !pairs.contains(&(e.oif.as_str(), e.tun.as_str())) {
+            pairs.push((&e.oif, &e.tun));
+        }
+    }
+    for (oif, tun) in &pairs {
+        let from = format!("add rule ip {t} forward iifname \"{oif}\" oifname \"{tun}\"");
+        line(format!("{from} ct state established,related accept"));
+        line(format!("{from} drop"));
+    }
+    for oif in &rules.guarded {
+        let tuns: Vec<String> = pairs
+            .iter()
+            .filter(|(o, _)| o == oif)
+            .map(|(_, tun)| format!("\"{tun}\""))
+            .collect();
+        if !tuns.is_empty() {
+            line(format!(
+                "add rule ip {t} forward iifname \"{oif}\" oifname != {{ {} }} drop",
+                tuns.join(", ")
+            ));
+        }
+    }
+    s
 }
 
 /// The helper's NAT entries across all its connections, and the forwarding it switched on.
 #[derive(Debug, Default)]
 pub struct Host {
-    _state: Option<PathBuf>,
+    /// Where the switched-on interfaces are noted, one name a line.
+    state: Option<PathBuf>,
+    next: AtomicU64,
+    inner: Mutex<Inner>,
+}
+
+#[derive(Debug, Default)]
+struct Inner {
+    /// Each entry with the connection that added it.
+    entries: Vec<(u64, Entry)>,
+    guarded: BTreeSet<String>,
+}
+
+impl Inner {
+    fn rules(&self) -> Rules {
+        Rules {
+            entries: self.entries.iter().map(|(_, e)| e.clone()).collect(),
+            guarded: self.guarded.iter().cloned().collect(),
+        }
+    }
+
+    fn uses(&self, oif: &str) -> bool {
+        self.entries.iter().any(|(_, e)| e.oif == oif)
+    }
 }
 
 impl Host {
     /// A host whose switched-on interfaces are noted in `state` (none: not noted, for tests).
     pub fn new(state: Option<PathBuf>) -> Host {
-        Host { _state: state }
+        Host {
+            state,
+            ..Host::default()
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     /// At startup: remove the table, and switch back the forwarding a run that ended without
     /// cleaning up had switched on.
-    pub fn cleanup(&self, _backend: &mut dyn Backend) -> io::Result<()> {
-        Ok(())
+    pub fn cleanup(&self, backend: &mut dyn Backend) -> io::Result<()> {
+        backend.apply_nat(&Rules::default())?;
+        let Some(path) = &self.state else {
+            return Ok(());
+        };
+        let text = match std::fs::read_to_string(path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+            other => other?,
+        };
+        // The file is the helper's own; a line that is not an interface name is never used.
+        for name in text.lines().filter(|n| protocol::valid_iface(n).is_ok()) {
+            backend.set_forwarding(name, false)?;
+        }
+        std::fs::remove_file(path)
+    }
+
+    /// Note the switched-on interfaces before they are switched, so a crash cannot lose them.
+    fn note(&self, guarded: &BTreeSet<String>) -> io::Result<()> {
+        let Some(path) = &self.state else {
+            return Ok(());
+        };
+        if guarded.is_empty() {
+            return match std::fs::remove_file(path) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+                other => other,
+            };
+        }
+        let text: String = guarded.iter().map(|n| format!("{n}\n")).collect();
+        let fresh = path.with_extension("new");
+        std::fs::write(&fresh, text)?;
+        std::fs::rename(fresh, path)
     }
 
     /// A new connection's id.
     pub(crate) fn connection(&self) -> u64 {
-        0
+        self.next.fetch_add(1, Ordering::Relaxed)
     }
 
-    /// Add `entry` for connection `conn`.
+    /// How many entries connection `conn` has.
+    pub(crate) fn count(&self, conn: u64) -> usize {
+        self.lock()
+            .entries
+            .iter()
+            .filter(|(c, _)| *c == conn)
+            .count()
+    }
+
+    /// Add `entry` for connection `conn`: its rules first (with the guard, if its interface must be
+    /// switched on), then the interface's forwarding. A failure undoes what was done.
     pub(crate) fn add(
         &self,
-        _conn: u64,
-        _entry: Entry,
-        _backend: &mut dyn Backend,
+        conn: u64,
+        entry: Entry,
+        backend: &mut dyn Backend,
     ) -> Result<(), String> {
-        Err("unknown command".into())
+        let mut inner = self.lock();
+        if inner.entries.iter().any(|(_, e)| *e == entry) {
+            return Err(format!(
+                "{} is already masqueraded out of {}",
+                entry.prefix, entry.oif
+            ));
+        }
+        let oif = entry.oif.clone();
+        let switch = !inner.uses(&oif)
+            && !backend
+                .forwarding(&oif)
+                .map_err(|e| format!("{oif}: {e}"))?;
+        if switch {
+            inner.guarded.insert(oif.clone());
+            if let Err(e) = self.note(&inner.guarded) {
+                inner.guarded.remove(&oif);
+                return Err(format!("the state file: {e}"));
+            }
+        }
+        inner.entries.push((conn, entry));
+        let applied = backend.apply_nat(&inner.rules()).and_then(|()| {
+            if switch {
+                backend.set_forwarding(&oif, true)
+            } else {
+                Ok(())
+            }
+        });
+        if let Err(e) = applied {
+            inner.entries.pop();
+            self.settle(&mut inner, backend);
+            return Err(e.to_string());
+        }
+        Ok(())
     }
 
     /// Remove connection `conn`'s entries (only those of `tun`, when given).
-    pub(crate) fn release(&self, _conn: u64, _tun: Option<&str>, _backend: &mut dyn Backend) {}
+    pub(crate) fn release(&self, conn: u64, tun: Option<&str>, backend: &mut dyn Backend) {
+        let mut inner = self.lock();
+        let before = inner.entries.len();
+        inner
+            .entries
+            .retain(|(c, e)| *c != conn || tun.is_some_and(|t| e.tun != t));
+        if inner.entries.len() != before {
+            self.settle(&mut inner, backend);
+        }
+    }
+
+    /// Switch back the interfaces no entry uses any more, then apply what is left (best effort:
+    /// what fails stays noted for the next start).
+    fn settle(&self, inner: &mut Inner, backend: &mut dyn Backend) {
+        let unused: Vec<String> = inner
+            .guarded
+            .iter()
+            .filter(|oif| !inner.uses(oif))
+            .cloned()
+            .collect();
+        for oif in unused {
+            if backend.set_forwarding(&oif, false).is_ok() {
+                inner.guarded.remove(&oif);
+            }
+        }
+        let _ = backend.apply_nat(&inner.rules());
+        let _ = self.note(&inner.guarded);
+    }
 }
 
 #[cfg(test)]

@@ -7,7 +7,7 @@ use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 
 use crate::fdpass::send_with_fd;
-use crate::nat::{Host, Rules};
+use crate::nat::{Entry, Host, Rules};
 use crate::protocol::{self, Cidr, Command, Frames, MAX_LINE, PROTOCOL_VERSION, Reply};
 
 /// What the helper does to the system; [`crate::linux::Linux`] really does it, and a test
@@ -107,13 +107,24 @@ fn read_line(stream: &mut impl Read) -> io::Result<Option<String>> {
     }
 }
 
-/// What one connection has: its TUNs, and the routes it added to each.
-#[derive(Default)]
-struct Session {
+/// What one connection has: its TUNs, the routes it added to each, and those it switched
+/// forwarding on for. Its masquerades are the [`Host`]'s, under its id.
+struct Session<'h> {
+    id: u64,
+    host: &'h Host,
     tuns: HashMap<String, Vec<Cidr>>,
+    forwarded: std::collections::HashSet<String>,
 }
 
-impl Session {
+/// `forward` and `nat` need the helper's `--allow-nat`.
+fn nat_allowed(policy: &Policy) -> Result<(), String> {
+    if policy.allow_nat.is_empty() {
+        return Err("not allowed: the helper was started without --allow-nat".into());
+    }
+    Ok(())
+}
+
+impl Session<'_> {
     fn routes(&self) -> usize {
         self.tuns.values().map(Vec::len).sum()
     }
@@ -195,15 +206,52 @@ impl Session {
                 self.release(backend, &name);
                 Ok((Reply::Ok, None))
             }
-            Command::Forward { .. } | Command::Nat { .. } => Err("unknown command".into()),
+            Command::Forward { name, on } => {
+                nat_allowed(policy)?;
+                self.tun(&name)?;
+                backend.set_forwarding(&name, on).map_err(failed)?;
+                if on {
+                    self.forwarded.insert(name);
+                } else {
+                    self.forwarded.remove(&name);
+                }
+                Ok((Reply::Ok, None))
+            }
+            Command::Nat { name, prefix, oif } => {
+                nat_allowed(policy)?;
+                self.tun(&name)?;
+                if !policy.allow_nat.iter().any(|a| a.contains(prefix)) {
+                    return Err(format!("{prefix} is not inside --allow-nat"));
+                }
+                if !policy.nat_out.contains(&oif) {
+                    return Err(format!("{oif} is not a --nat-out interface"));
+                }
+                if self.host.count(self.id) >= policy.max_nat {
+                    return Err(format!(
+                        "at most {} masquerades per connection",
+                        policy.max_nat
+                    ));
+                }
+                let entry = Entry {
+                    tun: name,
+                    prefix,
+                    oif,
+                };
+                self.host.add(self.id, entry, backend)?;
+                Ok((Reply::Ok, None))
+            }
         }
     }
 
-    /// Forget `name` and remove its routes (best effort: the device itself goes with its last
-    /// descriptor).
+    /// Forget `name`: remove its masquerades and routes, and switch its forwarding back (best
+    /// effort: the device itself goes with its last descriptor).
     fn release(&mut self, backend: &mut dyn Backend, name: &str) {
+        self.host.release(self.id, Some(name), backend);
         for prefix in self.tuns.remove(name).unwrap_or_default() {
             let _ = backend.del_route(name, prefix);
+        }
+        if self.forwarded.remove(name) {
+            let _ = backend.set_forwarding(name, false);
         }
     }
 }
@@ -221,11 +269,16 @@ fn reply(stream: &mut UnixStream, reply: &Reply, fd: Option<&OwnedFd>) -> io::Re
 pub fn serve_connection(
     mut stream: UnixStream,
     policy: &Policy,
-    _host: &Host,
+    host: &Host,
     backend: &mut dyn Backend,
 ) -> io::Result<()> {
     let allowed = policy.allowed_uids.contains(&peer_uid(&stream)?);
-    let mut session = Session::default();
+    let mut session = Session {
+        id: host.connection(),
+        host,
+        tuns: HashMap::new(),
+        forwarded: Default::default(),
+    };
     let result = (|| {
         while let Some(line) = read_line(&mut stream)? {
             let answer = if !allowed {

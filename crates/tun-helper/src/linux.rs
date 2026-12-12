@@ -4,12 +4,12 @@
 //! empty environment. The names and prefixes in them have been through the protocol's checks.
 
 use std::fs::OpenOptions;
-use std::io;
+use std::io::{self, Write};
 use std::net::IpAddr;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use crate::protocol::{Cidr, Frames};
 use crate::server::Backend;
@@ -27,6 +27,7 @@ const TUNSETOFFLOAD: libc::c_ulong = 0x4004_54d0;
 /// packets. Fixed here: the client names a frame mode, never these flags.
 const OFFLOADS: libc::c_ulong = 0x1 | 0x2 | 0x4;
 const IP_PATHS: [&str; 4] = ["/usr/sbin/ip", "/sbin/ip", "/usr/bin/ip", "/bin/ip"];
+const NFT_PATHS: [&str; 4] = ["/usr/sbin/nft", "/sbin/nft", "/usr/bin/nft", "/bin/nft"];
 
 /// `struct ifreq`, as far as `TUNSETIFF` reads it.
 #[repr(C)]
@@ -55,6 +56,15 @@ fn ip(args: &[&str]) -> io::Result<()> {
         args.join(" "),
         stderr.lines().next().unwrap_or("failed")
     )))
+}
+
+/// The IPv4 forwarding switch of the interface `name`, checked again here: only a plain name can
+/// be a path under `conf/`.
+fn forwarding_path(name: &str) -> io::Result<std::path::PathBuf> {
+    crate::protocol::valid_iface(name).map_err(io::Error::other)?;
+    Ok(Path::new("/proc/sys/net/ipv4/conf")
+        .join(name)
+        .join("forwarding"))
 }
 
 impl Backend for Linux {
@@ -104,15 +114,43 @@ impl Backend for Linux {
         ip(&["route", "del", &prefix.to_string(), "dev", name])
     }
 
-    fn forwarding(&mut self, _name: &str) -> io::Result<bool> {
-        Err(io::Error::other("not yet"))
+    fn forwarding(&mut self, name: &str) -> io::Result<bool> {
+        Ok(std::fs::read_to_string(forwarding_path(name)?)?.trim() != "0")
     }
 
-    fn set_forwarding(&mut self, _name: &str, _on: bool) -> io::Result<()> {
-        Err(io::Error::other("not yet"))
+    fn set_forwarding(&mut self, name: &str, on: bool) -> io::Result<()> {
+        std::fs::write(forwarding_path(name)?, if on { "1" } else { "0" })
     }
 
-    fn apply_nat(&mut self, _rules: &crate::nat::Rules) -> io::Result<()> {
-        Err(io::Error::other("not yet"))
+    fn apply_nat(&mut self, rules: &crate::nat::Rules) -> io::Result<()> {
+        let Some(nft) = NFT_PATHS.iter().find(|p| Path::new(p).exists()) else {
+            // No nft: no table can be there to remove.
+            return match rules.entries.is_empty() {
+                true => Ok(()),
+                false => Err(io::Error::other("the nft command was not found")),
+            };
+        };
+        let mut child = Command::new(nft)
+            .args(["-f", "-"])
+            .env_clear()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let script = crate::nat::script(rules);
+        child
+            .stdin
+            .take()
+            .expect("piped")
+            .write_all(script.as_bytes())?;
+        let out = child.wait_with_output()?;
+        if out.status.success() {
+            return Ok(());
+        }
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        Err(io::Error::other(format!(
+            "nft: {}",
+            stderr.lines().next().unwrap_or("failed")
+        )))
     }
 }

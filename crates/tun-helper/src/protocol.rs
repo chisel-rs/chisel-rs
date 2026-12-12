@@ -10,6 +10,8 @@
 //! route-add <name> <prefix>    route a prefix through the TUN
 //! route-del <name> <prefix>    remove such a route
 //! close <name>                 remove the routes this connection added and forget the TUN
+//! forward <name> on|off        switch the TUN's IPv4 forwarding (needs --allow-nat)
+//! nat <name> <prefix> <oif>    masquerade the prefix from the TUN out of <oif> (needs --allow-nat)
 //! ```
 //!
 //! A reply is `ok`, `ok <words>` or `err <why>`.
@@ -62,6 +64,15 @@ pub struct Cidr {
 impl fmt::Display for Cidr {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}/{}", self.addr, self.len)
+    }
+}
+
+impl Cidr {
+    /// Whether `inner` lies wholly inside this prefix (same family, as long or longer).
+    pub fn contains(&self, inner: Cidr) -> bool {
+        self.addr.is_ipv4() == inner.addr.is_ipv4()
+            && inner.len >= self.len
+            && mask(inner.addr, self.len) == mask(self.addr, self.len)
     }
 }
 
@@ -215,8 +226,42 @@ pub fn parse(line: &str) -> Result<Command, ProtocolError> {
             name: (*name).into(),
         }),
         ["close", ..] => err("close takes a name"),
+        ["forward", name, on @ ("on" | "off")] => Ok(Command::Forward {
+            name: (*name).into(),
+            on: *on == "on",
+        }),
+        ["forward", _, _] => err("forward takes on or off"),
+        ["forward", ..] => err("forward takes a name and on or off"),
+        ["nat", name, prefix, oif] => {
+            let prefix = parse_cidr(prefix)?;
+            if !prefix.addr.is_ipv4() {
+                return err("nat takes an IPv4 prefix");
+            }
+            valid_iface(oif)?;
+            Ok(Command::Nat {
+                name: (*name).into(),
+                prefix,
+                oif: (*oif).into(),
+            })
+        }
+        ["nat", ..] => err("nat takes a name, an IPv4 prefix and an interface"),
         _ => err("unknown command"),
     }
+}
+
+/// Whether `name` is a plain interface name: at most [`MAX_NAME`] bytes of letters, digits,
+/// `-`, `_` and `.`, and not `.` or `..`. Nothing in it can be a word or a wildcard of `ip` or
+/// `nft`, or leave `/proc/sys/net/ipv4/conf/`.
+pub fn valid_iface(name: &str) -> Result<(), ProtocolError> {
+    let plain = name
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
+    if name.is_empty() || name.len() > MAX_NAME || !plain || name == "." || name == ".." {
+        return Err(ProtocolError(format!(
+            "invalid interface {name:?}: at most {MAX_NAME} letters, digits, - _ ."
+        )));
+    }
+    Ok(())
 }
 
 /// Whether `name` is an interface name the helper will touch: at most [`MAX_NAME`] bytes of
@@ -246,7 +291,10 @@ impl Command {
             Command::RouteAdd { name, prefix } => format!("route-add {name} {prefix}\n"),
             Command::RouteDel { name, prefix } => format!("route-del {name} {prefix}\n"),
             Command::Close { name } => format!("close {name}\n"),
-            Command::Forward { .. } | Command::Nat { .. } => "not-yet\n".into(),
+            Command::Forward { name, on } => {
+                format!("forward {name} {}\n", if *on { "on" } else { "off" })
+            }
+            Command::Nat { name, prefix, oif } => format!("nat {name} {prefix} {oif}\n"),
         }
     }
 }
