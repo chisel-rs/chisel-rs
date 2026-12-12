@@ -289,8 +289,10 @@ fn check_vpn_policy(policy: &chisel_core::vpn::VpnPolicy) {
 /// nothing panics; a packet that parses has a header inside the packet; every packet is counted
 /// exactly once, as a pass or a drop; the flow table stays within its cap; a packet from the peer
 /// that passed has an assigned source and a carried protocol; and a TCP or UDP packet the peer
-/// just opened is answered by its mirror image.
+/// just opened is answered by its mirror image. The same run also goes through all of §6
+/// ([`l3_policed`]).
 pub fn l3_packets(data: &[u8]) {
+    l3_policed(data);
     use chisel_tunnel::l3::{Engine, Limits, Protocols, Sources, parse};
     use std::time::{Duration, Instant};
 
@@ -334,6 +336,83 @@ pub fn l3_packets(data: &[u8]) {
             }
         }
         assert!(engine.flows().len() <= CAP);
+    }
+    let c = engine.counters();
+    assert_eq!(c.from_peer + c.to_peer + c.dropped_total(), seen);
+}
+
+/// The node's policy for [`l3_policed`]: the peer may reach `2001:db8::/32` and
+/// `93.184.216.0/24`, except the node's own `2001:db8::53` and `93.184.216.1`; the network may
+/// start flows to port 22, but never from the node's own addresses.
+struct FuzzRules;
+
+impl FuzzRules {
+    fn own(ip: std::net::IpAddr) -> bool {
+        ["2001:db8::53", "93.184.216.1"]
+            .iter()
+            .any(|own| own.parse::<std::net::IpAddr>().ok() == Some(ip))
+    }
+}
+
+impl chisel_tunnel::l3::Policy for FuzzRules {
+    fn allow(
+        &mut self,
+        packet: &chisel_tunnel::l3::Parsed,
+    ) -> Result<(), chisel_tunnel::l3::DropReason> {
+        use chisel_tunnel::l3::DropReason;
+        if FuzzRules::own(packet.dst) {
+            return Err(DropReason::Internal);
+        }
+        let allowed = ["2001:db8::/32", "93.184.216.0/24"]
+            .iter()
+            .filter_map(|p| p.parse::<chisel_core::prefix::Prefix>().ok())
+            .any(|p| p.contains(packet.dst));
+        allowed.then_some(()).ok_or(DropReason::Denied)
+    }
+
+    fn reach(&mut self, packet: &chisel_tunnel::l3::Parsed) -> bool {
+        packet.dst_port == 22 && !FuzzRules::own(packet.src)
+    }
+}
+
+/// All of 0019 §6 on the input of [`l3_packets`], with [`FuzzRules`] and a small rate: nothing
+/// panics; every packet is counted once; and a packet from the peer that passes never goes to
+/// one of the node's own addresses, whatever flows came before.
+fn l3_policed(data: &[u8]) {
+    use chisel_tunnel::l3::{Engine, Limits, Protocols, Rate, Sources};
+    use std::time::{Duration, Instant};
+
+    let sources = Sources::new(vec![
+        "93.184.216.34/32".parse().expect("a prefix"),
+        "fd00::2/128".parse().expect("a prefix"),
+    ]);
+    let limits = Limits {
+        max_flows: 4,
+        udp_idle: Duration::from_millis(40),
+        tcp_idle: Duration::from_millis(400),
+    };
+    let mut engine = Engine::new(sources, Protocols::with_extra(&[47]), limits);
+    let start = Instant::now();
+    let rate = Rate {
+        packets: Some(50),
+        bytes: Some(4000),
+    };
+    engine.set_rate(Some(rate), start);
+    let (mut rest, mut seen, mut now) = (data, 0u64, start);
+    while let [head, tail @ ..] = rest {
+        let (len, toward_peer) = (usize::from(head & 0x7f), head & 0x80 != 0);
+        let (packet, after) = tail.split_at(len.min(tail.len()));
+        rest = after;
+        now += Duration::from_millis(7);
+        seen += 1;
+        if toward_peer {
+            let _ = engine.admit_to_peer(packet, now, &mut FuzzRules);
+        } else if let Ok(parsed) = engine.admit_from_peer(packet, now, &mut FuzzRules) {
+            assert!(
+                !FuzzRules::own(parsed.dst),
+                "a packet to the node's own address passed: {packet:02x?}"
+            );
+        }
     }
     let c = engine.counters();
     assert_eq!(c.from_peer + c.to_peer + c.dropped_total(), seen);
