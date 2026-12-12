@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 
 use chisel_core::control::request::{Api, Reply};
 use chisel_core::control::{
-    Expected, KeyFile, Origin, Session, Signer, check_challenge, read_certificate, read_session,
-    refused_message, session_path, write_session,
+    Expected, KeyFile, Origin, SHOWN_MAX, Session, Signer, check_challenge, read_certificate,
+    read_session, refused_message, safe_text, session_path, write_session,
 };
 use clap::{Args, Subcommand};
 use serde_json::json;
@@ -75,11 +75,9 @@ fn session_file(origin: &Origin) -> Result<PathBuf, String> {
     Ok(session_path(&base, origin))
 }
 
-/// Text from the service, made safe to print: no control characters to drive the terminal.
-fn printable(text: &str) -> String {
-    text.chars()
-        .map(|c| if c.is_control() { '?' } else { c })
-        .collect()
+/// Service text for the terminal (`safe_text`, at most [`SHOWN_MAX`] characters).
+fn shown(text: &str) -> String {
+    safe_text(text, SHOWN_MAX)
 }
 
 /// A string field of an answer.
@@ -197,12 +195,12 @@ fn approve(origin: &Origin, code: &str, tls_ca: Option<&str>) -> Result<(), Stri
         other => {
             return Err(format!(
                 "{origin} asked for an unknown approval {:?}",
-                printable(other)
+                shown(other)
             ));
         }
     };
-    let address = printable(field(&request, "address", origin)?);
-    let agent = printable(field(&request, "user_agent", origin)?);
+    let address = shown(field(&request, "address", origin)?);
+    let agent = shown(field(&request, "user_agent", origin)?);
     println!(
         "A browser asks to {what} {origin} as {}/{}:",
         session.tenant, session.operator

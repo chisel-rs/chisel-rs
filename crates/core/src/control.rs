@@ -36,8 +36,25 @@ pub const SHOWN_MAX: usize = 200;
 /// and anything past `max` characters becomes `…`, so a hostile service cannot draw or hide a
 /// line.
 pub fn safe_text(text: &str, max: usize) -> String {
-    let _ = max;
-    text.to_owned()
+    let long = text.chars().count() > max;
+    let mut shown: String = text
+        .chars()
+        .take(if long { max.saturating_sub(1) } else { max })
+        .map(|c| if hides_or_moves_text(c) { '?' } else { c })
+        .collect();
+    if long {
+        shown.push('…');
+    }
+    shown
+}
+
+/// A character that drives the terminal or reorders or hides the text around it.
+fn hides_or_moves_text(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{061c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}'
+        )
 }
 
 /// The service's origin as the operator typed it: `https://host[:port]`, lower case, without
@@ -214,7 +231,7 @@ pub fn check_challenge(
     let domain = namespace
         .strip_prefix(NAMESPACE_PREFIX)
         .filter(|d| is_domain(d))
-        .ok_or_else(|| Refused::Namespace(namespace.to_owned()))?;
+        .ok_or_else(|| Refused::Namespace(safe_text(namespace, SHOWN_MAX)))?;
     let body = text
         .strip_suffix('\n')
         .ok_or_else(|| Refused::Format("no final newline".into()))?;
@@ -248,7 +265,7 @@ pub fn check_challenge(
         .ok_or_else(|| Refused::Format("a bad time".into()))?;
     let named = Origin::parse(service).map_err(|_| Refused::Origin {
         pinned: expected.origin.to_string(),
-        named: service.to_owned(),
+        named: safe_text(service, SHOWN_MAX),
     })?;
     if named != *expected.origin {
         return Err(Refused::Origin {
@@ -258,8 +275,11 @@ pub fn check_challenge(
     }
     if tenant != expected.tenant || operator != expected.operator {
         return Err(Refused::Subject(format!(
-            "you asked to sign in as {}/{}, but the challenge is for {tenant}/{operator}",
-            expected.tenant, expected.operator
+            "you asked to sign in as {}/{}, but the challenge is for {}/{}",
+            expected.tenant,
+            expected.operator,
+            safe_text(tenant, SHOWN_MAX),
+            safe_text(operator, SHOWN_MAX)
         )));
     }
     if time.abs_diff(now) > MAX_SKEW {
@@ -488,10 +508,7 @@ mod tests {
         ] {
             assert_eq!(safe_text(&format!("a{bad}b"), SHOWN_MAX), "a?b", "{bad:?}");
         }
-        assert_eq!(
-            safe_text("\x1b[2K\x1b]0;t\x07", SHOWN_MAX),
-            "?[2K?]0;t?"
-        );
+        assert_eq!(safe_text("\x1b[2K\x1b]0;t\x07", SHOWN_MAX), "?[2K?]0;t?");
         assert_eq!(
             safe_text("Firefox/1.0 café 中文", SHOWN_MAX),
             "Firefox/1.0 café 中文"

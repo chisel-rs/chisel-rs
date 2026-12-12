@@ -195,8 +195,13 @@ impl Reply {
 
     /// The service's refusal, for the operator: its text, else its status.
     pub fn error(&self) -> String {
+        let safe = |text: &str| super::safe_text(text, super::SHOWN_MAX);
         match self.body["error"]["text"].as_str() {
-            Some(text) => format!("{text} ({})", self.error_code().unwrap_or("error")),
+            Some(text) => format!(
+                "{} ({})",
+                safe(text),
+                safe(self.error_code().unwrap_or("error"))
+            ),
             None => format!("status {}", self.status),
         }
     }
@@ -291,40 +296,41 @@ impl<'a> Api<'a> {
         let bytes =
             encode_request(request).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         let deadline = Instant::now() + self.timeout;
-        let tcp = connect(&self.origin.dial(), self.timeout)?;
-        tcp.set_read_timeout(Some(self.timeout))?;
-        tcp.set_write_timeout(Some(self.timeout))?;
+        let mut tcp = connect(&self.origin.dial(), left(deadline)?)?;
         let name = ServerName::try_from(self.origin.host().to_owned())
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-        let connection =
+        let mut connection =
             ClientConnection::new(Arc::clone(&self.config), name).map_err(io::Error::other)?;
+        // The handshake one record at a time, each socket call bounded by what is left of the
+        // deadline, so a server that trickles bytes cannot keep it going.
+        while connection.is_handshaking() {
+            bound(&tcp, deadline)?;
+            if connection.wants_write() {
+                connection.write_tls(&mut tcp).map_err(timed_out)?;
+            } else if connection.read_tls(&mut tcp).map_err(timed_out)? == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "the service closed the connection during the TLS handshake",
+                ));
+            } else {
+                connection.process_new_packets().map_err(io::Error::other)?;
+            }
+        }
         let mut tls = StreamOwned::new(connection, tcp);
-        tls.write_all(&bytes)?;
-        tls.flush()?;
+        bound(&tls.sock, deadline)?;
+        tls.write_all(&bytes).map_err(timed_out)?;
+        tls.flush().map_err(timed_out)?;
         let mut raw = Vec::new();
         let mut chunk = [0u8; 8192];
         loop {
-            if Instant::now() > deadline {
-                return Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "no whole answer in time",
-                ));
-            }
+            bound(&tls.sock, deadline)?;
             let n = match tls.read(&mut chunk) {
                 Ok(0) => break,
                 Ok(n) => n,
                 // A server that closes without TLS's close_notify still sent a framed answer:
                 // Content-Length, checked below, says whether it is whole.
                 Err(e) if e.kind() == io::ErrorKind::UnexpectedEof && !raw.is_empty() => break,
-                Err(e)
-                    if matches!(
-                        e.kind(),
-                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                    ) =>
-                {
-                    return Err(io::Error::new(io::ErrorKind::TimedOut, "no answer in time"));
-                }
-                Err(e) => return Err(e),
+                Err(e) => return Err(timed_out(e)),
             };
             if raw.len() + n > self.max {
                 return Err(io::Error::new(
@@ -335,6 +341,31 @@ impl<'a> Api<'a> {
             raw.extend_from_slice(&chunk[..n]);
         }
         parse_response(&raw, self.max).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+    }
+}
+
+/// What is left of `deadline`; an error once it has passed.
+fn left(deadline: Instant) -> io::Result<Duration> {
+    deadline
+        .checked_duration_since(Instant::now())
+        .filter(|d| !d.is_zero())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "no answer in time"))
+}
+
+/// Bounds the next read and write on `tcp` by what is left of `deadline`.
+fn bound(tcp: &TcpStream, deadline: Instant) -> io::Result<()> {
+    let left = left(deadline)?;
+    tcp.set_read_timeout(Some(left))?;
+    tcp.set_write_timeout(Some(left))
+}
+
+/// A socket timeout (`WouldBlock` on Unix, `TimedOut` on Windows) as one `TimedOut` error.
+fn timed_out(e: io::Error) -> io::Error {
+    match e.kind() {
+        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => {
+            io::Error::new(io::ErrorKind::TimedOut, "no answer in time")
+        }
+        _ => e,
     }
 }
 
