@@ -1352,7 +1352,7 @@ impl ChiselHandler {
         if budget < chisel_tunnel::l3::MIN_MTU {
             return refused("the path's datagrams are too small for IPv6");
         }
-        let Some(claim) = hub.claim(address) else {
+        let Some(claim) = hub.claim(&[IpAddr::V6(address)]) else {
             return refused("another session has this identity's address");
         };
         reply.mtu = hub.mtu().map_or(budget, |mtu| mtu.min(budget));

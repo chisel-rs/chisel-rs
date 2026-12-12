@@ -2080,7 +2080,7 @@ async fn the_consumers_file_reloads_live() {
     let _ = std::fs::remove_file(consumers);
 }
 
-/// What the L3 tests' identity may reach: L3 carries IPv6 only for now.
+/// What the L3 tests' identity may reach, over IPv4 and IPv6.
 const L3_ALLOW: &[&str] = &["10.0.0.0/8", "2001:db8::/32"];
 
 /// A client of `server` that asks for the L3 mode as `preference` says, over QUIC, with
@@ -2204,6 +2204,29 @@ fn udp6(src: (&str, u16), dst: (&str, u16), len: usize) -> Vec<u8> {
     p
 }
 
+/// A UDP packet (IPv4, don't fragment) from `src` to `dst`, each with its port, carrying `len`
+/// bytes.
+fn udp4(src: (&str, u16), dst: (&str, u16), len: usize) -> Vec<u8> {
+    let addr = |a: &str| a.parse::<std::net::Ipv4Addr>().unwrap().octets();
+    let udp_len = u16::try_from(8 + len).unwrap().to_be_bytes();
+    let total = u16::try_from(28 + len).unwrap().to_be_bytes();
+    let mut p = vec![0x45, 0, total[0], total[1], 0, 0, 0x40, 0, 64, 17, 0, 0];
+    p.extend_from_slice(&addr(src.0));
+    p.extend_from_slice(&addr(dst.0));
+    p.extend_from_slice(&src.1.to_be_bytes());
+    p.extend_from_slice(&dst.1.to_be_bytes());
+    p.extend_from_slice(&udp_len);
+    p.extend_from_slice(&[0, 0]);
+    p.resize(28 + len, 0x5a);
+    p
+}
+
+/// Another host of `address`'s `/24`.
+fn neighbour(address: std::net::Ipv4Addr) -> std::net::Ipv4Addr {
+    let [a, b, c, d] = address.octets();
+    std::net::Ipv4Addr::new(a, b, c, if d == 1 { 2 } else { d - 1 })
+}
+
 /// An L3 session between two in-memory packet devices.
 struct L3 {
     server: chisel_server::Server,
@@ -2243,7 +2266,7 @@ async fn l3_session_with(vpn: serde_json::Value, local: &[&str]) -> L3 {
     let strict = chisel_client::vpn::L3Preference::Strict;
     let (client, lines) = l3_client(&server, &key, strict, device, true).await;
     let setup = vpn_outcome(&client).await.expect("granted");
-    logged(&lines, "L3 VPN: carrying IPv6 packets").await;
+    logged(&lines, "L3 VPN: carrying").await;
     let address = setup.address6.expect("an address").to_string();
     L3 {
         server,
@@ -2266,17 +2289,22 @@ async fn delivered(end: &mut DeviceEnd) -> Vec<u8> {
         .expect("the device is open")
 }
 
-/// 0019 §1, §2: a packet that enters one device leaves through the other, unchanged, both
-/// ways; the grant is IPv6 alone for now, with an MTU that holds IPv6's minimum.
+/// 0019 §1, §2, §4: a packet that enters one device leaves through the other, unchanged, both
+/// ways; the grant has both families (slice L4), with an MTU that holds IPv6's minimum.
 #[tokio::test]
 async fn l3_packets_cross_between_the_two_devices() {
     let mut l3 = l3_session().await;
-    assert_eq!(l3.setup.address4, None);
-    assert!(
-        l3.setup.routes.iter().all(|r| r.to_string().contains(':')),
-        "{:?}",
-        l3.setup.routes
-    );
+    assert!(l3.setup.address4.is_some(), "an IPv4 address");
+    for v6 in [false, true] {
+        assert!(
+            l3.setup
+                .routes
+                .iter()
+                .any(|r| r.to_string().contains(':') == v6),
+            "{:?}",
+            l3.setup.routes
+        );
+    }
     assert!((1280..1500).contains(&l3.setup.mtu), "mtu {}", l3.setup.mtu);
     let out = udp6((&l3.address, 1000), ("2001:db8::1", 53), 100);
     l3.at_client.to_tunnel.send(out.clone()).await.unwrap();
@@ -2331,6 +2359,68 @@ async fn l3_answers_an_oversize_packet_with_packet_too_big() {
     l3.at_server.to_tunnel.send(big).await.unwrap();
     let answer = delivered(&mut l3.at_server).await;
     assert!((1280..1500).contains(&mtu_of(&answer)));
+    l3.client.close();
+    l3.server.close();
+}
+
+/// 0019 §4, §6 (slice L4): IPv4 crosses as IPv6 does, from the session's own IPv4 address and
+/// back to it; a forged IPv4 source never reaches the server's device.
+#[tokio::test]
+async fn l3_carries_ipv4_from_the_sessions_own_address() {
+    let mut l3 = l3_session().await;
+    let address = l3.setup.address4.expect("an IPv4 address");
+    let (me, forged) = (address.to_string(), neighbour(address).to_string());
+    let spoofed = udp4((&forged, 1000), ("10.0.0.1", 53), 10);
+    let out = udp4((&me, 1000), ("10.0.0.1", 53), 100);
+    for packet in [spoofed, out.clone()] {
+        l3.at_client.to_tunnel.send(packet).await.unwrap();
+    }
+    assert_eq!(delivered(&mut l3.at_server).await, out);
+    let back = udp4(("10.0.0.1", 53), (&me, 1000), 200);
+    l3.at_server.to_tunnel.send(back.clone()).await.unwrap();
+    assert_eq!(delivered(&mut l3.at_client).await, back);
+    l3.client.close();
+    l3.server.close();
+}
+
+/// 0019 §7 (slice L4): an IPv4 packet over the budget is answered with ICMP "fragmentation
+/// needed" and the lane's MTU, at the node whose device sent it, at either end.
+#[tokio::test]
+async fn l3_answers_an_oversize_ipv4_packet_with_fragmentation_needed() {
+    let mut l3 = l3_session().await;
+    let me = l3.setup.address4.expect("an IPv4 address").to_string();
+    let mtu_of = |p: &[u8]| {
+        assert_eq!(
+            (p[9], p[20], p[21]),
+            (1, 3, 4),
+            "an ICMP fragmentation needed"
+        );
+        usize::from(u16::from_be_bytes([p[26], p[27]]))
+    };
+    let big = udp4((&me, 1000), ("10.0.0.1", 53), 2000);
+    l3.at_client.to_tunnel.send(big).await.unwrap();
+    assert!((1280..1500).contains(&mtu_of(&delivered(&mut l3.at_client).await)));
+    let small = udp4((&me, 1000), ("10.0.0.1", 53), 10);
+    l3.at_client.to_tunnel.send(small.clone()).await.unwrap();
+    assert_eq!(delivered(&mut l3.at_server).await, small);
+    let big = udp4(("10.0.0.1", 53), (&me, 1000), 2000);
+    l3.at_server.to_tunnel.send(big).await.unwrap();
+    assert!((1280..1500).contains(&mtu_of(&delivered(&mut l3.at_server).await)));
+    l3.client.close();
+    l3.server.close();
+}
+
+/// Address reuse (slice L4): a reload that gives the identity another address closes the lane
+/// that holds the old one, which may now be another identity's.
+#[tokio::test]
+async fn a_reload_that_moves_the_address_closes_the_lane() {
+    let l3 = l3_session().await;
+    let moved = neighbour(l3.setup.address4.expect("an IPv4 address"));
+    let line = l3.key.public_key().to_openssh().unwrap();
+    let alice = serde_json::json!({"alice": {"keys": [line], "remotes": ["*"],
+        "vpn": {"allow": L3_ALLOW, "l3": true, "address4": moved.to_string()}}});
+    std::fs::write(l3.identities.path(), alice.to_string()).unwrap();
+    logged(&l3.server_lines, "vpn: L3 lane closed").await;
     l3.client.close();
     l3.server.close();
 }
