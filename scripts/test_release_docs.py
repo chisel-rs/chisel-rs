@@ -12,14 +12,14 @@ from workflow_jobs import ROOT
 RELEASE = load_script(ROOT / "scripts" / "release-version")
 workspace_version = RELEASE.workspace_version
 
-# The run docs/bench/latest.json records, so refreshing the numbers needs no edit here.
-BENCH_RUN = str(json.loads((ROOT / "docs" / "bench" / "latest.json").read_text())["run"]["id"])
-# The README and the perf page must cite the same Bench run.
-RUN_LINK = f"actions/runs/{BENCH_RUN}"
 
 
 def read(name):
     return (ROOT / name).read_text()
+
+
+# The README and the perf page must cite the recorded Bench run.
+RUN_LINK = f"actions/runs/{json.loads(read('docs/bench/latest.json'))['run']['id']}"
 
 
 class ReleaseDocs(unittest.TestCase):
@@ -61,9 +61,7 @@ class ReleaseDocs(unittest.TestCase):
         self.assertIn(RUN_LINK, text)
         self.assertNotIn("215 tests", text)
 
-    def test_readme_shows_all_four_combos_from_the_recorded_bench_run(self):
-        recorded = json.loads(read("docs/bench/latest.json"))
-        self.assertEqual(recorded["run"]["id"], BENCH_RUN)
+    def test_readme_shows_all_four_combos(self):
         self.assertIn("| Metric | Better | go-go | rust-go | go-rust | rust-rust |", read("README.md"))
 
     def test_readme_explains_how_to_verify_a_release(self):
