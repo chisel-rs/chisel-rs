@@ -355,6 +355,29 @@ the websocket path.
 | T-L3-9 | **S/E**: a compromised introducer names another node's address for a peer (0018) | the performer's own entry for the peer wins over the introducer's address (0019 §9) |
 | T-L3-10 | **T**: a translated offer rewrites wrongly (checksums, ICMP inner headers) | stateless 1:1 rewrite tested against kernel NETMAP; addresses inside payloads not rewritten, stated (0019 §5) |
 
+### 4.19 The control plane (0023, as designed, proposed)
+
+A new trust boundary: **people sign in to a shared service** that hosts fleets' model revisions and the
+release workflow for several tenants, and that nodes dial as a store (0021 §5) and later as a carrier
+(0020). It holds no signing key and no secret, a browser never signs, and every key a node trusts comes from
+its owner or an operator-signed enrolment token. Nothing is built: each row is a requirement on the slices of
+0023 §12. (Numbered after §4.16 to §4.18, which open pull requests for 0020, 0021 and 0022 add.)
+
+| Id | Threat | Mitigation (design) |
+|---|---|---|
+| T-CP-1 | **E**: a compromised service, or a hostile provider, signs a release or adds its own key to nodes' signers | it has no signing key (operators sign in their CLI, 0023 §6); a node's signers come from its owner or a fleet admin's signed enrolment token, never from the service (0023 §7.2); nodes count signatures from their own grants (0021 §4) |
+| T-CP-2 | **T**: the service alters a part, serves another node's, serves an old release or rushes a wave | refused by the node: leaf against the signed root, `target`, monotonic release numbers, `not_before` in the leaf (0021 §4, §6). Without D6 the MVP may stage by publication, which a stolen service can rush; the browser marks it (0023 §6.4) |
+| T-CP-3 | **S/T**: the service shows approvers a misleading diff, or ships malicious script to browsers | approvers' CLIs recompile, compare the root and show their own diff, and refuse a root they cannot reproduce; no browser signs; membership and signer changes need a fresh CLI approval (0023 §4, §6) |
+| T-CP-4 | **I**: a breach reads every tenant's fleet structure, status history and operators' public keys | accepted, stated to tenants: the model holds no secret and no key; parts are sealed after D5; a tenant that will not share its structure runs its own instance (0023 §5, §10) |
+| T-CP-5 | **D**: the service withholds or delays releases or halts | nodes keep their last release and report stale after `stale_after`; operators keep signed releases and halts locally and can publish to another store or push (0023 §8.1) |
+| T-CP-6 | **I/T/E**: a hostile tenant reads or changes another tenant's objects, or its node fetches another tenant's release | one scoped data layer, the only code that may query, tested with a hostile second tenant; random ids; "not found" for every cross-tenant id; a node key belongs to one fleet of one tenant, and a cross-tenant fetch is refused and audited in both (0023 §3) |
+| T-CP-7 | **E**: an approver of one tenant signs for another tenant's nodes | those nodes do not list the key (0021 §15); the service refuses the upload too |
+| T-CP-8 | **S**: sign-in is stolen or replayed | no passwords; an SSHSIG challenge in the namespace `chisel-control-login@D` with a single-use nonce and a 60-second window; tokens stored as hashes, 12-hour sessions, server-side revocation; cookies `HttpOnly`, `Secure`, `SameSite=Strict`; `Origin` and `Host` checks; strict CSP (0023 §4) |
+| T-CP-9 | **E**: a stolen enrolment token enrols a rogue node | single use, 15 minutes by default and 24 hours at most, bound to a node name, revocable, minted and signed by a fleet admin's CLI (0023 §7.2, as 0015 §14.3) |
+| T-CP-10 | **D/T**: a tenant exhausts the service or injects markup into another operator's browser | per-tenant size, rate and node limits; the compiler runs with a time and memory budget; model and node text is escaped, length-capped and never rendered as markup (0023 §11.2, 0010 §5) |
+| T-CP-11 | **S**: the rollout view shows false status | accepted for the MVP: the view is the service's word; each node's own audit and `watch` stay the truth, and a CLI cross-check through a direct route or the carrier comes with C6 (0023 §11.1) |
+| T-CP-12 | **R**: an operator denies an action in the workflow | a per-tenant, append-only audit with a hash chain, exportable by auditors; each node's own audit remains the evidence of what happened on it (0023 §9) |
+
 ## 5. Gaps filed as beads
 
 | Bead | Priority | Covers |
