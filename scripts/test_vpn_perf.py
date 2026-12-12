@@ -259,7 +259,8 @@ class NightlyWorkflow(unittest.TestCase):
         run = self.TEXT.index("vpn_bench.py run")
         self.assertLess(build, run)
         self.assertIn("fetch-depth: 0", self.TEXT)
-        self.assertIn('--chisel-base "$RUNNER_TEMP/chisel-rs-base"', self.TEXT[run:])
+        self.assertIn('base=(--chisel-base "$RUNNER_TEMP/chisel-rs-base")', self.TEXT)
+        self.assertIn('vpn_bench.py run "${base[@]}"', self.TEXT[run:])
 
     def test_both_vpn_bench_workflows_upload_flamegraphs_without_failing_on_them(self):
         for text in (self.TEXT, job(workflow("bench.yml"), "perf") or ""):
