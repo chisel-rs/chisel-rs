@@ -211,6 +211,22 @@ fn tun_flags(fd: &OwnedFd) -> Option<(i16, String)> {
     Some((i16::from_ne_bytes([req.data[0], req.data[1]]), name))
 }
 
+/// Whether the TUN the kernel describes by `flags` and its interface name `kernel` can be this
+/// client's packet device: a TUN (not a TAP), without packet information, and the interface
+/// `want` when one was asked for. `Ok` says whether its frames lead with a `virtio_net_hdr`.
+fn check_tun(flags: i16, kernel: &str, want: Option<&str>) -> Result<bool, String> {
+    if flags & libc::IFF_TUN as i16 == 0 {
+        return Err(format!("{kernel} is not a TUN device"));
+    }
+    if flags & libc::IFF_NO_PI as i16 == 0 {
+        return Err(format!("TUN {kernel} carries packet information"));
+    }
+    if let Some(want) = want.filter(|w| *w != kernel) {
+        return Err(format!("the descriptor is TUN {kernel}, not {want}"));
+    }
+    Ok(flags & IFF_VNET_HDR != 0)
+}
+
 /// An opened TUN device, not yet carrying packets.
 #[derive(Debug)]
 pub struct Tun {
@@ -285,7 +301,12 @@ impl Tun {
         {
             return Err(io::Error::last_os_error());
         }
-        let vnet = tun_flags(&fd).is_some_and(|(flags, _)| flags & IFF_VNET_HDR != 0);
+        // A descriptor that is no TUN at all (a test double's socket) carries plain packets.
+        let vnet = match tun_flags(&fd) {
+            None => false,
+            Some((flags, kernel)) => check_tun(flags, &kernel, Some(name))
+                .map_err(|why| io::Error::new(io::ErrorKind::InvalidInput, why))?,
+        };
         let tun = Tun {
             name: name.to_owned(),
             mtu,
@@ -339,9 +360,7 @@ impl Tun {
         let Some((flags, name)) = tun_flags(&own) else {
             return Err(TunError::NotATun { fd });
         };
-        if flags & libc::IFF_TUN as i16 == 0 || flags & libc::IFF_NO_PI as i16 == 0 {
-            return Err(TunError::NotATun { fd });
-        }
+        check_tun(flags, &name, None).map_err(|_| TunError::NotATun { fd })?;
         let mtu = interface_mtu(&name).unwrap_or(1500);
         // `from_fd` sees the same flags: a launcher that opened the device with
         // `IFF_VNET_HDR` chose offloaded frames.
@@ -845,7 +864,10 @@ mod tests {
         let other = Tun::from_fd("chisel-other0", 1400, tun.fd.try_clone().unwrap())
             .unwrap_err()
             .to_string();
-        assert!(other.contains(&name) && other.contains("chisel-other0"), "{other}");
+        assert!(
+            other.contains(&name) && other.contains("chisel-other0"),
+            "{other}"
+        );
     }
 
     /// crs-6jii review: a descriptor handed over (`from_fd`) is held to what
@@ -856,7 +878,10 @@ mod tests {
         let (tun, no_pi, vnet) = (libc::IFF_TUN as i16, libc::IFF_NO_PI as i16, IFF_VNET_HDR);
         let tap = libc::IFF_TAP as i16;
         assert_eq!(check_tun(tun | no_pi, "tun7", Some("tun7")), Ok(false));
-        assert_eq!(check_tun(tun | no_pi | vnet, "tun7", Some("tun7")), Ok(true));
+        assert_eq!(
+            check_tun(tun | no_pi | vnet, "tun7", Some("tun7")),
+            Ok(true)
+        );
         assert_eq!(check_tun(tun | no_pi, "tun7", None), Ok(false));
         for (flags, kernel, want, why) in [
             (tap | no_pi, "tun7", Some("tun7"), "not a TUN"),

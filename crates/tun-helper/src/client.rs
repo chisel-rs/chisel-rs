@@ -74,6 +74,12 @@ impl Helper {
             .next()
             .and_then(|v| v.parse().ok())
             .ok_or_else(|| io::Error::other("the helper's hello is not a version"))?;
+        if version != PROTOCOL_VERSION {
+            return Err(io::Error::other(format!(
+                "the helper speaks protocol {version}, not {PROTOCOL_VERSION}: \
+                 use a client and helper of the same protocol"
+            )));
+        }
         let vnet_hdr = words.any(|w| Some(w) == Frames::VnetHdr.word());
         Ok(Hello { version, vnet_hdr })
     }
@@ -87,6 +93,10 @@ impl Helper {
         };
         let (fd, words) = self.raw_reply(&command.encode())?;
         let want = frames.word().unwrap_or_default();
+        if words != want || fd.is_none() {
+            // The helper recorded the TUN for this connection: free the name (best effort).
+            let _ = self.close(name);
+        }
         if words != want {
             let mode = |w: &str| {
                 if w.is_empty() {
