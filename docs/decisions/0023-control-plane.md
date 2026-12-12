@@ -1,7 +1,7 @@
 # 0023: The control plane, a self-hostable multi-tenant service for fleets and teams (v0.8)
 
 Status: proposed, with the maintainer's answers of 2026-12-12 (bead crs-jnep.12, epic crs-jnep; decision log at
-the end): eight of the ten questions are decided, two wait. Design only: no code until the maintainer accepts it and
+the end): all ten questions are answered. Design only: no code until the maintainer accepts it and
 the beads of "Implementation order" are taken. It is the service that [0010](0010-gui.md) §15 recommends and
 that the maintainer made the GUI's MVP on 2026-12-12: a separate, self-hostable, multi-tenant service that
 operators sign in to, that hosts the fleet model's revisions and the team's workflow, acts as a store and
@@ -219,13 +219,13 @@ key or CA. The token is then consumed. There is no default account.
 
 **MVP: by SSH key or OpenSSH certificate, through the CLI.**
 
-1. **The CLI signs in to the API.** `chisel cp login https://cp.example` asks the service for a challenge (a
+1. **The CLI signs in to the API.** `chisel control login https://control.example` asks the service for a challenge (a
    random nonce, the service's name and the time), signs it with SSHSIG in a new namespace
    `chisel-control-login@D` (so it can never be replayed as a bundle, a release or anything else), and gets a
    session token (256 bits, stored by the service only as a hash, valid for 12 hours, revocable). The key is
    the operator's: in an agent, a hardware token or a file, behind the same `Signer` seam as signing (0015
    §12). The CLI keeps the token in the OS keychain, or in memory where there is none (0010 §12).
-2. **The CLI signs a browser in.** The browser's sign-in page shows a short code and a QR code. `chisel cp
+2. **The CLI signs a browser in.** The browser's sign-in page shows a short code and a QR code. `chisel control
    login --approve <code>` (or the CLI's prompt when it is already signed in) shows which browser asked
    (its address and user agent, as the service saw them) and, on the operator's yes, binds that browser's
    pending session to the operator. This is a device-authorisation flow with the roles reversed: the device
@@ -288,12 +288,12 @@ default and not in the MVP**: status reports cover the rollout view.
 ```text
  editor's workspace (files, VCS)        control plane                         approvers' CLIs              nodes
  ──────────────────────────────   ───────────────────────────────────   ─────────────────────────   ──────────────
- chisel cp propose  ───────────▸  revision (content-addressed tree)
+ chisel control propose  ──────▸  revision (content-addressed tree)
    (compiles locally, makes       candidate: header without signatures,
     salts and rollout, D3)        salts, rollout; the proposer's root
                                   │ compile (D1), same bytes as everyone
                                   ▼
-                                  review in the browser: diff, risk,  ──▸ chisel cp sign <candidate>
+                                  review in the browser: diff, risk,  ──▸ chisel control sign <candidate>
                                   approvals needed per group               fetch revision + candidate
                                                                            recompile, compare root
                                   signatures  ◂──────────────────────────  show own diff; sign header
@@ -304,7 +304,7 @@ default and not in the MVP**: status reports cover the rollout view.
                                   rollout view, gates, pause                                        confirm, report
 ```
 
-1. **Propose.** An editor runs `chisel cp propose <fleet> [--note …]` in their workspace. It runs D3's release
+1. **Propose.** An editor runs `chisel control propose <fleet> [--note …]` in their workspace. It runs D3's release
    tool locally (compile, salts, rollout entries, root, `--max-changed`), uploads the model revision as a
    canonical tree and the unsigned header with salts and rollout, and prints the candidate's URL. The service
    recompiles and refuses a candidate whose root it cannot reproduce, so a candidate in the service always
@@ -314,7 +314,7 @@ default and not in the MVP**: status reports cover the rollout view.
    lock-out risk, the changed-node count against `--max-changed`); the approvals each changed group needs, and
    which registered signers can give them. **The browser labels this diff as the service's compile.** The
    authoritative diff is the one each approver's CLI shows from its own compile.
-3. **Sign.** An approver runs `chisel cp sign <candidate>`. The CLI fetches the revision and the candidate,
+3. **Sign.** An approver runs `chisel control sign <candidate>`. The CLI fetches the revision and the candidate,
    **recompiles, checks that its root equals the header's, and shows its own diff and the same risk summary in
    the terminal**, then signs the header through the `Signer` (a hardware key asks for its touch) and uploads
    the signature. A CLI that computes another root refuses to sign and says why. This is 0021 §4's
@@ -352,7 +352,7 @@ browser's hardware-key interface is not proposed (0010 question 8, §13).
   (0021 §6), and it is undone by resume. It does not stop a node that already holds the release.
 - **Halt** (`stop` or `revert`): a signed statement (0021 §6). The browser's "halt" button creates a halt
   request with the release and the action, and notifies approvers; any one valid signer completes it with
-  `chisel cp halt <release> --stop|--revert`, and the service serves it ahead of everything else. An operator
+  `chisel control halt <release> --stop|--revert`, and the service serves it ahead of everything else. An operator
   can also sign and publish a halt with no request.
 - **What the view shows**: per wave, nodes pending, fetched, applied, confirmed, refused (with the node's
   reason code), rolled back, stale, and unreachable; each exception singly; drift as in 0010 §9; offline
@@ -391,7 +391,7 @@ A node must learn two things when it joins a fleet managed through a control pla
 pin, and which keys may sign its releases. **The second must never come from the service**, or a stolen
 service could add its own key and sign. So:
 
-- An **enrolment token** is minted by a fleet admin's CLI, not by the service: `chisel cp enrol <fleet>
+- An **enrolment token** is minted by a fleet admin's CLI, not by the service: `chisel control enrol <fleet>
   <node-name>` builds a token that carries the control plane's URL and host key fingerprint, the fleet's
   trust anchor (signer fingerprints and `approvals`, from the model's root group) and a one-time secret, and
   **signs the token with the fleet admin's key**. The service stores only the secret's hash, bound to the
@@ -541,10 +541,10 @@ days, as an estimate.
 
 | Slice | What | MVP | After | Days |
 |---|---|---|---|---|
-| **C1** | The service skeleton in `apps/control-plane` (its own workspace, CI job, deny configuration); the scoped data layer on SQLite with the hostile-tenant suite; tenants, operators, memberships and the six roles; bootstrap; sign-in by SSH key or OpenSSH certificate (CLI login, browser approval, sessions and their guards, step-up); serving the frontend build and the control API skeleton; the per-tenant audit; `chisel cp login` | yes | G1 for the real frontend (C1 serves a placeholder until then) | 4 |
+| **C1** | The service skeleton in `apps/control-plane` (its own workspace, CI job, deny configuration); the scoped data layer on SQLite with the hostile-tenant suite; tenants, operators, memberships and the six roles; bootstrap; sign-in by SSH key or OpenSSH certificate (CLI login, browser approval, sessions and their guards, step-up); serving the frontend build and the control API skeleton; the per-tenant audit; `chisel control login` | yes | G1 for the real frontend (C1 serves a placeholder until then) | 4 |
 | **CH** | Hooks in `chisel_rs` for a hosted store: an identity source for key sign-in, a store backend and a status sink for D4's store; each with an in-memory implementation in tests | yes | D4 (crs-rdqf.14) | 2 |
 | **C2** | The store and status reports: the embedded node, `fleet-fetch@D` from the database, node records, operator-signed enrolment tokens and `chisel join` for them (§7.2), status reports stored with history, the nodes table and node detail in the API and browser | yes | C1, CH | 3 |
-| **C3** | Releases through the service: `chisel cp propose`, the service's recompile, the candidate review (diff, MVP risk panel, approvals per group), `chisel cp sign` (fetch, recompile, compare, sign, upload), publication when approvals are met, `chisel cp halt` and halt requests | yes | C2, D1 (crs-rdqf.11), D3 (crs-rdqf.13) | 4 |
+| **C3** | Releases through the service: `chisel control propose`, the service's recompile, the candidate review (diff, MVP risk panel, approvals per group), `chisel control sign` (fetch, recompile, compare, sign, upload), publication when approvals are met, `chisel control halt` and halt requests | yes | C2, D1 (crs-rdqf.11), D3 (crs-rdqf.13) | 4 |
 | **C4** | The rollout in the browser: waves, counts, exceptions, drift, stale and pending; gates and automatic pause; pause and resume; the MVP fallback of staging by publication if D6 is late | yes | C3, G1; D6 (crs-rdqf.16) for signed waves | 3 |
 | **C5** | Packaging and the MVP end to end: one binary and a container image, the deployment guide (TLS, backup and restore, a second pull endpoint), and a Playwright test of the MVP's end point (§12.1) with axe-core on every screen | yes | C4 | 2 |
 | C6 | The carrier: the embedded node as a 0020 carrier, `relay.admin` per operator, tenant-scoped name resolution; push of a canary wave and live `plan` from the CLI through it | later | C2, the 0020 slices | |
@@ -588,7 +588,7 @@ desktop and phone apps.
 
 ### 13. Open questions, with a recommendation each
 
-The maintainer answered on 2026-12-12 (decision log at the end). Numbers are this section's; the pull
+The maintainer answered all ten on 2026-12-12 (decision log at the end). Numbers are this section's; the pull
 request's list ordered the same ten questions differently, and the log gives both.
 
 Inherited from 0010 (its revision 2 numbers them 3, 4, 6, 7 and 8; its list ends at 8):
@@ -601,7 +601,7 @@ Inherited from 0010 (its revision 2 numbers them 3, 4, 6, 7 and 8; its list ends
    of a separate repository.
 3. **May a tenant let the control plane sign for it** (0010 question 6)? **Decided, as recommended:** no, the
    control plane never signs.
-4. **Does the control plane hold the model in the clear** (0010 question 7)? **Open.** Recommended: yes,
+4. **Does the control plane hold the model in the clear** (0010 question 7)? **Decided, as recommended:** yes,
    self-hosted and hosted alike, stated plainly (§5, §10); it is what makes review in the browser possible,
    and the model holds no secret and no key. In plain words: whoever runs the service, or breaks into it, can
    read each fleet's structure (which nodes exist, how they are grouped and linked, and who may reach what),
@@ -618,9 +618,9 @@ New in this record:
    keep their JSON and on-disk forms as blobs, and no wire format changes (§2.3, §5).
 8. **Staging without D6** (§6.4). **Decided, as recommended:** staging by publication is allowed, marked in
    the browser as weaker, only until D6 lands.
-9. **The CLI's command group.** **Open.** Recommended: `chisel cp …` (`login`, `propose`, `sign`, `halt`,
-   `enrol`), beside `chisel admin …`; `cp` stands for control plane.
-   The spelled-out alternative is `chisel control …`, at the cost of a longer command for every use.
+9. **The CLI's command group.** **Decided (not as first recommended):** `chisel control …` (`login`,
+   `propose`, `sign`, `halt`, `enrol`), beside `chisel admin …`. The first recommendation was `chisel cp`;
+   the maintainer chose the spelled-out name.
 10. **Status report retention.** **Decided, as recommended:** 30 days of history by default, configurable
     per tenant.
 
@@ -636,7 +636,7 @@ New in this record:
   a hosted variant must say so plainly.
 - The MVP's date depends on the fleet slices (apply, D1 to D4, D6) more than on the control plane's own.
 - New code: a Rust service with a database, an HTTP framework and sign-in, kept out of the tunnel's
-  workspace; one hook slice in `chisel_rs`; a few `chisel cp` commands; an extension to `chisel join`.
+  workspace; one hook slice in `chisel_rs`; a few `chisel control` commands; an extension to `chisel join`.
 
 ## Decision log
 
@@ -650,7 +650,7 @@ New in this record:
 | 4 | 8 | staging without D6 | as recommended: staging by publication until D6, marked weaker in the browser |
 | 5 | 1 | a hosted control plane | as recommended: designed for, not built |
 | 6 | 3 | may the control plane sign | as recommended: never |
-| 7 | 4 | the model held in the clear | **open**: the maintainer asked what it means; §13 item 4 now says it in plain words |
+| 7 | 4 | the model held in the clear | **open** at first (the maintainer asked what it means; §13 item 4 says it in plain words); then as recommended: held readable on the server |
 | 8 | 5 | signing from a browser | as recommended: not now |
-| 9 | 9 | the CLI's command group | **open**: the maintainer asked what `cp` stands for; §13 item 9 answers and offers `chisel control` |
+| 9 | 9 | the CLI's command group | **open** at first (the maintainer asked what `cp` stands for); then `chisel control`, the spelled-out alternative, not `chisel cp` |
 | 10 | 10 | status report retention | as recommended: 30 days |
