@@ -198,6 +198,19 @@ impl IfReq {
     }
 }
 
+/// The flags and interface name of the TUN on `fd` (`TUNGETIFF`); `None` when `fd` is not a TUN.
+fn tun_flags(fd: &OwnedFd) -> Option<(i16, String)> {
+    let mut req = IfReq::new("");
+    // SAFETY: `req` is a valid, initialised `struct ifreq` for this ioctl; on a descriptor that
+    // is not a TUN it fails and the result is not read.
+    if unsafe { libc::ioctl(fd.as_raw_fd(), libc::TUNGETIFF as _, &mut req) } < 0 {
+        return None;
+    }
+    let len = req.name.iter().position(|b| *b == 0).unwrap_or(MAX_NAME);
+    let name = String::from_utf8_lossy(&req.name[..len]).into_owned();
+    Some((i16::from_ne_bytes([req.data[0], req.data[1]]), name))
+}
+
 /// An opened TUN device, not yet carrying packets.
 #[derive(Debug)]
 pub struct Tun {
@@ -272,11 +285,7 @@ impl Tun {
         {
             return Err(io::Error::last_os_error());
         }
-        let mut req = IfReq::new("");
-        // SAFETY: `req` is a valid, initialised `struct ifreq` for this ioctl; on a descriptor
-        // that is not a TUN it fails and leaves `req` alone.
-        let vnet = unsafe { libc::ioctl(fd.as_raw_fd(), libc::TUNGETIFF as _, &mut req) } == 0
-            && i16::from_ne_bytes([req.data[0], req.data[1]]) & IFF_VNET_HDR != 0;
+        let vnet = tun_flags(&fd).is_some_and(|(flags, _)| flags & IFF_VNET_HDR != 0);
         let tun = Tun {
             name: name.to_owned(),
             mtu,
@@ -327,25 +336,16 @@ impl Tun {
         }
         // SAFETY: `raw` is a descriptor this call just made, which nothing else owns.
         let own = unsafe { OwnedFd::from_raw_fd(raw) };
-        let mut req = IfReq::new("");
-        // SAFETY: `req` is a valid, initialised `struct ifreq` for this ioctl.
-        if unsafe { libc::ioctl(own.as_raw_fd(), libc::TUNGETIFF as _, &mut req) } < 0 {
+        let Some((flags, name)) = tun_flags(&own) else {
             return Err(TunError::NotATun { fd });
-        }
-        let flags = i16::from_ne_bytes([req.data[0], req.data[1]]);
+        };
         if flags & libc::IFF_TUN as i16 == 0 || flags & libc::IFF_NO_PI as i16 == 0 {
             return Err(TunError::NotATun { fd });
         }
-        let len = req.name.iter().position(|b| *b == 0).unwrap_or(MAX_NAME);
-        let name = String::from_utf8_lossy(&req.name[..len]).into_owned();
         let mtu = interface_mtu(&name).unwrap_or(1500);
-        let tun = Tun::from_fd(&name, mtu, own).map_err(io)?;
-        // A launcher that opened the device with `IFF_VNET_HDR` chose offloaded frames.
-        Ok(if flags & IFF_VNET_HDR != 0 {
-            tun.with_offload()
-        } else {
-            tun
-        })
+        // `from_fd` sees the same flags: a launcher that opened the device with
+        // `IFF_VNET_HDR` chose offloaded frames.
+        Tun::from_fd(&name, mtu, own).map_err(io)
     }
 
     /// The device's name.

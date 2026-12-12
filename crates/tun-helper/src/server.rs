@@ -108,14 +108,14 @@ impl Session {
             .ok_or_else(|| format!("no tun {name} on this connection"))
     }
 
-    /// Run one command: the words of its `ok`, if any, and the descriptor to hand over with
-    /// it, if the command made one.
+    /// Run one command: its `ok` reply, and the descriptor to hand over with it, if the
+    /// command made one.
     fn run(
         &mut self,
         policy: &Policy,
         backend: &mut dyn Backend,
         command: Command,
-    ) -> Result<(Option<String>, Option<OwnedFd>), String> {
+    ) -> Result<(Reply, Option<OwnedFd>), String> {
         let failed = |e: io::Error| e.to_string();
         match command {
             Command::Hello { version } => {
@@ -126,7 +126,7 @@ impl Session {
                     ));
                 }
                 let offers = Frames::VnetHdr.word().unwrap_or_default();
-                Ok((Some(format!("{PROTOCOL_VERSION} {offers}")), None))
+                Ok((Reply::OkWith(format!("{PROTOCOL_VERSION} {offers}")), None))
             }
             Command::OpenTun { name, mtu, frames } => {
                 protocol::valid_name(&name, &policy.name_prefix).map_err(|e| e.to_string())?;
@@ -138,14 +138,15 @@ impl Session {
                 }
                 let fd = backend.open_tun(&name, mtu, frames).map_err(failed)?;
                 self.tuns.insert(name, Vec::new());
-                Ok((frames.word().map(String::from), Some(fd)))
+                let reply = frames.word().map_or(Reply::Ok, |w| Reply::OkWith(w.into()));
+                Ok((reply, Some(fd)))
             }
             Command::Addr { name, cidr } => {
                 self.tun(&name)?;
                 backend
                     .add_addr(&name, cidr.addr, cidr.len)
                     .map_err(failed)?;
-                Ok((None, None))
+                Ok((Reply::Ok, None))
             }
             Command::RouteAdd { name, prefix } => {
                 let total = self.routes();
@@ -161,7 +162,7 @@ impl Session {
                 }
                 backend.add_route(&name, prefix).map_err(failed)?;
                 routes.push(prefix);
-                Ok((None, None))
+                Ok((Reply::Ok, None))
             }
             Command::RouteDel { name, prefix } => {
                 let routes = self.tun(&name)?;
@@ -171,12 +172,12 @@ impl Session {
                     .ok_or_else(|| format!("{prefix} is not a route this connection added"))?;
                 backend.del_route(&name, prefix).map_err(failed)?;
                 routes.remove(at);
-                Ok((None, None))
+                Ok((Reply::Ok, None))
             }
             Command::Close { name } => {
                 self.tun(&name)?;
                 self.release(backend, &name);
-                Ok((None, None))
+                Ok((Reply::Ok, None))
             }
         }
     }
@@ -217,8 +218,7 @@ pub fn serve_connection(
                     .and_then(|command| session.run(policy, backend, command))
             };
             match answer {
-                Ok((None, fd)) => reply(&mut stream, &Reply::Ok, fd.as_ref())?,
-                Ok((Some(words), fd)) => reply(&mut stream, &Reply::OkWith(words), fd.as_ref())?,
+                Ok((ok, fd)) => reply(&mut stream, &ok, fd.as_ref())?,
                 Err(why) => reply(&mut stream, &Reply::Err(why), None)?,
             }
         }
