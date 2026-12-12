@@ -309,6 +309,8 @@ pub(crate) mod tests {
         pub forwarding: Arc<Mutex<std::collections::BTreeSet<String>>>,
         /// What the table holds now.
         pub rules: Arc<Mutex<Rules>>,
+        /// Interfaces that are gone: switching their forwarding fails with `ENOENT`.
+        pub gone: Arc<Mutex<std::collections::BTreeSet<String>>>,
     }
 
     impl Backend for Fake {
@@ -347,6 +349,9 @@ pub(crate) mod tests {
             Ok(self.forwarding.lock().unwrap().contains(name))
         }
         fn set_forwarding(&mut self, name: &str, on: bool) -> io::Result<()> {
+            if self.gone.lock().unwrap().contains(name) {
+                return Err(io::Error::from_raw_os_error(libc::ENOENT));
+            }
             self.calls.lock().unwrap().push(format!(
                 "forwarding {name} {}",
                 if on { "on" } else { "off" }
@@ -597,36 +602,148 @@ pub(crate) mod tests {
         assert_eq!(*fake.rules.lock().unwrap(), Rules::default());
     }
 
-    /// The state file names an interface while the helper has it switched on; a helper that
-    /// starts after a crash removes the table and switches back what the file names.
+    /// A directory of its own for one test's state file, private to this user.
+    fn state_dir(test: &str) -> std::path::PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("chisel-helper-{test}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        dir
+    }
+
+    /// The state file names each interface and TUN while the helper has its forwarding switched
+    /// on; a helper that starts after a crash switches back what the file names, then removes the
+    /// table.
     #[test]
     fn startup_cleanup_undoes_what_a_crashed_run_left() {
-        let dir = std::env::temp_dir().join(format!("chisel-helper-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = state_dir("crash");
         let state = dir.join("nat-state");
         let fake = Fake::default();
         let host = Arc::new(Host::new(Some(state.clone())));
         let (helper, handle) = connect_to(allowing_nat(), host, fake.clone());
         let _fd = helper.open_tun("chisel0", 1400).unwrap();
+        helper.forward("chisel0", true).unwrap();
         helper
             .nat("chisel0", cidr("100.64.0.0/16"), "eth0")
             .unwrap();
-        assert_eq!(std::fs::read_to_string(&state).unwrap(), "eth0\n");
+        assert_eq!(
+            std::fs::read_to_string(&state).unwrap(),
+            "out eth0\ntun chisel0\n"
+        );
         // A crash: the kernel keeps the rules and the forwarding; the helper's memory is gone.
         std::mem::forget(helper);
         drop(handle);
         let mut after = fake.clone();
-        after.rules.lock().unwrap().entries.push(crate::nat::Entry {
-            tun: "chisel0".into(),
-            prefix: cidr("100.64.0.0/16"),
-            oif: "eth0".into(),
-        });
-        Host::new(Some(state.clone())).cleanup(&mut after).unwrap();
+        let notes = Host::new(Some(state.clone()))
+            .cleanup(&allowing_nat(), &mut after)
+            .unwrap();
+        assert!(notes.is_empty(), "{notes:?}");
         assert_eq!(*fake.rules.lock().unwrap(), Rules::default());
-        assert!(!fake.forwarding.lock().unwrap().contains("eth0"));
+        assert!(fake.forwarding.lock().unwrap().is_empty());
         assert!(!state.exists(), "the state file is removed once undone");
         // A clean start with no state file is a no-op beyond the table.
-        Host::new(Some(state)).cleanup(&mut after).unwrap();
+        Host::new(Some(state))
+            .cleanup(&allowing_nat(), &mut after)
+            .unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// crs-rqvn review: an interface that is gone (a ppp or wg device that went with its link)
+    /// has nothing left to switch back; cleanup says so and carries on, rather than refusing to
+    /// start for ever.
+    #[test]
+    fn startup_cleanup_carries_on_past_an_interface_that_is_gone() {
+        let dir = state_dir("gone");
+        let state = dir.join("nat-state");
+        std::fs::write(&state, "out ppp0\nout eth0\ntun chisel0\n").unwrap();
+        let mut policy = allowing_nat();
+        policy.nat_out.push("ppp0".into());
+        let mut fake = Fake::default();
+        fake.gone.lock().unwrap().insert("ppp0".into());
+        let notes = Host::new(Some(state.clone()))
+            .cleanup(&policy, &mut fake)
+            .unwrap();
+        assert!(notes.iter().any(|n| n.contains("ppp0")), "{notes:?}");
+        let calls = fake.calls.lock().unwrap().clone();
+        assert!(
+            calls.contains(&"forwarding eth0 off".to_string()),
+            "{calls:?}"
+        );
+        assert!(
+            calls.contains(&"forwarding chisel0 off".to_string()),
+            "{calls:?}"
+        );
+        assert!(!state.exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// crs-rqvn review: a name read back from the state file is used only if this helper could
+    /// have written it: an outgoing interface of `--nat-out`, or a TUN of its prefix.
+    #[test]
+    fn startup_cleanup_switches_back_only_names_the_policy_allows() {
+        let dir = state_dir("names");
+        let state = dir.join("nat-state");
+        std::fs::write(&state, "out wlan0\ntun eth1\nout eth0\neth2\ntun chisel3\n").unwrap();
+        let mut fake = Fake::default();
+        Host::new(Some(state))
+            .cleanup(&allowing_nat(), &mut fake)
+            .unwrap();
+        let switched: Vec<String> = fake
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| c.starts_with("forwarding"))
+            .cloned()
+            .collect();
+        assert_eq!(switched, ["forwarding eth0 off", "forwarding chisel3 off"]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// crs-rqvn review: the state file is never written or read through a symlink.
+    #[test]
+    fn the_state_file_is_not_followed_through_a_link() {
+        let dir = state_dir("link");
+        let state = dir.join("nat-state");
+        let victim = dir.join("victim");
+        std::fs::write(&victim, "untouched").unwrap();
+        std::os::unix::fs::symlink(&victim, state.with_extension("new")).unwrap();
+        let fake = Fake::default();
+        let host = Arc::new(Host::new(Some(state.clone())));
+        let (helper, handle) = connect_to(allowing_nat(), host, fake.clone());
+        let _fd = helper.open_tun("chisel0", 1400).unwrap();
+        helper.forward("chisel0", true).unwrap();
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "untouched");
+        assert!(std::fs::symlink_metadata(&state).unwrap().is_file());
+        drop(helper);
+        handle.join().unwrap();
+
+        std::fs::write(&victim, "out eth0\n").unwrap();
+        let _ = std::fs::remove_file(&state);
+        std::os::unix::fs::symlink(&victim, &state).unwrap();
+        let mut fake = Fake::default();
+        assert!(
+            Host::new(Some(state))
+                .cleanup(&allowing_nat(), &mut fake)
+                .is_err()
+        );
+        assert!(fake.calls.lock().unwrap().is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// crs-rqvn review: a state file in a directory others can write could be swapped under the
+    /// helper, so the helper refuses to start with one.
+    #[test]
+    fn a_state_directory_others_can_write_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = state_dir("open");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let error = Host::new(Some(dir.join("nat-state")))
+            .cleanup(&allowing_nat(), &mut Fake::default())
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("writable"), "{error}");
         std::fs::remove_dir_all(dir).unwrap();
     }
 
