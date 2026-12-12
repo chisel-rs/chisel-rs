@@ -24,148 +24,169 @@ Read the rows by what they are, not by their names. The row ids are kept as they
   (see [vpn-bench.md](../vpn-bench.md)).
 
 <!-- VPNBENCH:START -->
-Run [48846666983](https://github.com/chisel-rs/chisel-rs/actions/runs/48846666983) of the Nightly workflow, 2026-12-11, from `bead/crs-t1s2`, measuring commit `66259cff21b1`, on a GitHub-hosted runner. A shared runner is noisy: read the ratios, not the digits.
+Run [49017796776](https://github.com/chisel-rs/chisel-rs/actions/runs/49017796776) of the Nightly workflow, 2026-12-12, from `dev`, measuring commit `ca0a2a71079e`, on a GitHub-hosted runner. A shared runner is noisy: read the ratios, not the digits.
 
 ### lan
 
 | Contender | connect ms | latency median ms | latency p95 ms | jitter ms | download Mbit/s | upload Mbit/s | host CPU s | tunnel RSS MB |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
 | **Better** | ↓ lower | ↓ lower | ↓ lower | ↓ lower | ↑ higher | ↑ higher | ↓ lower | ↓ lower |
-| chisel-rs ws | 52.8 | 0.1 | 0.1 | 0.0 | 11354.0 | 9319.7 | 25.8 | 51.0 |
-| chisel-rs ws +ext | 51.7 | 0.1 | 0.1 | 0.0 | 11172.1 | 9846.8 | 25.1 | 53.0 |
-| chisel-rs ws +require-pq | 51.7 | 0.1 | 0.1 | 0.0 | 10871.0 | 9950.9 | 25.4 | 51.7 |
-| chisel-rs ws +classical | 49.5 | 0.1 | 0.1 | 0.0 | 11173.3 | 9632.0 | 25.8 | 50.6 |
-| chisel-rs socks | 50.6 | 0.1 | 0.1 | 0.0 | 10298.8 | 9893.2 | 24.7 | 50.6 |
-| chisel-rs socks +ext | 50.0 | 0.1 | 0.1 | 0.0 | 12036.8 | 10013.2 | 26.0 | 52.4 |
-| chisel-rs socks +require-pq | 50.2 | 0.1 | 0.1 | 0.0 | 11842.6 | 10190.9 | 25.7 | 54.3 |
-| chisel-rs socks +classical | 49.4 | 0.0 | 0.1 | 0.0 | 11209.5 | 9901.9 | 25.6 | 51.3 |
-| chisel-rs vpn-socks | 50.5 | 0.1 | 0.1 | 0.0 | 11541.9 | 9343.7 | 27.6 | 53.4 |
-| chisel-rs vpn-socks +require-pq | 50.0 | 0.1 | 0.1 | 0.0 | 12209.0 | 9752.9 | 27.8 | 56.3 |
-| chisel-rs vpn-socks +classical | 50.4 | 0.1 | 0.1 | 0.0 | 12038.8 | 9876.2 | 27.9 | 52.6 |
-| chisel-rs quic ws | 30.9 | 0.1 | 0.1 | 0.0 | 5595.3 | 5419.1 | 26.0 | 48.0 |
-| chisel-rs quic ws +require-pq | 31.1 | 0.1 | 0.1 | 0.0 | 5396.2 | 5466.8 | 26.2 | 46.9 |
-| chisel-rs quic ws +classical | 31.0 | 0.1 | 0.1 | 0.0 | 5379.6 | 5299.0 | 25.6 | 46.4 |
-| chisel-rs quic socks | 30.9 | 0.1 | 0.1 | 0.0 | 5301.7 | 5443.8 | 25.6 | 47.5 |
-| chisel-rs quic socks +require-pq | 31.0 | 0.1 | 0.1 | 0.0 | 5151.0 | 5421.0 | 25.0 | 47.7 |
-| chisel-rs quic socks +classical | 30.9 | 0.1 | 0.1 | 0.0 | 5451.1 | 5467.5 | 25.4 | 47.7 |
-| chisel-rs vpn-tun | 62.3 | 0.1 | 0.2 | 0.0 | 1306.7 | 3192.8 | 23.4 | 45.0 |
-| chisel-rs vpn-tun +require-pq | 57.1 | 0.1 | 0.2 | 0.0 | 1310.6 | 3148.3 | 23.5 | 45.5 |
-| chisel-rs vpn-tun +classical | 58.0 | 0.1 | 0.2 | 0.0 | 1304.1 | 3196.0 | 23.5 | 45.9 |
-| go chisel ws | 50.4 | 0.1 | 0.1 | 0.0 | 5282.9 | 4809.8 | 27.1 | 41.0 |
-| go chisel socks | 50.4 | 0.1 | 0.1 | 0.0 | 5255.4 | 4713.6 | 27.1 | 40.9 |
-| wireguard (kernel) | 49.2 | 0.1 | 0.1 | 0.0 | 4237.9 | 4366.3 | 32.6 | n/a |
-| openvpn udp | 934.3 | 0.1 | 0.1 | 0.0 | 1322.4 | 1302.1 | 22.8 | 19.8 |
-| openvpn tcp | 1235.3 | 0.1 | 0.1 | 0.4 | 1150.1 | 1141.3 | 21.9 | 19.9 |
-| ssh socks | 450.3 | 0.1 | 0.1 | 0.0 | 6889.0 | 6090.2 | 22.6 | 20.3 |
-| tailscale userspace | 4012.7 | 0.2 | 0.2 | 0.0 | 4215.5 | 4324.7 | 35.2 | 167.8 |
-| tailscale userspace derp | 5754.7 | 0.3 | 0.3 | 0.0 | 463.6 | 494.3 | 30.3 | 148.7 |
-| tailscale kernel | 3368.4 | 0.1 | 0.2 | 0.0 | 6434.1 | 6410.3 | 36.0 | 171.4 |
-| tailscale kernel derp | 6119.6 | 0.2 | 0.2 | 0.0 | 533.4 | 546.2 | 29.7 | 169.0 |
+| chisel-rs ws | 57.1 | 0.1 | 0.1 | 0.0 | 8685.8 | 8334.9 | 26.2 | 53.4 |
+| chisel-rs ws +ext | 55.9 | 0.1 | 0.1 | 0.0 | 9519.2 | 7952.4 | 25.3 | 51.1 |
+| chisel-rs ws +require-pq | 56.8 | 0.1 | 0.1 | 0.0 | 8538.3 | 8021.9 | 25.2 | 51.0 |
+| chisel-rs ws +classical | 57.9 | 0.1 | 0.1 | 0.0 | 8941.4 | 8331.5 | 25.6 | 54.4 |
+| chisel-rs socks | 55.3 | 0.1 | 0.1 | 0.0 | 9362.6 | 8152.7 | 25.3 | 53.4 |
+| chisel-rs socks +ext | 57.3 | 0.1 | 0.1 | 0.0 | 8770.8 | 7871.8 | 24.6 | 51.9 |
+| chisel-rs socks +require-pq | 56.5 | 0.1 | 0.1 | 0.0 | 8596.7 | 8201.3 | 25.5 | 51.4 |
+| chisel-rs socks +classical | 56.7 | 0.1 | 0.1 | 0.0 | 8673.7 | 7892.2 | 24.7 | 52.2 |
+| chisel-rs vpn-socks | 57.4 | 0.1 | 0.1 | 0.0 | 9247.8 | 7428.6 | 27.0 | 51.9 |
+| chisel-rs vpn-socks +require-pq | 56.8 | 0.1 | 0.1 | 0.0 | 9025.0 | 8517.3 | 28.0 | 52.8 |
+| chisel-rs vpn-socks +classical | 58.5 | 0.1 | 0.1 | 0.0 | 9585.0 | 8246.7 | 27.8 | 55.3 |
+| chisel-rs quic ws | 41.4 | 0.1 | 0.1 | 0.0 | 3267.3 | 3362.0 | 25.7 | 47.4 |
+| chisel-rs quic ws +require-pq | 41.3 | 0.1 | 0.2 | 0.0 | 3195.7 | 3226.5 | 24.9 | 48.8 |
+| chisel-rs quic ws +classical | 41.2 | 0.1 | 0.1 | 0.0 | 3307.7 | 3343.7 | 26.3 | 48.2 |
+| chisel-rs quic socks | 41.2 | 0.1 | 0.1 | 0.0 | 3230.2 | 3385.8 | 25.8 | 47.5 |
+| chisel-rs quic socks +require-pq | 41.5 | 0.1 | 0.1 | 0.0 | 3332.5 | 3192.2 | 25.1 | 48.5 |
+| chisel-rs quic socks +classical | 41.3 | 0.1 | 0.1 | 0.0 | 3223.2 | 3267.6 | 25.5 | 46.1 |
+| chisel-rs vpn-tun | 68.1 | 0.1 | 0.2 | 0.0 | 2792.4 | 2182.5 | 28.2 | 46.7 |
+| chisel-rs vpn-tun +offload | 70.0 | 0.1 | 0.2 | 0.0 | 3745.3 | 2631.3 | 27.7 | 49.1 |
+| chisel-rs vpn-tun +jumbo | 68.0 | 0.1 | 0.2 | 0.0 | 3992.6 | 4594.4 | 28.7 | 51.2 |
+| chisel-rs vpn-tun +require-pq | 71.6 | 0.1 | 0.1 | 0.0 | 2749.5 | 2214.9 | 27.9 | 47.8 |
+| chisel-rs vpn-tun +classical | 69.7 | 0.1 | 0.2 | 0.0 | 2814.1 | 2198.0 | 28.1 | 48.0 |
+| chisel-rs vpn-l3 | 506.1 | 0.2 | 0.2 | 0.0 | 1805.2 | 1996.1 | 30.3 | 49.1 |
+| chisel-rs vpn-l3 +offload | 502.7 | 0.2 | 0.2 | 0.0 | 2710.6 | 3033.6 | 28.7 | 50.0 |
+| chisel-rs vpn-l3 +require-pq | 501.3 | 0.2 | 0.2 | 0.0 | 1821.4 | 1987.3 | 30.2 | 48.1 |
+| chisel-rs vpn-l3 +classical | 500.8 | 0.1 | 0.2 | 0.0 | 1843.3 | 2024.1 | 30.8 | 48.0 |
+| go chisel ws | 57.4 | 0.1 | 0.1 | 0.0 | 3942.5 | 2598.6 | 27.9 | 41.4 |
+| go chisel socks | 57.9 | 0.1 | 0.1 | 0.0 | 3807.7 | 2702.3 | 27.3 | 41.6 |
+| wireguard (kernel) | 55.6 | 0.1 | 0.1 | 0.0 | 2058.5 | 2059.3 | 30.0 | n/a |
+| openvpn udp | 1381.4 | 0.1 | 0.1 | 0.0 | 620.8 | 606.4 | 21.0 | 20.2 |
+| openvpn tcp | 1461.1 | 0.1 | 0.1 | 0.4 | 519.8 | 524.5 | 20.1 | 20.2 |
+| ssh socks | 260.2 | 0.1 | 0.1 | 0.0 | 4705.6 | 4345.2 | 23.4 | 21.8 |
+| tailscale userspace | 5280.0 | 0.2 | 0.3 | 0.0 | 4167.6 | 3514.7 | 34.5 | 159.0 |
+| tailscale userspace derp | 7996.4 | 0.4 | 0.4 | 0.0 | 322.9 | 354.5 | 33.8 | 149.8 |
+| tailscale kernel | 5093.2 | 0.2 | 0.2 | 0.0 | 5684.5 | 5664.4 | 36.4 | 170.8 |
+| tailscale kernel derp | 8016.1 | 0.3 | 0.3 | 0.0 | 313.9 | 331.0 | 31.8 | 168.2 |
 
 Post-quantum against classical (handshake: median of fresh client starts; throughput: steady state):
 
 | Mode | classical kex | classical handshake ms | classical download Mbit/s | classical upload Mbit/s | hybrid kex | hybrid handshake ms | hybrid download Mbit/s | hybrid upload Mbit/s | require-pq kex | require-pq handshake ms | require-pq download Mbit/s | require-pq upload Mbit/s |
 |---|---|---:|---:|---:|---|---:|---:|---:|---|---:|---:|---:|
-| ws | curve25519-sha256 | 5.7 | 11173.3 | 9632.0 | mlkem768x25519-sha256 | 5.7 | 11172.1 | 9846.8 | mlkem768x25519-sha256 | 5.7 | 10871.0 | 9950.9 |
-| socks | curve25519-sha256 | 5.8 | 11209.5 | 9901.9 | mlkem768x25519-sha256 | 5.8 | 12036.8 | 10013.2 | mlkem768x25519-sha256 | 5.9 | 11842.6 | 10190.9 |
-| vpn-socks | curve25519-sha256 | 5.8 | 12038.8 | 9876.2 | mlkem768x25519-sha256 | 5.8 | 11541.9 | 9343.7 | mlkem768x25519-sha256 | 5.8 | 12209.0 | 9752.9 |
-| quic ws | curve25519-sha256 | 32.2 | 5379.6 | 5299.0 | mlkem768x25519-sha256 | 32.1 | 5595.3 | 5419.1 | mlkem768x25519-sha256 | 32.4 | 5396.2 | 5466.8 |
-| quic socks | curve25519-sha256 | 27.7 | 5451.1 | 5467.5 | mlkem768x25519-sha256 | 27.6 | 5301.7 | 5443.8 | mlkem768x25519-sha256 | 28.2 | 5151.0 | 5421.0 |
-| vpn-tun | curve25519-sha256 | 51.2 | 1304.1 | 3196.0 | mlkem768x25519-sha256 | 51.2 | 1306.7 | 3192.8 | mlkem768x25519-sha256 | 51.2 | 1310.6 | 3148.3 |
+| ws | curve25519-sha256 | 5.8 | 8941.4 | 8331.5 | mlkem768x25519-sha256 | 5.8 | 9519.2 | 7952.4 | mlkem768x25519-sha256 | 5.7 | 8538.3 | 8021.9 |
+| socks | curve25519-sha256 | 5.9 | 8673.7 | 7892.2 | mlkem768x25519-sha256 | 6.0 | 8770.8 | 7871.8 | mlkem768x25519-sha256 | 6.0 | 8596.7 | 8201.3 |
+| vpn-socks | curve25519-sha256 | 5.9 | 9585.0 | 8246.7 | mlkem768x25519-sha256 | 6.0 | 9247.8 | 7428.6 | mlkem768x25519-sha256 | 6.0 | 9025.0 | 8517.3 |
+| quic ws | curve25519-sha256 | 42.4 | 3307.7 | 3343.7 | mlkem768x25519-sha256 | 42.7 | 3267.3 | 3362.0 | mlkem768x25519-sha256 | 43.0 | 3195.7 | 3226.5 |
+| quic socks | curve25519-sha256 | 38.3 | 3223.2 | 3267.6 | mlkem768x25519-sha256 | 38.9 | 3230.2 | 3385.8 | mlkem768x25519-sha256 | 38.8 | 3332.5 | 3192.2 |
+| vpn-tun | curve25519-sha256 | 76.5 | 2814.1 | 2198.0 | mlkem768x25519-sha256 | 76.6 | 2792.4 | 2182.5 | mlkem768x25519-sha256 | 76.6 | 2749.5 | 2214.9 |
+| vpn-l3 | curve25519-sha256 | 314.9 | 1843.3 | 2024.1 | mlkem768x25519-sha256 | 313.9 | 1805.2 | 1996.1 | mlkem768x25519-sha256 | 305.4 | 1821.4 | 1987.3 |
 
 ### wan (delay 20ms rate 100mbit each way)
 
 | Contender | connect ms | latency median ms | latency p95 ms | jitter ms | download Mbit/s | upload Mbit/s | host CPU s | tunnel RSS MB |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
 | **Better** | ↓ lower | ↓ lower | ↓ lower | ↓ lower | ↑ higher | ↑ higher | ↓ lower | ↓ lower |
-| chisel-rs ws | 410.8 | 40.8 | 41.2 | 0.2 | 93.3 | 93.1 | 1.1 | 37.8 |
-| chisel-rs ws +ext | 370.8 | 40.6 | 41.0 | 0.1 | 93.2 | 93.1 | 1.0 | 38.4 |
-| chisel-rs ws +require-pq | 369.4 | 40.7 | 41.1 | 0.2 | 93.2 | 93.1 | 1.0 | 38.7 |
-| chisel-rs ws +classical | 370.3 | 40.8 | 41.1 | 0.2 | 93.1 | 93.2 | 1.0 | 38.3 |
-| chisel-rs socks | 451.9 | 40.8 | 41.1 | 0.1 | 93.2 | 93.2 | 1.0 | 38.5 |
-| chisel-rs socks +ext | 452.2 | 40.7 | 41.1 | 0.1 | 93.2 | 93.0 | 1.0 | 38.1 |
-| chisel-rs socks +require-pq | 450.0 | 40.8 | 41.1 | 0.2 | 93.2 | 93.2 | 1.0 | 38.7 |
-| chisel-rs socks +classical | 452.0 | 40.7 | 40.9 | 0.1 | 93.2 | 93.2 | 1.1 | 38.1 |
-| chisel-rs vpn-socks | 531.9 | 40.5 | 40.9 | 0.1 | 93.2 | 93.1 | 1.0 | 40.5 |
-| chisel-rs vpn-socks +require-pq | 531.9 | 40.6 | 40.9 | 0.1 | 93.2 | 93.1 | 1.0 | 41.2 |
-| chisel-rs vpn-socks +classical | 533.7 | 40.8 | 41.0 | 0.2 | 93.2 | 93.1 | 1.0 | 39.9 |
-| chisel-rs quic ws | 438.2 | 40.6 | 41.1 | 0.2 | 91.3 | 90.7 | 1.4 | 46.4 |
-| chisel-rs quic ws +require-pq | 438.2 | 40.6 | 40.9 | 0.2 | 91.2 | 90.8 | 1.4 | 46.4 |
-| chisel-rs quic ws +classical | 438.6 | 40.6 | 41.0 | 0.2 | 91.4 | 90.8 | 1.4 | 45.7 |
-| chisel-rs quic socks | 438.1 | 40.6 | 40.9 | 0.1 | 91.3 | 90.9 | 1.4 | 46.9 |
-| chisel-rs quic socks +require-pq | 437.7 | 40.6 | 41.0 | 0.1 | 91.2 | 90.9 | 1.4 | 45.6 |
-| chisel-rs quic socks +classical | 438.2 | 40.6 | 40.9 | 0.1 | 91.3 | 91.0 | 1.4 | 46.4 |
-| chisel-rs vpn-tun | 737.5 | 40.8 | 41.0 | 0.2 | 93.2 | 91.5 | 2.0 | 40.1 |
-| chisel-rs vpn-tun +require-pq | 741.0 | 40.7 | 41.0 | 0.1 | 93.2 | 91.5 | 2.0 | 38.7 |
-| chisel-rs vpn-tun +classical | 736.3 | 40.7 | 41.0 | 0.2 | 93.3 | 91.5 | 2.3 | 40.2 |
-| go chisel ws | 410.9 | 40.5 | 40.8 | 0.1 | 93.0 | 64.7 | 1.3 | 37.8 |
-| go chisel socks | 491.5 | 40.6 | 40.9 | 0.1 | 93.1 | 65.6 | 1.5 | 37.9 |
-| wireguard (kernel) | 171.6 | 40.6 | 41.1 | 0.3 | 88.6 | 88.6 | 4.3 | n/a |
-| openvpn udp | 1635.0 | 40.6 | 40.9 | 0.1 | 89.2 | 89.0 | 4.1 | 20.0 |
-| openvpn tcp | 1795.3 | 40.7 | 41.2 | 4.3 | 53.4 | 48.7 | 2.5 | 19.9 |
-| ssh socks | 733.1 | 40.6 | 40.9 | 0.1 | 93.3 | 64.9 | 1.2 | 19.6 |
-| tailscale userspace | 3687.4 | 40.7 | 40.8 | 0.1 | 86.3 | 85.0 | 8.2 | 142.9 |
-| tailscale userspace derp | 6559.7 | 40.7 | 40.9 | 0.1 | 80.3 | 66.4 | 18.9 | 142.8 |
-| tailscale kernel | 3563.5 | 40.7 | 40.9 | 0.2 | 87.6 | 87.5 | 2.7 | 139.6 |
-| tailscale kernel derp | 6428.7 | 40.9 | 41.2 | 0.2 | 80.8 | 82.1 | 10.0 | 162.5 |
+| chisel-rs ws | 409.5 | 40.4 | 40.5 | 0.0 | 93.3 | 93.0 | 1.1 | 38.3 |
+| chisel-rs ws +ext | 369.5 | 40.4 | 40.4 | 0.0 | 93.3 | 93.2 | 1.1 | 38.5 |
+| chisel-rs ws +require-pq | 369.7 | 40.4 | 40.5 | 0.0 | 93.3 | 93.2 | 1.1 | 38.3 |
+| chisel-rs ws +classical | 368.5 | 40.4 | 40.5 | 0.0 | 93.2 | 93.1 | 1.1 | 38.6 |
+| chisel-rs socks | 451.4 | 40.4 | 40.5 | 0.0 | 93.2 | 93.2 | 1.0 | 38.3 |
+| chisel-rs socks +ext | 449.9 | 40.4 | 40.5 | 0.0 | 93.3 | 93.1 | 1.0 | 39.6 |
+| chisel-rs socks +require-pq | 450.5 | 40.4 | 40.5 | 0.0 | 93.2 | 93.2 | 1.0 | 37.9 |
+| chisel-rs socks +classical | 450.2 | 40.5 | 40.6 | 0.1 | 93.2 | 93.1 | 1.1 | 38.4 |
+| chisel-rs vpn-socks | 537.0 | 40.4 | 40.5 | 0.1 | 93.3 | 93.1 | 1.1 | 40.6 |
+| chisel-rs vpn-socks +require-pq | 547.2 | 40.4 | 40.5 | 0.1 | 93.2 | 93.0 | 1.0 | 39.2 |
+| chisel-rs vpn-socks +classical | 537.7 | 40.4 | 40.5 | 0.1 | 93.2 | 93.1 | 1.1 | 40.2 |
+| chisel-rs quic ws | 448.2 | 40.5 | 40.6 | 0.1 | 91.2 | 90.7 | 1.8 | 46.4 |
+| chisel-rs quic ws +require-pq | 447.5 | 40.5 | 40.7 | 0.1 | 91.3 | 90.8 | 1.8 | 47.1 |
+| chisel-rs quic ws +classical | 448.0 | 40.6 | 40.7 | 0.1 | 91.2 | 90.8 | 1.8 | 47.1 |
+| chisel-rs quic socks | 447.3 | 40.5 | 40.6 | 0.1 | 91.2 | 90.9 | 2.1 | 47.0 |
+| chisel-rs quic socks +require-pq | 447.0 | 40.5 | 40.6 | 0.1 | 91.3 | 90.8 | 1.9 | 46.5 |
+| chisel-rs quic socks +classical | 447.3 | 40.5 | 40.7 | 0.1 | 91.3 | 90.9 | 1.8 | 44.7 |
+| chisel-rs vpn-tun | 744.5 | 40.5 | 40.6 | 0.1 | 93.3 | 91.6 | 2.0 | 40.5 |
+| chisel-rs vpn-tun +offload | 739.0 | 40.5 | 40.7 | 0.1 | 93.2 | 91.6 | 1.8 | 40.2 |
+| chisel-rs vpn-tun +jumbo | 740.8 | 40.4 | 40.7 | 0.1 | 93.3 | 91.8 | 1.7 | 40.7 |
+| chisel-rs vpn-tun +require-pq | 738.9 | 40.5 | 40.7 | 0.1 | 93.3 | 91.6 | 2.1 | 40.7 |
+| chisel-rs vpn-tun +classical | 746.1 | 40.6 | 40.7 | 0.1 | 93.2 | 91.7 | 2.1 | 40.4 |
+| chisel-rs vpn-l3 | 1040.6 | 40.5 | 40.7 | 0.1 | 77.8 | 86.0 | 4.6 | 43.9 |
+| chisel-rs vpn-l3 +offload | 1042.2 | 40.6 | 40.7 | 0.1 | 86.0 | 85.9 | 3.2 | 45.5 |
+| chisel-rs vpn-l3 +require-pq | 1046.6 | 40.7 | 40.8 | 0.1 | 78.4 | 86.0 | 4.8 | 44.6 |
+| chisel-rs vpn-l3 +classical | 1043.3 | 40.7 | 40.8 | 0.1 | 77.8 | 86.0 | 4.8 | 44.7 |
+| go chisel ws | 411.4 | 40.4 | 40.5 | 0.1 | 93.0 | 64.9 | 1.6 | 37.5 |
+| go chisel socks | 492.3 | 40.4 | 40.5 | 0.0 | 93.1 | 65.3 | 1.6 | 37.9 |
+| wireguard (kernel) | 176.3 | 40.4 | 40.5 | 0.1 | 88.7 | 88.6 | 4.3 | n/a |
+| openvpn udp | 1339.3 | 40.4 | 40.5 | 0.1 | 89.3 | 89.1 | 5.3 | 20.2 |
+| openvpn tcp | 1801.5 | 40.4 | 40.6 | 4.1 | 51.1 | 47.3 | 3.2 | 20.2 |
+| ssh socks | 739.6 | 40.5 | 40.5 | 0.1 | 93.3 | 64.9 | 1.4 | 19.7 |
+| tailscale userspace | 6962.7 | 40.6 | 40.7 | 0.1 | 86.3 | 83.8 | 11.8 | 142.6 |
+| tailscale userspace derp | 8369.3 | 40.7 | 40.8 | 0.1 | 80.5 | 65.2 | 24.0 | 141.5 |
+| tailscale kernel | 5588.6 | 40.7 | 40.9 | 0.1 | 87.6 | 87.4 | 3.4 | 140.3 |
+| tailscale kernel derp | 8309.0 | 40.9 | 41.0 | 0.1 | 81.5 | 82.1 | 16.1 | 163.3 |
 
 Post-quantum against classical (handshake: median of fresh client starts; throughput: steady state):
 
 | Mode | classical kex | classical handshake ms | classical download Mbit/s | classical upload Mbit/s | hybrid kex | hybrid handshake ms | hybrid download Mbit/s | hybrid upload Mbit/s | require-pq kex | require-pq handshake ms | require-pq download Mbit/s | require-pq upload Mbit/s |
 |---|---|---:|---:|---:|---|---:|---:|---:|---|---:|---:|---:|
-| ws | curve25519-sha256 | 368.3 | 93.1 | 93.2 | mlkem768x25519-sha256 | 368.6 | 93.2 | 93.1 | mlkem768x25519-sha256 | 368.2 | 93.2 | 93.1 |
-| socks | curve25519-sha256 | 448.9 | 93.2 | 93.2 | mlkem768x25519-sha256 | 449.6 | 93.2 | 93.0 | mlkem768x25519-sha256 | 449.2 | 93.2 | 93.2 |
-| vpn-socks | curve25519-sha256 | 450.7 | 93.2 | 93.1 | mlkem768x25519-sha256 | 451.3 | 93.2 | 93.1 | mlkem768x25519-sha256 | 452.2 | 93.2 | 93.1 |
-| quic ws | curve25519-sha256 | 433.8 | 91.4 | 90.8 | mlkem768x25519-sha256 | 434.6 | 91.3 | 90.7 | mlkem768x25519-sha256 | 434.4 | 91.2 | 90.8 |
-| quic socks | curve25519-sha256 | 449.1 | 91.3 | 91.0 | mlkem768x25519-sha256 | 448.3 | 91.3 | 90.9 | mlkem768x25519-sha256 | 449.3 | 91.2 | 90.9 |
-| vpn-tun | curve25519-sha256 | 537.5 | 93.3 | 91.5 | mlkem768x25519-sha256 | 538.7 | 93.2 | 91.5 | mlkem768x25519-sha256 | 537.0 | 93.2 | 91.5 |
+| ws | curve25519-sha256 | 366.5 | 93.2 | 93.1 | mlkem768x25519-sha256 | 367.1 | 93.3 | 93.2 | mlkem768x25519-sha256 | 367.2 | 93.3 | 93.2 |
+| socks | curve25519-sha256 | 447.5 | 93.2 | 93.1 | mlkem768x25519-sha256 | 448.6 | 93.3 | 93.1 | mlkem768x25519-sha256 | 448.1 | 93.2 | 93.2 |
+| vpn-socks | curve25519-sha256 | 448.2 | 93.2 | 93.1 | mlkem768x25519-sha256 | 448.1 | 93.3 | 93.1 | mlkem768x25519-sha256 | 447.9 | 93.2 | 93.0 |
+| quic ws | curve25519-sha256 | 443.2 | 91.2 | 90.8 | mlkem768x25519-sha256 | 444.2 | 91.2 | 90.7 | mlkem768x25519-sha256 | 443.7 | 91.3 | 90.8 |
+| quic socks | curve25519-sha256 | 448.0 | 91.3 | 90.9 | mlkem768x25519-sha256 | 448.5 | 91.2 | 90.9 | mlkem768x25519-sha256 | 448.3 | 91.3 | 90.8 |
+| vpn-tun | curve25519-sha256 | 542.8 | 93.2 | 91.7 | mlkem768x25519-sha256 | 543.7 | 93.3 | 91.6 | mlkem768x25519-sha256 | 544.6 | 93.3 | 91.6 |
+| vpn-l3 | curve25519-sha256 | 1030.0 | 77.8 | 86.0 | mlkem768x25519-sha256 | 1029.5 | 77.8 | 86.0 | mlkem768x25519-sha256 | 1032.3 | 78.4 | 86.0 |
 
 ### lossy (delay 20ms loss 1% rate 100mbit each way)
 
 | Contender | connect ms | latency median ms | latency p95 ms | jitter ms | download Mbit/s | upload Mbit/s | host CPU s | tunnel RSS MB |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
 | **Better** | ↓ lower | ↓ lower | ↓ lower | ↓ lower | ↑ higher | ↑ higher | ↓ lower | ↓ lower |
-| chisel-rs ws | 410.4 | 40.5 | 40.6 | 0.1 | 5.6 | 4.4 | 0.8 | 36.5 |
-| chisel-rs ws +ext | 370.4 | 40.6 | 40.8 | 10.0 | 4.0 | 4.2 | 0.8 | 37.1 |
-| chisel-rs ws +require-pq | 614.5 | 40.7 | 41.1 | 10.1 | 3.8 | 3.2 | 0.9 | 36.5 |
-| chisel-rs ws +classical | 370.6 | 40.7 | 41.1 | 20.0 | 4.5 | 4.3 | 0.9 | 37.9 |
-| chisel-rs socks | 451.6 | 40.8 | 41.0 | 25.3 | 4.8 | 4.2 | 0.9 | 37.2 |
-| chisel-rs socks +ext | 451.1 | 40.7 | 41.0 | 0.2 | 4.8 | 10.9 | 0.9 | 38.4 |
-| chisel-rs socks +require-pq | 452.0 | 40.9 | 41.2 | 5.1 | 4.2 | 7.7 | 1.0 | 37.6 |
-| chisel-rs socks +classical | 452.0 | 40.7 | 40.9 | 5.0 | 9.5 | 4.3 | 0.9 | 38.2 |
-| chisel-rs vpn-socks | 734.7 | 40.8 | 41.2 | 10.2 | 4.2 | 3.5 | 0.9 | 38.3 |
-| chisel-rs vpn-socks +require-pq | 533.4 | 40.8 | 41.1 | 5.1 | 4.9 | 6.0 | 1.0 | 39.2 |
-| chisel-rs vpn-socks +classical | 534.1 | 40.9 | 41.2 | 5.1 | 4.8 | 4.4 | 1.0 | 39.2 |
-| chisel-rs quic ws | 930.8 | 40.9 | 41.2 | 2.4 | 17.7 | 10.8 | 1.1 | 45.8 |
-| chisel-rs quic ws +require-pq | 1485.1 | 40.8 | 41.2 | 4.5 | 16.8 | 8.4 | 1.2 | 45.4 |
-| chisel-rs quic ws +classical | 1483.7 | 40.8 | 41.4 | 8.9 | 8.1 | 8.2 | 1.2 | 44.0 |
-| chisel-rs quic socks | 441.4 | 40.8 | 41.1 | 2.3 | 13.6 | 6.2 | 1.1 | 44.6 |
-| chisel-rs quic socks +require-pq | 438.3 | 40.8 | 41.2 | 11.5 | 7.2 | 12.6 | 1.2 | 43.3 |
-| chisel-rs quic socks +classical | 1477.0 | 41.0 | 41.3 | 2.4 | 6.4 | 6.7 | 1.1 | 43.8 |
-| chisel-rs vpn-tun | 734.4 | 41.0 | 283.1 | 28.5 | 3.7 | 3.5 | 1.0 | 39.0 |
-| chisel-rs vpn-tun +require-pq | 741.5 | 40.9 | 41.5 | 17.5 | 3.9 | 4.0 | 1.1 | 38.1 |
-| chisel-rs vpn-tun +classical | 737.7 | 40.9 | 41.2 | 5.1 | 5.4 | 3.9 | 1.1 | 38.7 |
-| go chisel ws | 465.2 | 40.7 | 41.0 | 10.0 | 4.3 | 6.3 | 1.0 | 37.6 |
-| go chisel socks | 493.7 | 40.7 | 41.0 | 15.4 | 3.6 | 3.8 | 0.8 | 37.7 |
-| wireguard (kernel) | 171.0 | 40.7 | 41.0 | 5.2 | 3.5 | 5.5 | 0.7 | n/a |
-| openvpn udp | 1035.5 | 40.7 | 284.3 | 26.2 | 2.5 | 3.6 | 0.7 | 20.0 |
-| openvpn tcp | 1797.0 | 40.6 | 121.8 | 20.1 | 3.5 | 4.9 | 0.7 | 20.0 |
-| ssh socks | 732.2 | 40.6 | 40.9 | 0.1 | 7.3 | 4.6 | 1.1 | 19.7 |
-| tailscale userspace | 3687.6 | 40.7 | 40.9 | 4.2 | 4.0 | 7.1 | 2.0 | 137.8 |
-| tailscale userspace derp | 7562.3 | 40.8 | 93.7 | 15.9 | 3.9 | 3.4 | 2.7 | 138.9 |
-| tailscale kernel | 3552.4 | 40.8 | 41.4 | 25.0 | 4.1 | 8.0 | 1.5 | 138.7 |
-| tailscale kernel derp | 6416.3 | 41.0 | 41.3 | 10.8 | 4.6 | 3.7 | 1.4 | 143.0 |
+| chisel-rs ws | 410.7 | 40.6 | 40.6 | 5.1 | 7.6 | 4.3 | 1.2 | 37.7 |
+| chisel-rs ws +ext | 662.0 | 40.5 | 40.6 | 5.0 | 4.6 | 3.9 | 1.1 | 37.5 |
+| chisel-rs ws +require-pq | 370.3 | 40.5 | 40.7 | 15.0 | 3.6 | 3.4 | 1.1 | 37.0 |
+| chisel-rs ws +classical | 369.7 | 40.5 | 40.8 | 14.9 | 6.6 | 4.4 | 1.1 | 37.5 |
+| chisel-rs socks | 450.3 | 40.5 | 40.7 | 9.9 | 4.0 | 13.8 | 1.3 | 37.4 |
+| chisel-rs socks +ext | 451.6 | 40.6 | 40.6 | 0.1 | 5.0 | 5.2 | 1.1 | 37.9 |
+| chisel-rs socks +require-pq | 451.4 | 40.5 | 40.7 | 14.8 | 4.8 | 4.2 | 1.1 | 37.7 |
+| chisel-rs socks +classical | 450.9 | 40.6 | 285.4 | 30.2 | 3.2 | 4.1 | 1.1 | 38.6 |
+| chisel-rs vpn-socks | 539.4 | 40.5 | 40.6 | 10.0 | 4.2 | 3.7 | 1.0 | 40.4 |
+| chisel-rs vpn-socks +require-pq | 538.9 | 40.5 | 40.6 | 10.0 | 4.2 | 3.4 | 1.1 | 39.9 |
+| chisel-rs vpn-socks +classical | 539.6 | 40.5 | 40.6 | 0.1 | 4.2 | 4.3 | 1.1 | 40.1 |
+| chisel-rs quic ws | 446.8 | 40.4 | 40.6 | 6.6 | 9.8 | 12.1 | 1.2 | 45.1 |
+| chisel-rs quic ws +require-pq | 528.6 | 40.5 | 40.7 | 4.4 | 7.0 | 6.5 | 1.3 | 45.3 |
+| chisel-rs quic ws +classical | 1451.9 | 40.7 | 40.8 | 4.5 | 7.1 | 9.4 | 1.2 | 44.4 |
+| chisel-rs quic socks | 447.1 | 40.4 | 40.5 | 0.1 | 14.8 | 10.0 | 1.2 | 44.5 |
+| chisel-rs quic socks +require-pq | 447.3 | 40.4 | 40.5 | 0.1 | 27.3 | 6.2 | 1.2 | 46.7 |
+| chisel-rs quic socks +classical | 447.4 | 40.5 | 40.7 | 6.6 | 8.1 | 9.8 | 1.2 | 44.4 |
+| chisel-rs vpn-tun | 742.8 | 40.5 | 40.8 | 5.0 | 5.7 | 3.8 | 1.1 | 39.4 |
+| chisel-rs vpn-tun +offload | 746.7 | 40.6 | 40.7 | 5.0 | 3.7 | 6.3 | 1.2 | 40.3 |
+| chisel-rs vpn-tun +jumbo | 744.9 | 40.6 | 40.8 | 10.0 | 8.0 | 5.3 | 1.2 | 40.9 |
+| chisel-rs vpn-tun +require-pq | 743.0 | 40.6 | 40.7 | 10.0 | 4.5 | 3.5 | 1.2 | 39.1 |
+| chisel-rs vpn-tun +classical | 744.9 | 40.6 | 40.7 | 10.0 | 4.0 | 4.2 | 1.1 | 40.4 |
+| chisel-rs vpn-l3 | 1346.9 | 40.6 | 40.7 | 10.1 | 7.0 | 4.5 | 1.4 | 43.4 |
+| chisel-rs vpn-l3 +offload | 1343.9 | 40.6 | 40.7 | 20.1 | 4.5 | 3.1 | 1.2 | 43.4 |
+| chisel-rs vpn-l3 +require-pq | 1343.5 | 40.6 | 40.7 | 19.9 | 6.0 | 3.6 | 1.2 | 43.2 |
+| chisel-rs vpn-l3 +classical | 1041.2 | 40.6 | 40.8 | 20.1 | 9.2 | 4.0 | 1.2 | 43.4 |
+| go chisel ws | 411.8 | 40.4 | 40.6 | 4.9 | 4.7 | 4.9 | 0.9 | 37.7 |
+| go chisel socks | 493.2 | 40.4 | 40.5 | 15.0 | 3.4 | 3.9 | 1.1 | 37.9 |
+| wireguard (kernel) | 175.8 | 40.4 | 40.5 | 7.8 | 3.1 | 6.9 | 1.0 | n/a |
+| openvpn udp | 1341.8 | 40.5 | 40.6 | 15.0 | 5.9 | 2.0 | 1.1 | 20.1 |
+| openvpn tcp | 2104.3 | 40.5 | 120.8 | 14.9 | 3.3 | 5.1 | 0.9 | 20.2 |
+| ssh socks | 793.0 | 40.5 | 40.6 | 15.0 | 4.3 | 4.2 | 1.5 | 23.6 |
+| tailscale userspace | 5322.9 | 40.5 | 41.2 | 20.4 | 10.9 | 7.1 | 4.5 | 147.5 |
+| tailscale userspace derp | 8640.2 | 40.6 | 93.0 | 11.2 | 3.6 | 3.4 | 2.8 | 136.1 |
+| tailscale kernel | 6834.1 | 40.7 | 40.9 | 15.0 | 3.3 | 6.1 | 1.3 | 138.9 |
+| tailscale kernel derp | 8809.3 | 40.8 | 41.0 | 5.8 | 4.8 | 3.6 | 1.8 | 143.5 |
 
 Post-quantum against classical (handshake: median of fresh client starts; throughput: steady state):
 
 | Mode | classical kex | classical handshake ms | classical download Mbit/s | classical upload Mbit/s | hybrid kex | hybrid handshake ms | hybrid download Mbit/s | hybrid upload Mbit/s | require-pq kex | require-pq handshake ms | require-pq download Mbit/s | require-pq upload Mbit/s |
 |---|---|---:|---:|---:|---|---:|---:|---:|---|---:|---:|---:|
-| ws | curve25519-sha256 | 368.1 | 4.5 | 4.3 | mlkem768x25519-sha256 | 367.8 | 4.0 | 4.2 | mlkem768x25519-sha256 | 369.0 | 3.8 | 3.2 |
-| socks | curve25519-sha256 | 448.9 | 9.5 | 4.3 | mlkem768x25519-sha256 | 450.5 | 4.8 | 10.9 | mlkem768x25519-sha256 | 450.1 | 4.2 | 7.7 |
-| vpn-socks | curve25519-sha256 | 448.8 | 4.8 | 4.4 | mlkem768x25519-sha256 | 449.9 | 4.2 | 3.5 | mlkem768x25519-sha256 | 448.9 | 4.9 | 6.0 |
-| quic ws | curve25519-sha256 | 435.7 | 8.1 | 8.2 | mlkem768x25519-sha256 | 436.1 | 17.7 | 10.8 | mlkem768x25519-sha256 | 435.2 | 16.8 | 8.4 |
-| quic socks | curve25519-sha256 | 450.6 | 6.4 | 6.7 | mlkem768x25519-sha256 | 450.3 | 13.6 | 6.2 | mlkem768x25519-sha256 | 451.2 | 7.2 | 12.6 |
-| vpn-tun | curve25519-sha256 | 539.8 | 5.4 | 3.9 | mlkem768x25519-sha256 | 539.7 | 3.7 | 3.5 | mlkem768x25519-sha256 | 541.2 | 3.9 | 4.0 |
+| ws | curve25519-sha256 | 367.5 | 6.6 | 4.4 | mlkem768x25519-sha256 | 368.2 | 4.6 | 3.9 | mlkem768x25519-sha256 | 610.4 | 3.6 | 3.4 |
+| socks | curve25519-sha256 | 448.3 | 3.2 | 4.1 | mlkem768x25519-sha256 | 449.0 | 5.0 | 5.2 | mlkem768x25519-sha256 | 449.5 | 4.8 | 4.2 |
+| vpn-socks | curve25519-sha256 | 448.0 | 4.2 | 4.3 | mlkem768x25519-sha256 | 448.4 | 4.2 | 3.7 | mlkem768x25519-sha256 | 448.2 | 4.2 | 3.4 |
+| quic ws | curve25519-sha256 | 443.5 | 7.1 | 9.4 | mlkem768x25519-sha256 | 444.1 | 9.8 | 12.1 | mlkem768x25519-sha256 | 497.6 | 7.0 | 6.5 |
+| quic socks | curve25519-sha256 | 448.0 | 8.1 | 9.8 | mlkem768x25519-sha256 | 448.2 | 14.8 | 10.0 | mlkem768x25519-sha256 | 448.1 | 27.3 | 6.2 |
+| vpn-tun | curve25519-sha256 | 544.3 | 4.0 | 4.2 | mlkem768x25519-sha256 | 545.6 | 5.7 | 3.8 | mlkem768x25519-sha256 | 546.1 | 4.5 | 3.5 |
+| vpn-l3 | curve25519-sha256 | 1030.2 | 9.2 | 4.0 | mlkem768x25519-sha256 | 1031.5 | 7.0 | 4.5 | mlkem768x25519-sha256 | 1031.0 | 6.0 | 3.6 |
 
 <!-- VPNBENCH:END -->
 
