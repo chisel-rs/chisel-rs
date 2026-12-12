@@ -4,7 +4,9 @@
 //! TUN's descriptor comes back with the reply to `open-tun`. What the connection added goes when
 //! it closes, so holding a [`TunHelper`] holds the routes and rules.
 
-use std::io::{self, Write};
+use std::future::Future;
+use std::io::{self, Read, Write};
+use std::net::Shutdown;
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
@@ -58,6 +60,25 @@ impl TunHelper {
             .map(drop)
     }
 
+    /// Resolves once the helper's end of the connection closes or fails: what the helper added
+    /// for it (routes, forwarding, masquerades) is then no longer its to guard. Watched by a
+    /// thread of its own on a duplicate of the connection, which reads what arrives: start it
+    /// only once every command has had its reply (the helper sends nothing unasked).
+    pub fn closed(&self) -> io::Result<impl Future<Output = ()> + Send + use<>> {
+        let mut watch = self.stream.try_clone()?;
+        let (gone, heard) = tokio::sync::oneshot::channel::<()>();
+        std::thread::Builder::new()
+            .name("tun-helper-watch".into())
+            .spawn(move || {
+                let mut buf = [0u8; 64];
+                while matches!(watch.read(&mut buf), Ok(n) if n > 0) {}
+                let _ = gone.send(());
+            })?;
+        Ok(async move {
+            let _ = heard.await;
+        })
+    }
+
     /// Send `line` and read the reply; the descriptor that came with it, if any. An `err`
     /// reply is an error with the helper's reason.
     fn command(&mut self, line: &str) -> io::Result<Option<OwnedFd>> {
@@ -95,5 +116,13 @@ impl TunHelper {
                 None => format!("the TUN helper answered {other:?}"),
             })),
         }
+    }
+}
+
+impl Drop for TunHelper {
+    /// Close the connection for every duplicate of it too (the [`TunHelper::closed`] watcher's),
+    /// so the helper removes what it added as soon as this goes.
+    fn drop(&mut self) {
+        let _ = self.stream.shutdown(Shutdown::Both);
     }
 }

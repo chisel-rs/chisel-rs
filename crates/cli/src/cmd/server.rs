@@ -511,9 +511,24 @@ pub fn run(args: ServerArgs) -> Result<(), String> {
             .await
             .map_err(|e| e.to_string())?;
         let interrupt = chisel_core::signal::install();
-        wait_or_interrupt(interrupt, || server.wait(), || server.shutdown())
-            .await
-            .map_err(|e| e.to_string())
+        // The helper guards the device's forwarding only while its connection lives: if it goes,
+        // the server stops, and the device goes with its descriptor.
+        let helper_lost = async {
+            match l3.as_ref() {
+                Some(l3) => l3.lost().await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            served = wait_or_interrupt(interrupt, || server.wait(), || server.shutdown()) => {
+                served.map_err(|e| e.to_string())
+            }
+            why = helper_lost => {
+                server.shutdown();
+                let _ = server.wait().await;
+                Err(why)
+            }
+        }
     })
 }
 
@@ -563,6 +578,24 @@ impl<T> L3Helper<T> {
         Ok((l3, device))
     }
 
+    /// Resolves, with the server's error, once the helper's connection closes (start it after
+    /// [`L3Helper::egress`]).
+    fn lost(&self) -> impl std::future::Future<Output = String> + use<T> {
+        let closed = self.helper.closed();
+        async move {
+            match closed {
+                Ok(closed) => closed.await,
+                Err(e) => {
+                    return helper_failed(format!("cannot watch the helper's connection: {e}"));
+                }
+            }
+            helper_failed(
+                "the TUN helper's connection closed: stopping, since the helper no longer guards \
+                 the L3 device's forwarding",
+            )
+        }
+    }
+
     /// Route the pool into the device and, with `--vpn-l3-nat`, have the helper forward the
     /// device and masquerade the pool's IPv4 prefix out of `nat` (decision 0019 §4).
     fn egress(
@@ -599,6 +632,10 @@ impl L3Helper {
         _pool: &chisel_core::vpn::pool::Pool,
         _nat: Option<&str>,
     ) -> Result<(), String> {
+        match *self {}
+    }
+
+    fn lost(&self) -> std::future::Ready<String> {
         match *self {}
     }
 }
