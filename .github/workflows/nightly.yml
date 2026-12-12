@@ -235,6 +235,8 @@ jobs:
           cd build
           cargo build --release -p chisel-rs --features vpn
           cp target/release/chisel "$RUNNER_TEMP/chisel-rs"
+          cargo build --release -p chisel-rs-tun-helper
+          cp target/release/chisel-tun-helper "$RUNNER_TEMP/chisel-tun-helper"
           # The classical twin: the same sources without the hybrid key exchange.
           python3 ../scripts/vpn_bench.py classical-source crates/tunnel/src/ssh.rs crates/tunnel/src/quic.rs
           cargo build --release -p chisel-rs --features vpn
@@ -261,7 +263,7 @@ jobs:
           if [ -x "$RUNNER_TEMP/chisel-rs-base" ]; then base=(--chisel-base "$RUNNER_TEMP/chisel-rs-base"); fi
           sudo env "PATH=$PATH" python3 scripts/vpn_bench.py run "${base[@]}" \
             --chisel-rs "$RUNNER_TEMP/chisel-rs" --chisel-classical "$RUNNER_TEMP/chisel-rs-classical" \
-            --chisel-go "$RUNNER_TEMP/chisel-go" \
+            --chisel-go "$RUNNER_TEMP/chisel-go" --tun-helper "$RUNNER_TEMP/chisel-tun-helper" \
             --headscale "$RUNNER_TEMP/headscale" --tailscale-dir "$RUNNER_TEMP/tailscale" \
             --profiles "$PROFILES" --duration "$DURATION" \
             --logs vpn-bench-logs --json vpn-bench.json --md vpn-bench.md

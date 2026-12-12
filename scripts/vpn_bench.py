@@ -519,14 +519,15 @@ TUN_MTU, TUN_JUMBO_MTU = 1400, 9000
 
 
 # The ways each TUN mode's device is opened besides the plain one (see tun_options).
-TUN_VARIANTS = {"vpn-tun": ["offload", "jumbo"], "vpn-l3": ["offload"]}
+TUN_VARIANTS = {"vpn-tun": ["offload", "helper", "jumbo"], "vpn-l3": ["offload"]}
 
 
 def tun_options(variant):
     """(offloaded frames, device MTU) of a vpn-tun variant: "offload" opens the device with
     IFF_VNET_HDR, "jumbo" does too and raises the MTU, which the client's TCP follows
-    (crs-obsp)."""
-    return variant in ("offload", "jumbo"), TUN_JUMBO_MTU if variant == "jumbo" else TUN_MTU
+    (crs-obsp), and "helper" has chisel-tun-helper open it with IFF_VNET_HDR (crs-6jii)."""
+    offload = variant in ("offload", "jumbo", "helper")
+    return offload, TUN_JUMBO_MTU if variant == "jumbo" else TUN_MTU
 
 
 def setup_tun(mtu=TUN_MTU):
@@ -549,19 +550,63 @@ def setup_l3_tuns(mtu=TUN_MTU):
     run("ip", "-n", NS_SERVER, "route", "add", TUN_POOL6, "dev", TUN_DEV)
 
 
-def tunexec_argv(client, offload):
+def tunexec_argv(client, offload, helper=None):
     """The launcher command that opens the TUN device and becomes `client`: with `offload`,
     the device carries offloaded frames (IFF_VNET_HDR), which is how the client is asked for
-    them (crs-obsp)."""
-    return [sys.executable, HERE, "tunexec", *(["--vnet-hdr"] if offload else []), "--", *client]
+    them (crs-obsp); with `helper`, the socket of a chisel-tun-helper that opens the device
+    instead of the launcher (crs-6jii)."""
+    return [
+        sys.executable, HERE, "tunexec", *(["--vnet-hdr"] if offload else []),
+        *(["--helper", helper] if helper else []), "--", *client,
+    ]
 
 
-def exec_with_tun(argv, offload=False):
-    """Open the TUN device on descriptor TUN_FD and become `argv`, which inherits it."""
-    fd = os.open("/dev/net/tun", os.O_RDWR)
-    IFF_TUN, IFF_NO_PI, IFF_VNET_HDR, TUNSETIFF = 0x0001, 0x1000, 0x4000, 0x400454CA
-    flags = IFF_TUN | IFF_NO_PI | (IFF_VNET_HDR if offload else 0)
-    fcntl.ioctl(fd, TUNSETIFF, struct.pack("16sH22x", TUN_DEV.encode(), flags))
+def helper_argv(binary, sock):
+    """chisel-tun-helper serving this uid only, and only the bench's device."""
+    return [binary, "--allow-uid", str(os.getuid()), "--socket", sock, "--tun-prefix", TUN_DEV]
+
+
+def helper_reply(sock):
+    """One reply line of the helper and the descriptor that came with it, if any."""
+    line, fd = b"", None
+    while not line.endswith(b"\n"):
+        data, fds, _, _ = socket.recv_fds(sock, 1, 1)
+        if not data:
+            raise RuntimeError("the helper closed the connection")
+        line, fd = line + data, fd if fd is not None else (fds[0] if fds else None)
+    return line.decode().rstrip("\n"), fd
+
+
+def helper_open_tun(sock, name, mtu):
+    """Ask the helper on the connected `sock` for the TUN `name` with offloaded frames, as
+    Helper::open_tun_offloaded does: hello first, so an older helper is asked nothing else."""
+    sock.sendall(b"hello 2\n")
+    reply, _ = helper_reply(sock)
+    if reply == "err unknown command":
+        raise RuntimeError("the helper speaks protocol 1: upgrade chisel-tun-helper")
+    if not reply.startswith("ok ") or "vnet-hdr" not in reply.split()[2:]:
+        raise RuntimeError(f"the helper does not offer offloaded frames: {reply!r}")
+    sock.sendall(f"open-tun {name} {mtu} vnet-hdr\n".encode())
+    reply, fd = helper_reply(sock)
+    if reply != "ok vnet-hdr" or fd is None:
+        if fd is not None:
+            os.close(fd)
+        raise RuntimeError(f"the helper's descriptor is not in frame mode vnet-hdr: {reply!r}")
+    return fd
+
+
+def exec_with_tun(argv, offload=False, helper=None):
+    """Open the TUN device on descriptor TUN_FD and become `argv`, which inherits it. With
+    `helper`, chisel-tun-helper on that socket opens it (offloaded)."""
+    if helper:
+        with socket.socket(socket.AF_UNIX) as sock:
+            sock.connect(helper)
+            fd = helper_open_tun(sock, TUN_DEV, TUN_MTU)
+    else:
+        fd = os.open("/dev/net/tun", os.O_RDWR)
+        IFF_TUN, IFF_NO_PI, IFF_VNET_HDR, TUNSETIFF = 0x0001, 0x1000, 0x4000, 0x400454CA
+        flags = IFF_TUN | IFF_NO_PI | (IFF_VNET_HDR if offload else 0)
+        fcntl.ioctl(fd, TUNSETIFF, struct.pack("16sH22x", TUN_DEV.encode(), flags))
     if fd != TUN_FD:
         os.dup2(fd, TUN_FD)
         os.close(fd)
@@ -692,6 +737,7 @@ class Env:
     chisel_classical: str = ""
     chisel_base: str = ""  # the build gated rows are measured against (vpn_perf.py)
     side: str = ""  # which of a row's gate measurements this is, for its logs
+    tun_helper: str = ""  # chisel-tun-helper, for the vpn-tun +helper row
     headscale: str = ""
     tailscale_dir: str = ""
     profile: str = ""
@@ -711,9 +757,9 @@ TUN_PEERS = {"vpn-tun": VPN_PEER_IP, "vpn-l3": VPN_PEER6}
 TUN_ADDRESSES = {"vpn-tun": {"address4": TUN_ADDR}, "vpn-l3": {"address6": TUN_ADDR6}}
 
 
-def with_tuns(kind, variant, server, client):
+def with_tuns(kind, variant, server, client, helper=None):
     """(server argv, client argv) with the TUN devices of `kind` set up, each end that has one
-    behind the launcher that opens it."""
+    behind the launcher that opens it (the client's, with `helper`, chisel-tun-helper's)."""
     if kind not in TUN_PEERS:
         return server, client
     offload, mtu = tun_options(variant)
@@ -722,7 +768,23 @@ def with_tuns(kind, variant, server, client):
         server = tunexec_argv(server, offload)
     else:
         setup_tun(mtu)
-    return server, tunexec_argv(client, offload)
+    return server, tunexec_argv(client, offload, helper)
+
+
+def start_tun_helper(env):
+    """Start chisel-tun-helper in the client's namespace; its socket, once it listens."""
+    if not env.tun_helper:
+        raise RuntimeError("no chisel-tun-helper (--tun-helper)")
+    sock = str(env.work / "tun-helper.sock")
+    if os.path.exists(sock):
+        os.unlink(sock)
+    env.procs.spawn(NS_CLIENT, helper_argv(env.tun_helper, sock), f"{env.profile}-tun-helper")
+    deadline = time.time() + 10
+    while not os.path.exists(sock):
+        if time.time() > deadline:
+            raise RuntimeError("chisel-tun-helper did not listen")
+        time.sleep(0.05)
+    return sock
 
 
 def chisel_contender(binary_attr, kind, variant=""):
@@ -742,7 +804,8 @@ def chisel_contender(binary_attr, kind, variant=""):
         server, client = chisel_commands(
             binary, kind, SERVER_IP, env.domain, identities, identity, variant
         )
-        server, client = with_tuns(kind, variant, server, client)
+        helper = start_tun_helper(env) if (kind, variant) == ("vpn-tun", "helper") else None
+        server, client = with_tuns(kind, variant, server, client, helper)
         # A log of its own per measurement: the QUIC and kex lines are read back from it.
         parts = (env.profile, binary_attr, kind, variant, env.side)
         tag = "-".join(p for p in parts if p)
@@ -1107,7 +1170,8 @@ def run_all(args):
         procs = Procs(logdir=logs)
         env = Env(
             work, procs, args.chisel_rs, args.chisel_go, f"bench-{os.getpid()}.example.org",
-            chisel_classical=args.chisel_classical, chisel_base=args.chisel_base, profile=profile, wait=args.wait,
+            chisel_classical=args.chisel_classical, chisel_base=args.chisel_base,
+            tun_helper=args.tun_helper, profile=profile, wait=args.wait,
             probe=netem.probe_timeout(),
             headscale=args.headscale, tailscale_dir=args.tailscale_dir,
             flame=vpn_flame.Recorder(args.flame) if args.flame else None,
@@ -1230,6 +1294,7 @@ def main(argv=None):
     r.add_argument("--flame", default="", help="write perf flamegraphs of the chisel processes here")
     r.add_argument("--chisel-classical", default="", help="chisel-rs built without ML-KEM")
     r.add_argument("--chisel-base", default="", help="the build the gated rows are compared with")
+    r.add_argument("--tun-helper", default="", help="chisel-tun-helper, for the vpn-tun +helper row")
     r.add_argument("--headscale", default="", help="the headscale binary")
     r.add_argument("--tailscale-dir", default="", help="the directory with tailscale and tailscaled")
     r.add_argument("--profiles", default=",".join(PROFILES))
@@ -1256,6 +1321,7 @@ def main(argv=None):
     h.add_argument("argv", nargs=argparse.REMAINDER)
     tx = sub.add_parser("tunexec")
     tx.add_argument("--vnet-hdr", action="store_true", help="open the device with IFF_VNET_HDR")
+    tx.add_argument("--helper", default="", help="have chisel-tun-helper on this socket open it")
     tx.add_argument("argv", nargs=argparse.REMAINDER)
     cs = sub.add_parser("classical-source", help="drop ML-KEM from a copy of the tunnel crate")
     cs.add_argument("paths", nargs="+")
@@ -1276,7 +1342,7 @@ def main(argv=None):
     elif args.cmd == "waitport":
         return 0 if wait_port(args.host, args.port, args.timeout) else 1
     elif args.cmd == "tunexec":
-        exec_with_tun(args.argv[args.argv[:1] == ["--"] :], args.vnet_hdr)
+        exec_with_tun(args.argv[args.argv[:1] == ["--"] :], args.vnet_hdr, args.helper)
     elif args.cmd == "classical-source":
         for path in map(Path, args.paths):
             path.write_text(classical_source(path.read_text(), path.name))
