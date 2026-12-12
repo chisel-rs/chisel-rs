@@ -355,6 +355,28 @@ the websocket path.
 | T-L3-9 | **S/E**: a compromised introducer names another node's address for a peer (0018) | the performer's own entry for the peer wins over the introducer's address (0019 §9) |
 | T-L3-10 | **T**: a translated offer rewrites wrongly (checksums, ICMP inner headers) | stateless 1:1 rewrite tested against kernel NETMAP; addresses inside payloads not rewritten, stated (0019 §5) |
 
+### 4.17 Fleet config distribution at scale (0021, as designed, proposed)
+
+One fleet model on the admin's machine is compiled into a minimal view per node and signed once as a release
+(a Merkle root); nodes take their part by push or by pull through stores and mirrors. New parties: the store,
+the mirror, the compiler. Section 4.16 is reserved for the record proposed beside this one (remote admin through
+a held session).
+
+| Id | Threat | Mitigation |
+|---|---|---|
+| T-DIST-1 | **I**: a compromised node reveals the fleet's structure | a view names only the node's neighbours (the compiler's neighbour rule, tested as non-interference and no-stranger); a node holds no group tree, labels or count; sharing a member list is an explicit choice per group (0021 §3) |
+| T-DIST-2 | **I**: a node learns another node's view from the release signature | leaves are salted with 256 bits known only to that node and the admin's archive; a node receives its own leaf and sibling hashes only. Accepted: the proof's length gives the fleet's size within a factor of two (0021 §4) |
+| T-DIST-3 | **I**: a store, mirror or carrier reads the configs it holds or passes on | each part is sealed to its node's own sealing key (HPKE), whose private half never leaves the node; a store's disk holds no plaintext view. Accepted: it sees who fetches, when, sizes and status reports (release, hashes, state) (0021 §5) |
+| T-DIST-4 | **T/S**: a store or mirror forges, alters or misdirects a part | the node verifies the release header against its own grant's signers, the inclusion proof, and the view's `target`; a view under another node's proof or salt fails (0021 §4) |
+| T-DIST-5 | **T**: an old release, or an old view under a new header, is replayed | release numbers are monotonic per node (`Stale`), `not_after` bounded by the node's `max_release_days`, and a proof binds a leaf to one root (0021 §4) |
+| T-DIST-6 | **D**: a store withholds releases or a halt, freezing a node on an old config | the node records when it last saw a valid header and reports itself stale after `stale_after` (log, `describe`, `watch`), and tries its other endpoints; the admin sees missing status reports. Accepted: it keeps running its last config (0021 §6, question 5) |
+| T-DIST-7 | **E**: a store or mirror rushes a release past its canary wave | the wave and its `not_before` are inside the signed leaf, and the node checks them itself (0021 §6) |
+| T-DIST-8 | **E**: one release signature now changes the whole fleet (a stolen signing key, or a mistake) | accepted, bounded: `approvals` on the header, a hardware key with one touch per release, signers per segment (a node accepts only signers in its own grant), signed waves and halts, the changed-node guard, node ceilings unchanged, `accept: ["release"]` to keep changes inside the release history; and T-FLEET-1's layers (0021 §4, §6) |
+| T-DIST-9 | **E/T**: a signer approves a root they cannot inspect, or the compiler or model is tampered with | the compiler is deterministic; a co-signer recompiles from the model revision and signs only an equal root; the header names the model hash; nodes still run the strict loader and their ceilings (0021 §3, §4) |
+| T-DIST-10 | **I/S**: a query is used to enumerate the fleet, or its answer to redirect trust | queries exist only for ephemeral facts about a peer the asker's signed view already names; answers are hints checked against that view (keys never come from an answer); the answerer applies its own grant, rate limit and audit (0021 §7, 0018 §2) |
+| T-DIST-11 | **R**: the admin denies what a node was told | each node's audit records release, root, leaf and signers; the admin's archive plus the node's view, salt and proof show it against the signed root, without revealing other nodes (0021 §8) |
+| T-DIST-12 | **I**: the model or the release archive leaks from the admin's machine | it holds the whole structure and the salts, no secret and no private key; it is the admin's to protect like the fleet file of 0015 §3. Accepted: its theft reveals the structure, and grants no access |
+
 ## 5. Gaps filed as beads
 
 | Bead | Priority | Covers |
@@ -381,4 +403,4 @@ reporting process are crs-wwxa.13.
 
 When a decision changes a trust boundary, a feature or its policy, update the row. When a gap bead closes,
 move its row to mitigated with the test. The reverse-VPN rows turn from "design" to code references as
-crs-10g.21 to .26 land; the mTLS-binding rows (4.10) when 0006 §11 is accepted and built; the layer-2 rows (4.8) when the beads of 0014 are cut and land; the fleet-admin rows (4.9) when the child beads of crs-rdqf land; the extension-API rows (4.11) when 0016 is accepted and built; the direct-path rows (4.13) when 0018 is accepted and built.
+crs-10g.21 to .26 land; the mTLS-binding rows (4.10) when 0006 §11 is accepted and built; the layer-2 rows (4.8) when the beads of 0014 are cut and land; the fleet-admin rows (4.9) when the child beads of crs-rdqf land; the extension-API rows (4.11) when 0016 is accepted and built; the direct-path rows (4.13) when 0018 is accepted and built; the distribution rows (4.17) when 0021 is accepted and the slices D1 to D7 land.
