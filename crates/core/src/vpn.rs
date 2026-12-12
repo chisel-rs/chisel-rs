@@ -129,6 +129,19 @@ impl AllowEntry {
     fn is_limited(&self) -> bool {
         self.ports.is_some()
     }
+
+    /// Whether the entry covers `ip` and, for TCP and UDP (`flow`), the protocol and port;
+    /// traffic with no port only through an entry that limits neither.
+    fn covers(&self, ip: IpAddr, flow: Option<(Proto, u16)>) -> bool {
+        self.prefix.contains(ip)
+            && match flow {
+                None => !self.is_limited(),
+                Some((proto, port)) => {
+                    self.ports.as_ref().is_none_or(|p| p.allows(port, true))
+                        && self.proto.is_none_or(|p| p == proto)
+                }
+            }
+    }
 }
 
 impl AllowEntry {
@@ -313,6 +326,8 @@ struct RawPolicy {
     protocols: Vec<u8>,
     #[serde(default)]
     rate: Option<l3::Rate>,
+    #[serde(default)]
+    inbound: Vec<AllowEntry>,
 }
 
 /// The names `vpn.protocols` takes beside numbers, with their IP protocol numbers.
@@ -410,7 +425,7 @@ impl TryFrom<RawPolicy> for VpnPolicy {
             l3: raw.l3,
             protocols: raw.protocols,
             rate: raw.rate,
-            inbound: Vec::new(),
+            inbound: raw.inbound,
         })
     }
 }
@@ -580,32 +595,7 @@ impl VpnPolicy {
     /// identity's L3 session (0019 §6.5 as built): an `inbound` entry covers `src` and, for
     /// TCP and UDP (`flow`), the port and protocol; only a whole-host entry covers the rest.
     pub fn admits_inbound(&self, src: IpAddr, flow: Option<(Proto, u16)>) -> bool {
-        let _ = (src, flow);
-        todo!()
-    }
-
-    /// Whether the network behind the node (`@local`) may start a flow toward this identity's
-    /// L3 session (0019 §6.5): a `reach` rule whose `from` is `@local` or `@any` covers `dst`,
-    /// on its port for TCP and UDP (`flow`), and no deny for `@local` stops it.
-    pub fn decide_inbound(
-        &self,
-        global: &Lists,
-        dst: IpAddr,
-        flow: Option<(Proto, u16)>,
-    ) -> Result<(), Denial> {
-        let consumer = Consumer::Local;
-        match flow {
-            Some((proto, port)) => {
-                let flow = Flow {
-                    consumer,
-                    dst: SocketAddr::new(dst, port),
-                    proto,
-                    host: None,
-                };
-                policy::evaluate(&self.reach, &self.deny, global, &flow)
-            }
-            None => policy::evaluate_host(&self.reach, &self.deny, global, consumer, dst),
-        }
+        self.inbound.iter().any(|e| e.covers(src, flow))
     }
 
     /// [`decide`](Self::decide) for traffic with no port, a packet, an echo or a resolver,

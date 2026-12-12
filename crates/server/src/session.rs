@@ -1340,6 +1340,9 @@ impl ChiselHandler {
         if routes.is_empty() {
             return refused("no IPv6 route");
         }
+        if hub.own_unreadable(true) {
+            return refused("the server's own IPv6 addresses cannot be read");
+        }
         let mut paths = self.quic_path.subscribe();
         let attached = tokio::time::timeout(WAIT, paths.wait_for(Option::is_some)).await;
         let Some(path) = attached.ok().and_then(|p| p.ok()?.clone()) else {

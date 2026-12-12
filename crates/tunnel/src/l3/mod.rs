@@ -103,6 +103,14 @@ impl Engine {
         Ok(parsed)
     }
 
+    /// The protocols and rate the policy says changed since the last packet (a reload).
+    fn take_limits(&mut self, policy: &mut impl Policy, now: Instant) {
+        if let Some(limits) = policy.limits() {
+            self.protocols = limits.protocols;
+            self.set_rate(limits.rate, now);
+        }
+    }
+
     /// Check 6: whether a packet of `len` bytes is within the rate of direction `way`.
     fn within_rate(&mut self, way: usize, len: usize, now: Instant) -> Result<(), DropReason> {
         match self
@@ -202,12 +210,18 @@ impl Engine {
         now: Instant,
         policy: &mut impl Policy,
     ) -> Result<Parsed, DropReason> {
+        self.take_limits(policy, now);
         self.within_rate(FROM_PEER, packet.len(), now)?;
         let parsed = self.checks_from_peer(packet)?;
-        if self.inbound.inbound(&parsed, now)
-            && (parsed.quoted.is_some() || policy.reach(&parsed.reversed()))
-        {
-            return Ok(parsed);
+        if self.inbound.inbound(&parsed, now) {
+            let holds = match parsed.quoted {
+                // An error goes to the quoted flow's other end alone, while the grant holds.
+                Some(quoted) => parsed.dst == quoted.src && policy.reach(&Parsed::of_flow(quoted)),
+                None => policy.reach(&parsed.reversed()),
+            };
+            if holds {
+                return Ok(parsed);
+            }
         }
         policy.allow(&parsed)?;
         self.flows.outbound(&parsed, now);
@@ -234,6 +248,7 @@ impl Engine {
         now: Instant,
         policy: &mut impl Policy,
     ) -> Result<Parsed, DropReason> {
+        self.take_limits(policy, now);
         self.within_rate(TO_PEER, packet.len(), now)?;
         let parsed = self.checks_to_peer(packet)?;
         if self.flows.inbound(&parsed, now) {

@@ -13,8 +13,8 @@ use std::time::{Duration, Instant};
 use chisel_core::log::Logger;
 use chisel_core::prefix::Prefix;
 use chisel_tunnel::l3::{
-    DropLog, DropReason, Engine, ErrorLimit, Limits, Narrowing, Parsed, Policy, Protocols, Sources,
-    local, send_or_answer,
+    DropLog, DropReason, Engine, ErrorLimit, Limits, Narrowing, Parsed, Policy, Protocols,
+    SessionLimits, Sources, local, send_or_answer,
 };
 use chisel_tunnel::quic_flows::{Lane, Sent};
 use tokio::sync::mpsc;
@@ -102,7 +102,7 @@ impl Drop for Owned {
 }
 
 /// The server's own addresses as last read (0019 §6.4).
-type Own = Arc<RwLock<Arc<Vec<Prefix>>>>;
+type Own = Arc<RwLock<Known>>;
 
 /// What one read of the kernel's local routes gave, per address family: `None` where its
 /// table could not be read.
@@ -133,19 +133,58 @@ pub(crate) struct OwnState {
 impl OwnState {
     /// Takes what `read` gave; a family it could not read keeps what it had.
     pub(crate) fn update(&mut self, read: LocalRead) {
-        let _ = read;
-        todo!()
+        if read.v4.is_some() {
+            self.v4 = read.v4;
+        }
+        if read.v6.is_some() {
+            self.v6 = read.v6;
+        }
     }
 
     /// Every address known, both families.
     pub(crate) fn all(&self) -> Vec<Prefix> {
-        todo!()
+        let mut all: Vec<Prefix> = self.v4.iter().chain(&self.v6).flatten().copied().collect();
+        all.sort();
+        all.dedup();
+        all
     }
 
     /// Whether the addresses of a family (`v6`, else IPv4) have never been read.
     pub(crate) fn unknown(&self, v6: bool) -> bool {
-        let _ = v6;
-        todo!()
+        if v6 {
+            self.v6.is_none()
+        } else {
+            self.v4.is_none()
+        }
+    }
+
+    /// The configured addresses `own`: both families known.
+    fn fixed(own: Vec<Prefix>) -> OwnState {
+        let (v4, v6) = own.into_iter().partition(|p| p.addr().is_ipv4());
+        OwnState {
+            v4: Some(v4),
+            v6: Some(v6),
+        }
+    }
+}
+
+/// The server's own addresses as last read, with every one of them at hand for the packet
+/// path.
+#[derive(Default)]
+struct Known {
+    state: OwnState,
+    all: Arc<Vec<Prefix>>,
+}
+
+impl Known {
+    fn new(state: OwnState) -> Known {
+        let all = Arc::new(state.all());
+        Known { state, all }
+    }
+
+    fn update(&mut self, read: LocalRead) {
+        self.state.update(read);
+        self.all = Arc::new(self.state.all());
     }
 }
 
@@ -175,19 +214,18 @@ impl Hub {
     /// server's own addresses are `own`, or (`None`) the kernel's local routes, read now and
     /// again every few seconds.
     pub(crate) fn start(device: PacketDevice, own: OwnSource) -> Arc<Hub> {
-        let own = match own {
-            OwnSource::Fixed(own) => Some(own),
-            OwnSource::Read(_) => None,
-        };
         let peers = Peers::default();
-        let system = own.is_none();
-        let own: Own = Arc::new(RwLock::new(Arc::new(
-            own.or_else(read_local).unwrap_or_default(),
-        )));
         let mut tasks = vec![tokio::spawn(route(device.clone(), peers.clone())).abort_handle()];
-        if system {
-            tasks.push(tokio::spawn(refresh_local(own.clone())).abort_handle());
-        }
+        let own: Own = match own {
+            OwnSource::Fixed(own) => Arc::new(RwLock::new(Known::new(OwnState::fixed(own)))),
+            OwnSource::Read(reader) => {
+                let mut known = Known::default();
+                known.update(reader());
+                let own = Arc::new(RwLock::new(known));
+                tasks.push(tokio::spawn(refresh_local(own.clone(), reader)).abort_handle());
+                own
+            }
+        };
         Arc::new(Hub {
             device,
             peers,
@@ -199,14 +237,13 @@ impl Hub {
 
     /// The server's own addresses now.
     fn own(&self) -> Arc<Vec<Prefix>> {
-        self.own.read().unwrap().clone()
+        self.own.read().unwrap().all.clone()
     }
 
     /// Whether the server's own addresses of a family (`v6`, else IPv4) could not be read, so
     /// a session of that family must not be granted L3 (0019 §6.4: fail closed).
     pub(crate) fn own_unreadable(&self, v6: bool) -> bool {
-        let _ = v6;
-        todo!()
+        self.own.read().unwrap().state.unknown(v6)
     }
 
     /// The device's own MTU, when it has said one.
@@ -251,14 +288,6 @@ impl Hub {
         let mut seen = None;
         info!(log, "{prefix}: L3 lane open");
         while policy.l3() {
-            // A reload of `vpn.protocols` or `vpn.rate` applies to the next packet.
-            let generation = policy.generation();
-            if seen != Some(generation) {
-                seen = Some(generation);
-                let (protocols, rate) = policy.l3_limits();
-                engine.set_protocols(Protocols::with_extra(&protocols));
-                engine.set_rate(rate, Instant::now());
-            }
             let mut refused = |reason: DropReason, now: Instant| {
                 if let Some(line) = drops.notice(reason, now) {
                     info!(log, "{prefix}: {line}");
@@ -267,8 +296,12 @@ impl Hub {
             tokio::select! {
                 packet = lane.recv() => {
                     let Some(packet) = packet else { break };
+                    // A reload that takes the mode away applies to the next packet too.
+                    if !policy.l3() {
+                        break;
+                    }
                     let now = Instant::now();
-                    let mut rules = Rules { policy: &mut policy, own: self.own() };
+                    let mut rules = Rules { policy: &mut policy, own: self.own(), seen: &mut seen };
                     match engine.admit_from_peer(&packet, now, &mut rules) {
                         Ok(_) if self.deliver(packet.into()) => sent += 1,
                         Ok(_) => dropped += 1,
@@ -280,8 +313,11 @@ impl Hub {
                 }
                 packet = claim.queued.recv() => {
                     let Some(packet) = packet else { break };
+                    if !policy.l3() {
+                        break;
+                    }
                     let now = Instant::now();
-                    let mut rules = Rules { policy: &mut policy, own: self.own() };
+                    let mut rules = Rules { policy: &mut policy, own: self.own(), seen: &mut seen };
                     if let Err(reason) = engine.admit_to_peer(&packet, now, &mut rules) {
                         dropped += 1;
                         refused(reason, now);
@@ -316,6 +352,8 @@ impl Hub {
 struct Rules<'a> {
     policy: &'a mut LivePolicy,
     own: Arc<Vec<Prefix>>,
+    /// The reading of the policy whose limits the engine has.
+    seen: &'a mut Option<u64>,
 }
 
 impl Policy for Rules<'_> {
@@ -326,31 +364,41 @@ impl Policy for Rules<'_> {
     fn reach(&mut self, packet: &Parsed) -> bool {
         self.policy.reach_l3(packet)
     }
+
+    fn limits(&mut self) -> Option<SessionLimits> {
+        let generation = self.policy.generation();
+        if *self.seen == Some(generation) {
+            return None;
+        }
+        *self.seen = Some(generation);
+        let (protocols, rate) = self.policy.l3_limits();
+        Some(SessionLimits {
+            protocols: Protocols::with_extra(&protocols),
+            rate,
+        })
+    }
 }
 
-/// The kernel's local routes, IPv4 and IPv6 (Linux); `None` when neither table can be read.
-fn read_local() -> Option<Vec<Prefix>> {
-    let v4 = std::fs::read_to_string("/proc/net/fib_trie").ok();
-    let v6 = std::fs::read_to_string("/proc/net/ipv6_route").ok();
-    if v4.is_none() && v6.is_none() {
-        return None;
+/// The kernel's local routes (Linux): IPv4 from `/proc/net/fib_trie`, IPv6 from
+/// `/proc/net/ipv6_route`, each `None` when its table cannot be read.
+pub(crate) fn read_local() -> LocalRead {
+    let read = |path: &str| std::fs::read_to_string(path).ok();
+    LocalRead {
+        v4: read("/proc/net/fib_trie").map(|t| local::fib_trie(&t)),
+        v6: read("/proc/net/ipv6_route").map(|t| local::ipv6_route(&t)),
     }
-    let mut all = v4.map(|t| local::fib_trie(&t)).unwrap_or_default();
-    all.extend(v6.map(|t| local::ipv6_route(&t)).unwrap_or_default());
-    all.sort();
-    all.dedup();
-    Some(all)
 }
 
 /// Reads the kernel's local routes again every [`OWN_REFRESH`], so an address the server
-/// gains is internal within seconds; a failed read keeps the last set.
-async fn refresh_local(own: Own) {
+/// gains is internal within seconds; a family whose read fails keeps its last set.
+async fn refresh_local(own: Own, reader: Reader) {
     let mut tick = tokio::time::interval(OWN_REFRESH);
     tick.tick().await;
     loop {
         tick.tick().await;
-        if let Ok(Some(fresh)) = tokio::task::spawn_blocking(read_local).await {
-            *own.write().unwrap() = Arc::new(fresh);
+        let reader = reader.clone();
+        if let Ok(read) = tokio::task::spawn_blocking(move || reader()).await {
+            own.write().unwrap().update(read);
         }
     }
 }

@@ -128,6 +128,21 @@ pub struct Parsed {
 }
 
 impl Parsed {
+    /// What the policy reads of a packet of the flow `tuple`, such as the one an ICMP error
+    /// quotes.
+    pub fn of_flow(tuple: Tuple) -> Parsed {
+        Parsed {
+            src: tuple.src,
+            dst: tuple.dst,
+            proto: tuple.proto,
+            src_port: tuple.src_port,
+            dst_port: tuple.dst_port,
+            icmp: None,
+            quoted: None,
+            l4_offset: 0,
+        }
+    }
+
     /// The packet a reply to this one would be, as far as the policy reads it: the addresses
     /// and the ports swapped (an echo's identifier with them), the ICMP type kept.
     pub fn reversed(&self) -> Parsed {

@@ -425,14 +425,12 @@ impl LivePolicy {
     }
 
     /// Check 5 of 0019 §6: whether the network behind the server may start the flow an L3
-    /// packet toward the client opens: a `reach` rule from `@local` in the identity's entry.
+    /// packet toward the client opens: an `inbound` entry in the identity's own entry.
     pub(crate) fn reach_l3(&mut self, packet: &Parsed) -> bool {
         self.refresh();
-        self.current.as_ref().is_some_and(|g| {
-            g.policy
-                .decide_inbound(&g.global, packet.dst, l3_flow(packet))
-                .is_ok()
-        })
+        self.current
+            .as_ref()
+            .is_some_and(|g| g.policy.admits_inbound(packet.src, l3_flow(packet)))
     }
 
     /// Whether the identity may send a packet to `dst`, as the policy stands now: on a port

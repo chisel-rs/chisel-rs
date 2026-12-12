@@ -1144,7 +1144,7 @@ impl Server {
             vpn_l3_hub: self.config.vpn_device.clone().map(|device| {
                 let own = match self.vpn.as_ref().and_then(|v| v.local.clone()) {
                     Some(own) => crate::l3::OwnSource::Fixed(own),
-                    None => crate::l3::OwnSource::Read(std::sync::Arc::new(|| Default::default())),
+                    None => crate::l3::OwnSource::Read(std::sync::Arc::new(crate::l3::read_local)),
                 };
                 crate::l3::Hub::start(device, own)
             }),

@@ -8,6 +8,9 @@ use chisel_core::prefix::Prefix;
 
 /// `RTF_LOCAL` in `/proc/net/ipv6_route`'s flags: the kernel delivers the route to itself.
 const RTF_LOCAL: u32 = 0x8000_0000;
+/// `RTF_ANYCAST`: an anycast address the host answers, such as the subnet-router anycast
+/// address a router joins for each prefix it forwards.
+const RTF_ANYCAST: u32 = 0x0010_0000;
 
 /// The local and broadcast entries of `/proc/net/fib_trie` (IPv4), as prefixes: the
 /// interface addresses, the loopback block and any route of type `local`.
@@ -34,7 +37,7 @@ pub fn fib_trie(text: &str) -> Vec<Prefix> {
     found
 }
 
-/// The routes of `/proc/net/ipv6_route` flagged local (IPv6), as prefixes.
+/// The routes of `/proc/net/ipv6_route` flagged local or anycast (IPv6), as prefixes.
 pub fn ipv6_route(text: &str) -> Vec<Prefix> {
     text.lines()
         .filter_map(|line| {
@@ -43,7 +46,7 @@ pub fn ipv6_route(text: &str) -> Vec<Prefix> {
                 return None;
             };
             let flags = u32::from_str_radix(flags, 16).ok()?;
-            if flags & RTF_LOCAL == 0 || dst.len() != 32 {
+            if flags & (RTF_LOCAL | RTF_ANYCAST) == 0 || dst.len() != 32 {
                 return None;
             }
             let dst = Ipv6Addr::from(u128::from_str_radix(dst, 16).ok()?);
