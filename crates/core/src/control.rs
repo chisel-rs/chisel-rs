@@ -480,30 +480,18 @@ mod tests {
 
     #[test]
     fn service_text_is_made_safe_for_the_terminal() {
+        // Each character that drives the terminal or moves text becomes `?`; what is left of an
+        // escape sequence once its ESC is gone (`[2K`) is inert text.
         for bad in [
-            "\x1b[2K",
-            "\x1b]0;title\x07",
-            "\r",
-            "\n",
-            "\x7f",
-            "\u{9b}",
-            "\u{202a}",
-            "\u{202e}",
-            "\u{2066}",
-            "\u{2069}",
-            "\u{200b}",
-            "\u{200f}",
-            "\u{feff}",
-            "\u{061c}",
-            "\u{2028}",
+            '\x1b', '\x07', '\r', '\n', '\x7f', '\u{9b}', '\u{202a}', '\u{202e}', '\u{2066}',
+            '\u{2069}', '\u{200b}', '\u{200f}', '\u{feff}', '\u{061c}', '\u{2028}',
         ] {
-            let shown = safe_text(&format!("a{bad}b"), SHOWN_MAX);
-            assert_eq!(
-                shown,
-                format!("a{}b", "?".repeat(bad.chars().count())),
-                "{bad:?}"
-            );
+            assert_eq!(safe_text(&format!("a{bad}b"), SHOWN_MAX), "a?b", "{bad:?}");
         }
+        assert_eq!(
+            safe_text("\x1b[2K\x1b]0;t\x07", SHOWN_MAX),
+            "?[2K?]0;t?"
+        );
         assert_eq!(
             safe_text("Firefox/1.0 café 中文", SHOWN_MAX),
             "Firefox/1.0 café 中文"
