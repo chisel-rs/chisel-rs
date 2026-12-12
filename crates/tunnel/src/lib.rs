@@ -14,6 +14,8 @@ pub mod http_connect;
 #[doc(hidden)]
 pub mod icmp;
 #[doc(hidden)]
+pub mod l3;
+#[doc(hidden)]
 pub mod listen;
 #[doc(hidden)]
 pub mod packets;

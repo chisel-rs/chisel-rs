@@ -284,6 +284,79 @@ fn check_vpn_policy(policy: &chisel_core::vpn::VpnPolicy) {
     }
 }
 
+/// The L3 packet engine (0019 §6): the input is a run of packets, each a length byte (top bit set:
+/// toward the peer, from the kernel; clear: from the peer) and that many bytes. Whatever the bytes,
+/// nothing panics; a packet that parses has a header inside the packet; every packet is counted
+/// exactly once, as a pass or a drop; the flow table stays within its cap; a packet from the peer
+/// that passed has an assigned source and a carried protocol; and a TCP or UDP packet the peer
+/// just opened is answered by its mirror image.
+pub fn l3_packets(data: &[u8]) {
+    use chisel_tunnel::l3::{Engine, Limits, Protocols, Sources, parse};
+    use std::time::{Duration, Instant};
+
+    const CAP: usize = 4;
+    let sources = Sources::new(vec![
+        "10.8.0.2/32".parse().expect("a prefix"),
+        "fd00::2/128".parse().expect("a prefix"),
+    ]);
+    let limits = Limits {
+        max_flows: CAP,
+        udp_idle: Duration::from_millis(40),
+        tcp_idle: Duration::from_millis(400),
+    };
+    let mut engine = Engine::new(sources.clone(), Protocols::default(), limits);
+    let start = Instant::now();
+    let (mut rest, mut seen, mut now) = (data, 0u64, start);
+    while let [head, tail @ ..] = rest {
+        let (len, toward_peer) = (usize::from(head & 0x7f), head & 0x80 != 0);
+        let (packet, after) = tail.split_at(len.min(tail.len()));
+        rest = after;
+        now += Duration::from_millis(7);
+        seen += 1;
+        if let Ok(parsed) = parse(packet) {
+            assert!(parsed.l4_offset >= 20 && parsed.l4_offset <= packet.len());
+        }
+        if toward_peer {
+            let _ = engine.to_peer(packet, now, |p| p.dst_port == 22);
+        } else if let Ok(parsed) = engine.from_peer(packet) {
+            assert!(
+                sources.allows(parsed.src),
+                "a source that was not assigned passed"
+            );
+            engine.record_outbound(&parsed, now);
+            if matches!(parsed.proto, 6 | 17) {
+                let reply = mirror(packet, &parsed);
+                assert!(
+                    engine.to_peer(&reply, now, |_| false).is_ok(),
+                    "the reply to {packet:02x?} was refused"
+                );
+                seen += 1;
+            }
+        }
+        assert!(engine.flows().len() <= CAP);
+    }
+    let c = engine.counters();
+    assert_eq!(c.from_peer + c.to_peer + c.dropped_total(), seen);
+}
+
+/// `packet` with its addresses and ports swapped: what the other end sends back.
+fn mirror(packet: &[u8], parsed: &chisel_tunnel::l3::Parsed) -> Vec<u8> {
+    let mut reply = packet.to_vec();
+    let (a, b, width) = if parsed.src.is_ipv4() {
+        (12, 16, 4)
+    } else {
+        (8, 24, 16)
+    };
+    for i in 0..width {
+        reply.swap(a + i, b + i);
+    }
+    let l4 = parsed.l4_offset;
+    for i in 0..2 {
+        reply.swap(l4 + i, l4 + 2 + i);
+    }
+    reply
+}
+
 /// A `vpn.allow` entry (0007 §7), `10.1.2.3/32:443/tcp`: parsing never panics; a parsed entry
 /// prints and parses back to itself; and, alone in a policy, it keeps the internal-address rule.
 pub fn vpn_allow(data: &[u8]) {
@@ -457,6 +530,65 @@ pub(crate) fn seeds(target: &str) -> Option<Vec<Vec<u8>>> {
                 with(1, 1400, &datagrams),
                 with(255, 1400, &[0, 0, 0, 19, 1, 2, 3]),
                 with(255, 1400, &[0, 0, 5, 121]),
+            ]
+        }
+        "l3_packets" => {
+            // A length byte (top bit: toward the peer) and the packet, for each.
+            let v4 = |proto: u8, src: [u8; 4], dst: [u8; 4], flags: u8, l4: &[u8]| {
+                let mut p = vec![0x45, 0, 0, 20 + l4.len() as u8, 0, 0, flags, 0, 64, proto, 0, 0];
+                p.extend(src);
+                p.extend(dst);
+                p.extend(l4);
+                p
+            };
+            let v6 = |next: u8, src: u8, dst: u8, l4: &[u8]| {
+                let mut p = vec![0x60, 0, 0, 0, 0, l4.len() as u8, next, 64];
+                for who in [src, dst] {
+                    p.extend([0xfd, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, who]);
+                }
+                p.extend(l4);
+                p
+            };
+            let (peer, far) = ([10, 8, 0, 2], [93, 184, 216, 34]);
+            let tcp = |a: u8, b: u8| [0, a, 1, b, 0, 0, 0, 0, 0, 0, 0, 0, 0x50, 0x10, 0, 0, 0, 0, 0, 0];
+            let udp = |a: u8, b: u8| [0, a, 0, b, 0, 8, 0, 0];
+            let echo = |ty: u8| [ty, 0, 0, 0, 0, 7, 0, 1];
+            let stream = |packets: &[(bool, Vec<u8>)]| -> Vec<u8> {
+                packets
+                    .iter()
+                    .flat_map(|(toward, p)| {
+                        let head = p.len() as u8 | if *toward { 0x80 } else { 0 };
+                        [vec![head], p.clone()].concat()
+                    })
+                    .collect()
+            };
+            let quoted = v4(6, peer, far, 0x40, &tcp(5, 6)).into_iter().take(28).collect::<Vec<_>>();
+            let mut error = vec![3, 4, 0, 0, 0, 0, 5, 0xdc];
+            error.extend(quoted);
+            vec![
+                stream(&[
+                    (false, v4(6, peer, far, 0x40, &tcp(5, 6))),
+                    (true, v4(6, far, peer, 0x40, &tcp(6, 5))),
+                    (true, v4(6, far, peer, 0x40, &tcp(6, 9))),
+                ]),
+                stream(&[
+                    (false, v4(17, peer, far, 0x40, &udp(5, 53))),
+                    (false, v4(17, [10, 8, 0, 9], far, 0x40, &udp(5, 53))),
+                    (false, v4(17, peer, far, 0x20, &udp(5, 53))),
+                    (false, v4(47, peer, far, 0x40, &[0; 8])),
+                ]),
+                stream(&[
+                    (false, v4(1, peer, far, 0x40, &echo(8))),
+                    (true, v4(1, far, peer, 0x40, &echo(0))),
+                    (true, v4(1, [198, 51, 100, 1], peer, 0x40, &error)),
+                ]),
+                stream(&[
+                    (false, v6(6, 2, 3, &tcp(5, 6))),
+                    (true, v6(6, 3, 2, &tcp(6, 5))),
+                    (false, v6(43, 2, 3, &[6, 0, 2, 0, 0, 0, 0, 0])),
+                    (false, v6(58, 2, 3, &echo(128))),
+                ]),
+                stream(&[(false, vec![0x45; 19]), (true, vec![0x60; 5]), (false, vec![])]),
             ]
         }
         "vpn_allow" => [
