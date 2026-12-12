@@ -204,6 +204,7 @@ jobs:
         with:
           ref: ${{ inputs.build_ref || github.sha }}
           path: build
+          fetch-depth: 0  # the gate's baseline is an earlier commit
           persist-credentials: false
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
@@ -240,12 +241,25 @@ jobs:
           cp target/release/chisel "$RUNNER_TEMP/chisel-rs-classical"
           git checkout -- crates/tunnel/src
           git rev-parse HEAD > "$GITHUB_WORKSPACE/vpn-bench-sha.txt"
+      # The gate's baseline: the last recorded run's commit, measured by this run beside the new
+      # build, so the runner's speed cancels. Without it the gate, at the end, says so.
+      - name: Build the baseline
+        if: ${{ !inputs.build_ref }}
+        continue-on-error: true
+        run: |
+          sha=$(python3 scripts/vpn_perf.py baseline --history docs/bench/history)
+          git -C build worktree add --detach "$RUNNER_TEMP/base" "$sha"
+          cd "$RUNNER_TEMP/base"
+          CARGO_TARGET_DIR="$GITHUB_WORKSPACE/build/target" cargo build --release -p chisel-rs --features vpn
+          cp "$GITHUB_WORKSPACE/build/target/release/chisel" "$RUNNER_TEMP/chisel-rs-base"
       - name: Run the comparison
         env:
           PROFILES: ${{ inputs.profiles || 'lan,wan,lossy' }}
           DURATION: ${{ inputs.duration || '5' }}
         run: |
-          sudo env "PATH=$PATH" python3 scripts/vpn_bench.py run \
+          base=()
+          if [ -x "$RUNNER_TEMP/chisel-rs-base" ]; then base=(--chisel-base "$RUNNER_TEMP/chisel-rs-base"); fi
+          sudo env "PATH=$PATH" python3 scripts/vpn_bench.py run "${base[@]}" \
             --chisel-rs "$RUNNER_TEMP/chisel-rs" --chisel-classical "$RUNNER_TEMP/chisel-rs-classical" \
             --chisel-go "$RUNNER_TEMP/chisel-go" \
             --headscale "$RUNNER_TEMP/headscale" --tailscale-dir "$RUNNER_TEMP/tailscale" \
@@ -290,11 +304,11 @@ jobs:
             vpn-bench-logs/
           retention-days: 90
       # Last, so a regression never costs the run its artifacts. Not for another ref's code.
-      - name: Fail on a row more than 15% below the last recorded run
+      - name: Fail on a row more than 15% below the baseline measured beside it
         if: ${{ !cancelled() && !inputs.build_ref }}
         run: |
           set -o pipefail
-          python3 scripts/vpn_perf.py gate --json vpn-bench.json --history docs/bench/history \
+          python3 scripts/vpn_perf.py gate --json vpn-bench.json \
             | tee -a "$GITHUB_STEP_SUMMARY"
 
   # The weekly and manual long run. The pull-request replay and its short advisory run are the
