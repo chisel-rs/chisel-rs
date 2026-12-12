@@ -397,9 +397,12 @@ request.
    `reach` says what an identity may reach as a consumer (0013 §6), and reading it as who may reach
    the identity would make every wide grant (`@any -> *`) a door into the client. A reply on a live
    flow passes only while `allow` still covers its other end; an ICMP error from the client about a
-   flow the network started passes only toward that flow's remote end, while the `inbound` rule holds.
+   flow the network started passes only toward that flow's remote end, while the `inbound` rule holds,
+   and an ICMP error toward the client about its reply in such a flow (a router's packet-too-big)
+   passes on the same condition, so path-MTU discovery works for it. The server's IPv4 own addresses
+   include fib_trie's anycast entries, ahead of L4.
    `protocols`, `rate` and `l3: false` reload to the next packet. The flows the network
-   starts have their own table with the same cap; `vpn.rate` has a bucket in each direction. The client
+   starts have their own table with the same cap; `vpn.rate` has a full bucket in each direction, so a session moves up to twice the rate in all. The client
    end still screens what it is sent by its routes alone.*
 6. **L6: Offload and multi-queue** (§7): GSO/GRO on the TUN and outer socket (consumes crs-obsp), lanes N.
 7. **L7: Offers and translation** (§5): the prefix table, client-as-egress, the stateless rewrite, in-process

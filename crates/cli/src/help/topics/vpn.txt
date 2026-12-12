@@ -42,7 +42,8 @@
   does), as in
     "inbound": ["2001:db8:5::/48:22/tcp"]
   "protocols" (such as ["gre"]) adds protocols beyond TCP, UDP and ICMP, and "rate"
-  (such as {"packets": 10000, "bytes": 12500000}) limits a session, per second.
+  (such as {"packets": 10000, "bytes": 12500000}) limits a session, per second and
+  in each direction, so a session moves up to twice that in all.
   All of these reload with the identities file.
 
   Linux, with a TUN (virtual network card) already opened by chisel-tun-helper,

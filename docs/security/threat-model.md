@@ -383,9 +383,10 @@ reaches a client only as a reply to a flow the client started, or through an `in
 client's own entry, empty by default (`reach` is a grant to the client and never opens it, however
 wide), and a reply passes only while the client's `allow` still covers its other end, so a reload
 applies to the next packet; the client's ICMP errors about a flow the network started go to that
-flow's remote end alone, while its `inbound` entry holds; bounded flow
+flow's remote end alone, while its `inbound` entry holds, and errors toward the client about its
+replies in such a flow (path-MTU discovery) pass on the same condition; bounded flow
 tables with LRU, one for the flows each side starts, bounded queues with tail drop, an optional
-per-identity `vpn.rate` in packets and bytes, and a drop log of one line every 10 s (T-L3-6; no
+per-identity `vpn.rate` in packets and bytes (each direction on its own), and a drop log of one line every 10 s (T-L3-6; no
 per-session share of the TUN's ingress queue yet); no plaintext lane, with `--require-pq` held by the
 QUIC connection (T-L3-7). The recommended `input` drop on the TUN stays defence in depth. There is no
 NAT, helper `nat` command, offer, introducer or translation yet (T-L3-5, 9, 10). The server's device is
