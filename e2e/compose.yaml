@@ -22,6 +22,18 @@ x-hop: &hop
   <<: *node
   command: chisel-rs server --port 8080 --reverse --socks5 --extended --extension-domain ${E2E_DOMAIN:?set by the test run}
 
+# A WAN router: forwards, and has NET_ADMIN for tc and iptables.
+x-router: &router
+  <<: *node
+  cap_add: [NET_ADMIN]
+  sysctls:
+    net.ipv4.ip_forward: "1"
+
+# A host behind a router: its default route is set by its command, which needs NET_ADMIN once.
+x-peer: &peer
+  <<: *node
+  cap_add: [NET_ADMIN]
+
 services:
   # The client has a TUN device for the packet-channel tests (`probe with-tun`, --vpn-tun-fd):
   # NET_ADMIN to create and address it, /dev/net/tun to open it.
@@ -70,8 +82,47 @@ services:
     command: probe serve target-c
     networks: [internal]
 
+  # The emulated WAN (docs/e2e-containers.md, crs-sh8q): lan-a and lan-b hang off the NAT
+  # routers nat-a and nat-b, which meet pub on the WAN. A router has NET_ADMIN for tc and
+  # iptables, and forwards. The networks are internal (no Docker NAT, no way out), so the
+  # routers are the only way across, and the addresses are fixed because the tests name them.
+  nat-a:
+    <<: *router
+    networks:
+      lan-a: {ipv4_address: 10.77.1.2}
+      wan: {ipv4_address: 10.77.0.2}
+  nat-b:
+    <<: *router
+    networks:
+      lan-b: {ipv4_address: 10.77.2.2}
+      wan: {ipv4_address: 10.77.0.3}
+  peer-a:
+    <<: *peer
+    command: sh -c "ip route replace default via 10.77.1.2 && exec sleep infinity"
+    networks:
+      lan-a: {ipv4_address: 10.77.1.10}
+  peer-b:
+    <<: *peer
+    command: sh -c "ip route replace default via 10.77.2.2 && exec sleep infinity"
+    networks:
+      lan-b: {ipv4_address: 10.77.2.10}
+  pub:
+    <<: *node
+    command: probe serve pub
+    networks:
+      wan: {ipv4_address: 10.77.0.10}
+
 networks:
   edge: {}
   transit-a: {}
   transit-b: {}
   internal: {}
+  lan-a:
+    internal: true
+    ipam: {config: [{subnet: 10.77.1.0/24}]}
+  lan-b:
+    internal: true
+    ipam: {config: [{subnet: 10.77.2.0/24}]}
+  wan:
+    internal: true
+    ipam: {config: [{subnet: 10.77.0.0/24}]}

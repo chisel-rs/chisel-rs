@@ -102,6 +102,65 @@ cargo feature for this.
 | `TestVpnTunPingOutsideTheAllowIsDropped` | An address that does answer (the gateway's own, on `target-c`'s network, checked from `hop3`) gets no answer outside the identity's `allow`: nothing is sent, the echoes are dropped. |
 | `TestVpnTunPingIntoAnOfferedPrefixIsRefused` | A ping into `target-a`'s address, offered by `lab` and covered by the client's `allow`, is refused (crs-ibks): none sent through the server's own network. |
 
+## The emulated WAN
+
+Every link above is a fast local bridge. The WAN part of the topology (crs-sh8q) is a second
+set of networks that behaves like the Internet: two LANs behind NAT routers, on a shared WAN
+with a public host.
+
+```text
+ lan-a                        wan                         lan-b
+┌────────┐   ┌───────┐   ┌─────────────┐   ┌───────┐   ┌────────┐
+│ peer-a │───│ nat-a │───│     pub     │───│ nat-b │───│ peer-b │
+└────────┘   └───────┘   └─────────────┘   └───────┘   └────────┘
+10.77.1.0/24             10.77.0.0/24                  10.77.2.0/24
+```
+
+- The three networks are `internal` (no Docker NAT, no way out) and have fixed addresses
+  (`nat-a` 10.77.1.2 and 10.77.0.2, `nat-b` 10.77.2.2 and 10.77.0.3, `pub` 10.77.0.10, the peers
+  .10 of their LAN), so a peer reaches `pub` only through its router.
+- A router has `NET_ADMIN` and forwards. Its NAT type and the shape of its access link are set
+  by the test, and undone when it ends: nothing is on by default.
+- Package `e2e/wan` is the shared part. It holds the named **link profiles** and builds the
+  `tc` and `iptables` commands; it runs nothing and imports no chisel package, so benches reuse
+  it as the tests do.
+
+| Profile | One-way delay (jitter) | Loss | Rate down / up |
+|---|---|---|---|
+| `lan` | 1 ms | 0 | 1 Gbit / 1 Gbit |
+| `home-broadband` | 10 ms (2) | 0.1% | 100 / 20 Mbit |
+| `4g` | 30 ms (10) | 0.5%, reorder 0.5% | 30 / 10 Mbit |
+| `congested-4g` | 60 ms (40) | 3%, reorder 2%, duplicate 0.1% | 3 / 1 Mbit |
+| `cross-continent` | 75 ms (5) | 0.2% | 100 / 100 Mbit |
+| `satellite` | 300 ms (20) | 1% | 25 / 3 Mbit |
+
+A profile is applied to the router's two ends of the access link: `netem` as the root qdisc
+(delay, jitter, loss, reordering, duplication), and a `tbf` rate limit under it. What goes
+towards the WAN is shaped at the profile's up rate, what goes towards the LAN at its down rate,
+so the round trip crosses the delay twice and a datagram with its echo loses about twice the
+profile's loss. `netem` shapes UDP and QUIC as it shapes TCP.
+
+NAT is `iptables` on the router, for the one host behind it:
+
+| Type | Mapping | Who can send in | How |
+|---|---|---|---|
+| `full-cone` | one external port per source port | anyone | `SNAT` plus a `DNAT` of everything arriving on the WAN to the peer; the peer keeps one source port (as a hole-punching client does) because netfilter has no real full-cone |
+| `port-restricted` | one external port per source port | only the address and port the host sent to | plain `SNAT`: conntrack keeps the source port when it can |
+| `symmetric` | a new random external port per destination | only that destination | `MASQUERADE --random` |
+
+Switching type flushes the nat table and conntrack, because a flow keeps its mapping after the
+rule is gone.
+
+| Test | What it proves |
+|---|---|
+| `TestWanTheAccessLinkSuffersTheProfileRoundTrip` | An unshaped link answers in a few ms; with `lan`, `home-broadband`, `cross-continent` and `satellite` (without their loss) the median round trip of a datagram train is the profile's RTT within its jitter and a margin. |
+| `TestWanLossShowsUpAsInTheProfile` | An unshaped link loses nothing; with 5% loss each way, about 9.75% of 1000 echoed datagrams are lost. |
+| `TestWanTheRateLimitCapsThroughput` | TCP goodput through an 8 Mbit/s `tbf` is between 5 and 8.8 Mbit/s. |
+| `TestWanNatTypesDecideWhoCanReachAHostBehindThem` | Behind a full-cone NAT a datagram from another port of the server and from another address (`peer-b`, behind `nat-b`) reaches the host; behind a port-restricted or symmetric NAT it does not, while a packet from the exact address the host sent to always does. A symmetric NAT gives the same source port two different mappings for two destinations; the others give one. |
+
+Not covered yet, and filed as follow-ons of crs-sh8q: replay of recorded cellular traces, a
+browser container, and the latency bench lane.
+
 The negative control is also checked itself: `make e2e-flat` runs it with `compose.flat.yaml`,
 which puts every container on one network, and requires it to fail.
 
