@@ -470,6 +470,46 @@ constraints and a second validation path, for a property (the identity of a publ
   TLS certificate, and would be for a control plane's.
 - **The first two fit, at different sizes, and issue the same certificates.**
 
+**cert-manager, the Kubernetes certificate controller** (the maintainer's suggestion). It is a different kind
+of thing from the four above: not a certificate authority but an **automation layer in front of one**. It runs
+inside a Kubernetes cluster, watches requests for certificates, asks a configured issuer to sign them, stores
+the result as a cluster secret, and renews it before it expires.
+
+| Question | Answer |
+|---|---|
+| **Its issuer model** | An *issuer* is a pluggable back end. Built in: **ACME** (a public or private ACME CA), **CA** (it signs with a CA key held in a cluster secret), **Vault** (a secrets manager's certificate engine), a commercial certificate platform, and self-signed. **External issuers** are separate controllers that plug in the same way; one exists for step-ca (step-issuer), and others for cloud providers' private CAs. |
+| **Can it issue or drive OpenSSH certificates?** | **No, as far as we know** (unverified: we know of no built-in or external issuer that returns one). Its request and certificate resources are X.509 by definition: a request carries an X.509 signing request and gets an X.509 certificate back. Its Vault issuer uses Vault's X.509 engine, not Vault's separate SSH-signing engine. |
+| **The node's own key as subject** | By default it generates the private key itself and keeps it in a cluster secret, which is the opposite of a key that never leaves its node. A lower-level request resource accepts a signing request made elsewhere, so a node's own key can be the subject of an X.509 certificate, if the node can reach the cluster's API. Ed25519 keys are supported (unverified for every issuer). |
+| **Short-lived, renewed without a person** | Yes: this is what it is best at. A certificate has a duration and a renew-before time, and it reissues on schedule. |
+| **Offline issuance** | No. It is a controller in a running cluster talking to an issuer. |
+| **Revocation** | It does not manage revocation itself (unverified in detail): no revocation list or status service of its own. Like step-ca's default, it relies on short lifetimes; anything more is the issuer's. |
+| **Where it runs** | Only where there is a Kubernetes cluster. A node that is a pod gets its certificate as a mounted secret. A bare host, a laptop or a phone is not in a cluster and would need credentials for a cluster's API to ask for anything, which is a larger thing to hand out than an enrolment token. |
+
+What that means for membership. Because cert-manager issues X.509 only, using it for membership would mean one
+of two things:
+
+- **X.509 membership instead of OpenSSH certificates.** Chisel can already bind an identity to a verified TLS
+  client certificate ([0006](0006-client-key-identity.md) §11), so a hub rule over an X.509 name is
+  conceivable. But it certifies a TLS key, not the node key that is the node's id, so a node has two
+  identities to keep in step; it is checked at the TLS layer, which a TLS-terminating proxy in front of a hub
+  removes (0006 §10), while an SSH certificate is checked end to end inside the session; and it would be a
+  second membership path to build, test and explain, for the fleets least likely to run a cluster (laptops,
+  phones, branch boxes).
+- **cert-manager in front, step-ca underneath.** With step-issuer, cert-manager's X.509 certificates come from
+  the same step-ca that issues the fleet's SSH certificates directly. cert-manager then does what it is good
+  at (the TLS certificates of chisel servers, stores and a control plane running in a cluster, and the client
+  certificates of 0006 §11 for in-cluster nodes), one CA is the root of both, and membership stays one
+  mechanism for every kind of node.
+
+The second is the better fit, and it is additive: nothing in chisel changes for it.
+
+| Fleet runs on | TLS certificates (servers, stores, a control plane) | Membership certificates (node keys) |
+|---|---|---|
+| **Kubernetes** | cert-manager, with step-issuer or its own CA or ACME issuer | step-ca, reached inside the cluster; the node's key and its SSH certificate stay in the pod |
+| **bare hosts** | ACME, as chisel already supports, or files | step-ca over a chisel mapping, or `ssh-keygen` |
+| **laptops and phones** | none needed: they dial | step-ca over the link they already hold; first issue by enrolment token |
+| **an isolated network** | files | `ssh-keygen`, or step-ca's CLI offline |
+
 **Recommendation.**
 
 1. **Verification is ours and small; issuance is never ours.** A node verifies an OpenSSH certificate against
@@ -488,10 +528,21 @@ constraints and a second validation path, for a property (the identity of a publ
    a key revocation list can be added if someone needs it.
 5. **The CA stays apart from release signing** (0015 §14.6): a CA key gives membership in a group, clamped by
    the hub's policy for that group, and never a signature on a release.
+6. **cert-manager where the fleet runs on Kubernetes, with step-ca underneath.** It manages the X.509
+   certificates of whatever chisel runs in the cluster, through step-issuer, so the cluster and the fleet
+   share one CA. It is documented as a deployment recipe, not a dependency, and it is not the membership
+   path: membership is an OpenSSH certificate for the node's own key on every platform. X.509 membership is
+   not proposed (open question 7).
 
 To be confirmed by a spike before D7 is built: that step-ca's SSH templates issue host certificates with our
 principal form and an ed25519 node key as subject, and that its renewal flow works through a chisel mapping.
 If either fails, item 2 still stands and renewal is scripted around `ssh-keygen`.
+
+**Not verified.** This section is written from what we know of these tools, not from running them. Unverified,
+and to be checked in the same spike: step-ca's principal form, key type and renewal path as above; that no
+cert-manager issuer, built in or external, returns an OpenSSH certificate; that cert-manager leaves revocation
+entirely to the issuer; that Ed25519 keys work with step-issuer; and that step-issuer and step-ca's SSH
+issuance can share one CA instance as described.
 
 ### 14. The static store, in plain words
 
@@ -584,6 +635,9 @@ D3, and D6 for signed waves.
 
 ## Open questions and the maintainer's decisions
 
+Provisionally accepted by the maintainer, 2026-12-12. A final review comes later; until then the status stays
+proposed.
+
 **Decided** (the maintainer, 2026-12-12), each as recommended:
 
 - **The release is the default form** for a fleet above a few nodes; single bundles stay for one-off changes.
@@ -604,7 +658,8 @@ D3, and D6 for signed waves.
 2. **The static store** (§14; was 9). Recommended: allow it by design, build it when someone needs it.
 3. **Certificate tooling for membership** (§13). Recommended: the OpenSSH certificate as the format; no CA
    code in chisel; `ssh-keygen` for small and offline issuance and step-ca as the supported online issuer;
-   revocation by expiry and a short list carried in the release.
+   revocation by expiry and a short list carried in the release; cert-manager, as the maintainer suggested,
+   where the fleet runs on Kubernetes, for X.509 certificates, with step-ca underneath.
 4. **New: is running a third-party CA service acceptable as the supported path at scale?** Recommended: yes.
    It is the operator's service, not a dependency of the `chisel` binary, and the offline recipe needs
    nothing but OpenSSH. A control plane could later front it, so that an operator approves an enrolment in
@@ -613,3 +668,7 @@ D3, and D6 for signed waves.
    merging). Recommended: decide in D1, with JSON as the default, one object per file, one field per line.
 6. **New: live co-editing of one draft** by two operators. Recommended: not in the first version; drafts are
    per operator and merge. §12 says how it could be added without changing where the model is kept.
+7. **New: X.509 membership as a second form,** for a fleet that lives wholly in Kubernetes and wants
+   cert-manager to issue everything. Recommended: no. It certifies a TLS key rather than the node key, is lost
+   behind a TLS-terminating proxy, and would be a second path beside the one every other node uses. Revisit
+   if such a fleet asks.
