@@ -4,7 +4,7 @@ Status: v0.3, written for crs-wwxa.7 (security epic crs-wwxa). It covers the Go-
 `--extended` features of [0005](../decisions/0005-extension-mode.md) to
 [0013](../decisions/0013-reverse-vpn.md), the layer-2 VPN of [0014](../decisions/0014-layer-2-vpn.md) and the fleet admin of
 [0015](../decisions/0015-fleet-admin.md). The
-reverse VPN, the layer-2 VPN, the fleet admin and direct paths ([0018](../decisions/0018-direct-paths.md)) are **as designed**, not built; their rows say "design" where the control is
+reverse VPN, the layer-2 VPN, the fleet admin and direct paths ([0018](../decisions/0018-direct-paths.md)) and admin through the held session ([0020](../decisions/0020-admin-through-the-held-session.md)) are **as designed**, not built; their rows say "design" where the control is
 not in code yet. How the pieces fit is in [architecture.md](../architecture.md);
 behaviour rows (B-nnn) are in [behaviour.md](../behaviour.md).
 
@@ -64,6 +64,7 @@ flowchart LR
 | The identities and policy files | permissions on a running server | whoever can write them is an administrator |
 | Fleet admin (0015, design) | `admin@D` channel: describe, plan, apply of signed bundles | a node trusts an admin only for its grant's scopes, inside the node's own `admin-limits`; the admin trusts a node only for what it pinned |
 | Chain hops (0012) | session inside a channel of the previous hop | each hop is trusted independently, authenticated and pinned on its own |
+| Admin relay (0020, design) | a nested SSH session in a channel one or more carriers splice between an admin and a target | each carrier is trusted to move bytes and to refuse, never to authenticate; the target trusts the admin only by the key in its own identities file, and the admin trusts the target only by the key pinned in its fleet file |
 
 ## 3. Attackers
 
@@ -355,6 +356,38 @@ the websocket path.
 | T-L3-9 | **S/E**: a compromised introducer names another node's address for a peer (0018) | the performer's own entry for the peer wins over the introducer's address (0019 §9) |
 | T-L3-10 | **T**: a translated offer rewrites wrongly (checksums, ICMP inner headers) | stateless 1:1 rewrite tested against kernel NETMAP; addresses inside payloads not rewritten, stated (0019 §5) |
 
+### 4.16 Admin through the held session (0020, as designed, proposed)
+
+A new trust boundary: **a node that holds two sessions splices them, and a node accepts an SSH session on a stream
+a peer chose.** The admin reaches a NAT'd target through a **carrier** (usually the server), or through several,
+by one nested SSH session; the target authenticates the admin by its own key and grant, and the admin
+authenticates the target by the key pinned in its fleet file. A carrier moves bytes and can refuse; it
+authenticates neither end of that session. Off in every place (the target's `--admin` and `carry`, each carrier's
+`--admin-relay` and `relay`, the admin grant's `routes`). Wildcard carriers are a further option, off unless
+`--allow-any-carrier` and the `*` entry are both set.
+
+| Id | Threat | Mitigation (design) |
+|---|---|---|
+| T-RELAY-1 | **S/E**: a compromised carrier tells the target "this is admin X", or lets a node it controls pass as the admin | the target never uses the carrier's word: the admin signs in inside the nested session with its own key, from the target's own identities file, and the signature is bound to the nested session id; the channel's `from` is logged, marked unverified, never an input (0020 §3); test: a hostile carrier gets no admin session |
+| T-RELAY-2 | **S/T**: a carrier or on-path attacker stands in for the target, or maps a name to the wrong node | the admin checks the target's node key against its fleet file **before** it sends anything that authenticates it; a mismatch aborts the handshake (0020 §3, §4); test: a substituted or swapped target ends in a failed handshake |
+| T-RELAY-3 | **T/I**: the carrier reads, edits, injects, replays or reorders admin traffic | the traffic is the nested session's encryption and MAC with sequence numbers: a change closes the session, a truncation is an end of file and not a result; bundles are separately signed (0015 §5, T-FLEET-3). Metadata (that a relay exists, between whom, when, how long, how much, and the plaintext setup of the nested handshake) is visible to the carrier and accepted (0020 §4) |
+| T-RELAY-4 | **E**: a grant of the carrier or of the transport widens what the admin may do at the target | grants never compose (T-SYM-3): the target's identity entry, `admin` grant, `routes`, scopes, ceilings and limits are its own and decide alone; the carrier's `relay` rule can only deny (0020 §3, §4, §5) |
+| T-RELAY-5 | **E**: a pinned peer other than the intended carrier opens an admin SSH server on the node, or a node that never opted in becomes a target | the target accepts the relayed channel only from a peer whose entry has `carry: ["admin"]` (or, as an opt-in, from a dialed peer only the `*` entry matches, T-RELAY-14), and only with `--admin`; otherwise it answers as for an unknown channel type, so a non-target is not recognisable; the carrier never opens the channel to a session that did not offer `admin-relay` (0020 §3, §9) |
+| T-RELAY-6 | **E**: an old admin grant, or one meant for another route, is used over a relay | a grant's `routes` defaults to `["listen"]`, so existing grants never gain the relay; the loader refuses `relay` without `--admin`; the peers file, `carry` and `routes` are never pushable (0020 §3, §8) |
+| T-RELAY-7 | **D**: a carrier or an admin floods a target with relays or half-open handshakes | the target's caps: two unauthenticated nested handshakes, a 10 s sign-in timeout, three attempts, four admin sessions, a throttle keyed by the offered key (the source address is the carrier's), the acceptor's own unauthenticated cap on top (0020 §6); each carrier's per-identity and per-target relay caps and hop limit (0020 §5, §12). Residual: a carrier can always refuse or cut relays |
+| T-RELAY-8 | **E/D**: a revoked key, an expired grant or a removed carrier keeps a long relayed session | a relayed session is a session in the node's table: reload closes it on key, grant or `routes` removal, `not_after` is a per-session timer, removing `carry` or `*` or `relay-any` closes the sessions that depended on it, `freeze` and `revoke` need no carrier; any carrier of the route closes its splice when the admin's key or `relay` entry, or its `carry` for its predecessor, goes (0020 §8) |
+| T-RELAY-9 | **R**: the relay leaves no trail, or a lying carrier rewrites it | the target's admin audit (0015 §9, T-FLEET-8) records each relay channel and refusal with the carrier's pinned peer, each nested sign-in with the key the target verified, every op with `via: relay` and whether the nested key exchange was post-quantum; the carrier logs its own side; the relay id correlates both and is trusted by nobody; no key, bundle or frame appears in a carrier line (0020 §7) |
+| T-RELAY-10 | **I**: the refusals tell a carrier or admin which nodes have admin, or why | one code `refused` for "no `--admin`", "no `carry`" and "caps", and an ordinary authentication failure for a bad sign-in; the exact reason is in the target's audit only (0020 §8). Residual: the carrier learns whether a name has a live session |
+| T-RELAY-14 | **E/I**: a wildcard carrier entry lets any server the node dials, or a man in the middle of an unpinned dial, open nested SSH servers on it and reach admin identities | off unless `--allow-any-carrier` and the `*` entry, which may hold only `carry`; a named entry wins and is never merged; dialed peers only; an identity is reachable over it only if its grant lists `relay-any`; warned at every load, audited with `match: wildcard` (0020 §3.1). Residual: such a peer can try the sign-in within the caps of T-RELAY-7 and sees that the node is a target and a relay's metadata |
+| T-RELAY-15 | **S/E**: a carrier in a longer route invents, edits or redirects the route, or claims to act for an admin | each carrier verifies the admin's signed route ticket against its own identities file and its own `relay.admin`, takes only the entry that names its own node key, and needs `carry` for its predecessor; no carrier's word or grant counts at another (grants never compose); the target relies only on the nested sign-in (0020 §12) |
+| T-RELAY-16 | **D**: a routing loop or a very long route ties up carriers | routes are named by the admin, never searched; carriers in a ticket must be distinct, a nonce is taken once per carrier, at most 4 carriers by default and 8 ever, short `not_after` (0020 §12) |
+| T-RELAY-17 | **S/E**: a stolen or replayed route ticket | it opens a path, not a session (the nested sign-in needs the admin's key); bound to the route, single use per carrier, at most 5 minutes (0020 §12). Residual: a carrier that holds it can use it early at a later carrier, which costs the real relay a refusal |
+| T-RELAY-18 | **I**: a longer route tells every carrier the whole path and the admin's key | accepted and stated (0020 §12): the operator chooses the carriers; content stays end to end; layered encryption is not proposed |
+| T-RELAY-19 | **S**: a name at a carrier points to another machine or another key | names are the carrier's labels only; a `relay.admin` pair pins name and key and refuses a mismatch; the admin always checks the node key from its fleet file before sending anything (0020 §5.1, T-RELAY-2) |
+| T-RELAY-11 | **I**: a classical key exchange where post-quantum was required, because the outer sessions were weaker | `--require-pq` is checked on the nested key exchange, whatever the outer sessions negotiated (0020 §9, 0015 §10 layer 5) |
+| T-RELAY-12 | **S/E**: the node key signs in two protocols (the outer sign-in and the nested key exchange) and one signature is replayed as the other | each signature covers data of its own session (the outer session id, the nested exchange hash with both ephemeral keys); neither can be made to look like the other, and the same use of one key as host and user key is allowed by 0017 question 2 (0020 §3, question 2). Residual: key reuse is the operator's choice, and a separate `--admin-key` is a later option |
+| T-RELAY-13 | **E**: a Go or non-extended peer is pulled into the route | the capability exchange decides, silence means plain chisel; no `admin-relay` offer, request or channel reaches a Go peer or a session without `--extended` (0020 §9, T-SYM-5) |
+
 ## 5. Gaps filed as beads
 
 | Bead | Priority | Covers |
@@ -381,4 +414,4 @@ reporting process are crs-wwxa.13.
 
 When a decision changes a trust boundary, a feature or its policy, update the row. When a gap bead closes,
 move its row to mitigated with the test. The reverse-VPN rows turn from "design" to code references as
-crs-10g.21 to .26 land; the mTLS-binding rows (4.10) when 0006 §11 is accepted and built; the layer-2 rows (4.8) when the beads of 0014 are cut and land; the fleet-admin rows (4.9) when the child beads of crs-rdqf land; the extension-API rows (4.11) when 0016 is accepted and built; the direct-path rows (4.13) when 0018 is accepted and built.
+crs-10g.21 to .26 land; the mTLS-binding rows (4.10) when 0006 §11 is accepted and built; the layer-2 rows (4.8) when the beads of 0014 are cut and land; the fleet-admin rows (4.9) when the child beads of crs-rdqf land; the extension-API rows (4.11) when 0016 is accepted and built; the direct-path rows (4.13) when 0018 is accepted and built; the admin-relay rows (4.16) when 0020 is accepted and the beads of its "Implementation order" land.

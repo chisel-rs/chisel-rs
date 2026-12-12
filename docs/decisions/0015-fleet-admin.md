@@ -64,7 +64,8 @@ Two switches, both local to the node:
 role symmetry, [0017](0017-role-symmetry.md) §3.8): an accepting client takes `--accept` and `--admin` like a
 server. `--admin-listen <addr>` **stays** beside it: an opt-in admin listener of the node's own, on a node of
 either preset, for when no server or direct path is available (the third of the three remote routes of 0017
-§3.7, which also covers the route through the session a node already holds). It implies `--admin`, and its
+§3.7; the route through the session a node already holds is [0020](0020-admin-through-the-held-session.md), which adds
+the `routes` field to the grant below). It implies `--admin`, and its
 acceptor is the shared one of 0017 B5. Without either flag the node never offers the `admin`
 capability, the identities file's `admin` field is **refused at load** ("admin is not enabled",
 an error, not a silent ignore: 0006 §8), and the `admin@D` channel type is rejected. Env:

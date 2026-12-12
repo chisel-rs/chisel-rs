@@ -194,8 +194,9 @@ socket; nothing remote ever goes through it. An admin reaches a node remotely by
 0015, over any of these three routes:
 
 1. **Through the session the node already holds**, by way of its server, so a node behind NAT needs no
-   listener. 0015 does not design this route yet; B10 does, including how the node authenticates the admin
-   end to end, by the admin's own key and the node's own grant, without trusting the server's word.
+   listener. [0020](0020-admin-through-the-held-session.md) (B10) designs it: a nested SSH session over a stream the
+   server relays, so the node authenticates the admin end to end, by the admin's own key and the node's own
+   grant, without trusting the server's word.
 2. **Over a direct path** between the admin and the node (0018, crs-2iw4).
 3. **Opt-in, on the node's own listener** (`--admin-listen`, 0015 step 9, crs-rdqf.9).
 
