@@ -489,13 +489,16 @@ fn approve_shows_the_browser_and_signs_it_in_only_on_yes() {
         .and_then(|c| c.split(';').next())
         .unwrap()
         .to_string();
+    let origin = world.front.url();
     let complete = || {
         http(
             world.service.port,
             "POST",
             "/api/v1/browser/complete",
             &world.service.host,
-            &[("Cookie", &cookie)],
+            // A browser names its origin on every state-changing request; the service's
+            // CSRF guard refuses one with cookies and no Origin.
+            &[("Cookie", &cookie), ("Origin", &origin)],
             "",
         )
         .unwrap()
