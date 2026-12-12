@@ -4,10 +4,14 @@
 usage: bench-record RUN_ID [--history-only] [--pr]
 
 Downloads the artifacts of a Bench or Bench-VPN (Nightly, vpn-bench) run with `gh` and writes
-docs/bench/history/YYYY-MM-DD-<run>.md and the latest tables: docs/bench/vpn-compare.md for a
-VPN run, the "Latest run" block of docs/perf.md for a Bench run. --history-only writes the
-history file alone, for a baseline that must not become the latest numbers. --pr commits the
-files on a bench/<run> branch from origin/dev and opens the pull request.
+docs/bench/history/YYYY-MM-DD-<run>.md and the latest tables:
+
+  VPN run    docs/bench/vpn-compare.md and the README's VPN table
+  Bench run  docs/bench/latest.json, the README and perf.md tables generated from it, and
+             perf.md's "Latest run" block
+
+--history-only writes the history file alone, for a baseline that must not become the latest
+numbers. --pr commits the files on a bench/<run> branch from origin/dev and opens the pull request.
 
 The workflows cannot open that pull request themselves: the repository does not let Actions
 create pull requests, and a token that pushes would need more than reading.
@@ -21,22 +25,47 @@ import tempfile
 from pathlib import Path
 
 from bench_report import REPO
-from generated_block import Missing, splice
+from generated_block import Missing, rewrite
+from script_module import load_script
 
-# Result file -> (the doc with the latest numbers, its markers' name).
-KINDS = {"vpn-bench.md": ("docs/bench/vpn-compare.md", "VPNBENCH"), "bench.md": ("docs/perf.md", "LATEST")}
-
+readme_perf = load_script(Path(__file__).resolve().with_name("readme-perf"))
 
 def find(artifacts, name):
     found = sorted(Path(artifacts).rglob(name))
     return found[0] if found else None
 
 
+def record_vpn(root, run, result, block):
+    """vpn-compare.md's results, and the README's VPN table made from them."""
+    doc = rewrite(root / readme_perf.VPN_DOC, "<!-- VPNBENCH:START -->", "<!-- VPNBENCH:END -->", block)
+    table = readme_perf.vpn_block(doc.read_text())
+    return [doc, rewrite(root / "README.md", readme_perf.VPN_START, readme_perf.VPN_END, table)]
+
+
+def record_bench(root, run, result, block):
+    """latest.json and the PERF tables made from it, and perf.md's "Latest run" block."""
+    report = result.with_name("bench.json")
+    if not report.is_file():
+        raise SystemExit("bench-record: the run's artifacts have bench.md but no bench.json beside it")
+    data = json.loads(report.read_text())
+    latest = readme_perf.save_latest(root, data, run["databaseId"], run)
+    rewrite(root / "docs" / "perf.md", "<!-- LATEST:START -->", "<!-- LATEST:END -->", block)
+    tables = readme_perf.perf_blocks(root, data)
+    for doc, table in tables.items():
+        rewrite(doc, readme_perf.START, readme_perf.END, table)
+    return [latest, *tables]  # perf.md is one of them
+
+
+# Result file in a run's artifacts -> what records it as the latest numbers.
+KINDS = {"vpn-bench.md": record_vpn, "bench.md": record_bench}
+
+
 def record(root, run, artifacts, history_only=False):
     """Write the markdown for `run` (as `gh run view --json` gives it) from its artifacts
     directory; the files written."""
-    for result, (doc, markers) in KINDS.items():
-        if path := find(artifacts, result):
+    root = Path(root)
+    for name, record_latest in KINDS.items():
+        if result := find(artifacts, name):
             break
     else:
         raise SystemExit(f"bench-record: no {' or '.join(KINDS)} in the run's artifacts")
@@ -48,19 +77,15 @@ def record(root, run, artifacts, history_only=False):
         f"from `{run['headBranch']}`, measuring commit `{sha[:12]}`, on a GitHub-hosted runner. "
         "A shared runner is noisy: read the ratios, not the digits."
     )
-    block = note + "\n\n" + path.read_text().strip() + "\n"
-    history = Path(root) / "docs" / "bench" / "history" / f"{date}-{run['databaseId']}.md"
-    history.parent.mkdir(parents=True, exist_ok=True)
-    history.write_text(f"# Benchmark run {run['databaseId']}\n\n{block}")
-    if history_only:
-        return [history]
-    latest = Path(root) / doc
+    block = note + "\n\n" + result.read_text().strip() + "\n"
     try:
-        _, updated = splice(latest, f"<!-- {markers}:START -->", f"<!-- {markers}:END -->", block)
+        latest = [] if history_only else record_latest(root, run, result, block)
     except Missing as e:
         raise SystemExit(f"bench-record: {e}")
-    latest.write_text(updated)
-    return [history, latest]
+    history = root / "docs" / "bench" / "history" / f"{date}-{run['databaseId']}.md"
+    history.parent.mkdir(parents=True, exist_ok=True)
+    history.write_text(f"# Benchmark run {run['databaseId']}\n\n{block}")
+    return [history, *latest]
 
 
 def sh(*argv, cwd=None):
@@ -74,7 +99,7 @@ def main(argv=None):
     parser.add_argument("--pr", action="store_true")
     args = parser.parse_args(argv)
     root = Path(__file__).resolve().parent.parent
-    fields = "databaseId,url,workflowName,headBranch,headSha,createdAt"
+    fields = "databaseId,url,workflowName,headBranch,headSha,createdAt,event"
     run = json.loads(sh("gh", "run", "view", args.run_id, "-R", REPO, "--json", fields))
     branch = f"bench/{run['databaseId']}"
     if args.pr:

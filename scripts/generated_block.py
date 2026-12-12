@@ -29,6 +29,13 @@ def splice(path, start, end, block):
     return text, splice_text(text, start, end, block, path.name)
 
 
+def rewrite(path, start, end, block):
+    """Put block between start and end in the doc at path; path."""
+    _, updated = splice(path, start, end, block)
+    path.write_text(updated)
+    return path
+
+
 def fail(script, err):
     print(f"{script}: {err}", file=sys.stderr)
     return 2

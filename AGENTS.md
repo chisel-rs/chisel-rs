@@ -34,7 +34,7 @@ Rules:
 - Also before every push: `python3 -m unittest discover -s scripts -p 'test_*.py'`, `python3 scripts/readme-status --check` and `scripts/behaviour-check --check` (the README's status block and the behaviour catalogue go stale as soon as a test list or a row changes; CI fails the push), and `python3 scripts/commit-lint origin/dev HEAD` (CI runs the same over each push: bad subjects, empty commits and whitespace-only `refactor:` commits fail; red/green-order findings are warnings).
 
 ## Benchmarks are recorded
-Benchmarks run only on GitHub-hosted runners, never on the laptop. **A benchmark run isn't done until its numbers are committed as md:** `scripts/bench-record <run-id> --pr` writes `docs/bench/history/YYYY-MM-DD-<run>.md` and the latest tables (`docs/bench/vpn-compare.md`, `docs/perf.md`) and opens the pull request against `dev`. Whoever dispatched the run does this; the orchestrator does it for the weekly runs. `--history-only` records a baseline without making it the latest.
+Benchmarks run only on GitHub-hosted runners, never on the laptop. **A benchmark run isn't done until its numbers are committed as md:** `scripts/bench-record <run-id> --pr` writes `docs/bench/history/YYYY-MM-DD-<run>.md` and the latest tables (`docs/bench/vpn-compare.md`, `docs/perf.md`, the README's) and opens the pull request against `dev`. Whoever dispatched the run does this; the orchestrator does it for the weekly runs. `--history-only` records a baseline without making it the latest.
 
 ## Branches and pull requests
 Two long-lived branches: **`dev`** takes the work, **`main`** takes only releases.
