@@ -305,6 +305,81 @@ struct RawPolicy {
     dns: Vec<IpAddr>,
     #[serde(default)]
     l3: bool,
+    #[serde(default, deserialize_with = "protocol_numbers")]
+    protocols: Vec<u8>,
+    #[serde(default)]
+    rate: Option<l3::Rate>,
+}
+
+/// The names `vpn.protocols` takes beside numbers, with their IP protocol numbers.
+const PROTOCOL_NAMES: &[(&str, u8)] = &[("gre", 47), ("esp", 50), ("ah", 51), ("sctp", 132)];
+
+/// `vpn.protocols` (0019 §6.3): a list of IP protocol numbers, or names from
+/// [`PROTOCOL_NAMES`].
+fn protocol_numbers<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
+    use serde::de::{Error, SeqAccess, Visitor};
+
+    struct One(u8);
+
+    impl<'de> Deserialize<'de> for One {
+        fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<One, D::Error> {
+            struct Number;
+
+            impl Visitor<'_> for Number {
+                type Value = One;
+
+                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    f.write_str("a protocol number from 0 to 255, or gre, esp, ah or sctp")
+                }
+
+                fn visit_u64<E: Error>(self, n: u64) -> Result<One, E> {
+                    u8::try_from(n)
+                        .map(One)
+                        .map_err(|_| E::custom(format!("invalid protocol {n}: want 0 to 255")))
+                }
+
+                fn visit_i64<E: Error>(self, n: i64) -> Result<One, E> {
+                    u8::try_from(n)
+                        .map(One)
+                        .map_err(|_| E::custom(format!("invalid protocol {n}: want 0 to 255")))
+                }
+
+                fn visit_str<E: Error>(self, name: &str) -> Result<One, E> {
+                    PROTOCOL_NAMES
+                        .iter()
+                        .find(|(known, _)| *known == name)
+                        .map(|(_, n)| One(*n))
+                        .ok_or_else(|| {
+                            E::custom(format!(
+                                "unknown protocol {name:?}: want a number, or gre, esp, ah or sctp"
+                            ))
+                        })
+                }
+            }
+
+            d.deserialize_any(Number)
+        }
+    }
+
+    struct List;
+
+    impl<'de> Visitor<'de> for List {
+        type Value = Vec<u8>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a list of protocols")
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Vec<u8>, A::Error> {
+            let mut numbers = Vec::new();
+            while let Some(One(n)) = seq.next_element()? {
+                numbers.push(n);
+            }
+            Ok(numbers)
+        }
+    }
+
+    d.deserialize_seq(List)
 }
 
 impl TryFrom<RawPolicy> for VpnPolicy {
@@ -329,8 +404,8 @@ impl TryFrom<RawPolicy> for VpnPolicy {
             address6: raw.address6,
             dns: raw.dns,
             l3: raw.l3,
-            protocols: Vec::new(),
-            rate: None,
+            protocols: raw.protocols,
+            rate: raw.rate,
         })
     }
 }
@@ -484,8 +559,16 @@ impl VpnPolicy {
     /// Whether an `allow` entry names `ip` exactly, as a prefix of that one address (0019
     /// §6.4): what reaches an address of the server itself in L3 mode.
     pub fn names_exactly(&self, ip: IpAddr) -> bool {
-        let _ = ip;
-        todo!()
+        self.allow.iter().any(|e| e.prefix == Prefix::host(ip))
+    }
+
+    /// This policy with only the `allow` entries that name `ip` exactly: how an address of
+    /// the server itself is decided in L3 mode (0019 §6.4), so a broad entry beside an exact
+    /// one does not open its other ports.
+    pub fn naming_only(&self, ip: IpAddr) -> VpnPolicy {
+        let mut narrowed = self.clone();
+        narrowed.allow.retain(|e| e.prefix == Prefix::host(ip));
+        narrowed
     }
 
     /// Whether the network behind the node (`@local`) may start a flow toward this identity's
@@ -497,8 +580,19 @@ impl VpnPolicy {
         dst: IpAddr,
         flow: Option<(Proto, u16)>,
     ) -> Result<(), Denial> {
-        let _ = (global, dst, flow);
-        todo!()
+        let consumer = Consumer::Local;
+        match flow {
+            Some((proto, port)) => {
+                let flow = Flow {
+                    consumer,
+                    dst: SocketAddr::new(dst, port),
+                    proto,
+                    host: None,
+                };
+                policy::evaluate(&self.reach, &self.deny, global, &flow)
+            }
+            None => policy::evaluate_host(&self.reach, &self.deny, global, consumer, dst),
+        }
     }
 
     /// [`decide`](Self::decide) for traffic with no port, a packet, an echo or a resolver,

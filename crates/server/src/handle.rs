@@ -685,6 +685,9 @@ fn extension_settings(config: &Config) -> Vec<&'static str> {
     if config.vpn_device.is_some() {
         set.push("vpn_device");
     }
+    if config.vpn_local_addresses.is_some() {
+        set.push("vpn_local_addresses");
+    }
     if !config.vpn_policy.is_empty() {
         set.push("vpn_policy");
     }
@@ -718,6 +721,11 @@ fn vpn_addressing(config: &Config, fingerprint: &str) -> Result<Option<VpnAddres
     if config.vpn_device.is_some() && !config.vpn_l3 {
         return Err(Error::Extension("vpn_device requires vpn_l3".into()));
     }
+    if config.vpn_local_addresses.is_some() && !config.vpn_l3 {
+        return Err(Error::Extension(
+            "vpn_local_addresses requires vpn_l3".into(),
+        ));
+    }
     if !config.vpn {
         return Ok(None);
     }
@@ -735,7 +743,19 @@ fn vpn_addressing(config: &Config, fingerprint: &str) -> Result<Option<VpnAddres
             })
         })
         .collect::<Result<_, _>>()?;
-    Ok(Some(VpnAddressing { pool, dns }))
+    let local = config
+        .vpn_local_addresses
+        .as_ref()
+        .map(|list| {
+            list.iter()
+                .map(|p| {
+                    p.parse()
+                        .map_err(|why| Error::Extension(format!("vpn_local_addresses: {why}")))
+                })
+                .collect::<Result<Vec<chisel_core::prefix::Prefix>, _>>()
+        })
+        .transpose()?;
+    Ok(Some(VpnAddressing { pool, dns, local }))
 }
 
 /// A VPN server's addressing (decision 0007 §3).
@@ -744,6 +764,8 @@ struct VpnAddressing {
     pool: Pool,
     /// `--vpn-dns`: resolvers for identities that name none.
     dns: Vec<IpAddr>,
+    /// The server's own addresses as configured; `None`: the kernel's.
+    local: Option<Vec<chisel_core::prefix::Prefix>>,
 }
 
 /// A chisel server (Go `server.Server`). Needs a tokio runtime from [`Server::start`] on.
@@ -1119,7 +1141,10 @@ impl Server {
             vpn_dns: self.vpn.as_ref().map(|v| v.dns.clone()).unwrap_or_default(),
             vpn_offers: offers.clone(),
             vpn_l3: self.config.vpn_l3,
-            vpn_l3_hub: self.config.vpn_device.clone().map(crate::l3::Hub::start),
+            vpn_l3_hub: self.config.vpn_device.clone().map(|device| {
+                let own = self.vpn.as_ref().and_then(|v| v.local.clone());
+                crate::l3::Hub::start(device, own)
+            }),
             tls,
             backend: self.backend.clone(),
             extensions: self.extensions.clone(),

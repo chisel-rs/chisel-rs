@@ -131,7 +131,14 @@ impl Parsed {
     /// The packet a reply to this one would be, as far as the policy reads it: the addresses
     /// and the ports swapped (an echo's identifier with them), the ICMP type kept.
     pub fn reversed(&self) -> Parsed {
-        todo!()
+        Parsed {
+            src: self.dst,
+            dst: self.src,
+            src_port: self.dst_port,
+            dst_port: self.src_port,
+            quoted: None,
+            ..self.clone()
+        }
     }
 }
 

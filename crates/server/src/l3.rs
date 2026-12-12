@@ -7,13 +7,14 @@
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::net::{IpAddr, Ipv6Addr};
-use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
 
 use chisel_core::log::Logger;
 use chisel_core::prefix::Prefix;
 use chisel_tunnel::l3::{
-    Engine, ErrorLimit, Limits, Narrowing, Protocols, Sources, send_or_answer,
+    DropLog, DropReason, Engine, ErrorLimit, Limits, Narrowing, Parsed, Policy, Protocols, Sources,
+    local, send_or_answer,
 };
 use chisel_tunnel::quic_flows::{Lane, Sent};
 use tokio::sync::mpsc;
@@ -100,32 +101,56 @@ impl Drop for Owned {
     }
 }
 
+/// The server's own addresses as last read (0019 §6.4).
+type Own = Arc<RwLock<Arc<Vec<Prefix>>>>;
+
+/// How often the kernel's local routes are read again.
+const OWN_REFRESH: Duration = Duration::from_secs(5);
+
 /// The device and who is on it.
 pub(crate) struct Hub {
     device: PacketDevice,
     peers: Peers,
     /// The ICMPv6 errors written to the device, for every session together.
     errors: Mutex<ErrorLimit>,
-    reader: AbortHandle,
+    own: Own,
+    tasks: Vec<AbortHandle>,
 }
 
 impl Drop for Hub {
     fn drop(&mut self) {
-        self.reader.abort();
+        for task in &self.tasks {
+            task.abort();
+        }
     }
 }
 
 impl Hub {
-    /// Reads `device` in the background, handing each packet to the session it is for.
-    pub(crate) fn start(device: PacketDevice) -> Arc<Hub> {
+    /// Reads `device` in the background, handing each packet to the session it is for. The
+    /// server's own addresses are `own`, or (`None`) the kernel's local routes, read now and
+    /// again every few seconds.
+    pub(crate) fn start(device: PacketDevice, own: Option<Vec<Prefix>>) -> Arc<Hub> {
         let peers = Peers::default();
-        let reader = tokio::spawn(route(device.clone(), peers.clone())).abort_handle();
+        let system = own.is_none();
+        let own: Own = Arc::new(RwLock::new(Arc::new(
+            own.or_else(read_local).unwrap_or_default(),
+        )));
+        let mut tasks = vec![tokio::spawn(route(device.clone(), peers.clone())).abort_handle()];
+        if system {
+            tasks.push(tokio::spawn(refresh_local(own.clone())).abort_handle());
+        }
         Arc::new(Hub {
             device,
             peers,
             errors: Mutex::new(ErrorLimit::new(Instant::now())),
-            reader,
+            own,
+            tasks,
         })
+    }
+
+    /// The server's own addresses now.
+    fn own(&self) -> Arc<Vec<Prefix>> {
+        self.own.read().unwrap().clone()
     }
 
     /// The device's own MTU, when it has said one.
@@ -166,29 +191,44 @@ impl Hub {
         let mut engine = Engine::new(sources, Protocols::default(), Limits::default());
         let (mut sent, mut received, mut dropped) = (0u64, 0u64, 0u64);
         let mut narrowing = Narrowing::default();
+        let mut drops = DropLog::default();
+        let mut seen = None;
         info!(log, "{prefix}: L3 lane open");
         while policy.l3() {
+            // A reload of `vpn.protocols` or `vpn.rate` applies to the next packet.
+            let generation = policy.generation();
+            if seen != Some(generation) {
+                seen = Some(generation);
+                let (protocols, rate) = policy.l3_limits();
+                engine.set_protocols(Protocols::with_extra(&protocols));
+                engine.set_rate(rate, Instant::now());
+            }
+            let mut refused = |reason: DropReason, now: Instant| {
+                if let Some(line) = drops.notice(reason, now) {
+                    info!(log, "{prefix}: {line}");
+                }
+            };
             tokio::select! {
                 packet = lane.recv() => {
                     let Some(packet) = packet else { break };
                     let now = Instant::now();
-                    match engine.from_peer(&packet) {
-                        Ok(parsed) if policy.admits_l3(&parsed) => {
-                            engine.record_outbound(&parsed, now);
-                            if self.deliver(packet.into()) {
-                                sent += 1;
-                            } else {
-                                dropped += 1;
-                            }
+                    let mut rules = Rules { policy: &mut policy, own: self.own() };
+                    match engine.admit_from_peer(&packet, now, &mut rules) {
+                        Ok(_) if self.deliver(packet.into()) => sent += 1,
+                        Ok(_) => dropped += 1,
+                        Err(reason) => {
+                            dropped += 1;
+                            refused(reason, now);
                         }
-                        _ => dropped += 1,
                     }
                 }
                 packet = claim.queued.recv() => {
                     let Some(packet) = packet else { break };
-                    // No `reach` rule opens a flow toward a client yet (0019 §6 check 5).
-                    if engine.to_peer(&packet, Instant::now(), |_| false).is_err() {
+                    let now = Instant::now();
+                    let mut rules = Rules { policy: &mut policy, own: self.own() };
+                    if let Err(reason) = engine.admit_to_peer(&packet, now, &mut rules) {
                         dropped += 1;
+                        refused(reason, now);
                         continue;
                     }
                     let allow = || self.errors.lock().unwrap().allow(Instant::now());
@@ -212,6 +252,50 @@ impl Hub {
             log,
             "{prefix}: L3 lane closed (sent {sent}, received {received}, dropped {dropped})"
         );
+    }
+}
+
+/// A session's policy as the packet engine asks it: the identity's live entry and the
+/// server's own addresses.
+struct Rules<'a> {
+    policy: &'a mut LivePolicy,
+    own: Arc<Vec<Prefix>>,
+}
+
+impl Policy for Rules<'_> {
+    fn allow(&mut self, packet: &Parsed) -> Result<(), DropReason> {
+        self.policy.allow_l3(packet, &self.own)
+    }
+
+    fn reach(&mut self, packet: &Parsed) -> bool {
+        self.policy.reach_l3(packet)
+    }
+}
+
+/// The kernel's local routes, IPv4 and IPv6 (Linux); `None` when neither table can be read.
+fn read_local() -> Option<Vec<Prefix>> {
+    let v4 = std::fs::read_to_string("/proc/net/fib_trie").ok();
+    let v6 = std::fs::read_to_string("/proc/net/ipv6_route").ok();
+    if v4.is_none() && v6.is_none() {
+        return None;
+    }
+    let mut all = v4.map(|t| local::fib_trie(&t)).unwrap_or_default();
+    all.extend(v6.map(|t| local::ipv6_route(&t)).unwrap_or_default());
+    all.sort();
+    all.dedup();
+    Some(all)
+}
+
+/// Reads the kernel's local routes again every [`OWN_REFRESH`], so an address the server
+/// gains is internal within seconds; a failed read keeps the last set.
+async fn refresh_local(own: Own) {
+    let mut tick = tokio::time::interval(OWN_REFRESH);
+    tick.tick().await;
+    loop {
+        tick.tick().await;
+        if let Ok(Some(fresh)) = tokio::task::spawn_blocking(read_local).await {
+            *own.write().unwrap() = Arc::new(fresh);
+        }
     }
 }
 
@@ -258,7 +342,7 @@ mod tests {
     #[tokio::test]
     async fn an_address_has_one_claim_at_a_time() {
         let (device, end) = packet_device(4);
-        let hub = Hub::start(device);
+        let hub = Hub::start(device, Some(Vec::new()));
         let mut first = hub.claim(address()).expect("free");
         assert!(hub.claim(address()).is_none(), "taken");
         let packet = ipv6_to(address());
@@ -273,7 +357,7 @@ mod tests {
     #[tokio::test]
     async fn a_session_is_granted_l3_once() {
         let (device, _end) = packet_device(4);
-        let hub = Hub::start(device);
+        let hub = Hub::start(device, Some(Vec::new()));
         let session = SessionL3::default();
         assert!(session.renew());
         session.hold(hub.claim(address()).expect("free"));
@@ -288,7 +372,7 @@ mod tests {
     #[tokio::test]
     async fn the_end_of_a_session_frees_its_address() {
         let (device, _end) = packet_device(4);
-        let hub = Hub::start(device);
+        let hub = Hub::start(device, Some(Vec::new()));
         let session = SessionL3::default();
         let owner = Owned(session.clone());
         session.hold(hub.claim(address()).expect("free"));

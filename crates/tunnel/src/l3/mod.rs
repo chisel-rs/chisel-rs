@@ -60,9 +60,18 @@ impl Counters {
 pub struct Engine {
     sources: Sources,
     protocols: Protocols,
+    /// The flows the peer started.
     flows: FlowTable,
+    /// The flows the network started toward the peer by a `reach` rule (§6.5).
+    inbound: FlowTable,
+    /// The session's rate, from the peer and toward it (§6.6).
+    rate: Option<[Bucket; 2]>,
     counters: Counters,
 }
+
+/// The rate bucket of each direction.
+const FROM_PEER: usize = 0;
+const TO_PEER: usize = 1;
 
 impl Engine {
     /// An engine for a session whose peer may send from `sources` and carry `protocols`.
@@ -71,20 +80,45 @@ impl Engine {
             sources,
             protocols,
             flows: FlowTable::new(limits),
+            inbound: FlowTable::new(limits),
+            rate: None,
             counters: Counters::default(),
+        }
+    }
+
+    /// Checks 1 to 3, uncounted.
+    fn checks_from_peer(&self, packet: &[u8]) -> Result<Parsed, DropReason> {
+        let parsed = parse(packet)?;
+        if !self.sources.allows(parsed.src) {
+            return Err(DropReason::Spoofed);
+        }
+        self.protocols.check(&parsed)?;
+        Ok(parsed)
+    }
+
+    /// The header and protocol checks of a packet toward the peer, uncounted.
+    fn checks_to_peer(&self, packet: &[u8]) -> Result<Parsed, DropReason> {
+        let parsed = parse(packet)?;
+        self.protocols.check(&parsed)?;
+        Ok(parsed)
+    }
+
+    /// Check 6: whether a packet of `len` bytes is within the rate of direction `way`.
+    fn within_rate(&mut self, way: usize, len: usize, now: Instant) -> Result<(), DropReason> {
+        match self
+            .rate
+            .as_mut()
+            .map(|buckets| buckets[way].take(len, now))
+        {
+            Some(false) => Err(DropReason::RateLimited),
+            _ => Ok(()),
         }
     }
 
     /// Checks 1 to 3 of §6 on a packet from the peer. A pass does not record the flow: the caller
     /// does that with [`Engine::record_outbound`] once the checks it owns (the `allow` list) pass too.
     pub fn from_peer(&mut self, packet: &[u8]) -> Result<Parsed, DropReason> {
-        let checked = parse(packet).and_then(|parsed| {
-            if !self.sources.allows(parsed.src) {
-                return Err(DropReason::Spoofed);
-            }
-            self.protocols.check(&parsed)?;
-            Ok(parsed)
-        });
+        let checked = self.checks_from_peer(packet);
         self.count(checked, |c| &mut c.from_peer)
     }
 
@@ -102,8 +136,7 @@ impl Engine {
         now: Instant,
         reach: impl FnOnce(&Parsed) -> bool,
     ) -> Result<Parsed, DropReason> {
-        let checked = parse(packet).and_then(|parsed| {
-            self.protocols.check(&parsed)?;
+        let checked = self.checks_to_peer(packet).and_then(|parsed| {
             if self.flows.inbound(&parsed, now) || reach(&parsed) {
                 Ok(parsed)
             } else {
@@ -138,15 +171,16 @@ impl Engine {
 
     /// The protocols the session carries from now on (a reload of `vpn.protocols`).
     pub fn set_protocols(&mut self, protocols: Protocols) {
-        let _ = protocols;
-        todo!()
+        self.protocols = protocols;
     }
 
     /// The session's rate from now on (a reload of `vpn.rate`); `None`: no limit. The same
     /// rate as before keeps its bucket.
     pub fn set_rate(&mut self, rate: Option<Rate>, now: Instant) {
-        let _ = (rate, now);
-        todo!()
+        let kept = self.rate.as_ref().map(|b| b[FROM_PEER].rate());
+        if kept != rate {
+            self.rate = rate.map(|r| [Bucket::new(r, now), Bucket::new(r, now)]);
+        }
     }
 
     /// All of §6 on a packet from the peer: the rate, checks 1 to 3, then a reply to a flow
@@ -158,8 +192,26 @@ impl Engine {
         now: Instant,
         policy: &mut impl Policy,
     ) -> Result<Parsed, DropReason> {
-        let _ = (packet, now, policy);
-        todo!()
+        let judged = self.judge_from_peer(packet, now, policy);
+        self.count(judged, |c| &mut c.from_peer)
+    }
+
+    fn judge_from_peer(
+        &mut self,
+        packet: &[u8],
+        now: Instant,
+        policy: &mut impl Policy,
+    ) -> Result<Parsed, DropReason> {
+        self.within_rate(FROM_PEER, packet.len(), now)?;
+        let parsed = self.checks_from_peer(packet)?;
+        if self.inbound.inbound(&parsed, now)
+            && (parsed.quoted.is_some() || policy.reach(&parsed.reversed()))
+        {
+            return Ok(parsed);
+        }
+        policy.allow(&parsed)?;
+        self.flows.outbound(&parsed, now);
+        Ok(parsed)
     }
 
     /// All of §6 on a packet toward the peer from the kernel: the rate, the header and
@@ -172,8 +224,29 @@ impl Engine {
         now: Instant,
         policy: &mut impl Policy,
     ) -> Result<Parsed, DropReason> {
-        let _ = (packet, now, policy);
-        todo!()
+        let judged = self.judge_to_peer(packet, now, policy);
+        self.count(judged, |c| &mut c.to_peer)
+    }
+
+    fn judge_to_peer(
+        &mut self,
+        packet: &[u8],
+        now: Instant,
+        policy: &mut impl Policy,
+    ) -> Result<Parsed, DropReason> {
+        self.within_rate(TO_PEER, packet.len(), now)?;
+        let parsed = self.checks_to_peer(packet)?;
+        if self.flows.inbound(&parsed, now) {
+            if parsed.quoted.is_none() {
+                policy.allow(&parsed.reversed())?;
+            }
+            return Ok(parsed);
+        }
+        if policy.reach(&parsed) {
+            self.inbound.outbound(&parsed, now);
+            return Ok(parsed);
+        }
+        Err(DropReason::Unsolicited)
     }
 }
 
