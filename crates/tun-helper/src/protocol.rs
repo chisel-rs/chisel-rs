@@ -98,6 +98,15 @@ pub enum Command {
     Close {
         name: String,
     },
+    Forward {
+        name: String,
+        on: bool,
+    },
+    Nat {
+        name: String,
+        prefix: Cidr,
+        oif: String,
+    },
 }
 
 /// Why a line is not a command.
@@ -237,6 +246,7 @@ impl Command {
             Command::RouteAdd { name, prefix } => format!("route-add {name} {prefix}\n"),
             Command::RouteDel { name, prefix } => format!("route-del {name} {prefix}\n"),
             Command::Close { name } => format!("close {name}\n"),
+            Command::Forward { .. } | Command::Nat { .. } => "not-yet\n".into(),
         }
     }
 }
@@ -295,6 +305,9 @@ mod tests {
             "close chisel0",
             "open-tun chisel0 1400 vnet-hdr",
             "hello 2",
+            "forward chisel0 on",
+            "forward chisel0 off",
+            "nat chisel0 100.64.0.0/16 eth0",
         ] {
             let command = parse(line).unwrap_or_else(|e| panic!("{line}: {e}"));
             assert_eq!(command.encode(), format!("{line}\n"));
@@ -352,10 +365,46 @@ mod tests {
             ("route-add chisel0 not-an-ip/8", "prefix"),
             ("addr chisel0 10.0.0.1", "prefix"),
             ("close", "takes a name"),
+            ("forward chisel0", "takes a name and on or off"),
+            ("forward chisel0 yes", "on or off"),
+            (
+                "nat chisel0 100.64.0.0/16",
+                "takes a name, an IPv4 prefix and an interface",
+            ),
+            ("nat chisel0 fd00::/48 eth0", "IPv4"),
+            ("nat chisel0 100.64.0.0 eth0", "prefix"),
+            ("nat chisel0 100.64.0.0/16 eth0\"", "interface"),
+            ("nat chisel0 100.64.0.0/16 eth*", "interface"),
+            (
+                "nat chisel0 100.64.0.0/16 a-very-long-interface",
+                "interface",
+            ),
+            ("nat chisel0 100.64.0.0/16 ..", "interface"),
         ] {
             let error = parse(line).expect_err(line).to_string();
             assert!(error.contains(why), "{line:?}: {error}");
         }
+    }
+
+    /// Decision 0019 §4 (slice L4): `forward` and `nat` carry only a TUN name, on or off, an
+    /// IPv4 prefix and a plain interface name: nothing the helper could pass on as a rule.
+    #[test]
+    fn forward_and_nat_carry_narrow_arguments() {
+        assert_eq!(
+            parse("forward chisel0 on").unwrap(),
+            Command::Forward {
+                name: "chisel0".into(),
+                on: true
+            }
+        );
+        assert_eq!(
+            parse("nat chisel0 100.64.7.9/16 eth0").unwrap(),
+            Command::Nat {
+                name: "chisel0".into(),
+                prefix: cidr("100.64.0.0/16"),
+                oif: "eth0".into()
+            }
+        );
     }
 
     #[test]

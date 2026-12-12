@@ -101,6 +101,7 @@ mod linux {
         eprintln!("chisel-tun-helper: serving {}", socket.display());
 
         let policy = Arc::new(policy);
+        let host = Arc::new(chisel_tun_helper::nat::Host::default());
         let live = Arc::new(AtomicUsize::new(0));
         for stream in listener.incoming() {
             let Ok(stream) = stream else { continue };
@@ -108,9 +109,9 @@ mod linux {
                 live.fetch_sub(1, Ordering::SeqCst);
                 continue; // dropped: the client sees the connection close
             }
-            let (policy, live) = (policy.clone(), live.clone());
+            let (policy, live, host) = (policy.clone(), live.clone(), host.clone());
             std::thread::spawn(move || {
-                if let Err(e) = serve_connection(stream, &policy, &mut Linux) {
+                if let Err(e) = serve_connection(stream, &policy, &host, &mut Linux) {
                     eprintln!("chisel-tun-helper: connection ended: {e}");
                 }
                 live.fetch_sub(1, Ordering::SeqCst);
@@ -120,7 +121,31 @@ mod linux {
     }
     #[cfg(test)]
     mod tests {
-        use super::uid_of;
+        use super::{run, uid_of};
+
+        fn refused(args: &[&str]) -> String {
+            run(args.iter().map(|a| a.to_string()).collect()).unwrap_err()
+        }
+
+        /// Decision 0019 §4: NAT is off unless started with `--allow-nat`, which needs at least
+        /// one `--nat-out`; both take only plain values.
+        #[test]
+        fn allow_nat_takes_ipv4_prefixes_and_needs_an_outgoing_interface() {
+            let base = ["--allow-uid", "0", "--socket", "/nonexistent/helper.sock"];
+            let with = |extra: &[&str]| {
+                let mut args = base.to_vec();
+                args.extend_from_slice(extra);
+                refused(&args)
+            };
+            let alone = with(&["--allow-nat", "100.64.0.0/10"]);
+            assert!(alone.contains("--nat-out"), "{alone}");
+            let v6 = with(&["--allow-nat", "fd00::/8", "--nat-out", "eth0"]);
+            assert!(v6.contains("IPv4"), "{v6}");
+            let bad = with(&["--allow-nat", "100.64.0.0/10", "--nat-out", "eth*"]);
+            assert!(bad.contains("interface"), "{bad}");
+            let out_alone = with(&["--nat-out", "eth0"]);
+            assert!(out_alone.contains("--allow-nat"), "{out_alone}");
+        }
 
         #[test]
         fn a_user_name_is_its_uid_and_an_unknown_one_is_an_error() {

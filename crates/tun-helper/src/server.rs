@@ -7,6 +7,7 @@ use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 
 use crate::fdpass::send_with_fd;
+use crate::nat::{Host, Rules};
 use crate::protocol::{self, Cidr, Command, Frames, MAX_LINE, PROTOCOL_VERSION, Reply};
 
 /// What the helper does to the system; [`crate::linux::Linux`] really does it, and a test
@@ -18,6 +19,11 @@ pub trait Backend {
     fn add_addr(&mut self, name: &str, addr: IpAddr, len: u8) -> io::Result<()>;
     fn add_route(&mut self, name: &str, prefix: Cidr) -> io::Result<()>;
     fn del_route(&mut self, name: &str, prefix: Cidr) -> io::Result<()>;
+    /// Whether the interface `name` forwards IPv4 (its `conf.<name>.forwarding`).
+    fn forwarding(&mut self, name: &str) -> io::Result<bool>;
+    fn set_forwarding(&mut self, name: &str, on: bool) -> io::Result<()>;
+    /// Make the helper's nftables table hold exactly `rules` (none: no table).
+    fn apply_nat(&mut self, rules: &Rules) -> io::Result<()>;
 }
 
 /// Who may ask, and for what.
@@ -31,6 +37,13 @@ pub struct Policy {
     pub max_tuns: usize,
     /// Routes one connection may have at once.
     pub max_routes: usize,
+    /// The prefixes a `nat` may masquerade, inside one of these (`--allow-nat`). Empty: no
+    /// `forward` and no `nat`, the default.
+    pub allow_nat: Vec<Cidr>,
+    /// The interfaces a `nat` may masquerade out of (`--nat-out`).
+    pub nat_out: Vec<String>,
+    /// Masquerades one connection may have at once.
+    pub max_nat: usize,
 }
 
 impl Policy {
@@ -40,6 +53,9 @@ impl Policy {
             name_prefix: "chisel".into(),
             max_tuns: 4,
             max_routes: 256,
+            allow_nat: Vec::new(),
+            nat_out: Vec::new(),
+            max_nat: 8,
         }
     }
 }
@@ -179,6 +195,7 @@ impl Session {
                 self.release(backend, &name);
                 Ok((Reply::Ok, None))
             }
+            Command::Forward { .. } | Command::Nat { .. } => Err("unknown command".into()),
         }
     }
 
@@ -204,6 +221,7 @@ fn reply(stream: &mut UnixStream, reply: &Reply, fd: Option<&OwnedFd>) -> io::Re
 pub fn serve_connection(
     mut stream: UnixStream,
     policy: &Policy,
+    _host: &Host,
     backend: &mut dyn Backend,
 ) -> io::Result<()> {
     let allowed = policy.allowed_uids.contains(&peer_uid(&stream)?);
@@ -244,6 +262,10 @@ pub(crate) mod tests {
     pub struct Fake {
         pub calls: Arc<Mutex<Vec<String>>>,
         pub ends: Arc<Mutex<Vec<UnixStream>>>,
+        /// Interfaces that forward IPv4.
+        pub forwarding: Arc<Mutex<std::collections::BTreeSet<String>>>,
+        /// What the table holds now.
+        pub rules: Arc<Mutex<Rules>>,
     }
 
     impl Backend for Fake {
@@ -278,6 +300,26 @@ pub(crate) mod tests {
                 .push(format!("route-del {name} {prefix}"));
             Ok(())
         }
+        fn forwarding(&mut self, name: &str) -> io::Result<bool> {
+            Ok(self.forwarding.lock().unwrap().contains(name))
+        }
+        fn set_forwarding(&mut self, name: &str, on: bool) -> io::Result<()> {
+            self.calls.lock().unwrap().push(format!(
+                "forwarding {name} {}",
+                if on { "on" } else { "off" }
+            ));
+            let mut forwarding = self.forwarding.lock().unwrap();
+            if on {
+                forwarding.insert(name.into());
+            } else {
+                forwarding.remove(name);
+            }
+            Ok(())
+        }
+        fn apply_nat(&mut self, rules: &Rules) -> io::Result<()> {
+            *self.rules.lock().unwrap() = rules.clone();
+            Ok(())
+        }
     }
 
     fn me() -> u32 {
@@ -287,13 +329,226 @@ pub(crate) mod tests {
 
     /// A client connected to a served connection under `policy`; the backend's record.
     fn connect(policy: Policy) -> (Helper, Fake, thread::JoinHandle<()>) {
-        let (client, server) = UnixStream::pair().unwrap();
         let fake = Fake::default();
-        let mut backend = fake.clone();
+        let (helper, handle) = connect_to(policy, Arc::new(Host::default()), fake.clone());
+        (helper, fake, handle)
+    }
+
+    /// A client of one more connection to `host`, served by `backend`.
+    fn connect_to(
+        policy: Policy,
+        host: Arc<Host>,
+        mut backend: Fake,
+    ) -> (Helper, thread::JoinHandle<()>) {
+        let (client, server) = UnixStream::pair().unwrap();
         let handle = thread::spawn(move || {
-            let _ = serve_connection(server, &policy, &mut backend);
+            let _ = serve_connection(server, &policy, &host, &mut backend);
         });
-        (Helper::from_stream(client), fake, handle)
+        (Helper::from_stream(client), handle)
+    }
+
+    /// A policy that allows NAT from inside `100.64.0.0/10` out through `eth0`.
+    fn allowing_nat() -> Policy {
+        let mut policy = allowing_me();
+        policy.allow_nat = vec!["100.64.0.0/10".parse().unwrap()];
+        policy.nat_out = vec!["eth0".into()];
+        policy
+    }
+
+    fn cidr(s: &str) -> Cidr {
+        s.parse().unwrap()
+    }
+
+    /// Decision 0019 §4: without `--allow-nat` the helper forwards and masquerades nothing.
+    #[test]
+    fn forward_and_nat_are_refused_without_allow_nat() {
+        let (helper, fake, handle) = connect(allowing_me());
+        let _fd = helper.open_tun("chisel0", 1400).unwrap();
+        let forward = helper.forward("chisel0", true).unwrap_err().to_string();
+        assert!(forward.contains("--allow-nat"), "{forward}");
+        let nat = helper
+            .nat("chisel0", cidr("100.64.0.0/16"), "eth0")
+            .unwrap_err()
+            .to_string();
+        assert!(nat.contains("--allow-nat"), "{nat}");
+        drop(helper);
+        handle.join().unwrap();
+        assert_eq!(
+            fake.calls.lock().unwrap().as_slice(),
+            ["open-tun chisel0 1400"]
+        );
+        assert_eq!(*fake.rules.lock().unwrap(), Rules::default());
+    }
+
+    /// A `nat` names a TUN of this connection, a prefix inside an allowed one and an allowed
+    /// outgoing interface; anything else is refused and nothing is added.
+    #[test]
+    fn nat_takes_only_its_tun_an_allowed_prefix_and_an_allowed_interface() {
+        let (helper, fake, handle) = connect(allowing_nat());
+        for (tun, prefix, oif, why) in [
+            ("chisel0", "100.64.0.0/16", "eth0", "no tun chisel0"),
+            ("chisel1", "100.64.0.0/16", "eth0", "no tun chisel1"),
+            ("chisel0", "10.0.0.0/8", "eth0", "not inside --allow-nat"),
+            ("chisel0", "0.0.0.0/0", "eth0", "not inside --allow-nat"),
+            ("chisel0", "100.0.0.0/8", "eth0", "not inside --allow-nat"),
+            ("chisel0", "100.64.0.0/16", "eth1", "not a --nat-out"),
+        ] {
+            if why != "no tun chisel0" && helper.open_tun("chisel0", 1400).is_ok() {
+                // Opened once, before the checks that need it.
+            }
+            let error = helper.nat(tun, cidr(prefix), oif).unwrap_err().to_string();
+            assert!(error.contains(why), "{tun} {prefix} {oif}: {error}");
+        }
+        assert_eq!(*fake.rules.lock().unwrap(), Rules::default());
+        helper
+            .nat("chisel0", cidr("100.64.0.0/16"), "eth0")
+            .unwrap();
+        let again = helper
+            .nat("chisel0", cidr("100.64.0.0/16"), "eth0")
+            .unwrap_err()
+            .to_string();
+        assert!(again.contains("already"), "{again}");
+        assert_eq!(
+            fake.rules.lock().unwrap().entries,
+            [crate::nat::Entry {
+                tun: "chisel0".into(),
+                prefix: cidr("100.64.0.0/16"),
+                oif: "eth0".into()
+            }]
+        );
+        drop(helper);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn masquerades_are_limited_per_connection() {
+        let mut policy = allowing_nat();
+        policy.max_nat = 1;
+        let (helper, _fake, handle) = connect(policy);
+        let _fd = helper.open_tun("chisel0", 1400).unwrap();
+        helper
+            .nat("chisel0", cidr("100.64.0.0/16"), "eth0")
+            .unwrap();
+        let error = helper
+            .nat("chisel0", cidr("100.65.0.0/16"), "eth0")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("at most 1"), "{error}");
+        drop(helper);
+        handle.join().unwrap();
+    }
+
+    /// `forward` switches the TUN's own forwarding, and a close or a dropped connection switches
+    /// it back.
+    #[test]
+    fn forward_is_the_tuns_own_and_is_undone_on_close_and_on_drop() {
+        let (helper, fake, handle) = connect(allowing_nat());
+        let forward = helper.forward("chisel0", true).unwrap_err().to_string();
+        assert!(forward.contains("no tun chisel0"), "{forward}");
+        let _a = helper.open_tun("chisel0", 1400).unwrap();
+        helper.forward("chisel0", true).unwrap();
+        assert!(fake.forwarding.lock().unwrap().contains("chisel0"));
+        helper.close("chisel0").unwrap();
+        assert!(!fake.forwarding.lock().unwrap().contains("chisel0"));
+        let _b = helper.open_tun("chisel1", 1400).unwrap();
+        helper.forward("chisel1", true).unwrap();
+        drop(helper);
+        handle.join().unwrap();
+        assert!(fake.forwarding.lock().unwrap().is_empty());
+    }
+
+    /// The outgoing interface forwards only while a masquerade needs it, and only if the helper
+    /// had to switch it on; the rules go with the connection.
+    #[test]
+    fn nat_switches_its_interfaces_forwarding_on_and_back_when_the_connection_ends() {
+        let (helper, fake, handle) = connect(allowing_nat());
+        let _fd = helper.open_tun("chisel0", 1400).unwrap();
+        helper
+            .nat("chisel0", cidr("100.64.0.0/16"), "eth0")
+            .unwrap();
+        assert!(fake.forwarding.lock().unwrap().contains("eth0"));
+        assert_eq!(fake.rules.lock().unwrap().guarded, ["eth0"]);
+        drop(helper);
+        handle.join().unwrap();
+        assert!(fake.forwarding.lock().unwrap().is_empty());
+        assert_eq!(*fake.rules.lock().unwrap(), Rules::default());
+    }
+
+    /// An interface that already forwarded is left as it was, and gets no guard.
+    #[test]
+    fn an_interface_that_already_forwards_is_left_alone() {
+        let fake = Fake::default();
+        fake.forwarding.lock().unwrap().insert("eth0".into());
+        let (helper, handle) = connect_to(allowing_nat(), Arc::default(), fake.clone());
+        let _fd = helper.open_tun("chisel0", 1400).unwrap();
+        helper
+            .nat("chisel0", cidr("100.64.0.0/16"), "eth0")
+            .unwrap();
+        assert!(fake.rules.lock().unwrap().guarded.is_empty());
+        drop(helper);
+        handle.join().unwrap();
+        assert!(fake.forwarding.lock().unwrap().contains("eth0"));
+        assert!(
+            !fake
+                .calls
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|c| c.contains("eth0"))
+        );
+    }
+
+    /// Two connections masquerading out of one interface: it forwards until the last one goes.
+    #[test]
+    fn a_shared_interface_forwards_until_its_last_masquerade_goes() {
+        let (fake, host) = (Fake::default(), Arc::new(Host::default()));
+        let (a, a_done) = connect_to(allowing_nat(), host.clone(), fake.clone());
+        let (b, b_done) = connect_to(allowing_nat(), host, fake.clone());
+        let _fa = a.open_tun("chisel0", 1400).unwrap();
+        let _fb = b.open_tun("chisel1", 1400).unwrap();
+        a.nat("chisel0", cidr("100.64.0.0/16"), "eth0").unwrap();
+        b.nat("chisel1", cidr("100.65.0.0/16"), "eth0").unwrap();
+        drop(a);
+        a_done.join().unwrap();
+        assert!(fake.forwarding.lock().unwrap().contains("eth0"));
+        assert_eq!(fake.rules.lock().unwrap().entries.len(), 1);
+        drop(b);
+        b_done.join().unwrap();
+        assert!(fake.forwarding.lock().unwrap().is_empty());
+        assert_eq!(*fake.rules.lock().unwrap(), Rules::default());
+    }
+
+    /// The state file names an interface while the helper has it switched on; a helper that
+    /// starts after a crash removes the table and switches back what the file names.
+    #[test]
+    fn startup_cleanup_undoes_what_a_crashed_run_left() {
+        let dir = std::env::temp_dir().join(format!("chisel-helper-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let state = dir.join("nat-state");
+        let fake = Fake::default();
+        let host = Arc::new(Host::new(Some(state.clone())));
+        let (helper, handle) = connect_to(allowing_nat(), host, fake.clone());
+        let _fd = helper.open_tun("chisel0", 1400).unwrap();
+        helper
+            .nat("chisel0", cidr("100.64.0.0/16"), "eth0")
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(&state).unwrap(), "eth0\n");
+        // A crash: the kernel keeps the rules and the forwarding; the helper's memory is gone.
+        std::mem::forget(helper);
+        drop(handle);
+        let mut after = fake.clone();
+        after.rules.lock().unwrap().entries.push(crate::nat::Entry {
+            tun: "chisel0".into(),
+            prefix: cidr("100.64.0.0/16"),
+            oif: "eth0".into(),
+        });
+        Host::new(Some(state.clone())).cleanup(&mut after).unwrap();
+        assert_eq!(*fake.rules.lock().unwrap(), Rules::default());
+        assert!(!fake.forwarding.lock().unwrap().contains("eth0"));
+        assert!(!state.exists(), "the state file is removed once undone");
+        // A clean start with no state file is a no-op beyond the table.
+        Host::new(Some(state)).cleanup(&mut after).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     fn allowing_me() -> Policy {

@@ -9,6 +9,7 @@
 //! - [`protocol`]: the commands and replies, one line each.
 //! - [`server`]: serving one connection, with its policy and a [`server::Backend`].
 //! - [`linux`]: the backend that really creates TUNs and runs `ip`.
+//! - [`nat`]: forwarding and masquerade, off unless `--allow-nat`.
 //! - [`client`]: the unprivileged side: ask for a TUN, receive its descriptor.
 //! - [`fdpass`]: `SCM_RIGHTS` over a Unix socket.
 
@@ -20,6 +21,7 @@ pub mod client;
 pub mod fdpass;
 #[allow(unsafe_code)]
 pub mod linux;
+pub mod nat;
 pub mod protocol;
 #[allow(unsafe_code)]
 pub mod server;

@@ -103,4 +103,16 @@ impl Backend for Linux {
     fn del_route(&mut self, name: &str, prefix: Cidr) -> io::Result<()> {
         ip(&["route", "del", &prefix.to_string(), "dev", name])
     }
+
+    fn forwarding(&mut self, _name: &str) -> io::Result<bool> {
+        Err(io::Error::other("not yet"))
+    }
+
+    fn set_forwarding(&mut self, _name: &str, _on: bool) -> io::Result<()> {
+        Err(io::Error::other("not yet"))
+    }
+
+    fn apply_nat(&mut self, _rules: &crate::nat::Rules) -> io::Result<()> {
+        Err(io::Error::other("not yet"))
+    }
 }
