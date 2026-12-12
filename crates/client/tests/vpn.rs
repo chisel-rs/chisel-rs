@@ -2502,13 +2502,15 @@ async fn l3_never_reaches_the_servers_own_addresses_unless_allow_names_one() {
 /// replies to such a flow pass, though its `allow` does not cover the caller.
 #[tokio::test]
 async fn l3_lets_the_network_start_a_flow_only_by_an_inbound_entry() {
-    let vpn = serde_json::json!({"allow": L3_ALLOW, "l3": true,
-        "inbound": ["2001:dead::/32:5353/udp"]});
+    // The caller is inside a granted route, as the client end admits nothing else; `allow`
+    // names one port, so the answer crosses by the inbound flow alone.
+    let vpn = serde_json::json!({"allow": ["2001:db8::/32:53/udp"], "l3": true,
+        "inbound": ["2001:db8:dead::/48:5353/udp"]});
     let mut l3 = l3_session_with(vpn, Some(&[])).await;
     let me = l3.address.clone();
-    let caller = "2001:dead::7";
+    let caller = "2001:db8:dead::7";
     let wrong_port = udp6((caller, 40000), (&me, 5354), 10);
-    let wrong_source = udp6(("2001:beef::7", 40000), (&me, 5353), 10);
+    let wrong_source = udp6(("2001:db8:beef::7", 40000), (&me, 5353), 10);
     let permitted = udp6((caller, 40000), (&me, 5353), 10);
     for packet in [wrong_port, wrong_source, permitted.clone()] {
         l3.at_server.to_tunnel.send(packet).await.unwrap();
