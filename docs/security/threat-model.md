@@ -355,6 +355,26 @@ the websocket path.
 | T-L3-9 | **S/E**: a compromised introducer names another node's address for a peer (0018) | the performer's own entry for the peer wins over the introducer's address (0019 §9) |
 | T-L3-10 | **T**: a translated offer rewrites wrongly (checksums, ICMP inner headers) | stateless 1:1 rewrite tested against kernel NETMAP; addresses inside payloads not rewritten, stated (0019 §5) |
 
+### 4.18 The WebTransport endpoint (0022, as designed, proposed)
+
+A new trust boundary: **a web page, holding only a short-lived grant, reaches destinations from the node's
+network position.** The page is public code on a device the operator does not control, and HTTP/3 is a second
+kind of unauthenticated input on the UDP port. Off unless the server runs `--extended --webtransport`, an
+allowed origin is set and an identity has a `webtransport` entry.
+
+| Id | Threat | Mitigation (design) |
+|---|---|---|
+| T-WT-1 | **S**: an impersonated node | the operator's WebPKI certificate, or a certificate pinned by hash, with the hash delivered inside the pinned SSH session and then by the app's own HTTPS; never served on an unauthenticated path (0022 §3). Residual: a compromised app origin can name any node |
+| T-WT-2 | **S**: a stolen or replayed grant token | single use, redeemable for 60 s, never in a URL, header or log, only a hash kept, bound to an origin and an exact destination list; no 0-RTT (0022 §4). Residual: a thief who wins the race gets one session with that scope, and the real page's refusal is logged |
+| T-WT-3 | **E**: a page reaches more than it was granted | scope (exact destinations) intersected with the identity's live `remotes`, checked at each open by the exit side; no `socks`, patterns or reverse remotes (0022 §2) |
+| T-WT-4 | **E**: an identity mints grants it should not | deny by default: the identities file needs a `webtransport` entry, unknown fields fail the load, password users never; mint is refused if any destination is outside `remotes` (0022 §4) |
+| T-WT-5 | **S/E**: another website drives a user's page session, or a cross-site CONNECT | `Origin` checked against the server's list (required) and the grant; the token is not a cookie, so a browser sends nothing by itself. Residual: a native client can forge `Origin`; the token is what authenticates |
+| T-WT-6 | **D**: unauthenticated HTTP/3 floods, half-open sessions, partial frames | a separate unattached cap for `h3`, attach within 5 s, a deadline on every partial read, frame and header size limits, one session per connection, quinn's anti-amplification; fuzzed parsers (0022 §1, §6) |
+| T-WT-7 | **E**: a revoked identity keeps its pages | pages are bound to the minting session: its end or the identity's revocation voids tokens and closes sessions; lifetime capped (0022 §4) |
+| T-WT-8 | **D**: one app exhausts the node | `max-sessions` per identity, stream and UDP flow limits per session, datagrams over size or for unknown flows dropped and counted (0022 §2, §4) |
+| T-WT-9 | **I**: a classical handshake where post-quantum was required | `--require-pq` restricts `h3` to the hybrid groups, as for `chisel-rs/1` (0022 §3) |
+| T-WT-10 | **R**: no record of what a page did | audit of mint, refusal, attach and close with identity, fingerprint, origin, scope and address; tunnel log lines as for any session (0022 §4) |
+
 ## 5. Gaps filed as beads
 
 | Bead | Priority | Covers |
@@ -381,4 +401,4 @@ reporting process are crs-wwxa.13.
 
 When a decision changes a trust boundary, a feature or its policy, update the row. When a gap bead closes,
 move its row to mitigated with the test. The reverse-VPN rows turn from "design" to code references as
-crs-10g.21 to .26 land; the mTLS-binding rows (4.10) when 0006 §11 is accepted and built; the layer-2 rows (4.8) when the beads of 0014 are cut and land; the fleet-admin rows (4.9) when the child beads of crs-rdqf land; the extension-API rows (4.11) when 0016 is accepted and built; the direct-path rows (4.13) when 0018 is accepted and built.
+crs-10g.21 to .26 land; the mTLS-binding rows (4.10) when 0006 §11 is accepted and built; the layer-2 rows (4.8) when the beads of 0014 are cut and land; the fleet-admin rows (4.9) when the child beads of crs-rdqf land; the extension-API rows (4.11) when 0016 is accepted and built; the direct-path rows (4.13) when 0018 is accepted and built; the WebTransport rows (4.18) when 0022 is accepted and built.
