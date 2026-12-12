@@ -5,7 +5,7 @@ name: Checks
 # the rulesets; the two gates ("Secrets gate", "Deny gate") report whatever the path filter said.
 #
 # Triggers are the union of the five files this replaced; each job's `if:` keeps its own:
-#   * commit lint, scripts tests: every merge-queue run, pull request and push to any branch;
+#   * commit lint, scripts tests: merge queue, pull requests, and pushes to main and dev;
 #   * spelling, gitleaks: merge queue, pull requests, and pushes to main and dev;
 #   * deny: merge queue, pull requests, daily (06:17) and by hand, never a push;
 #   * gitleaks also scans the whole history weekly (Monday 04:17);
@@ -18,7 +18,9 @@ on:
   merge_group:
   pull_request:
   push:
-    branches: ["**"]
+    # The long-lived branches only: a topic branch is checked by its pull request, and a merge
+    # group by merge_group. A wider filter runs all of it twice (crs-gfxk).
+    branches: [main, dev]
   schedule:
     - cron: "17 4 * * 1"
     - cron: "17 6 * * *"
@@ -28,11 +30,11 @@ on:
 permissions:
   contents: read
 concurrency:
-  # A timer gets its own group; a pull request or a push to a topic branch replaces the older run.
+  # A timer gets its own group; a pull request replaces its older run.
   # Every dev or main run has a group to itself: GitHub drops a pending run that a newer one
   # joins, even without cancel-in-progress (crs-cywa).
   group: ${{ github.workflow }}-${{ github.event.schedule || (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev') && github.run_id || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref != 'refs/heads/main' && github.ref != 'refs/heads/dev') }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   commit-lint:
     name: Commit messages and red/green order
@@ -92,7 +94,7 @@ jobs:
           zizmor --no-progress .github/workflows
   codespell:
     name: Spelling
-    if: github.event_name != 'schedule' && (github.event_name != 'push' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev')
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout
@@ -103,7 +105,7 @@ jobs:
         uses: codespell-project/actions-codespell@8f01853be192eb0f849a5c7d721450e7a467c579 # v2.2
   gitleaks:
     name: gitleaks
-    if: (github.event_name != 'schedule' || github.event.schedule == '17 4 * * 1') && (github.event_name != 'push' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev')
+    if: github.event_name != 'schedule' || github.event.schedule == '17 4 * * 1'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -189,7 +191,7 @@ jobs:
   # .github/codeql/codeql-config.yml (which skips test-only paths).
   analyze:
     name: Analyze (${{ matrix.language }})
-    if: (github.event_name != 'schedule' || github.event.schedule == '27 4 * * 1') && (github.event_name != 'push' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev')
+    if: github.event_name != 'schedule' || github.event.schedule == '27 4 * * 1'
     runs-on: ubuntu-24.04
     permissions:
       actions: read
@@ -228,7 +230,7 @@ jobs:
 
   govulncheck-changes:
     name: Path filter
-    if: (github.event_name != 'schedule' || github.event.schedule == '41 4 * * 1') && (github.event_name != 'push' || github.ref == 'refs/heads/main' || github.ref == 'refs/heads/dev')
+    if: github.event_name != 'schedule' || github.event.schedule == '41 4 * * 1'
     runs-on: ubuntu-24.04
     outputs:
       run: ${{ steps.filter.outputs.run }}
