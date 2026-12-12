@@ -12,6 +12,8 @@
 #[doc(hidden)]
 pub mod http_connect;
 #[doc(hidden)]
+pub mod https;
+#[doc(hidden)]
 pub mod icmp;
 #[doc(hidden)]
 pub mod l3;

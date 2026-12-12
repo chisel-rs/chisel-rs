@@ -1,0 +1,338 @@
+//! One HTTP/1.1 request over a verified TLS connection: the CLI's way to the control plane's
+//! API (decision 0023 §4 item 1, crs-jnep.25), built on the same `tokio-rustls` client the
+//! `wss://` upgrade uses, so the CLI needs no HTTP client crate.
+//!
+//! Deliberately small: one request per connection (`Connection: close`), a body framed only by
+//! `Content-Length` (a chunked or unframed response is refused), every response capped at a
+//! size the caller gives, and the whole exchange under one timeout. The response is read from
+//! the network, so its parser refuses anything it does not fully understand.
+
+use std::io;
+use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio_rustls::rustls::ClientConfig;
+use tokio_rustls::rustls::pki_types::ServerName;
+
+/// A request to send.
+#[derive(Debug, Clone, Copy)]
+pub struct Request<'a> {
+    /// `GET` or `POST`.
+    pub method: &'a str,
+    /// The `Host` header: the origin's authority.
+    pub host: &'a str,
+    /// The request target, starting with `/`.
+    pub path: &'a str,
+    /// Extra headers, as `(name, value)`.
+    pub headers: &'a [(&'a str, &'a str)],
+    /// The body, sent with `Content-Length` (empty: none).
+    pub body: &'a [u8],
+    /// The body's media type, when there is one.
+    pub content_type: Option<&'a str>,
+}
+
+/// A response: its status and its body.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Response {
+    pub status: u16,
+    pub body: Vec<u8>,
+}
+
+/// The request's bytes. Refuses a field that could end a line or a header early.
+pub fn encode_request(request: &Request<'_>) -> Result<Vec<u8>, String> {
+    let _ = request;
+    Err("not implemented".into())
+}
+
+/// Parses a complete response (everything read until the server closed), of at most `max`
+/// bytes.
+pub fn parse_response(raw: &[u8], max: usize) -> Result<Response, String> {
+    let _ = (raw, max);
+    Err("not implemented".into())
+}
+
+/// Sends `request` over a TLS connection on `tcp`, verifying `server_name` with `config`, and
+/// reads the response: at most `max` bytes, all within `timeout`.
+pub async fn request<S>(
+    tcp: S,
+    server_name: ServerName<'static>,
+    config: Arc<ClientConfig>,
+    request: &Request<'_>,
+    max: usize,
+    timeout: Duration,
+) -> io::Result<Response>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let _ = (tcp, server_name, config, request, max, timeout);
+    Err(io::Error::other("not implemented"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const MAX: usize = 4096;
+
+    fn post<'a>(headers: &'a [(&'a str, &'a str)], body: &'a [u8]) -> Request<'a> {
+        Request {
+            method: "POST",
+            host: "control.example",
+            path: "/api/v1/login",
+            headers,
+            body,
+            content_type: Some("application/json"),
+        }
+    }
+
+    #[test]
+    fn a_request_is_one_framed_http_1_1_message_that_asks_to_close() {
+        let bytes = encode_request(&post(&[("Authorization", "Bearer t")], b"{}")).unwrap();
+        assert_eq!(
+            String::from_utf8(bytes).unwrap(),
+            "POST /api/v1/login HTTP/1.1\r\nHost: control.example\r\nConnection: close\r\n\
+             Accept: application/json\r\nAuthorization: Bearer t\r\n\
+             Content-Type: application/json\r\nContent-Length: 2\r\n\r\n{}"
+        );
+    }
+
+    #[test]
+    fn a_get_has_no_body_headers() {
+        let get = Request {
+            method: "GET",
+            content_type: None,
+            ..post(&[], b"")
+        };
+        let text = String::from_utf8(encode_request(&get).unwrap()).unwrap();
+        assert!(text.starts_with("GET /api/v1/login HTTP/1.1\r\n"), "{text}");
+        assert!(!text.contains("Content-"), "{text}");
+        assert!(text.ends_with("\r\n\r\n"), "{text}");
+    }
+
+    #[test]
+    fn a_field_that_could_inject_a_header_is_refused() {
+        let cr = [("X", "a\r\nInjected: 1")];
+        for bad in [
+            Request {
+                host: "h\r\nX: 1",
+                ..post(&[], b"")
+            },
+            Request {
+                path: "/a b",
+                ..post(&[], b"")
+            },
+            Request {
+                path: "no-slash",
+                ..post(&[], b"")
+            },
+            Request {
+                method: "GET\r\n",
+                ..post(&[], b"")
+            },
+            post(&cr, b""),
+            post(&[("Bad Name", "v")], b""),
+        ] {
+            assert!(encode_request(&bad).is_err(), "{bad:?} was encoded");
+        }
+    }
+
+    #[test]
+    fn a_content_length_response_parses() {
+        let raw = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\ncontent-length: 7\r\n\r\n{\"a\":1}";
+        assert_eq!(
+            parse_response(raw, MAX),
+            Ok(Response {
+                status: 200,
+                body: b"{\"a\":1}".to_vec()
+            })
+        );
+    }
+
+    #[test]
+    fn an_http_1_0_response_and_an_empty_body_parse() {
+        let raw = b"HTTP/1.0 401 Unauthorized\r\nContent-Length: 0\r\n\r\n";
+        assert_eq!(
+            parse_response(raw, MAX),
+            Ok(Response {
+                status: 401,
+                body: vec![]
+            })
+        );
+    }
+
+    #[test]
+    fn a_response_it_does_not_fully_understand_is_refused() {
+        let cases: &[(&str, &[u8])] = &[
+            ("empty", b""),
+            ("no blank line", b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n"),
+            ("not http", b"SSH-2.0-x\r\nContent-Length: 0\r\n\r\n"),
+            ("http/2", b"HTTP/2 200\r\nContent-Length: 0\r\n\r\n"),
+            ("short status", b"HTTP/1.1 20 OK\r\nContent-Length: 0\r\n\r\n"),
+            ("status text", b"HTTP/1.1 2x0 OK\r\nContent-Length: 0\r\n\r\n"),
+            ("status 99", b"HTTP/1.1 099 OK\r\nContent-Length: 0\r\n\r\n"),
+            ("interim", b"HTTP/1.1 100 Continue\r\nContent-Length: 0\r\n\r\n"),
+            ("status 600", b"HTTP/1.1 600 OK\r\nContent-Length: 0\r\n\r\n"),
+            ("no length", b"HTTP/1.1 200 OK\r\n\r\n{}"),
+            ("chunked", b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 2\r\n\r\n{}"),
+            ("two lengths", b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n{}"),
+            ("signed length", b"HTTP/1.1 200 OK\r\nContent-Length: +2\r\n\r\n{}"),
+            ("length list", b"HTTP/1.1 200 OK\r\nContent-Length: 2, 2\r\n\r\n{}"),
+            ("huge length", b"HTTP/1.1 200 OK\r\nContent-Length: 99999999999999999999999\r\n\r\n{}"),
+            ("short body", b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\n{}"),
+            ("long body", b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n{}"),
+            ("no colon", b"HTTP/1.1 200 OK\r\nContent-Length 2\r\n\r\n{}"),
+            ("bare lf", b"HTTP/1.1 200 OK\nContent-Length: 2\n\n{}"),
+            ("folded", b"HTTP/1.1 200 OK\r\nX: a\r\n b\r\nContent-Length: 2\r\n\r\n{}"),
+            ("binary header", b"HTTP/1.1 200 OK\r\nX: \xff\r\nContent-Length: 2\r\n\r\n{}"),
+        ];
+        for (why, raw) in cases {
+            assert!(parse_response(raw, MAX).is_err(), "{why}: parsed");
+        }
+    }
+
+    #[test]
+    fn a_response_over_the_cap_is_refused() {
+        let body = vec![b'x'; 100];
+        let mut raw = b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\n\r\n".to_vec();
+        raw.extend_from_slice(&body);
+        assert!(parse_response(&raw, raw.len()).is_ok());
+        assert!(parse_response(&raw, raw.len() - 1).is_err());
+    }
+
+    /// Bytes from the network: no prefix and no single-byte change of a good response makes
+    /// the parser panic, and none is read as something else.
+    #[test]
+    fn no_truncation_or_byte_flip_panics() {
+        let good = b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\n{\"a\":1}".to_vec();
+        for len in 0..good.len() {
+            assert!(parse_response(&good[..len], MAX).is_err(), "prefix {len}");
+        }
+        for i in 0..good.len() {
+            for b in [0u8, b'\r', b'\n', b':', b' ', b'0', b'9', 0x80, 0xff] {
+                let mut bad = good.clone();
+                bad[i] = b;
+                if let Ok(r) = parse_response(&bad, MAX) {
+                    assert!(r.body.len() == 7, "flip {i}={b}: {r:?}");
+                }
+            }
+        }
+    }
+
+    mod live {
+        use super::*;
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::{TcpListener, TcpStream};
+        use tokio_rustls::TlsAcceptor;
+        use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+        use tokio_rustls::rustls::{RootCertStore, ServerConfig};
+
+        /// A TLS server for `localhost` that reads one request head and answers `reply`
+        /// (after `delay`); the client config that trusts it.
+        async fn server(
+            reply: Vec<u8>,
+            delay: Duration,
+        ) -> (std::net::SocketAddr, Arc<ClientConfig>) {
+            let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+            let der = CertificateDer::from(cert.cert.der().to_vec());
+            let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+                cert.signing_key.serialize_der(),
+            ));
+            let config = ServerConfig::builder()
+                .with_no_client_auth()
+                .with_single_cert(vec![der.clone()], key)
+                .unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let acceptor = TlsAcceptor::from(Arc::new(config));
+            tokio::spawn(async move {
+                let (tcp, _) = listener.accept().await.unwrap();
+                let Ok(mut tls) = acceptor.accept(tcp).await else {
+                    return;
+                };
+                let mut head = Vec::new();
+                let mut byte = [0u8; 1];
+                while !head.ends_with(b"\r\n\r\n") && tls.read(&mut byte).await.unwrap_or(0) == 1 {
+                    head.push(byte[0]);
+                }
+                tokio::time::sleep(delay).await;
+                let _ = tls.write_all(&reply).await;
+                let _ = tls.shutdown().await;
+            });
+            let mut roots = RootCertStore::empty();
+            roots.add(der).unwrap();
+            let client = ClientConfig::builder()
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+            (addr, Arc::new(client))
+        }
+
+        fn get() -> Request<'static> {
+            Request {
+                method: "GET",
+                host: "localhost",
+                path: "/api/v1/info",
+                headers: &[],
+                body: b"",
+                content_type: None,
+            }
+        }
+
+        async fn send(
+            addr: std::net::SocketAddr,
+            name: &str,
+            config: Arc<ClientConfig>,
+            timeout: Duration,
+        ) -> io::Result<Response> {
+            let tcp = TcpStream::connect(addr).await.unwrap();
+            let name = ServerName::try_from(name.to_owned()).unwrap();
+            request(tcp, name, config, &get(), MAX, timeout).await
+        }
+
+        #[tokio::test]
+        async fn a_request_round_trips_over_verified_tls() {
+            let reply = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}".to_vec();
+            let (addr, config) = server(reply, Duration::ZERO).await;
+            let response = send(addr, "localhost", config, Duration::from_secs(5))
+                .await
+                .unwrap();
+            assert_eq!(response.status, 200);
+            assert_eq!(response.body, b"{}");
+        }
+
+        #[tokio::test]
+        async fn a_certificate_for_another_name_is_refused() {
+            let reply = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}".to_vec();
+            let (addr, config) = server(reply, Duration::ZERO).await;
+            let err = send(addr, "control.example", config, Duration::from_secs(5))
+                .await
+                .unwrap_err();
+            assert!(
+                err.to_string().contains("certificate"),
+                "not a certificate error: {err}"
+            );
+        }
+
+        #[tokio::test]
+        async fn a_slow_server_times_out() {
+            let reply = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}".to_vec();
+            let (addr, config) = server(reply, Duration::from_secs(5)).await;
+            let err = send(addr, "localhost", config, Duration::from_millis(200))
+                .await
+                .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::TimedOut, "{err}");
+        }
+
+        #[tokio::test]
+        async fn an_oversized_response_is_refused() {
+            let mut reply = format!("HTTP/1.1 200 OK\r\nContent-Length: {MAX}\r\n\r\n").into_bytes();
+            reply.extend(std::iter::repeat_n(b'x', MAX));
+            let (addr, config) = server(reply, Duration::ZERO).await;
+            let err = send(addr, "localhost", config, Duration::from_secs(5))
+                .await
+                .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{err}");
+        }
+    }
+}
