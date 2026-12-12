@@ -389,6 +389,12 @@ request.
    `--vpn-l3-nat`, masquerade, operator documentation.
 5. **L5: Policy per packet in full** (§6): `allow`, internal addresses including the server's own, reach
    and the stateful inbound rule, limits, reload.
+   *Built (crs-z84y, B-510). The server's own addresses are the kernel's local routes, read every 5 s,
+   with multicast and broadcast. The `reach` rule of §6.5 is one in the client's own entry whose
+   `from` is `@local` (or `@any`); a `reach` rule for identities opens nothing from the network. A
+   reply on a live flow passes only while `allow` still covers its other end. The flows the network
+   starts have their own table with the same cap; `vpn.rate` has a bucket in each direction. The client
+   end still screens what it is sent by its routes alone.*
 6. **L6: Offload and multi-queue** (§7): GSO/GRO on the TUN and outer socket (consumes crs-obsp), lanes N.
 7. **L7: Offers and translation** (§5): the prefix table, client-as-egress, the stateless rewrite, in-process
    switching between sessions.

@@ -36,8 +36,13 @@
       --identities identities.json --vpn-pool fd12:3456::/64 --vpn-tun-fd 3
     chisel client --extended --extension-domain example.org --quic --vpn-l3 auto \
       --identity ~/.chisel/id_ed25519 --vpn-tun-fd 3 http://server.example.com:8080
-  The server does not yet protect its own addresses in L3 mode, and "allow" ranges
-  like the ones here can cover the TUN's: firewall INPUT on the server's TUN.
+  In L3 mode every address of the server is off limits unless "allow" names it
+  exactly (for example "fd12:3456::1/128:53/udp"). The server's network reaches a
+  client only by a "reach" rule from "@local", as in
+    "reach": [{"from": "@local", "to": "fd12:3456::/64", "ports": "22", "proto": "tcp"}]
+  "protocols" (such as ["gre"]) adds protocols beyond TCP, UDP and ICMP, and "rate"
+  (such as {"packets": 10000, "bytes": 12500000}) limits a session, per second.
+  All of these reload with the identities file.
 
   Linux, with a TUN (virtual network card) already opened by chisel-tun-helper,
   passed in as file descriptor 3:
