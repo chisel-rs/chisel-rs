@@ -2,7 +2,8 @@
 
 use std::sync::Arc;
 
-use chisel_core::join::{Answer, Invites, Request, add_identity, now, write_private};
+use chisel_core::fsperm::replace_private;
+use chisel_core::join::{Answer, Invites, Request, add_identity, now};
 use chisel_core::log::Logger;
 
 use crate::identities::Identities;
@@ -98,7 +99,7 @@ impl Joins {
             .map_err(|e| format!("cannot read the identities file: {e}"))?;
         let new = add_identity(&old, name, key, grants)?;
         let write = |content: &str| {
-            write_private(&path, content)
+            replace_private(std::path::Path::new(&path), content.as_bytes())
                 .map_err(|e| format!("cannot write the identities file: {e}"))
         };
         write(&new)?;

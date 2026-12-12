@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
-use crate::fsperm::private_options;
+use crate::fsperm::{private_options, replace_private};
 use crate::identities::parse_identities;
 use crate::prefix::Prefix;
 
@@ -175,7 +175,7 @@ impl Invites {
         let out = change(&mut pending)?;
         pending.invites.retain(|i| i.expires > now);
         let json = serde_json::to_string_pretty(&pending).expect("plain data");
-        write_private(&self.path, &json).map_err(error)?;
+        replace_private(std::path::Path::new(&self.path), json.as_bytes()).map_err(error)?;
         Ok(out)
     }
 
@@ -249,20 +249,6 @@ impl Invites {
             Ok((pending.invites.remove(i).name, out))
         })
     }
-}
-
-/// Writes `content` to `path` through a private file beside it, so a reader sees the old file
-/// or the new one.
-pub fn write_private(path: &str, content: &str) -> std::io::Result<()> {
-    use std::io::Write;
-    let next = format!("{path}.new");
-    let _ = std::fs::remove_file(&next);
-    private_options()
-        .create_new(true)
-        .write(true)
-        .open(&next)?
-        .write_all(content.as_bytes())?;
-    std::fs::rename(&next, path)
 }
 
 fn random() -> Result<[u8; 32], String> {

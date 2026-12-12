@@ -77,17 +77,8 @@ pub fn load(flag: Option<&str>) -> Result<File, String> {
 
 /// Writes `content` to `path`, private to its owner, making its directory.
 pub fn write_private_file(path: &Path, content: &str) -> Result<(), String> {
-    let error = |e: std::io::Error| format!("{}: {e}", path.display());
-    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-        let mut builder = std::fs::DirBuilder::new();
-        #[cfg(unix)]
-        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-        builder.recursive(true).create(dir).map_err(error)?;
-    }
-    let name = path
-        .to_str()
-        .ok_or_else(|| format!("{}: not a UTF-8 path", path.display()))?;
-    chisel_core::join::write_private(name, content).map_err(error)
+    chisel_core::fsperm::write_private_file(path, content.as_bytes())
+        .map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// Refuses to replace the settings of a client of another server, unless `force`.

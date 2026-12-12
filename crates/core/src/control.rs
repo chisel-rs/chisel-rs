@@ -408,29 +408,8 @@ pub fn session_path(base: &Path, origin: &Origin) -> PathBuf {
 /// Writes `session` to `path`, readable by its owner only, through a file created new beside it
 /// and renamed into place: a link at either name is replaced, never followed.
 pub fn write_session(path: &Path, session: &Session) -> std::io::Result<()> {
-    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-        let mut builder = std::fs::DirBuilder::new();
-        builder.recursive(true);
-        #[cfg(unix)]
-        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-        builder.create(dir)?;
-    }
     let text = serde_json::to_string_pretty(session).map_err(std::io::Error::other)?;
-    let next = path.with_file_name(format!(
-        "{}.new",
-        path.file_name().unwrap_or_default().to_string_lossy()
-    ));
-    let _ = std::fs::remove_file(&next);
-    {
-        use std::io::Write;
-        let mut file = crate::fsperm::private_options()
-            .create_new(true)
-            .write(true)
-            .open(&next)?;
-        file.write_all(text.as_bytes())?;
-        file.sync_all()?;
-    }
-    std::fs::rename(&next, path)
+    crate::fsperm::write_private_file(path, text.as_bytes())
 }
 
 /// Reads the session for `origin` from `path`, refusing one for another origin or one that has
