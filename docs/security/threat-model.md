@@ -375,12 +375,15 @@ the websocket path.
 
 **Built so far (slices L3 and L5, IPv6 only, B-501, B-510).** Source check (T-L3-1); header validation
 and the protocol filter, with an identity's `vpn.protocols` reloaded live (T-L3-3); **the server's own
-addresses are internal (T-L3-2)**: the kernel's local routes, read at start and every 5 s, and every
-multicast and broadcast address, are reached only through an `allow` entry that names the address
-exactly, and then only as that entry says; the stateful inbound rule (T-L3-4): the server's network
-reaches a client only as a reply to a flow the client started, or through a `reach` rule from `@local`
-in the client's own entry (a rule for identities opens nothing), and a reply passes only while the
-client's `allow` still covers its other end, so a reload applies to the next packet; bounded flow
+addresses are internal (T-L3-2)**: the kernel's local and anycast routes, read at start and every 5 s,
+and every multicast and broadcast address, are reached only through an `allow` entry that names the
+address exactly, and then only as that entry says; it fails closed, so an address family whose routes
+cannot be read gets no L3 session; the stateful inbound rule (T-L3-4): the server's network
+reaches a client only as a reply to a flow the client started, or through an `inbound` entry in the
+client's own entry, empty by default (`reach` is a grant to the client and never opens it, however
+wide), and a reply passes only while the client's `allow` still covers its other end, so a reload
+applies to the next packet; the client's ICMP errors about a flow the network started go to that
+flow's remote end alone, while its `inbound` entry holds; bounded flow
 tables with LRU, one for the flows each side starts, bounded queues with tail drop, an optional
 per-identity `vpn.rate` in packets and bytes, and a drop log of one line every 10 s (T-L3-6; no
 per-session share of the TUN's ingress queue yet); no plaintext lane, with `--require-pq` held by the
@@ -390,7 +393,8 @@ handed in by the operator (`--vpn-tun-fd`), so the server itself stays unprivile
 kernel forwards from that device is the operator's routing and firewall. Tests, in
 `crates/client/tests/vpn.rs`: `l3_never_reaches_the_servers_own_addresses_unless_allow_names_one`
 (T-L3-2), `l3_carries_a_listed_protocol_until_a_reload_withdraws_it` (T-L3-3),
-`l3_lets_the_network_start_a_flow_only_by_a_reach_rule_from_local` (T-L3-4) and
+`l3_lets_the_network_start_a_flow_only_by_an_inbound_entry` and
+`a_wide_reach_rule_does_not_make_an_l3_client_reachable` (T-L3-4) and
 `l3_drops_what_is_over_the_identitys_rate` (T-L3-6), with the engine's unit tests in `crates/tunnel/src/l3`.
 
 ### 4.16 Admin through the held session (0020, as designed, proposed)

@@ -389,10 +389,16 @@ request.
    `--vpn-l3-nat`, masquerade, operator documentation.
 5. **L5: Policy per packet in full** (§6): `allow`, internal addresses including the server's own, reach
    and the stateful inbound rule, limits, reload.
-   *Built (crs-z84y, B-510). The server's own addresses are the kernel's local routes, read every 5 s,
-   with multicast and broadcast. The `reach` rule of §6.5 is one in the client's own entry whose
-   `from` is `@local` (or `@any`); a `reach` rule for identities opens nothing from the network. A
-   reply on a live flow passes only while `allow` still covers its other end. The flows the network
+   *Built (crs-z84y, B-510). The server's own addresses are the kernel's local and anycast routes,
+   read every 5 s, with multicast and broadcast; an address family whose routes
+   cannot be read gets no L3 session (fail closed), and a failed later read keeps the family's last
+   set. **§6.5's "a reach rule permits the new flow" is built as an `inbound` rule in the destination
+   client's own entry** (`"inbound": ["PREFIX[:PORTS[/PROTO]]"]`, empty by default), not as `reach`:
+   `reach` says what an identity may reach as a consumer (0013 §6), and reading it as who may reach
+   the identity would make every wide grant (`@any -> *`) a door into the client. A reply on a live
+   flow passes only while `allow` still covers its other end; an ICMP error from the client about a
+   flow the network started passes only toward that flow's remote end, while the `inbound` rule holds.
+   `protocols`, `rate` and `l3: false` reload to the next packet. The flows the network
    starts have their own table with the same cap; `vpn.rate` has a bucket in each direction. The client
    end still screens what it is sent by its routes alone.*
 6. **L6: Offload and multi-queue** (§7): GSO/GRO on the TUN and outer socket (consumes crs-obsp), lanes N.

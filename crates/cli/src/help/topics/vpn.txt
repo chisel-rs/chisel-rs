@@ -37,9 +37,10 @@
     chisel client --extended --extension-domain example.org --quic --vpn-l3 auto \
       --identity ~/.chisel/id_ed25519 --vpn-tun-fd 3 http://server.example.com:8080
   In L3 mode every address of the server is off limits unless "allow" names it
-  exactly (for example "fd12:3456::1/128:53/udp"). The server's network reaches a
-  client only by a "reach" rule from "@local", as in
-    "reach": [{"from": "@local", "to": "fd12:3456::/64", "ports": "22", "proto": "tcp"}]
+  exactly (for example "fd12:3456::1/128:53/udp"). The server's network starts a
+  flow to a client only by an "inbound" entry in that client's entry ("reach" never
+  does), as in
+    "inbound": ["2001:db8:5::/48:22/tcp"]
   "protocols" (such as ["gre"]) adds protocols beyond TCP, UDP and ICMP, and "rate"
   (such as {"packets": 10000, "bytes": 12500000}) limits a session, per second.
   All of these reload with the identities file.
