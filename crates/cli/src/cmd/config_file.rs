@@ -10,11 +10,15 @@ use serde_json::{Map, Value};
 /// `$XDG_CONFIG_HOME/chisel/config.json`, else `~/.config/chisel/config.json` (on Windows,
 /// under `%APPDATA%`).
 pub fn default_path(env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    Some(config_dir(env)?.join("chisel").join("config.json"))
+}
+
+/// The user's config directory: `$XDG_CONFIG_HOME`, else `%APPDATA%`, else `~/.config`.
+pub fn config_dir(env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
     let set = |name: &str| env(name).filter(|v| !v.is_empty()).map(PathBuf::from);
-    let base = set("XDG_CONFIG_HOME")
+    set("XDG_CONFIG_HOME")
         .or_else(|| set("APPDATA"))
-        .or_else(|| set("HOME").map(|home| home.join(".config")))?;
-    Some(base.join("chisel").join("config.json"))
+        .or_else(|| set("HOME").map(|home| home.join(".config")))
 }
 
 /// The file `--config` or `$CHISEL_CONFIG` names, else the default one: where a command
