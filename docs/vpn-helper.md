@@ -39,9 +39,12 @@ descriptor of it closes, so a crashed client leaves nothing behind.
 
 Off unless the client asks. `open-tun <name> <mtu> vnet-hdr` opens the device with
 `IFF_VNET_HDR` and tells the kernel it may hand over large TCP packets, with the fixed set
-`TUN_F_CSUM | TUN_F_TSO4 | TUN_F_TSO6` (`TUNSETOFFLOAD`). The client names the mode, never the
-flags, and a word other than `vnet-hdr` is refused. If the kernel refuses the offloads the open
-fails and the device goes. Each frame on the descriptor then leads with a 10-byte
+`TUN_F_CSUM | TUN_F_TSO4 | TUN_F_TSO6` (`TUNSETOFFLOAD`). The client names the mode, and a
+word other than `vnet-hdr` is refused; if the kernel refuses the offloads the open fails and the
+device goes. The fixed set is for a predictable protocol, not a security control: offloads grant
+no privilege, and whoever holds the descriptor, unprivileged, can call `TUNSETOFFLOAD` on it
+itself (the client does too). What the helper guards is creating the device, its name and its
+routes. Each frame on the descriptor then leads with a 10-byte
 `virtio_net_hdr` and may be a TCP packet of up to 64 KiB, which is what the client's offloaded
 I/O reads and writes ([vpn-tun.md](vpn-tun.md)): about 37% more download than the plain device
 in the same Bench-VPN run (crs-hpvf), and the row `chisel-rs vpn-tun +helper` measures it
@@ -49,7 +52,11 @@ through the helper ([numbers](bench/vpn-tun-helper-offload.md)).
 
 The mode is said twice, so a client never reads offloaded frames as plain packets or back: the
 reply names it (`ok vnet-hdr`, a bare `ok` for a plain device), and the descriptor itself carries
-it, which `Tun::from_fd` asks the kernel for (`TUNGETIFF`).
+it, which `Tun::from_fd` asks the kernel for (`TUNGETIFF`). `from_fd` also refuses a descriptor
+that is a TAP, carries packet information, or belongs to another interface than the one asked
+for, as `from_inherited_fd` does, so a process posing as the helper cannot have frames misread.
+A descriptor the client refuses is closed on the helper too (`close <name>`), so the name can be
+asked for again. A `hello` naming another version than 2 is refused.
 
 **Versions.** Protocol 1 (before crs-6jii) had no `hello` and no frame mode. A plain `open-tun`
 is the same in both, so a client that needs no offload works with either helper and sends no
