@@ -28,8 +28,8 @@ pub enum ControlCommand {
                       chisel control login <URL> --approve <CODE> [options]"
 )]
 pub struct LoginArgs {
-    /// The control plane's address, https://host[:port]. The CLI signs only a challenge that
-    /// names this origin.
+    /// The control plane's address, https://host or https://host:port. The CLI signs only a
+    /// challenge that names this origin.
     pub url: String,
     /// The tenant to sign in to.
     #[arg(long, value_name = "NAME", required_unless_present = "approve")]
