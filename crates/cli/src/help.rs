@@ -15,6 +15,7 @@ const ROOT_EXTENSIONS: &str = include_str!("help/root-extensions.txt");
 /// The `chisel help <topic>` screens, in the order the root screen lists them.
 const TOPICS: &[(&str, &str)] = &[
     ("setup", include_str!("help/topics/setup.txt")),
+    ("control", include_str!("help/topics/control.txt")),
     ("mesh", include_str!("help/topics/mesh.txt")),
     ("vpn", include_str!("help/topics/vpn.txt")),
     ("offers", include_str!("help/topics/offers.txt")),

@@ -45,6 +45,10 @@ Open the URL, or post its token to `POST /api/v1/setup`, then delete the file.
 
 ## The sign-in protocol, for a CLI
 
+`chisel control login` (crs-jnep.25; `chisel help control`) is the CLI's half: it pins the origin
+it was given and signs only a challenge that names it (behaviour B-508), and `--approve` shows
+which browser asked before it signs it in (B-509). The steps, for any other client:
+
 1. `POST /api/v1/login/challenge` `{"tenant","operator"}` → `{"id","challenge","namespace"}`.
 2. Sign `challenge` with SSHSIG (SHA-512) in `namespace` (`ssh-keygen -Y sign -n <namespace>`
    gives the same armored signature).
