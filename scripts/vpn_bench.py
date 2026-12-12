@@ -46,11 +46,12 @@ import sys
 import tempfile
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Callable
 
 import vpn_flame
+import vpn_perf
 import vpn_tailscale as ts
 from generated_block import splice_text
 
@@ -685,6 +686,8 @@ class Env:
     chisel_go: str
     domain: str
     chisel_classical: str = ""
+    chisel_base: str = ""  # the build gated rows are measured against (vpn_perf.py)
+    side: str = ""  # which of a row's gate measurements this is, for its logs
     headscale: str = ""
     tailscale_dir: str = ""
     profile: str = ""
@@ -736,7 +739,9 @@ def chisel_contender(binary_attr, kind, variant=""):
             binary, kind, SERVER_IP, env.domain, identities, identity, variant
         )
         server, client = with_tuns(kind, variant, server, client)
-        tag = f"{env.profile}-{binary_attr}-{kind}{'-' + variant if variant else ''}"
+        # A log of its own per measurement: the QUIC and kex lines are read back from it.
+        parts = (env.profile, binary_attr, kind, variant, env.side)
+        tag = "-".join(p for p in parts if p)
         s = env.procs.spawn(NS_SERVER, server, f"{tag}-server")
         if not wait_listen(NS_SERVER, SERVER_IP, 8080):
             raise RuntimeError("the chisel server did not listen")
@@ -1068,6 +1073,27 @@ def run_contender(c, env, duration, pings, wait):
                 run("ip", "-n", ns, "link", "delete", dev, check=False)
 
 
+def speeds(result):
+    return {k: result[k] for k in ("error", "down_mbit", "up_mbit") if k in result}
+
+
+def against_base(c, env, result, measure):
+    """The row's pairs for the gate: `result`, this build's, beside the baseline's, and both
+    again, the other way round, while the row looks slower."""
+
+    def one(side, binary):
+        try:
+            return speeds(measure(c, replace(env, chisel_rs=binary, side=side, flame=None)))
+        except Exception as e:
+            return {"error": str(e) or type(e).__name__}
+
+    pairs = [{"head": speeds(result), "base": one("base", env.chisel_base)}]
+    if vpn_perf.shortfalls(pairs):
+        base = one("base-2", env.chisel_base)
+        pairs.append({"head": one("head-2", env.chisel_rs), "base": base})
+    return pairs
+
+
 def run_all(args):
     work = Path(tempfile.mkdtemp(prefix="vpn-bench-"))
     logs = Path(args.logs)
@@ -1080,7 +1106,7 @@ def run_all(args):
         procs = Procs(logdir=logs)
         env = Env(
             work, procs, args.chisel_rs, args.chisel_go, f"bench-{os.getpid()}.example.org",
-            chisel_classical=args.chisel_classical, profile=profile, wait=args.wait,
+            chisel_classical=args.chisel_classical, chisel_base=args.chisel_base, profile=profile, wait=args.wait,
             probe=netem.probe_timeout(),
             headscale=args.headscale, tailscale_dir=args.tailscale_dir,
             flame=vpn_flame.Recorder(args.flame) if args.flame else None,
@@ -1101,6 +1127,9 @@ def run_all(args):
             except Exception as e:  # one contender failing must not stop the rest
                 results[profile][c.name] = {"error": str(e) or type(e).__name__}
                 print(f"   failed: {e}", flush=True)
+            if env.chisel_base and vpn_perf.gated(profile, c.name):
+                measure = lambda c, env: run_contender(c, env, args.duration, args.pings, args.wait)
+                results[profile][c.name]["pairs"] = against_base(c, env, results[profile][c.name], measure)
         procs.stop()
         teardown_topology()
     shutil.rmtree(work, ignore_errors=True)
@@ -1199,6 +1228,7 @@ def main(argv=None):
     r.add_argument("--chisel-go", default="", help="for the go chisel contenders")
     r.add_argument("--flame", default="", help="write perf flamegraphs of the chisel processes here")
     r.add_argument("--chisel-classical", default="", help="chisel-rs built without ML-KEM")
+    r.add_argument("--chisel-base", default="", help="the build the gated rows are compared with")
     r.add_argument("--headscale", default="", help="the headscale binary")
     r.add_argument("--tailscale-dir", default="", help="the directory with tailscale and tailscaled")
     r.add_argument("--profiles", default=",".join(PROFILES))

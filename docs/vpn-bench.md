@@ -94,14 +94,19 @@ particular counts everything the machine is doing. Use a runner.
 ## Regressions
 
 **Nightly.** The `vpn-bench` job fails, naming the rows, when a chisel-rs row of the `lan` or `wan`
-profile is more than 15% below the last run that recorded that row in
-[bench/history](bench/history/) (download or upload), or now fails where it had numbers
-(`scripts/vpn_perf.py gate`). The `lossy` profile is not gated: identical builds differ there by
-several times. `lan` on a shared runner moves too, so read a failure by its flamegraphs and a
-second run before blaming a commit. The newest run that has a row is its baseline, so do not
-record a run of older code (`bench-record --history-only`) after newer ones without expecting
-that. A run dispatched with `build_ref` is not gated. A scheduled run uses the default branch's
-workflow and history.
+profile is more than 15% below the baseline (download or upload), or fails where the baseline
+works (`scripts/vpn_perf.py gate`). The baseline is the commit the newest run in
+[bench/history](bench/history/) measured (`vpn_perf.py baseline`), built in the same job and
+measured right after each row on the same link (`vpn_bench.py run --chisel-base`). Runners differ
+by 20 to 60% between runs, so raw numbers from two runs are not compared; a ratio over go chisel
+of the same run was rejected, since that ratio itself moved by more than half between two runs of
+one day. A row that looks slower is measured a second time, in the other order, and fails only if
+both say so. Not gated: `lossy` (identical builds differ there by several times), the
+`+classical` rows (they would need a second baseline build, and their bulk data takes the same
+path), and rows the baseline cannot run, such as a new mode (the report lists them). A baseline
+that does not build fails the gate as "nothing to compare". Record a run to move the baseline. A
+run dispatched with `build_ref` is not gated. A scheduled run uses the default branch's workflow
+and history.
 
 **Pull requests.** Label one `perf` to run the `lan` profile's chisel-rs rows on `dev` and on the
 pull request's head (the Bench workflow). One comment holds the before and after table and is
