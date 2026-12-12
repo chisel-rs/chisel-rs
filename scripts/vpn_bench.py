@@ -518,6 +518,10 @@ def add_vpn_peer_address():
 TUN_MTU, TUN_JUMBO_MTU = 1400, 9000
 
 
+# The ways each TUN mode's device is opened besides the plain one (see tun_options).
+TUN_VARIANTS = {"vpn-tun": ["offload", "jumbo"], "vpn-l3": ["offload"]}
+
+
 def tun_options(variant):
     """(offloaded frames, device MTU) of a vpn-tun variant: "offload" opens the device with
     IFF_VNET_HDR, "jumbo" does too and raises the MTU, which the client's TCP follows
@@ -960,12 +964,9 @@ def chisel_rs_contenders():
     ]
     out = []
     for label, kind, needs in modes:
-        variants = ["", "ext", "require-pq", "classical"] if kind in ("ws", "socks") else ["", "require-pq", "classical"]
-        if kind == "vpn-tun":
-            variants[1:1] = ["offload", "jumbo"]
-        if kind == "vpn-l3":
-            variants[1:1] = ["offload"]
-        for variant in variants:
+        # The plain tunnels' key exchange variants are compared with --extended alone.
+        ext = ["ext"] if kind in ("ws", "socks") else []
+        for variant in ["", *TUN_VARIANTS.get(kind, []), *ext, "require-pq", "classical"]:
             name = f"chisel-rs {label}" + (f" +{variant}" if variant else "")
             out.append(Contender(name, chisel_contender("chisel_rs", kind, variant), needs))
     return out

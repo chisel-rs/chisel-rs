@@ -39,6 +39,7 @@ VPN_PROFILES = ("lan", "wan")
 # vpn_bench.py's contender id -> the README's name for it, in the README's row order.
 VPN_CONTENDERS = {
     "chisel-rs vpn-tun": "chisel-rs `vpn-tun`",
+    "chisel-rs vpn-l3": "chisel-rs `vpn-l3`",
     "chisel-rs vpn-socks": "chisel-rs `vpn-socks`",
     "wireguard (kernel)": "WireGuard (kernel)",
     "go chisel socks": "Go chisel (`socks`)",
@@ -212,8 +213,11 @@ def vpn_block(doc):
             rows.append(f"| {profile} | {name} | {' | '.join(measured.get(c, '-') for c in VPN_COLUMNS)} |")
     shaped = "".join(f" `{p}` is {tables[p][0]}." for p in VPN_PROFILES if tables[p][0])
     return (
-        "`vpn-tun` is the VPN, a TUN device; `vpn-socks` is a SOCKS5 proxy over the mesh, not a VPN."
-        f"{shaped} For download and upload higher is better; for latency, lower.\n\n"
+        "`vpn-tun` is the VPN, a TUN device; `vpn-l3` is its L3 packet mode (off by default: a TUN at each "
+        "end, IPv6 packets over QUIC datagrams, see [docs/vpn.md](docs/vpn.md#10-the-l3-packet-mode)); "
+        "`vpn-socks` is a SOCKS5 proxy over the mesh, not a VPN."
+        f"{shaped} For download and upload higher is better; for latency, lower. "
+        "A `-` is a row that run did not measure.\n\n"
         + "\n".join(rows)
         + f"\n\nFrom [run {run['id']}]({run['url']}) ({run['date']}, commit `{run['sha'][:7]}`); the full table is in "
         f"[{VPN_DOC}]({VPN_DOC}). A shared hosted runner is noisy: read the ratios, not the digits."

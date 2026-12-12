@@ -280,7 +280,7 @@ jobs:
         run: |
           sudo env "PATH=$PATH" python3 scripts/vpn_bench.py run --flame flame \
             --chisel-rs "$RUNNER_TEMP/chisel-rs" --profiles lan \
-            --only "chisel-rs ws,chisel-rs vpn-socks,chisel-rs vpn-tun" \
+            --only "chisel-rs ws,chisel-rs vpn-socks,chisel-rs vpn-tun,chisel-rs vpn-l3" \
             --logs flame-logs --json flame.json --md flame.md
           sudo chown -R "$USER" flame
           cat flame/README.md >> "$GITHUB_STEP_SUMMARY"

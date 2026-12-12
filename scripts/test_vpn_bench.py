@@ -541,6 +541,21 @@ class Workflow(unittest.TestCase):
         self.assertIn("upload-artifact", self.TEXT)
         self.assertIn("GITHUB_STEP_SUMMARY", self.TEXT)
 
+    def test_it_measures_the_l3_mode_and_profiles_it(self):
+        compare = self.TEXT.split("Run the comparison")[1].split("Install perf")[0]
+        self.assertNotIn("--only", compare)  # every contender, the l3 ones among them
+        flame = self.TEXT.split("Flamegraphs of the chisel client and server")[1]
+        self.assertIn("chisel-rs vpn-l3", flame.split("upload-artifact")[0])
+
+
+class Docs(unittest.TestCase):
+    ROOT = Path(__file__).resolve().parent.parent
+
+    def test_the_contender_table_and_the_results_page_say_what_the_l3_row_is(self):
+        self.assertIn("\n| chisel-rs vpn-l3 |", (self.ROOT / "docs" / "vpn-bench.md").read_text())
+        results = (self.ROOT / "docs" / "bench" / "vpn-compare.md").read_text()
+        self.assertIn("**`vpn-l3`", results.split(vb.START)[0])
+
 
 if __name__ == "__main__":
     unittest.main()

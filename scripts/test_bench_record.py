@@ -49,6 +49,7 @@ class Record(unittest.TestCase):
         self.assertEqual(set(written), {self.history(), self.vpn, self.readme})
         readme = self.readme.read_text()
         self.assertIn("| lan | chisel-rs `vpn-tun` |", readme)
+        self.assertIn("| wan | chisel-rs `vpn-l3` |", readme)
         self.assertIn(RUN["url"].rsplit("/", 1)[1], readme)
         for path in (self.history(), self.vpn):
             text = path.read_text()

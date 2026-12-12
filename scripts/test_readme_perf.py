@@ -20,7 +20,8 @@ VPN_RUN = "48846666983"
 VPN_START = "<!-- VPN:START -->"
 VPN_END = "<!-- VPN:END -->"
 VPN_CONTENDERS = ("chisel-rs ws", "chisel-rs vpn-socks", "chisel-rs vpn-socks +require-pq",
-                  "chisel-rs vpn-tun", "go chisel ws", "go chisel socks", "wireguard (kernel)")
+                  "chisel-rs vpn-tun", "go chisel ws", "go chisel socks", "wireguard (kernel)",
+                  "chisel-rs vpn-l3")
 
 
 def summary(median, p95=None, lo=None, hi=None):
@@ -205,7 +206,7 @@ class ReadmePerf(unittest.TestCase):
     def vpn_block(self):
         return self.read("README.md").split(VPN_START)[1].split(VPN_END)[0]
 
-    def test_vpn_block_compares_the_four_contenders_on_lan_and_wan(self):
+    def test_vpn_block_compares_its_contenders_on_lan_and_wan(self):
         tree(self.root)
         self.assertEqual(run(self.root, "--write").returncode, 0)
         block = self.vpn_block()
@@ -213,14 +214,21 @@ class ReadmePerf(unittest.TestCase):
         rows = [line for line in block.splitlines() if line.startswith(("| lan", "| wan", "| lossy"))]
         self.assertEqual(rows, [
             "| lan | chisel-rs `vpn-tun` | 1103.0 | 1203.0 | 1003.5 |",
+            "| lan | chisel-rs `vpn-l3` | 1107.0 | 1207.0 | 1007.5 |",
             "| lan | chisel-rs `vpn-socks` | 1101.0 | 1201.0 | 1001.5 |",
             "| lan | WireGuard (kernel) | 1106.0 | 1206.0 | 1006.5 |",
             "| lan | Go chisel (`socks`) | 1105.0 | 1205.0 | 1005.5 |",
             "| wan | chisel-rs `vpn-tun` | 2103.0 | 2203.0 | 2003.5 |",
+            "| wan | chisel-rs `vpn-l3` | 2107.0 | 2207.0 | 2007.5 |",
             "| wan | chisel-rs `vpn-socks` | 2101.0 | 2201.0 | 2001.5 |",
             "| wan | WireGuard (kernel) | 2106.0 | 2206.0 | 2006.5 |",
             "| wan | Go chisel (`socks`) | 2105.0 | 2205.0 | 2005.5 |",
         ])
+
+    def test_vpn_block_says_what_the_l3_row_is(self):
+        tree(self.root)
+        run(self.root, "--write")
+        self.assertIn("`vpn-l3` is its L3 packet mode", self.vpn_block())
 
     def test_vpn_block_names_the_run_links_the_full_table_and_warns_of_noise(self):
         tree(self.root)
