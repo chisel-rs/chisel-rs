@@ -845,6 +845,16 @@ fn an_ipv4_packet_over_the_budget_is_answered_with_fragmentation_needed() {
     assert_eq!(sum(&reply[20..]), 0, "the ICMP checksum");
 }
 
+/// RFC 1191 (crs-rqvn review): "fragmentation needed" answers only a packet that asked not to
+/// be fragmented. One without DF is dropped unanswered: decision 0019 never fragments an inner
+/// packet across datagrams (§2), and an error would tell its sender nothing it asked about.
+#[test]
+fn an_ipv4_packet_without_dont_fragment_is_dropped_unanswered() {
+    let mut big = udp4_sized(CLIENT4, REMOTE4, 1400);
+    big[6..8].copy_from_slice(&0u16.to_be_bytes());
+    assert_eq!(too_big(&big, 1300), None);
+}
+
 /// RFC 1122 §3.2.2: no ICMP error about an ICMP error, nor to or from an address that is not
 /// one host.
 #[test]
