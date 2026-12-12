@@ -27,8 +27,8 @@ from pathlib import Path
 THRESHOLD = 0.15
 GATED_PROFILES = ("lan", "wan")
 GATED_ROWS = "chisel-rs "
-# The throughputs: the table's column, the results' key.
-METRICS = {"download": ("download Mbit/s", "down_mbit"), "upload": ("upload Mbit/s", "up_mbit")}
+# The throughputs: their name in a report, their key in the results.
+METRICS = {"download": "down_mbit", "upload": "up_mbit"}
 MARKER = "<!-- vpn-perf -->"
 BOT = "github-actions[bot]"
 
@@ -69,7 +69,7 @@ def shortfalls(pairs):
     if not worked:
         return [f"failed: {usable[-1]['head']['error']}"]
     out = []
-    for metric, (_, key) in METRICS.items():
+    for metric, key in METRICS.items():
         ratios = [(p["head"][key] / p["base"][key], p) for p in worked if p["base"][key] > 0]
         if not ratios:
             continue
@@ -95,7 +95,7 @@ def gate(results):
             compared += 1
             bad += [f"{profile} / {name}: {line}" for line in found]
     limit = f"{THRESHOLD * 100:g}%"
-    note = [f"", f"Without a baseline, so not compared: {', '.join(skipped)}."] if skipped else []
+    note = ["", f"Without a baseline, so not compared: {', '.join(skipped)}."] if skipped else []
     if any_gated and not compared:
         return 2, "VPN regression gate: nothing to compare (no gated row was measured beside a baseline)."
     if bad:
@@ -131,7 +131,7 @@ def compare(before, after, base_sha, head_sha, run_url):
         old, new = before.get(profile, {}), after.get(profile, {})
         for name in dict.fromkeys([*old, *new]):
             out = [f"{profile} / {name}"]
-            for _, key in METRICS.values():
+            for key in METRICS.values():
                 a, a_text = side(old.get(name), key)
                 b, b_text = side(new.get(name), key)
                 change = f"{(b / a - 1) * 100:+.1f}%" if a and b is not None else "n/a"

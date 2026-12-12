@@ -11,22 +11,6 @@ import vpn_bench as vb
 import vpn_perf as perf
 from workflow_jobs import job, top, workflow
 
-HEAD = "| Contender | connect ms | download Mbit/s | upload Mbit/s |\n|---|---:|---:|---:|\n"
-BETTER = "| **Better** | ↓ lower | ↑ higher | ↑ higher |\n"
-
-
-def table(profile, rows):
-    lines = "".join(
-        f"| {name} | 1.0 | {down} | {up} |\n" if up is not None else f"| {name} | failed: {down} |\n"
-        for name, (down, up) in rows.items()
-    )
-    return f"### {profile}\n\n{HEAD}{BETTER}{lines}\n"
-
-
-def pq_table():
-    return "Post-quantum against classical:\n\n| Mode | classical kex |\n|---|---|\n| ws | x |\n"
-
-
 def ok(down, up):
     return {"down_mbit": down, "up_mbit": up, "connect_ms": 1.0, "latency": {"median": 0.1}}
 
