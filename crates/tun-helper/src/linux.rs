@@ -1,7 +1,9 @@
-//! The Linux backend: `/dev/net/tun` for the device, `ip` for the link, addresses and routes.
+//! The Linux backend: `/dev/net/tun` for the device, `ip` for the link, addresses and routes,
+//! `nft` for the NAT table, and `/proc/sys/net/ipv4/conf/<name>/forwarding`.
 //!
-//! `ip` is run by absolute path, with its arguments as an array (never through a shell) and an
-//! empty environment. The names and prefixes in them have been through the protocol's checks.
+//! `ip` and `nft` are run by absolute path, with their arguments as an array (never through a
+//! shell) and an empty environment. The names and prefixes in them have been through the
+//! protocol's checks.
 
 use std::fs::OpenOptions;
 use std::io::{self, Write};
@@ -41,21 +43,46 @@ struct IfReq {
 #[derive(Debug, Default)]
 pub struct Linux;
 
-fn ip(args: &[&str]) -> io::Result<()> {
-    let path = IP_PATHS
+/// Run the tool `name`, found at the first of `paths` that exists, with `args` and an empty
+/// environment, `stdin` written to it; its first line of error output is the error.
+fn run_tool(name: &str, paths: &[&str], args: &[&str], stdin: Option<&str>) -> io::Result<()> {
+    let path = paths
         .iter()
         .find(|p| Path::new(p).exists())
-        .ok_or_else(|| io::Error::other("the ip command was not found"))?;
-    let out = Command::new(path).args(args).env_clear().output()?;
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("the {name} command was not found"),
+            )
+        })?;
+    let mut child = Command::new(path)
+        .args(args)
+        .env_clear()
+        .stdin(if stdin.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    if let (Some(text), Some(mut input)) = (stdin, child.stdin.take()) {
+        input.write_all(text.as_bytes())?;
+    }
+    let out = child.wait_with_output()?;
     if out.status.success() {
         return Ok(());
     }
     let stderr = String::from_utf8_lossy(&out.stderr);
     Err(io::Error::other(format!(
-        "ip {}: {}",
+        "{name} {}: {}",
         args.join(" "),
         stderr.lines().next().unwrap_or("failed")
     )))
+}
+
+fn ip(args: &[&str]) -> io::Result<()> {
+    run_tool("ip", &IP_PATHS, args, None)
 }
 
 /// The IPv4 forwarding switch of the interface `name`, checked again here: only a plain name can
@@ -123,34 +150,11 @@ impl Backend for Linux {
     }
 
     fn apply_nat(&mut self, rules: &crate::nat::Rules) -> io::Result<()> {
-        let Some(nft) = NFT_PATHS.iter().find(|p| Path::new(p).exists()) else {
-            // No nft: no table can be there to remove.
-            return match rules.entries.is_empty() {
-                true => Ok(()),
-                false => Err(io::Error::other("the nft command was not found")),
-            };
-        };
-        let mut child = Command::new(nft)
-            .args(["-f", "-"])
-            .env_clear()
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()?;
         let script = crate::nat::script(rules);
-        child
-            .stdin
-            .take()
-            .expect("piped")
-            .write_all(script.as_bytes())?;
-        let out = child.wait_with_output()?;
-        if out.status.success() {
-            return Ok(());
+        match run_tool("nft", &NFT_PATHS, &["-f", "-"], Some(&script)) {
+            // No nft: no table can be there to remove.
+            Err(e) if e.kind() == io::ErrorKind::NotFound && rules.entries.is_empty() => Ok(()),
+            other => other,
         }
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        Err(io::Error::other(format!(
-            "nft: {}",
-            stderr.lines().next().unwrap_or("failed")
-        )))
     }
 }

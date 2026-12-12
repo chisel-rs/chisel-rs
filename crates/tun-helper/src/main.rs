@@ -115,8 +115,8 @@ mod linux {
 
         // Undo what an earlier run that did not end cleanly left: its table and the forwarding it
         // switched on.
-        Host::new(Some(state.clone()))
-            .cleanup(&mut Linux)
+        let host = Arc::new(Host::new(Some(state)));
+        host.cleanup(&mut Linux)
             .map_err(|e| format!("undoing an earlier run's NAT: {e}"))?;
 
         // Replace a stale socket of an earlier run, and only a socket.
@@ -135,7 +135,6 @@ mod linux {
         eprintln!("chisel-tun-helper: serving {}", socket.display());
 
         let policy = Arc::new(policy);
-        let host = Arc::new(Host::new(Some(state)));
         let live = Arc::new(AtomicUsize::new(0));
         for stream in listener.incoming() {
             let Ok(stream) = stream else { continue };

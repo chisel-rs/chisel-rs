@@ -267,10 +267,7 @@ pub fn valid_iface(name: &str) -> Result<(), ProtocolError> {
 /// Whether `name` is an interface name the helper will touch: at most [`MAX_NAME`] bytes of
 /// letters, digits, `-`, `_` and `.`, and starting with `prefix` (so it can never name `eth0`).
 pub fn valid_name(name: &str, prefix: &str) -> Result<(), ProtocolError> {
-    let plain = name
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
-    if name.is_empty() || name.len() > MAX_NAME || !plain || !name.starts_with(prefix) {
+    if valid_iface(name).is_err() || !name.starts_with(prefix) {
         return Err(ProtocolError(format!(
             "invalid name {name:?}: at most {MAX_NAME} letters, digits, - _ . starting with {prefix:?}"
         )));
