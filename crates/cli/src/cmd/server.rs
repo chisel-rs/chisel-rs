@@ -805,6 +805,42 @@ mod helper_tests {
         }
     }
 
+    /// crs-rqvn review: the helper guards the device's forwarding only while its connection
+    /// lives. The server hears when it goes (so it can stop, closing the device), and hears
+    /// nothing while it stays.
+    #[tokio::test]
+    async fn the_server_hears_when_the_helper_goes() {
+        use std::io::Read;
+        use std::os::fd::AsRawFd;
+        use std::time::Duration;
+
+        let (helper, _recorded, done) = served(true);
+        let (l3, _device) = opened(helper);
+        let quiet = tokio::time::timeout(Duration::from_millis(200), l3.lost()).await;
+        assert!(quiet.is_err(), "a live helper is not lost: {quiet:?}");
+        drop(l3);
+        done.join().unwrap();
+
+        // A helper that hands over the device, then dies.
+        let (client, mut server) = UnixStream::pair().unwrap();
+        let dies = thread::spawn(move || {
+            let mut line = [0u8; 64];
+            let n = server.read(&mut line).unwrap();
+            assert!(line[..n].starts_with(b"open-tun "));
+            let (tun, _kernel) = UnixDatagram::pair().unwrap();
+            chisel_tun_helper::fdpass::send_with_fd(&server, b"ok\n", tun.as_raw_fd()).unwrap();
+        });
+        let (l3, _device) = opened(TunHelper::from_stream(client));
+        dies.join().unwrap();
+        let why = tokio::time::timeout(Duration::from_secs(5), l3.lost())
+            .await
+            .expect("the server hears the helper go");
+        assert!(
+            why.contains("--vpn-helper") && why.contains("closed"),
+            "{why}"
+        );
+    }
+
     /// A helper started without `--allow-nat` refuses the masquerade, and the server's error
     /// says why.
     #[tokio::test]
