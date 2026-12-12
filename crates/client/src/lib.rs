@@ -6,8 +6,6 @@
 #![deny(unsafe_code)]
 
 mod connect;
-#[doc(hidden)]
-pub mod control;
 #[cfg(feature = "ext")]
 mod ext;
 mod handle;

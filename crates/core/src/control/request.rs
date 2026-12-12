@@ -1,20 +1,31 @@
-//! One HTTP/1.1 request over a verified TLS connection: the CLI's way to the control plane's
-//! API (decision 0023 §4 item 1, crs-jnep.25), built on the same `tokio-rustls` client the
-//! `wss://` upgrade uses, so the CLI needs no HTTP client crate.
+//! The control plane's sign-in request: the one HTTPS exchange `chisel control login` makes per
+//! step (decision 0023 §4, crs-jnep.25). It is not a general HTTP client and nothing else should
+//! use it.
 //!
-//! Deliberately small: one request per connection (`Connection: close`), a body framed only by
-//! `Content-Length` (a chunked or unframed response is refused), every response capped at a
-//! size the caller gives, and the whole exchange under one timeout. The response is read from
-//! the network, so its parser refuses anything it does not fully understand.
+//! It speaks HTTP/1.1 over rustls, the TLS library `wss://` uses, always verifying the service's
+//! certificate and name against the system's roots or `--tls-ca`; there is no way to turn that
+//! off. It is deliberately small and blocking (the CLI makes one request at a time): one request
+//! per connection (`Connection: close`), a body framed only by `Content-Length` (a chunked or
+//! unframed response is refused), a connect, read and write timeout, an overall deadline, and a
+//! size cap checked before any byte past it is kept. The response comes from the network, so its
+//! parser refuses anything it does not fully understand.
 
-use std::io;
+use std::io::{self, Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio_rustls::TlsConnector;
-use tokio_rustls::rustls::ClientConfig;
-use tokio_rustls::rustls::pki_types::ServerName;
+use rustls::pki_types::ServerName;
+use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
+use serde_json::Value;
+
+use super::Origin;
+
+/// The largest answer kept from the service.
+pub const MAX_RESPONSE: usize = 64 * 1024;
+
+/// How long connecting, each read or write, and the whole exchange may take.
+pub const TIMEOUT: Duration = Duration::from_secs(30);
 
 /// A request to send.
 #[derive(Debug, Clone, Copy)]
@@ -169,41 +180,174 @@ fn parse_status(line: &str) -> Result<u16, String> {
     }
 }
 
-/// Sends `request` over a TLS connection on `tcp`, verifying `server_name` with `config`, and
-/// reads the response: at most `max` bytes, all within `timeout`.
-pub async fn request<S>(
-    tcp: S,
-    server_name: ServerName<'static>,
-    config: Arc<ClientConfig>,
-    request: &Request<'_>,
-    max: usize,
-    timeout: Duration,
-) -> io::Result<Response>
-where
-    S: AsyncRead + AsyncWrite + Unpin,
-{
-    let bytes =
-        encode_request(request).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-    let exchange = async {
-        let mut tls = TlsConnector::from(config).connect(server_name, tcp).await?;
-        tls.write_all(&bytes).await?;
-        tls.flush().await?;
-        let mut raw = Vec::new();
-        let read = (&mut tls).take(max as u64 + 1).read_to_end(&mut raw).await;
-        // A server that closes without TLS's close_notify still sent a framed response:
-        // Content-Length, checked below, is what says it is whole.
-        match read {
-            Err(e) if e.kind() != io::ErrorKind::UnexpectedEof || raw.is_empty() => return Err(e),
-            _ => {}
+/// An answer: its status and its JSON body (`null` when empty).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Reply {
+    pub status: u16,
+    pub body: Value,
+}
+
+impl Reply {
+    /// The service's refusal code, from `{"error":{"code","text"}}`.
+    pub fn error_code(&self) -> Option<&str> {
+        self.body["error"]["code"].as_str()
+    }
+
+    /// The service's refusal, for the operator: its text, else its status.
+    pub fn error(&self) -> String {
+        match self.body["error"]["text"].as_str() {
+            Some(text) => format!("{text} ({})", self.error_code().unwrap_or("error")),
+            None => format!("status {}", self.status),
         }
-        parse_response(&raw, max).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
-    };
-    tokio::time::timeout(timeout, exchange).await.map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::TimedOut,
-            format!("no answer within {timeout:?}"),
-        )
-    })?
+    }
+}
+
+/// The sign-in API of the control plane at one origin.
+pub struct Api<'a> {
+    origin: &'a Origin,
+    config: Arc<ClientConfig>,
+    timeout: Duration,
+    max: usize,
+}
+
+impl<'a> Api<'a> {
+    /// Checks the service's certificate against the PEM bundle `tls_ca`, or the system's roots.
+    pub fn new(origin: &'a Origin, tls_ca: Option<&str>) -> Result<Api<'a>, String> {
+        let roots = match tls_ca.filter(|p| !p.is_empty()) {
+            Some(path) => {
+                let pem = std::fs::read(path).map_err(|e| format!("--tls-ca {path}: {e}"))?;
+                let mut roots = RootCertStore::empty();
+                if crate::tls::add_pem_certs(&mut roots, &pem) == 0 {
+                    return Err(format!("--tls-ca {path}: no certificate in it"));
+                }
+                roots
+            }
+            None => crate::tls::system_roots(),
+        };
+        let config = ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        Ok(Api {
+            origin,
+            config: Arc::new(config),
+            timeout: TIMEOUT,
+            max: MAX_RESPONSE,
+        })
+    }
+
+    /// `GET path`.
+    pub fn get(&self, path: &str, bearer: Option<&str>) -> Result<Reply, String> {
+        self.call("GET", path, bearer, None)
+    }
+
+    /// `POST path` with a JSON body.
+    pub fn post(&self, path: &str, bearer: Option<&str>, body: &Value) -> Result<Reply, String> {
+        self.call("POST", path, bearer, Some(body))
+    }
+
+    fn call(
+        &self,
+        method: &str,
+        path: &str,
+        bearer: Option<&str>,
+        body: Option<&Value>,
+    ) -> Result<Reply, String> {
+        let origin = self.origin;
+        let authorization = bearer.map(|token| format!("Bearer {token}"));
+        let headers: Vec<(&str, &str)> = authorization
+            .iter()
+            .map(|value| ("Authorization", value.as_str()))
+            .collect();
+        let text = body.map(Value::to_string).unwrap_or_default();
+        let request = Request {
+            method,
+            host: origin.authority(),
+            path,
+            headers: &headers,
+            body: text.as_bytes(),
+            content_type: body.map(|_| "application/json"),
+        };
+        let response = self
+            .exchange(&request)
+            .map_err(|e| format!("{origin}: {e}"))?;
+        let body = if response.body.is_empty() {
+            Value::Null
+        } else {
+            serde_json::from_slice(&response.body).map_err(|_| {
+                format!(
+                    "{origin} answered status {} with something that is not JSON",
+                    response.status
+                )
+            })?
+        };
+        Ok(Reply {
+            status: response.status,
+            body,
+        })
+    }
+
+    /// One request on a new verified TLS connection, within the limits.
+    fn exchange(&self, request: &Request<'_>) -> io::Result<Response> {
+        let bytes =
+            encode_request(request).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        let deadline = Instant::now() + self.timeout;
+        let tcp = connect(&self.origin.dial(), self.timeout)?;
+        tcp.set_read_timeout(Some(self.timeout))?;
+        tcp.set_write_timeout(Some(self.timeout))?;
+        let name = ServerName::try_from(self.origin.host().to_owned())
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        let connection =
+            ClientConnection::new(Arc::clone(&self.config), name).map_err(io::Error::other)?;
+        let mut tls = StreamOwned::new(connection, tcp);
+        tls.write_all(&bytes)?;
+        tls.flush()?;
+        let mut raw = Vec::new();
+        let mut chunk = [0u8; 8192];
+        loop {
+            if Instant::now() > deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "no whole answer in time",
+                ));
+            }
+            let n = match tls.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => n,
+                // A server that closes without TLS's close_notify still sent a framed answer:
+                // Content-Length, checked below, says whether it is whole.
+                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof && !raw.is_empty() => break,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    return Err(io::Error::new(io::ErrorKind::TimedOut, "no answer in time"));
+                }
+                Err(e) => return Err(e),
+            };
+            if raw.len() + n > self.max {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("the answer is over {} bytes", self.max),
+                ));
+            }
+            raw.extend_from_slice(&chunk[..n]);
+        }
+        parse_response(&raw, self.max).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+    }
+}
+
+/// Connects to the first address of `dial` that answers within `timeout`.
+fn connect(dial: &str, timeout: Duration) -> io::Result<TcpStream> {
+    let mut last = io::Error::new(io::ErrorKind::NotFound, format!("{dial}: no address"));
+    for address in dial.to_socket_addrs()? {
+        match TcpStream::connect_timeout(&address, timeout) {
+            Ok(tcp) => return Ok(tcp),
+            Err(e) => last = e,
+        }
+    }
+    Err(last)
 }
 
 #[cfg(test)]
@@ -397,118 +541,119 @@ mod tests {
 
     mod live {
         use super::*;
-        use std::sync::Arc;
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        use tokio::net::{TcpListener, TcpStream};
-        use tokio_rustls::TlsAcceptor;
-        use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
-        use tokio_rustls::rustls::{RootCertStore, ServerConfig};
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+        use rustls::{ServerConfig, ServerConnection};
+        use std::net::TcpListener;
 
-        /// A TLS server for `localhost` that reads one request head and answers `reply`
-        /// (after `delay`); the client config that trusts it.
-        async fn server(
-            reply: Vec<u8>,
-            delay: Duration,
-        ) -> (std::net::SocketAddr, Arc<ClientConfig>) {
+        /// A TLS server for `localhost` that reads one request head and answers `reply` (after
+        /// `delay`); the CA file that trusts it, in `dir`.
+        fn server(reply: Vec<u8>, delay: Duration, dir: &std::path::Path) -> (u16, String) {
             let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
             let der = CertificateDer::from(cert.cert.der().to_vec());
             let key =
                 PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()));
             let config = ServerConfig::builder()
                 .with_no_client_auth()
-                .with_single_cert(vec![der.clone()], key)
+                .with_single_cert(vec![der], key)
                 .unwrap();
-            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let addr = listener.local_addr().unwrap();
-            let acceptor = TlsAcceptor::from(Arc::new(config));
-            tokio::spawn(async move {
-                let (tcp, _) = listener.accept().await.unwrap();
-                let Ok(mut tls) = acceptor.accept(tcp).await else {
-                    return;
-                };
+            let ca = dir.join("ca.pem");
+            std::fs::write(&ca, cert.cert.pem()).unwrap();
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            std::thread::spawn(move || {
+                let (tcp, _) = listener.accept().unwrap();
+                let connection = ServerConnection::new(Arc::new(config)).unwrap();
+                let mut tls = StreamOwned::new(connection, tcp);
                 let mut head = Vec::new();
                 let mut byte = [0u8; 1];
-                while !head.ends_with(b"\r\n\r\n") && tls.read(&mut byte).await.unwrap_or(0) == 1 {
+                while !head.ends_with(b"\r\n\r\n") && tls.read(&mut byte).unwrap_or(0) == 1 {
                     head.push(byte[0]);
                 }
-                tokio::time::sleep(delay).await;
-                let _ = tls.write_all(&reply).await;
-                let _ = tls.shutdown().await;
+                std::thread::sleep(delay);
+                let _ = tls.write_all(&reply);
+                tls.conn.send_close_notify();
+                let _ = tls.flush();
             });
-            let mut roots = RootCertStore::empty();
-            roots.add(der).unwrap();
-            let client = ClientConfig::builder()
-                .with_root_certificates(roots)
-                .with_no_client_auth();
-            (addr, Arc::new(client))
+            (port, ca.to_str().unwrap().to_owned())
         }
 
-        fn get() -> Request<'static> {
-            Request {
-                method: "GET",
-                host: "localhost",
-                path: "/api/v1/info",
-                headers: &[],
-                body: b"",
-                content_type: None,
-            }
+        fn dir(name: &str) -> std::path::PathBuf {
+            let dir = std::env::temp_dir().join(format!(
+                "chisel-control-request-{name}-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            dir
         }
 
-        async fn send(
-            addr: std::net::SocketAddr,
-            name: &str,
-            config: Arc<ClientConfig>,
-            timeout: Duration,
-        ) -> io::Result<Response> {
-            let tcp = TcpStream::connect(addr).await.unwrap();
-            let name = ServerName::try_from(name.to_owned()).unwrap();
-            request(tcp, name, config, &get(), MAX, timeout).await
+        fn ask(host: &str, port: u16, ca: &str, timeout: Duration) -> Result<Reply, String> {
+            let origin = Origin::parse(&format!("https://{host}:{port}")).unwrap();
+            let mut api = Api::new(&origin, Some(ca)).unwrap();
+            api.timeout = timeout;
+            api.max = MAX;
+            api.get("/api/v1", None)
         }
 
-        #[tokio::test]
-        async fn a_request_round_trips_over_verified_tls() {
+        #[test]
+        fn a_request_round_trips_over_verified_tls() {
             let reply = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}".to_vec();
-            let (addr, config) = server(reply, Duration::ZERO).await;
-            let response = send(addr, "localhost", config, Duration::from_secs(5))
-                .await
-                .unwrap();
-            assert_eq!(response.status, 200);
-            assert_eq!(response.body, b"{}");
+            let (port, ca) = server(reply, Duration::ZERO, &dir("ok"));
+            let reply = ask("localhost", port, &ca, Duration::from_secs(5)).unwrap();
+            assert_eq!(
+                reply,
+                Reply {
+                    status: 200,
+                    body: serde_json::json!({})
+                }
+            );
         }
 
-        #[tokio::test]
-        async fn a_certificate_for_another_name_is_refused() {
+        #[test]
+        fn a_certificate_for_another_name_is_refused() {
             let reply = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}".to_vec();
-            let (addr, config) = server(reply, Duration::ZERO).await;
-            let err = send(addr, "control.example", config, Duration::from_secs(5))
-                .await
-                .unwrap_err();
+            let (port, ca) = server(reply, Duration::ZERO, &dir("name"));
+            let err = ask("127.0.0.1", port, &ca, Duration::from_secs(5)).unwrap_err();
             assert!(
-                err.to_string().contains("certificate"),
+                err.contains("certificate"),
                 "not a certificate error: {err}"
             );
         }
 
-        #[tokio::test]
-        async fn a_slow_server_times_out() {
+        #[test]
+        fn a_slow_server_times_out() {
             let reply = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}".to_vec();
-            let (addr, config) = server(reply, Duration::from_secs(5)).await;
-            let err = send(addr, "localhost", config, Duration::from_millis(200))
-                .await
-                .unwrap_err();
-            assert_eq!(err.kind(), io::ErrorKind::TimedOut, "{err}");
+            let (port, ca) = server(reply, Duration::from_secs(5), &dir("slow"));
+            let err = ask("localhost", port, &ca, Duration::from_millis(300)).unwrap_err();
+            assert!(err.contains("in time"), "{err}");
         }
 
-        #[tokio::test]
-        async fn an_oversized_response_is_refused() {
+        #[test]
+        fn an_oversized_response_is_refused() {
             let mut reply =
                 format!("HTTP/1.1 200 OK\r\nContent-Length: {MAX}\r\n\r\n").into_bytes();
             reply.extend(std::iter::repeat_n(b'x', MAX));
-            let (addr, config) = server(reply, Duration::ZERO).await;
-            let err = send(addr, "localhost", config, Duration::from_secs(5))
-                .await
-                .unwrap_err();
-            assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{err}");
+            let (port, ca) = server(reply, Duration::ZERO, &dir("big"));
+            let err = ask("localhost", port, &ca, Duration::from_secs(5)).unwrap_err();
+            assert!(err.contains("over"), "{err}");
+        }
+
+        #[test]
+        fn an_answer_that_is_not_json_is_refused() {
+            let reply = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nnope".to_vec();
+            let (port, ca) = server(reply, Duration::ZERO, &dir("json"));
+            let err = ask("localhost", port, &ca, Duration::from_secs(5)).unwrap_err();
+            assert!(err.contains("not JSON"), "{err}");
+        }
+
+        #[test]
+        fn a_ca_file_with_no_certificate_is_refused() {
+            let dir = dir("noca");
+            let ca = dir.join("empty.pem");
+            std::fs::write(&ca, "").unwrap();
+            let origin = Origin::parse("https://localhost:1").unwrap();
+            let err = Api::new(&origin, ca.to_str()).err().unwrap();
+            assert!(err.contains("no certificate"), "{err}");
         }
     }
 }

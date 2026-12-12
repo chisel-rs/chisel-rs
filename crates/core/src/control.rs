@@ -8,6 +8,8 @@
 //! that relays another service's challenge, or asks for a signature in any other namespace (a
 //! bundle's, a release's), gets nothing.
 
+pub mod request;
+
 use std::fmt;
 use std::path::{Path, PathBuf};
 

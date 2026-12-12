@@ -5,7 +5,7 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use chisel_client::control::{Api, Reply};
+use chisel_core::control::request::{Api, Reply};
 use chisel_core::control::{
     Expected, KeyFile, Origin, Session, Signer, check_challenge, read_certificate, read_session,
     refused_message, session_path, write_session,
@@ -13,7 +13,7 @@ use chisel_core::control::{
 use clap::{Args, Subcommand};
 use serde_json::json;
 
-use super::{block_on, config_file};
+use super::config_file;
 
 #[derive(Subcommand, Debug, Clone)]
 pub enum ControlCommand {
@@ -107,59 +107,57 @@ fn login(origin: &Origin, args: &LoginArgs) -> Result<(), String> {
         tenant,
         operator,
     };
-    block_on(async {
-        let api = Api::new(origin, args.tls_ca.as_deref())?;
-        let asked = json!({"tenant": tenant, "operator": operator});
-        let reply = api.post("/api/v1/login/challenge", None, &asked).await?;
-        if reply.status != 200 {
-            return Err(format!(
-                "{origin} refused to issue a challenge: {}",
-                reply.error()
-            ));
-        }
-        let id = field(&reply, "id", origin)?;
-        let challenge = field(&reply, "challenge", origin)?;
-        let namespace = field(&reply, "namespace", origin)?;
-        let checked =
-            check_challenge(challenge, namespace, expected, now()).map_err(|e| e.to_string())?;
-        println!("Signing in to {origin} as {tenant}/{operator}");
-        println!("  key:       {}", signer.fingerprint());
-        if certificate.is_some() {
-            println!("  with its certificate");
-        }
-        println!("  namespace: {namespace}");
-        let signature = signer.sign(namespace, challenge.as_bytes())?;
-        let mut answer = json!({"id": id, "signature": signature});
-        if let Some(certificate) = &certificate {
-            answer["certificate"] = json!(certificate);
-        }
-        let reply = api.post("/api/v1/login", None, &answer).await?;
-        if reply.error_code() == Some("sign-in-refused") {
-            return Err(refused_message(expected, checked.time, now()));
-        }
-        if reply.status != 200 {
-            return Err(format!("{origin} refused the sign-in: {}", reply.error()));
-        }
-        let token = field(&reply, "token", origin)?.to_owned();
-        let expires = reply.body["expires"]
-            .as_u64()
-            .ok_or_else(|| format!("{origin} answered without \"expires\""))?;
-        let session = Session {
-            origin: origin.to_string(),
-            tenant: tenant.clone(),
-            operator: operator.clone(),
-            token,
-            expires,
-        };
-        write_session(&path, &session)
-            .map_err(|e| format!("cannot keep the session in {}: {e}", path.display()))?;
-        let hours = expires.saturating_sub(now()).div_ceil(3600);
-        println!(
-            "Signed in for {hours} hours; the session is kept in {}",
-            path.display()
-        );
-        Ok(())
-    })
+    let api = Api::new(origin, args.tls_ca.as_deref())?;
+    let asked = json!({"tenant": tenant, "operator": operator});
+    let reply = api.post("/api/v1/login/challenge", None, &asked)?;
+    if reply.status != 200 {
+        return Err(format!(
+            "{origin} refused to issue a challenge: {}",
+            reply.error()
+        ));
+    }
+    let id = field(&reply, "id", origin)?;
+    let challenge = field(&reply, "challenge", origin)?;
+    let namespace = field(&reply, "namespace", origin)?;
+    let checked =
+        check_challenge(challenge, namespace, expected, now()).map_err(|e| e.to_string())?;
+    println!("Signing in to {origin} as {tenant}/{operator}");
+    println!("  key:       {}", signer.fingerprint());
+    if certificate.is_some() {
+        println!("  with its certificate");
+    }
+    println!("  namespace: {namespace}");
+    let signature = signer.sign(namespace, challenge.as_bytes())?;
+    let mut answer = json!({"id": id, "signature": signature});
+    if let Some(certificate) = &certificate {
+        answer["certificate"] = json!(certificate);
+    }
+    let reply = api.post("/api/v1/login", None, &answer)?;
+    if reply.error_code() == Some("sign-in-refused") {
+        return Err(refused_message(expected, checked.time, now()));
+    }
+    if reply.status != 200 {
+        return Err(format!("{origin} refused the sign-in: {}", reply.error()));
+    }
+    let token = field(&reply, "token", origin)?.to_owned();
+    let expires = reply.body["expires"]
+        .as_u64()
+        .ok_or_else(|| format!("{origin} answered without \"expires\""))?;
+    let session = Session {
+        origin: origin.to_string(),
+        tenant: tenant.clone(),
+        operator: operator.clone(),
+        token,
+        expires,
+    };
+    write_session(&path, &session)
+        .map_err(|e| format!("cannot keep the session in {}: {e}", path.display()))?;
+    let hours = expires.saturating_sub(now()).div_ceil(3600);
+    println!(
+        "Signed in for {hours} hours; the session is kept in {}",
+        path.display()
+    );
+    Ok(())
 }
 
 /// A browser's code as the sign-in page shows it: letters, digits and `-`.
@@ -181,7 +179,7 @@ fn approve(origin: &Origin, code: &str, tls_ca: Option<&str>) -> Result<(), Stri
     let session = read_session(&session_file(origin)?, origin, now())?;
     let token = session.token.as_str();
     let api = Api::new(origin, tls_ca)?;
-    let request = block_on(api.get(&format!("/api/v1/browser/requests/{code}"), Some(token)))?;
+    let request = api.get(&format!("/api/v1/browser/requests/{code}"), Some(token))?;
     match request.status {
         200 => {}
         401 => return Err(session_gone(origin)),
@@ -222,11 +220,11 @@ fn approve(origin: &Origin, code: &str, tls_ca: Option<&str>) -> Result<(), Stri
     if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
         return Err("not approved".into());
     }
-    let reply = block_on(api.post(
+    let reply = api.post(
         "/api/v1/browser/approve",
         Some(token),
         &json!({"code": code}),
-    ))?;
+    )?;
     match reply.status {
         200 => {
             println!("Approved.");

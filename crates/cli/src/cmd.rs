@@ -41,9 +41,7 @@ pub fn require_extended(extended: bool, used: &[&str]) -> Result<(), String> {
 
 /// Run `main` on a multi-threaded runtime, as both subcommands do; errors become the line
 /// `main.rs` prints.
-fn block_on<T, E: std::fmt::Display>(
-    main: impl Future<Output = Result<T, E>>,
-) -> Result<T, String> {
+fn block_on<E: std::fmt::Display>(main: impl Future<Output = Result<(), E>>) -> Result<(), String> {
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
