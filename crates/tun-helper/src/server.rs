@@ -107,13 +107,12 @@ fn read_line(stream: &mut impl Read) -> io::Result<Option<String>> {
     }
 }
 
-/// What one connection has: its TUNs, the routes it added to each, and those it switched
-/// forwarding on for. Its masquerades are the [`Host`]'s, under its id.
+/// What one connection has: its TUNs and the routes it added to each. Its masquerades and the
+/// forwarding it switched on are the [`Host`]'s, under its id.
 struct Session<'h> {
     id: u64,
     host: &'h Host,
     tuns: HashMap<String, Vec<Cidr>>,
-    forwarded: std::collections::HashSet<String>,
 }
 
 /// `forward` and `nat` need the helper's `--allow-nat`.
@@ -209,12 +208,7 @@ impl Session<'_> {
             Command::Forward { name, on } => {
                 nat_allowed(policy)?;
                 self.tun(&name)?;
-                backend.set_forwarding(&name, on).map_err(failed)?;
-                if on {
-                    self.forwarded.insert(name);
-                } else {
-                    self.forwarded.remove(&name);
-                }
+                self.host.forward(self.id, &name, on, backend)?;
                 Ok((Reply::Ok, None))
             }
             Command::Nat { name, prefix, oif } => {
@@ -243,15 +237,12 @@ impl Session<'_> {
         }
     }
 
-    /// Forget `name`: remove its masquerades and routes, and switch its forwarding back (best
+    /// Forget `name`: switch its forwarding back, remove its masquerades and its routes (best
     /// effort: the device itself goes with its last descriptor).
     fn release(&mut self, backend: &mut dyn Backend, name: &str) {
         self.host.release(self.id, Some(name), backend);
         for prefix in self.tuns.remove(name).unwrap_or_default() {
             let _ = backend.del_route(name, prefix);
-        }
-        if self.forwarded.remove(name) {
-            let _ = backend.set_forwarding(name, false);
         }
     }
 }
@@ -277,7 +268,6 @@ pub fn serve_connection(
         id: host.connection(),
         host,
         tuns: HashMap::new(),
-        forwarded: Default::default(),
     };
     let result = (|| {
         while let Some(line) = read_line(&mut stream)? {

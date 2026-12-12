@@ -152,8 +152,14 @@ impl Backend for Linux {
     fn apply_nat(&mut self, rules: &crate::nat::Rules) -> io::Result<()> {
         let script = crate::nat::script(rules);
         match run_tool("nft", &NFT_PATHS, &["-f", "-"], Some(&script)) {
-            // No nft: no table can be there to remove.
-            Err(e) if e.kind() == io::ErrorKind::NotFound && rules.entries.is_empty() => Ok(()),
+            // No nft: no table can be there to remove. Anything else needs one: a forwarded TUN
+            // without its drop would forward everything.
+            Err(e)
+                if e.kind() == io::ErrorKind::NotFound
+                    && *rules == crate::nat::Rules::default() =>
+            {
+                Ok(())
+            }
             other => other,
         }
     }

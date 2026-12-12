@@ -35,6 +35,9 @@ pub struct Rules {
     /// Outgoing interfaces whose forwarding the helper switched on: forwarded traffic arriving on
     /// them may only go to the TUNs that masquerade through them.
     pub guarded: Vec<String>,
+    /// TUNs whose forwarding the helper switched on: what they send is forwarded only from their
+    /// masquerades' prefixes out of their interfaces, and anything else from them is dropped.
+    pub forwarded: Vec<String>,
 }
 
 /// The `nft -f` script that makes the table hold `rules` and nothing else, in one transaction.
@@ -44,7 +47,7 @@ pub fn script(rules: &Rules) -> String {
     let t = TABLE;
     // Adding the table first makes the delete succeed when there is none.
     let mut s = format!("add table ip {t}\ndelete table ip {t}\n");
-    if rules.entries.is_empty() {
+    if rules.entries.is_empty() && rules.forwarded.is_empty() {
         return s;
     }
     let mut line = |text: String| {
@@ -60,9 +63,18 @@ pub fn script(rules: &Rules) -> String {
     ));
     for e in &rules.entries {
         line(format!(
-            "add rule ip {t} postrouting ip saddr {} oifname \"{}\" masquerade",
-            e.prefix, e.oif
+            "add rule ip {t} postrouting iifname \"{}\" ip saddr {} oifname \"{}\" masquerade",
+            e.tun, e.prefix, e.oif
         ));
+    }
+    for tun in &rules.forwarded {
+        for e in rules.entries.iter().filter(|e| &e.tun == tun) {
+            line(format!(
+                "add rule ip {t} forward iifname \"{tun}\" ip saddr {} oifname \"{}\" accept",
+                e.prefix, e.oif
+            ));
+        }
+        line(format!("add rule ip {t} forward iifname \"{tun}\" drop"));
     }
     let mut pairs: Vec<(&str, &str)> = Vec::new();
     for e in &rules.entries {
@@ -105,6 +117,8 @@ struct Inner {
     /// Each entry with the connection that added it.
     entries: Vec<(u64, Entry)>,
     guarded: BTreeSet<String>,
+    /// Each TUN whose forwarding is on, with the connection that switched it.
+    forwarded: Vec<(u64, String)>,
 }
 
 impl Inner {
@@ -112,6 +126,7 @@ impl Inner {
         Rules {
             entries: self.entries.iter().map(|(_, e)| e.clone()).collect(),
             guarded: self.guarded.iter().cloned().collect(),
+            forwarded: self.forwarded.iter().map(|(_, t)| t.clone()).collect(),
         }
     }
 
@@ -225,14 +240,58 @@ impl Host {
         Ok(())
     }
 
-    /// Remove connection `conn`'s entries (only those of `tun`, when given).
+    /// Switch connection `conn`'s TUN `tun` forwarding on or off. On, the table first holds it to
+    /// its masquerades (T-L3-5); off, it is switched off before the table lets go of it.
+    pub(crate) fn forward(
+        &self,
+        conn: u64,
+        tun: &str,
+        on: bool,
+        backend: &mut dyn Backend,
+    ) -> Result<(), String> {
+        let mut inner = self.lock();
+        let held = inner.forwarded.iter().any(|(c, t)| *c == conn && t == tun);
+        if !on {
+            backend
+                .set_forwarding(tun, false)
+                .map_err(|e| e.to_string())?;
+            if held {
+                inner.forwarded.retain(|(c, t)| *c != conn || t != tun);
+                self.settle(&mut inner, backend);
+            }
+            return Ok(());
+        }
+        if !held {
+            inner.forwarded.push((conn, tun.to_string()));
+            if let Err(e) = backend.apply_nat(&inner.rules()) {
+                inner.forwarded.pop();
+                self.settle(&mut inner, backend);
+                return Err(e.to_string());
+            }
+        }
+        if let Err(e) = backend.set_forwarding(tun, true) {
+            if !held {
+                inner.forwarded.pop();
+                self.settle(&mut inner, backend);
+            }
+            return Err(e.to_string());
+        }
+        Ok(())
+    }
+
+    /// Remove connection `conn`'s entries and forwarding (only those of `tun`, when given): its
+    /// TUNs' forwarding is switched off first (best effort: the device goes with its last
+    /// descriptor), then the table lets go of them.
     pub(crate) fn release(&self, conn: u64, tun: Option<&str>, backend: &mut dyn Backend) {
         let mut inner = self.lock();
-        let before = inner.entries.len();
-        inner
-            .entries
-            .retain(|(c, e)| *c != conn || tun.is_some_and(|t| e.tun != t));
-        if inner.entries.len() != before {
+        let mine = |c: &u64, name: &str| *c == conn && tun.is_none_or(|t| name == t);
+        let before = inner.entries.len() + inner.forwarded.len();
+        for (_, name) in inner.forwarded.iter().filter(|(c, n)| mine(c, n)) {
+            let _ = backend.set_forwarding(name, false);
+        }
+        inner.forwarded.retain(|(c, n)| !mine(c, n));
+        inner.entries.retain(|(c, e)| !mine(c, &e.tun));
+        if inner.entries.len() + inner.forwarded.len() != before {
             self.settle(&mut inner, backend);
         }
     }
