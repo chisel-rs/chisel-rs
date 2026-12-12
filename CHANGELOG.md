@@ -11,7 +11,7 @@ This is the changelog of chisel-rs, the Rust port. The history of the upstream G
 ### L3 VPN mode (IPv6, routing only, off by default)
 
 - `--vpn-l3` on the server and `--vpn-l3 off|auto|strict` on the client, with `"l3": true` in an identity's `vpn` entry, negotiate decision 0019's L3 packet mode through a new `vpn-l3` capability and an optional `Mode` in the `vpn-setup` request and reply. `auto` falls back to the stream mode when QUIC is not attached; `strict` fails the VPN setup instead. A Go peer, or a chisel-rs peer without the flags, sees nothing new.
-- With a TUN at each end (`--vpn-tun-fd` on `server` too, `vpn` feature, Linux), the L3 mode carries **IPv6 packets** between them in QUIC datagrams, with the source, protocol, flow and `allow` checks per packet and ICMPv6 packet-too-big for oversize ones. Routing and firewalling behind the server's TUN are yours, and the server's own addresses are not yet protected from a destination `allow` covers. First [`lan` numbers](docs/bench/vpn-l3.md): faster download than stream mode, slower upload and connect.
+- With a TUN at each end (`--vpn-tun-fd` on `server` too, `vpn` feature, Linux), the L3 mode carries **IPv6 packets** between them in QUIC datagrams, with the source, protocol, flow and `allow` checks per packet and ICMPv6 packet-too-big for oversize ones. Routing and firewalling behind the server's TUN are yours, and the server's own addresses are not yet protected from a destination `allow` covers. [Numbers](docs/bench/vpn-l3.md) on `lan`, `wan` and `lossy`: not yet faster than stream mode (below it on `wan`, level with it on `lan` upload), with a slower connect; no collapse under loss.
 
 ## [0.4.1] - unreleased
 
