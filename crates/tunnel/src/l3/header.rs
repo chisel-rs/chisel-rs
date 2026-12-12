@@ -128,6 +128,16 @@ pub struct Parsed {
 }
 
 impl Parsed {
+    /// The flow tuple of this packet.
+    pub fn tuple(&self) -> Tuple {
+        Tuple {
+            proto: self.proto,
+            src: self.src,
+            src_port: self.src_port,
+            dst: self.dst,
+            dst_port: self.dst_port,
+        }
+    }
     /// What the policy reads of a packet of the flow `tuple`, such as the one an ICMP error
     /// quotes.
     pub fn of_flow(tuple: Tuple) -> Parsed {

@@ -85,16 +85,7 @@ impl FlowTable {
             (None, Some((ty, _))) if ty != IcmpTypes::of(packet.src.is_ipv6()).reply => {
                 return false;
             }
-            _ => (
-                Tuple {
-                    proto: packet.proto,
-                    src: packet.dst,
-                    src_port: packet.dst_port,
-                    dst: packet.src,
-                    dst_port: packet.src_port,
-                },
-                true,
-            ),
+            _ => (packet.tuple().reversed(), true),
         };
         self.live(key, refresh, now)
     }
@@ -171,11 +162,5 @@ fn outbound_key(packet: &Parsed) -> Option<Tuple> {
     {
         return None;
     }
-    Some(Tuple {
-        proto: packet.proto,
-        src: packet.src,
-        src_port: packet.src_port,
-        dst: packet.dst,
-        dst_port: packet.dst_port,
-    })
+    Some(packet.tuple())
 }

@@ -13,7 +13,7 @@
 //!
 //! and for a packet **toward** the peer from the kernel ([`Engine::to_peer`]): the same header and
 //! protocol checks, then the stateful rule: only a reply to a flow the peer started
-//! ([`FlowTable`]), or what a `reach` rule permits. Every drop is counted, by reason
+//! ([`FlowTable`]), or what an `inbound` rule permits. Every drop is counted, by reason
 //! ([`Counters`]); a malformed packet is never a protocol error and never closes the lane.
 
 pub mod flows;
@@ -62,7 +62,7 @@ pub struct Engine {
     protocols: Protocols,
     /// The flows the peer started.
     flows: FlowTable,
-    /// The flows the network started toward the peer by a `reach` rule (§6.5).
+    /// The flows the network started toward the peer by an `inbound` rule (§6.5).
     inbound: FlowTable,
     /// The session's rate, from the peer and toward it (§6.6).
     rate: Option<[Bucket; 2]>,
@@ -192,7 +192,7 @@ impl Engine {
     }
 
     /// All of §6 on a packet from the peer: the rate, checks 1 to 3, then a reply to a flow
-    /// the network started by a `reach` rule that still holds, or `policy.allow` (check 4),
+    /// the network started by an `inbound` rule that still holds, or `policy.allow` (check 4),
     /// which records the flow it opens.
     pub fn admit_from_peer(
         &mut self,
@@ -232,8 +232,8 @@ impl Engine {
 
     /// All of §6 on a packet toward the peer from the kernel: the rate, the header and
     /// protocol checks, then a reply to a flow the peer started that its `allow` still
-    /// covers (or an ICMP error about one), or a new flow `policy.reach` permits, which is
-    /// recorded so the peer's replies pass.
+    /// covers (or an ICMP error about one), a new flow `policy.inbound` permits, which is
+    /// recorded so the peer's replies pass, or an ICMP error about the peer's reply in one.
     pub fn admit_to_peer(
         &mut self,
         packet: &[u8],

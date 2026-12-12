@@ -1,5 +1,5 @@
 //! Checks 4 to 6 of decision 0019 §6 as the engine sees them: the node's own policy behind a
-//! trait ([`Policy`]: `allow`, the internal-address rule and `reach`), the per-session rate
+//! trait ([`Policy`]: `allow`, the internal-address rule and `inbound`), the per-session rate
 //! ([`Bucket`]) and the rate-limited log of drops ([`DropLog`]). The node's files decide; the
 //! engine asks.
 
