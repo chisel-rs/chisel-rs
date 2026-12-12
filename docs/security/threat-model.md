@@ -304,7 +304,8 @@ never see any of it: every symmetric feature is extended-mode and negotiated (00
 A new trust boundary: **two nodes talk over a QUIC connection the server does not see**, set up by an
 introducer that is trusted to deliver messages and to restrict, never to authenticate. A node that opts in
 also accepts inbound UDP from the internet while an introduction is live. Everything is off unless both
-nodes and the introducer run `--direct` and each of the three grants it from its own file.
+nodes and the introducer run `--direct` and each of the three grants it from its own file. A pair may further
+opt in to mesh resilience, which lets its path outlive the introducer (0018 Amendment 1).
 
 | Id | Threat | Mitigation (design) |
 |---|---|---|
@@ -315,9 +316,10 @@ nodes and the introducer run `--direct` and each of the three grants it from its
 | T-DIR-5 | **I**: addresses, local ones above all, are disclosed | off by default; `--direct-share` bounds the types, `local` only when asked, and a per-peer entry can share less (0018 §6). Accepted: a direct peer learns the public address it connects to |
 | T-DIR-6 | **D**: candidates aim a node's packets at a third party, or probe its own network | candidates only between granted, authenticated parties and the introducer; loopback, link-local, multicast and unspecified refused; at most 8 per node; bounded attempts with backoff; introductions rate-limited per identity (0018 §2, §3). Residual: a few QUIC Initials per round to an address a granted peer or the introducer chose |
 | T-DIR-7 | **I**: a classical handshake where post-quantum was required | `--require-pq` restricts the direct path's TLS groups to the hybrids; the fallback is the relayed path, held to the same flag (0018 §4) |
-| T-DIR-8 | **E**: a revoked node keeps its direct path | a node's reload closes it at once; the introducer revokes it; with the introducer gone it lives at most 60 s (0018 §6, §8). Residual: a node that only the introducer's files dropped keeps it until the revoke arrives or the 60 s ends |
+| T-DIR-8 | **E**: a revoked node keeps its direct path | a node's reload closes it at once; the introducer revokes it; with the introducer gone it lives at most 60 s, unless both ends opted in to mesh resilience, T-DIR-11 (0018 §6, §8). Residual: a node that only the introducer's files dropped keeps it until the revoke arrives or the 60 s ends |
 | T-DIR-9 | **E**: admin reached over a direct path without the node's consent | the node's own identities file: unexpired `admin` grant, `direct` field and the authenticated key; `--admin`, signatures, limits and audit as on a session (0018 §9) |
 | T-DIR-10 | **T**: a moved stream or a second lane lets data be injected or reordered | every lane is an authenticated, encrypted connection of the same flow's two ends; moves are ordered on the control channel by byte offset; datagram flows promise no order (0018 §7) |
+| T-DIR-11 | **E**: a node the introducer revoked keeps, or gets back, a direct path while its peer cannot reach the introducer | off by default, each node's own flag with a per-peer override; removing the key or grant from the node's own file closes it at once; a revocation is sent to each end still connected; re-admission only under the introduction already held, with key authentication against current files, and ends on restart (0018 Amendment 1). Accepted for opted-in pairs: a peer cut off from the introducer, which an attacker who blocks its session can bring about, keeps and re-admits the node until it reconnects, restarts or its own file changes |
 
 ### 4.14 Invite and join (0015 §16, built in v0.4.1)
 

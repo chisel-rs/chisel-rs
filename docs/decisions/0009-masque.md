@@ -1,7 +1,8 @@
-# 0009: HTTP/3 MASQUE transport (CONNECT-UDP, CONNECT-IP) as an extension (v0.3)
+# 0009: HTTP/3 MASQUE transport (CONNECT-UDP, CONNECT-IP) as an extension (v0.8)
 
-Status: proposed (bead crs-10g.13, epic crs-10g). Design only; the orchestrator reviews it
-before a spike or any implementation.
+Status: proposed (bead crs-10g.13, epic crs-10g), scheduled for release v0.8 (the maintainer,
+2026-12-12; [decision log](#decision-log)). Design only; the orchestrator reviews it before a spike or any
+implementation.
 
 Builds on [0005](0005-extension-mode.md) (extension mode and the capability offer: extensions
 only add) and [0006](0006-client-key-identity.md) (ed25519 client identity and the per-identity
@@ -386,3 +387,10 @@ question 1).
    network that UDP is blocked?
 6. Congestion control: quinn's default versus BBR, decided jointly with 0008 from the Bench
    results.
+
+## Decision log
+
+| Date | Question | Decision (the maintainer) |
+|---|---|---|
+| 2026-12-12 | 1. Product: when is MASQUE wanted | MASQUE moves to release v0.8. |
+| 2026-12-12 | 2 to 6 | Not decided: they stay open. |

@@ -1,7 +1,8 @@
-# 0018: Direct paths between nodes (v0.5)
+# 0018: Direct paths between nodes (v0.7)
 
-Status: proposed (bead crs-2iw4, label design, v0.5). Design only: the code comes from the beads of
-"Implementation order", cut on acceptance. It builds on [0008](0008-quic-data-path.md) (the QUIC data path,
+Status: proposed (bead crs-2iw4, label design, release v0.7). The maintainer answered all eight open
+questions on 2026-12-12 ([decision log](#decision-log)); [Amendment 1](#amendment-1-mesh-resilience) adds
+mesh resilience. Design only: the code comes from the beads of "Implementation order", cut on acceptance. It builds on [0008](0008-quic-data-path.md) (the QUIC data path,
 whose amendment 1 §A6 reserved this) and [0017](0017-role-symmetry.md) (role symmetry, the peers file, the
 node model), and it answers the VPN-over-QUIC question of crs-ueue. It also covers the idea of crs-agsy.
 
@@ -211,7 +212,7 @@ changes in the meantime.
 An introduction lives while both nodes' sessions with the introducer do. When one drops, the direct
 connection is kept for **60 s**: if the node reconnects and the introducer re-affirms the introduction under
 its current files, flows continue; otherwise the nodes close it (question 4). Each node enforces the timer
-itself. A node's own reload (a removed key or grant) closes the connection at once, with or without the
+itself, and a node may opt out of it ([Amendment 1](#amendment-1-mesh-resilience)). A node's own reload (a removed key or grant) closes the connection at once, with or without the
 introducer.
 
 ### 9. Remote node admin over a direct path (0017 question 5, route 2)
@@ -273,8 +274,13 @@ unchanged; an introducer that substitutes a key, an address or wider rules gets 
 - The introducer needs a UDP listener. A server behind a TCP-only front cannot introduce `reflexive`
   candidates; nothing else changes for it.
 - The threat model gains §4.13.
+- A pair that opts in to mesh resilience outlives its introducer, and the introducer's revocation of it is no
+  longer bounded in time ([Amendment 1](#amendment-1-mesh-resilience)).
 
-## Open questions for review, with a recommendation each
+## Open questions and the maintainer's decisions
+
+All eight are answered: each question below keeps its recommendation, and the [decision log](#decision-log)
+says what was decided.
 
 1. **What does `--direct` share by default?** `ipv6,reflexive`, or nothing until `--direct-share` is given.
    **Recommendation: `ipv6,reflexive`.** They are addresses the peer sees on connecting anyway; `local`,
@@ -299,3 +305,70 @@ unchanged; an introducer that substitutes a key, an address or wider rules gets 
 8. **Add a UDP packet relay on the server, so a relayed pair keeps end-to-end encryption?**
    **Recommendation: no.** The relay stays the session path, as asked, with MASQUE as another form of it; a
    packet relay is its own design if wanted.
+
+## Decision log
+
+| Date | Question | Decision (the maintainer) |
+|---|---|---|
+| 2026-12-12 | 1. What `--direct` shares by default | **As recommended:** `ipv6,reflexive`; `local` stays opt-in. |
+| 2026-12-12 | 2. Node key as the TLS key, or a signature by it | **As recommended:** the node key signs an ephemeral TLS key (§4). |
+| 2026-12-12 | 3. A grant of its own for introductions | **As recommended:** its own `direct` field, apart from `reach` (§5). |
+| 2026-12-12 | 4. A direct path when a node loses the introducer | **Amended:** by default it survives for 60 s (§8). A node may opt in to mesh resilience, keeping its direct paths until they fail, and its peers may opt in to re-admitting it among themselves after a failure ([Amendment 1](#amendment-1-mesh-resilience)). |
+| 2026-12-12 | 5. Moving live TCP streams | **As recommended:** new streams in D6; moving live ones is D7, last and measured first (§7). |
+| 2026-12-12 | 6. Authenticate at QUIC, or a nested SSH session | **As recommended:** at QUIC (§4). |
+| 2026-12-12 | 7. Router port mapping | Opt-in and much later, with PCP and NAT-PMP first. No UPnP by default. |
+| 2026-12-12 | 8. A UDP packet relay on the server | No custom UDP packet relay. The end-to-end relayed form is MASQUE ([0009](0009-masque.md)) only. |
+
+## Amendment 1: mesh resilience
+
+Added 2026-12-12 (bead crs-ivp8.1), from the answer to question 4. It adds to §6 and §8 and to the
+threat model's §4.13. Design only. Without the two flags below, §8 stands: 60 s.
+
+### A1. The two opt-ins, both off by default
+
+| Flag (client and server) | Meaning |
+|---|---|
+| `--direct-resilient` | when this node loses the introducer, keep its direct paths until each path itself fails (§3: the 60 s idle timeout), and try to get a failed one back |
+| `--direct-readmit` | also take a peer back after the path to it fails, without the introducer. Implies `--direct-resilient` |
+
+Both need `--direct`, and both libraries gain `Config.direct_resilient` and `Config.direct_readmit`. The
+`direct` object of a peers or identities entry takes `resilient` and `readmit`, which override the flags for
+that peer. Either role may set either (0017).
+
+**Which side opts in:** each node, for its own end, from its own flags and files. Neither the introducer nor
+the peer can switch it on. Each node runs its own timer, so a path outlives the 60 s only if **both** ends
+are resilient, and a failed one comes back only if the peer also re-admits.
+
+### A2. Re-admission after a failure
+
+- Only the same pair, under the same introduction: its id and the flow rules the introducer last sent, which
+  are never widened.
+- Both ends connect and accept as in §3, to the other's last candidates and the address the failed path used,
+  with §3's backoff. If both addresses have changed, they wait for the introducer.
+- §4 applies unchanged: each node authenticates the other by the key in its own current file, and
+  `--require-pq` holds.
+- The introduction is kept in memory only, so a restart of either node ends it.
+- **No peer vouches for another**, and no introduction is passed on: grants never compose (§5).
+- It applies to two-node direct paths. The node-and-own-peer upgrade (§3) still ends with its session.
+- While the introducer is away there is no relayed path to fall back to, so flows on a failed path end (§7).
+- A node logs one line when it keeps a path past 60 s, and one when it re-admits a peer.
+
+### A3. How revocation still reaches a resilient path
+
+- **The node's own files.** A reload that removes the key or the grant closes the connection at once and
+  forgets the introduction, so it is never re-admitted (§8).
+- **The introducer, through either end.** A revocation is not a lost session. The introducer sends
+  `direct-revoke@D` to every node of the pair that still holds a session, and a resilient node obeys it. So a
+  node revoked at the introducer, whose own session is closed, loses the path at the other end.
+- **On reconnecting.** A node reports each path it kept with `direct-state@D`. The introducer re-affirms it
+  under its current files or revokes it, and a node closes what is not re-affirmed.
+- **What it does not reach:** a peer that cannot reach the introducer learns of no revocation for as long as
+  it stays cut off. Removing the key from that node's own file is then the only way.
+
+### A4. What the threat model gains and loses
+
+- **Gained:** availability. A restart of the introducer, or a partition from it, longer than 60 s no longer
+  cuts the flows between opted-in nodes.
+- **Lost:** the introducer's revocation of such a pair is no longer bounded at 60 s (T-DIR-8, T-DIR-11), and
+  anyone who can block a node's session to the introducer can delay it. The node also accepts inbound QUIC for
+  longer, and the introducer's log does not show a re-admission; the two nodes' logs do.
