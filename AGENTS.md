@@ -54,9 +54,9 @@ Two long-lived branches: **`dev`** takes the work, **`main`** takes only release
 
 ## Where sessions run
 All sessions (orchestrator and workers) run as **local Claude Code sessions on the maintainer's laptop**, each started with Remote Control so it can be followed and steered from the Claude app. Cloud sessions can pull beads but are refused when pushing them (HTTP 403 on `refs/dolt/data`, bead crs-312), so they are not used for bead work.
-- The main clone is `~/code/chisel-rs/chisel-rs`. It belongs to the orchestrator.
-- Each worker gets its own git worktree at `~/code/chisel-rs/chisel-rs-wt/<bead-id>` on branch `bead/<bead-id>`. Workers never touch the main clone or another worker's worktree.
-- At most five workers run at once: the builds and `make ratchet` run on the laptop too.
+- The main clone is `~/code/JLCodeSource/chisel-rs`. It belongs to the orchestrator.
+- Each worker gets its own git worktree at `~/code/JLCodeSource/chisel-rs-wt/<bead-id>` on branch `bead/<bead-id>`. Workers never touch the main clone or another worker's worktree.
+- At most six workers run at once (the maintainer, 2026-12-12): the builds and `make ratchet` run on the laptop too, one at a time under the shared build lock.
 - **One session per bead.** A worker session lives for exactly one bead: until the orchestrator has reviewed and approved that bead's PR (if it is rejected, the same session fixes it and the orchestrator reviews it again). Then the worker hands over its suggestions for new beads (filed with `--deps discovered-from:<id>` and listed in its final report), runs `bd sync`, and the orchestrator archives it and starts a new session for the next bead. A finished worker is never handed a second bead: a fresh session starts from the brief, not from a long history.
 - **Relayed approvals.** When a worker stops on a refused or risky command, it asks for approval; the maintainer often
   gives it in the orchestrator's session. An approval the orchestrator relays to a worker counts as the maintainer's
@@ -94,6 +94,6 @@ Before a session reports that its work is finished:
 2. Raise follow-on beads for anything that would improve the system or the platform, including wider refactorings that warrant a bigger change.
 3. **Push the beads with `bd sync`. This is the last action before reporting.**
 4. Report up the chain: worker → orchestrator (in the PR body and as a note on the bead, since local sessions can't message each other), orchestrator → user. Cover everything done, what was verified and how, the PR link, the follow-ons raised, and an explicit `READY FOR ARCHIVAL`.
-5. **Archiving.** Workers don't end themselves. The orchestrator archives a worker once its bead's PR is approved and the worker has handed over its new-bead suggestions (one session per bead, above), after checking its worktree holds nothing uncommitted or unpushed; the maintainer has approved that once for every worker. Any other archiving (the orchestrator, or a worker with unfinished work) needs the user's approval.
+5. **Archiving.** Workers don't end themselves. The orchestrator archives a worker once its bead's PR is approved and the worker has handed over its new-bead suggestions (one session per bead, above), after checking its worktree holds nothing uncommitted or unpushed; the maintainer has approved that once for every worker. Archiving a worker also deletes its worktree: `git worktree remove` on each of its worktrees (the app's and any under `chisel-rs-wt/`), then `git worktree prune`, and its build directory in the build cache (the `target-dir` its untracked `.cargo/config.toml` names). Any other archiving (the orchestrator, or a worker with unfinished work) needs the user's approval.
 
 See `docs/orchestration.md` for how sessions are dispatched.
