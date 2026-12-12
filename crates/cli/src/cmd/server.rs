@@ -527,21 +527,35 @@ const L3_TUN_MTU: usize = 1500;
 /// `--vpn-helper`: the L3 device the TUN helper opened, the connection that holds its routes
 /// and rules (they go when it closes), and the tasks that carry its packets.
 #[cfg(all(feature = "vpn", target_os = "linux"))]
-pub struct L3Helper {
+pub struct L3Helper<T = chisel_rs::client::vpn::TunTasks> {
     helper: chisel_rs::client::vpn::TunHelper,
-    _tasks: chisel_rs::client::vpn::TunTasks,
+    _tasks: T,
 }
 
 #[cfg(all(feature = "vpn", target_os = "linux"))]
 impl L3Helper {
     /// Open the L3 device through `helper`; its packet device, for the server's config.
     fn open(
-        mut helper: chisel_rs::client::vpn::TunHelper,
+        helper: chisel_rs::client::vpn::TunHelper,
     ) -> Result<(L3Helper, chisel_rs::server::PacketDevice), String> {
+        L3Helper::open_with(helper, |fd| {
+            chisel_rs::client::vpn::Tun::from_fd(L3_TUN, L3_TUN_MTU, fd)?.into_device(1024)
+        })
+    }
+}
+
+#[cfg(all(feature = "vpn", target_os = "linux"))]
+impl<T> L3Helper<T> {
+    /// Open the L3 device through `helper`, and `adopt` the descriptor it hands over: the
+    /// packet device, and what carries its packets for as long as the server runs.
+    fn open_with(
+        mut helper: chisel_rs::client::vpn::TunHelper,
+        adopt: impl FnOnce(
+            std::os::fd::OwnedFd,
+        ) -> std::io::Result<(chisel_rs::server::PacketDevice, T)>,
+    ) -> Result<(L3Helper<T>, chisel_rs::server::PacketDevice), String> {
         let fd = helper.open_tun(L3_TUN, L3_TUN_MTU).map_err(helper_failed)?;
-        let tun =
-            chisel_rs::client::vpn::Tun::from_fd(L3_TUN, L3_TUN_MTU, fd).map_err(helper_failed)?;
-        let (device, tasks) = tun.into_device(1024).map_err(helper_failed)?;
+        let (device, tasks) = adopt(fd).map_err(helper_failed)?;
         let l3 = L3Helper {
             helper,
             _tasks: tasks,
@@ -645,8 +659,9 @@ mod helper_tests {
     use super::*;
     use chisel_core::vpn::pool::Pool;
     use chisel_rs::client::vpn::TunHelper;
+    use chisel_rs::server::{DeviceEnd, PacketDevice, packet_device};
     use chisel_tun_helper::nat::{Host, Rules};
-    use chisel_tun_helper::protocol::Cidr;
+    use chisel_tun_helper::protocol::{Cidr, Frames};
     use chisel_tun_helper::server::{Backend, Policy, serve_connection};
     use std::io;
     use std::net::IpAddr;
@@ -675,7 +690,7 @@ mod helper_tests {
     }
 
     impl Backend for Recorded {
-        fn open_tun(&mut self, name: &str, mtu: u32) -> io::Result<OwnedFd> {
+        fn open_tun(&mut self, name: &str, mtu: u32, _frames: Frames) -> io::Result<OwnedFd> {
             self.push(format!("open-tun {name} {mtu}"))?;
             let (kernel, ours) = UnixDatagram::pair()?;
             self.tuns.lock().unwrap().push(kernel);
@@ -729,6 +744,16 @@ mod helper_tests {
         (TunHelper::from_stream(client), recorded, done)
     }
 
+    /// Open through `helper`, adopting its descriptor as a stand-in device: the test's
+    /// descriptor is no TUN, which `Tun::from_fd` would refuse.
+    fn opened(helper: TunHelper) -> (L3Helper<(OwnedFd, DeviceEnd)>, PacketDevice) {
+        L3Helper::open_with(helper, |fd| {
+            let (device, end) = packet_device(16);
+            Ok((device, (fd, end)))
+        })
+        .unwrap()
+    }
+
     fn pool() -> Pool {
         Pool {
             v4: "100.64.0.0/16".parse().unwrap(),
@@ -748,14 +773,14 @@ mod helper_tests {
     #[tokio::test]
     async fn the_helper_opens_the_device_routes_the_pool_and_nats_only_when_asked() {
         let (helper, recorded, done) = served(true);
-        let (mut l3, _device) = L3Helper::open(helper).unwrap();
+        let (mut l3, _device) = opened(helper);
         l3.egress(&pool(), None).unwrap();
         assert_eq!(recorded.calls(), OPENED_AND_ROUTED);
         drop(l3);
         done.join().unwrap();
 
         let (helper, recorded, done) = served(true);
-        let (mut l3, _device) = L3Helper::open(helper).unwrap();
+        let (mut l3, _device) = opened(helper);
         l3.egress(&pool(), Some("eth0")).unwrap();
         let mut expected: Vec<&str> = OPENED_AND_ROUTED.to_vec();
         expected.extend([
@@ -784,7 +809,7 @@ mod helper_tests {
     #[tokio::test]
     async fn a_helper_without_allow_nat_refuses_and_the_server_says_why() {
         let (helper, _recorded, done) = served(false);
-        let (mut l3, _device) = L3Helper::open(helper).unwrap();
+        let (mut l3, _device) = opened(helper);
         let error = l3.egress(&pool(), Some("eth0")).unwrap_err();
         assert!(error.contains("--allow-nat"), "{error}");
         drop(l3);
