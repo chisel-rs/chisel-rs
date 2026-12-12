@@ -296,51 +296,71 @@ impl<'a> Api<'a> {
         let bytes =
             encode_request(request).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
         let deadline = Instant::now() + self.timeout;
-        let mut tcp = connect(&self.origin.dial(), left(deadline)?)?;
+        let tcp = connect(&self.origin.dial(), left(deadline)?)?;
         let name = ServerName::try_from(self.origin.host().to_owned())
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-        let mut connection =
+        let connection =
             ClientConnection::new(Arc::clone(&self.config), name).map_err(io::Error::other)?;
-        // The handshake one record at a time, each socket call bounded by what is left of the
-        // deadline, so a server that trickles bytes cannot keep it going.
-        while connection.is_handshaking() {
-            bound(&tcp, deadline)?;
-            if connection.wants_write() {
-                connection.write_tls(&mut tcp).map_err(timed_out)?;
-            } else if connection.read_tls(&mut tcp).map_err(timed_out)? == 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "the service closed the connection during the TLS handshake",
-                ));
-            } else {
-                connection.process_new_packets().map_err(io::Error::other)?;
-            }
-        }
-        let mut tls = StreamOwned::new(connection, tcp);
+        let mut tls = handshake(connection, tcp, deadline)?;
         bound(&tls.sock, deadline)?;
         tls.write_all(&bytes).map_err(timed_out)?;
         tls.flush().map_err(timed_out)?;
-        let mut raw = Vec::new();
-        let mut chunk = [0u8; 8192];
-        loop {
-            bound(&tls.sock, deadline)?;
-            let n = match tls.read(&mut chunk) {
-                Ok(0) => break,
-                Ok(n) => n,
-                // A server that closes without TLS's close_notify still sent a framed answer:
-                // Content-Length, checked below, says whether it is whole.
-                Err(e) if e.kind() == io::ErrorKind::UnexpectedEof && !raw.is_empty() => break,
-                Err(e) => return Err(timed_out(e)),
-            };
-            if raw.len() + n > self.max {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("the answer is over {} bytes", self.max),
-                ));
-            }
-            raw.extend_from_slice(&chunk[..n]);
-        }
+        let raw = read_capped(&mut tls, deadline, self.max)?;
         parse_response(&raw, self.max).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+    }
+}
+
+/// The TLS handshake one record at a time, each socket call bounded by what is left of
+/// `deadline`, so a server that trickles bytes cannot keep it going.
+fn handshake(
+    mut connection: ClientConnection,
+    mut tcp: TcpStream,
+    deadline: Instant,
+) -> io::Result<StreamOwned<ClientConnection, TcpStream>> {
+    while connection.is_handshaking() {
+        bound(&tcp, deadline)?;
+        if connection.wants_write() {
+            connection.write_tls(&mut tcp).map_err(timed_out)?;
+        } else if connection.read_tls(&mut tcp).map_err(timed_out)? == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "the service closed the connection during the TLS handshake",
+            ));
+        } else {
+            connection.process_new_packets().map_err(io::Error::other)?;
+        }
+    }
+    Ok(StreamOwned::new(connection, tcp))
+}
+
+/// Reads the whole answer, refusing it as soon as it would pass `max` bytes, each read bounded
+/// by what is left of `deadline`.
+fn read_capped(
+    tls: &mut StreamOwned<ClientConnection, TcpStream>,
+    deadline: Instant,
+    max: usize,
+) -> io::Result<Vec<u8>> {
+    let mut raw = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        bound(&tls.sock, deadline)?;
+        let n = match tls.read(&mut chunk) {
+            Ok(0) => return Ok(raw),
+            Ok(n) => n,
+            // A server that closes without TLS's close_notify still sent a framed answer:
+            // Content-Length, checked by the caller, says whether it is whole.
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof && !raw.is_empty() => {
+                return Ok(raw);
+            }
+            Err(e) => return Err(timed_out(e)),
+        };
+        if raw.len() + n > max {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("the answer is over {max} bytes"),
+            ));
+        }
+        raw.extend_from_slice(&chunk[..n]);
     }
 }
 
