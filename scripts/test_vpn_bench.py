@@ -302,6 +302,74 @@ class ChiselModes(unittest.TestCase):
         names = [c.name for c in vb.contenders()]
         self.assertIn("chisel-rs vpn-tun +jumbo", names)
 
+    def test_the_tun_mode_has_a_helper_owned_offloaded_variant(self):
+        # crs-6jii: chisel-tun-helper opens the device with IFF_VNET_HDR, to compare with the
+        # launcher's +offload row; nothing else about the row changes.
+        names = [c.name for c in vb.contenders()]
+        self.assertIn("chisel-rs vpn-tun +helper", names)
+        self.assertEqual(vb.tun_options("helper"), (True, 1400))
+        self.assertEqual(self.commands("vpn-tun", "helper"), self.commands("vpn-tun"))
+        argv = vb.tunexec_argv(["chisel", "client"], offload=True, helper="/w/helper.sock")
+        self.assertEqual(argv[argv.index("--helper") + 1], "/w/helper.sock")
+        self.assertIn("--vnet-hdr", argv)
+        self.assertEqual(argv[-2:], ["chisel", "client"])
+        self.assertNotIn("--helper", vb.tunexec_argv(["chisel", "client"], offload=True))
+
+    def test_the_helper_serves_only_the_bench_and_only_its_device(self):
+        argv = vb.helper_argv("/b/chisel-tun-helper", "/w/helper.sock")
+        self.assertEqual(argv[0], "/b/chisel-tun-helper")
+        self.assertEqual(argv[argv.index("--socket") + 1], "/w/helper.sock")
+        self.assertEqual(argv[argv.index("--tun-prefix") + 1], vb.TUN_DEV)
+        self.assertEqual(argv[argv.index("--allow-uid") + 1], str(vb.os.getuid()))
+
+    def test_the_launcher_asks_the_helper_for_an_offloaded_device(self):
+        lines, sock = self.fake_helper({
+            "hello 2": ("ok 2 vnet-hdr", False),
+            f"open-tun {vb.TUN_DEV} 1400 vnet-hdr": ("ok vnet-hdr", True),
+        })
+        fd = vb.helper_open_tun(sock, vb.TUN_DEV, 1400)
+        self.assertGreaterEqual(fd, 0)
+        vb.os.close(fd)
+        self.assertEqual(lines, ["hello 2", f"open-tun {vb.TUN_DEV} 1400 vnet-hdr"])
+
+    def test_an_older_helper_is_named_and_not_asked_to_open(self):
+        lines, sock = self.fake_helper({"hello 2": ("err unknown command", False)})
+        with self.assertRaisesRegex(RuntimeError, "upgrade chisel-tun-helper"):
+            vb.helper_open_tun(sock, vb.TUN_DEV, 1400)
+        self.assertEqual(lines, ["hello 2"])
+
+    def test_a_plain_descriptor_from_the_helper_is_refused(self):
+        lines, sock = self.fake_helper({
+            "hello 2": ("ok 2 vnet-hdr", False),
+            f"open-tun {vb.TUN_DEV} 1400 vnet-hdr": ("ok", True),
+        })
+        with self.assertRaisesRegex(RuntimeError, "frame mode"):
+            vb.helper_open_tun(sock, vb.TUN_DEV, 1400)
+
+    def fake_helper(self, answers):
+        """A helper on a socketpair answering each line from `answers` (reply, with an fd)."""
+        ours, theirs = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.addCleanup(ours.close)
+        lines = []
+
+        def serve():
+            with theirs, theirs.makefile("rb") as f:
+                for raw in f:
+                    line = raw.decode().rstrip("\n")
+                    lines.append(line)
+                    reply, with_fd = answers.get(line, ("err unexpected", False))
+                    data = (reply + "\n").encode()
+                    if with_fd:
+                        a, b = socket.socketpair()
+                        socket.send_fds(theirs, [data], [a.fileno()])
+                        a.close(), b.close()
+                    else:
+                        theirs.sendall(data)
+
+        t = threading.Thread(target=serve, daemon=True)
+        t.start()
+        return lines, ours
+
     def test_the_tun_identity_fixes_the_address_the_device_gets(self):
         ids = vb.identities_json("ssh-ed25519 AAAA key", "10.98.0.1", address4="100.64.0.2")
         self.assertEqual(ids["bench"]["vpn"]["address4"], "100.64.0.2")
@@ -524,6 +592,11 @@ class Workflow(unittest.TestCase):
         self.assertIn("--features vpn", self.TEXT)
         self.assertIn("classical-source", self.TEXT)
         self.assertIn("--chisel-classical", self.TEXT)
+
+    def test_it_builds_the_tun_helper_for_the_helper_row(self):
+        # crs-6jii: the "+helper" row needs chisel-tun-helper beside chisel.
+        self.assertIn("cargo build --release -p chisel-rs-tun-helper", self.TEXT)
+        self.assertIn('--tun-helper "$RUNNER_TEMP/chisel-tun-helper"', self.TEXT)
 
     def test_tailscale_and_headscale_are_pinned_and_checked_before_use(self):
         self.assertRegex(self.TEXT, r"TAILSCALE_VERSION: \d+\.\d+\.\d+")

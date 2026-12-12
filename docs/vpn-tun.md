@@ -42,7 +42,8 @@ without packet information (the helper's and `ip tuntap` devices are).
   the caller's.
 - **Offloaded frames (opt-in, crs-obsp).** Open the device with `IFF_VNET_HDR` as well
   (`TUNSETIFF` flags `IFF_TUN | IFF_NO_PI | IFF_VNET_HDR`; the Bench-VPN launcher does it for its
-  `vpn-tun +offload` row) and the client notices: it asks the kernel for TCP segmentation offload
+  `vpn-tun +offload` row, and the [TUN helper](vpn-helper.md) does when asked for `vnet-hdr`,
+  `Helper::open_tun_offloaded`) and the client notices, whichever way the descriptor arrives: it asks the kernel for TCP segmentation offload
   and reads and writes frames of up to 64 KiB, so one read or write carries what took dozens, and
   each flow's acknowledgements come back per frame, not per segment. Nothing else changes: the
   engine still sees ordinary packets, and a descriptor opened without the flag behaves as before.

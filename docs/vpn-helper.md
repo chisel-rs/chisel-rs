@@ -20,11 +20,12 @@ has no network code of its own: its only inputs are the commands on its Unix soc
 
 ## Commands
 
-One text line each, at most 256 bytes; a reply is `ok` or `err <why>`.
+One text line each, at most 256 bytes; a reply is `ok`, `ok <words>` or `err <why>`.
 
 | Command | Does |
 | --- | --- |
-| `open-tun <name> <mtu>` | creates the TUN (MTU 576 to 9000), brings it up, and returns its descriptor with the `ok` |
+| `hello <version>` | names the client's protocol version; the reply is `ok 2 vnet-hdr` (the helper speaks protocol 2 and offers offloaded frames), and another version is refused, naming both |
+| `open-tun <name> <mtu> [vnet-hdr]` | creates the TUN (MTU 576 to 9000), brings it up, and returns its descriptor with the `ok`; with `vnet-hdr`, the device carries offloaded frames and the reply is `ok vnet-hdr` |
 | `addr <name> <addr>/<len>` | gives the TUN an address |
 | `route-add <name> <prefix>` | routes a prefix through the TUN |
 | `route-del <name> <prefix>` | removes a route this connection added |
@@ -33,6 +34,35 @@ One text line each, at most 256 bytes; a reply is `ok` or `err <why>`.
 A connection can only address the TUNs it opened itself, and the routes it added are removed when
 it closes the TUN or drops. The device itself is not persistent: it goes when the last
 descriptor of it closes, so a crashed client leaves nothing behind.
+
+## Offloaded frames (`vnet-hdr`, crs-6jii)
+
+Off unless the client asks. `open-tun <name> <mtu> vnet-hdr` opens the device with
+`IFF_VNET_HDR` and tells the kernel it may hand over large TCP packets, with the fixed set
+`TUN_F_CSUM | TUN_F_TSO4 | TUN_F_TSO6` (`TUNSETOFFLOAD`). The client names the mode, and a
+word other than `vnet-hdr` is refused; if the kernel refuses the offloads the open fails and the
+device goes. The fixed set is for a predictable protocol, not a security control: offloads grant
+no privilege, and whoever holds the descriptor, unprivileged, can call `TUNSETOFFLOAD` on it
+itself (the client does too). What the helper guards is creating the device, its name and its
+routes. Each frame on the descriptor then leads with a 10-byte
+`virtio_net_hdr` and may be a TCP packet of up to 64 KiB, which is what the client's offloaded
+I/O reads and writes ([vpn-tun.md](vpn-tun.md)): about 37% more download than the plain device
+in the same Bench-VPN run (crs-hpvf), and the row `chisel-rs vpn-tun +helper` measures it
+through the helper ([numbers](bench/vpn-tun-helper-offload.md)).
+
+The mode is said twice, so a client never reads offloaded frames as plain packets or back: the
+reply names it (`ok vnet-hdr`, a bare `ok` for a plain device), and the descriptor itself carries
+it, which `Tun::from_fd` asks the kernel for (`TUNGETIFF`). `from_fd` also refuses a descriptor
+that is a TAP, carries packet information, or belongs to another interface than the one asked
+for, as `from_inherited_fd` does, so a process posing as the helper cannot have frames misread.
+A descriptor the client refuses is closed on the helper too (`close <name>`), so the name can be
+asked for again. A `hello` naming another version than 2 is refused.
+
+**Versions.** Protocol 1 (before crs-6jii) had no `hello` and no frame mode. A plain `open-tun`
+is the same in both, so a client that needs no offload works with either helper and sends no
+`hello`. A client that wants offloaded frames says `hello 2` first: a protocol-1 helper answers
+`err unknown command`, and the client stops there with "upgrade chisel-tun-helper", having sent
+it nothing it would read another way. A helper never sees an older client's `vnet-hdr`.
 
 ## Who may use it
 
@@ -83,13 +113,15 @@ The library `chisel_tun_helper::client::Helper` connects to the socket and retur
 
 ```rust,ignore
 let helper = chisel_tun_helper::client::Helper::connect("/run/chisel-tun-helper/helper.sock")?;
-let fd = helper.open_tun("chisel0", 1400)?;
+let fd = helper.open_tun("chisel0", 1400)?;          // or open_tun_offloaded (vnet-hdr)
 helper.add_route("chisel0", "10.0.0.0/8".parse()?)?;
 // `fd` is the packet device: hand it to the VPN engine.
 ```
 
 Handing that descriptor to the client's packet-device engine is `Tun::from_fd(name, mtu, fd)`
-(the name and MTU asked of `open_tun`), then `into_device` for `VpnConfig::new`. The `chisel`
+(the name and MTU asked of `open_tun`), then `into_device` for `VpnConfig::new`; `from_fd` sees
+from the descriptor whether it carries offloaded frames. `Helper::hello` says which protocol
+the helper speaks and whether it offers them. The `chisel`
 binary does it for a descriptor passed down by a launcher: `chisel client --extended
 --vpn-tun-fd N` (Linux, a build with the `vpn` feature; see [vpn-tun.md](vpn-tun.md)). A
 launcher that asks this helper for the TUN and routes (`Helper::open_tun`, `add_route`) and then
@@ -107,7 +139,9 @@ question (it is `publish = false` today).
 ## Tests
 
 Unit tests cover the command parsing, the name rules, the peer-uid check, descriptor passing over
-a socketpair and whole sessions against a recording backend, none of which need root. The
-real-TUN test (`crates/tun-helper/tests/real_tun.rs`) needs root and `/dev/net/tun`, and skips
-with its reason otherwise; CI runs it under `sudo` in `rust.yml` (job `real-tun`) and fails the job if it
+a socketpair, whole sessions against a recording backend, and the version check and frame modes
+against a scripted protocol-1 helper, none of which need root. The
+real-TUN tests (`crates/tun-helper/tests/real_tun.rs`, including that an offloaded device carries
+`IFF_VNET_HDR` and a plain one does not) need root and `/dev/net/tun`, and skip with their reason
+otherwise (root in an unprivileged user and network namespace, `unshare -rn`, is enough); CI runs it under `sudo` in `rust.yml` (job `real-tun`) and fails the job if it
 skipped.

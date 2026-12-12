@@ -7,14 +7,14 @@ use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 
 use crate::fdpass::send_with_fd;
-use crate::protocol::{self, Cidr, Command, MAX_LINE, Reply};
+use crate::protocol::{self, Cidr, Command, Frames, MAX_LINE, PROTOCOL_VERSION, Reply};
 
 /// What the helper does to the system; [`crate::linux::Linux`] really does it, and a test
 /// double records it.
 pub trait Backend {
-    /// Create the TUN `name` with `mtu`, up, and return its descriptor. The device goes when the
-    /// last descriptor of it closes.
-    fn open_tun(&mut self, name: &str, mtu: u32) -> io::Result<OwnedFd>;
+    /// Create the TUN `name` with `mtu`, up, framed as `frames`, and return its descriptor. The
+    /// device goes when the last descriptor of it closes.
+    fn open_tun(&mut self, name: &str, mtu: u32, frames: Frames) -> io::Result<OwnedFd>;
     fn add_addr(&mut self, name: &str, addr: IpAddr, len: u8) -> io::Result<()>;
     fn add_route(&mut self, name: &str, prefix: Cidr) -> io::Result<()>;
     fn del_route(&mut self, name: &str, prefix: Cidr) -> io::Result<()>;
@@ -108,16 +108,27 @@ impl Session {
             .ok_or_else(|| format!("no tun {name} on this connection"))
     }
 
-    /// Run one command; the descriptor to hand over with an `ok`, if the command made one.
+    /// Run one command: its `ok` reply, and the descriptor to hand over with it, if the
+    /// command made one.
     fn run(
         &mut self,
         policy: &Policy,
         backend: &mut dyn Backend,
         command: Command,
-    ) -> Result<Option<OwnedFd>, String> {
+    ) -> Result<(Reply, Option<OwnedFd>), String> {
         let failed = |e: io::Error| e.to_string();
         match command {
-            Command::OpenTun { name, mtu } => {
+            Command::Hello { version } => {
+                if version != PROTOCOL_VERSION {
+                    return Err(format!(
+                        "the client speaks protocol {version} and this helper speaks \
+                         {PROTOCOL_VERSION}: use a client and helper of the same protocol"
+                    ));
+                }
+                let offers = Frames::VnetHdr.word().unwrap_or_default();
+                Ok((Reply::OkWith(format!("{PROTOCOL_VERSION} {offers}")), None))
+            }
+            Command::OpenTun { name, mtu, frames } => {
                 protocol::valid_name(&name, &policy.name_prefix).map_err(|e| e.to_string())?;
                 if self.tuns.contains_key(&name) {
                     return Err(format!("tun {name} is already open on this connection"));
@@ -125,16 +136,17 @@ impl Session {
                 if self.tuns.len() >= policy.max_tuns {
                     return Err(format!("at most {} tuns per connection", policy.max_tuns));
                 }
-                let fd = backend.open_tun(&name, mtu).map_err(failed)?;
+                let fd = backend.open_tun(&name, mtu, frames).map_err(failed)?;
                 self.tuns.insert(name, Vec::new());
-                Ok(Some(fd))
+                let reply = frames.word().map_or(Reply::Ok, |w| Reply::OkWith(w.into()));
+                Ok((reply, Some(fd)))
             }
             Command::Addr { name, cidr } => {
                 self.tun(&name)?;
                 backend
                     .add_addr(&name, cidr.addr, cidr.len)
                     .map_err(failed)?;
-                Ok(None)
+                Ok((Reply::Ok, None))
             }
             Command::RouteAdd { name, prefix } => {
                 let total = self.routes();
@@ -150,7 +162,7 @@ impl Session {
                 }
                 backend.add_route(&name, prefix).map_err(failed)?;
                 routes.push(prefix);
-                Ok(None)
+                Ok((Reply::Ok, None))
             }
             Command::RouteDel { name, prefix } => {
                 let routes = self.tun(&name)?;
@@ -160,12 +172,12 @@ impl Session {
                     .ok_or_else(|| format!("{prefix} is not a route this connection added"))?;
                 backend.del_route(&name, prefix).map_err(failed)?;
                 routes.remove(at);
-                Ok(None)
+                Ok((Reply::Ok, None))
             }
             Command::Close { name } => {
                 self.tun(&name)?;
                 self.release(backend, &name);
-                Ok(None)
+                Ok((Reply::Ok, None))
             }
         }
     }
@@ -206,7 +218,7 @@ pub fn serve_connection(
                     .and_then(|command| session.run(policy, backend, command))
             };
             match answer {
-                Ok(fd) => reply(&mut stream, &Reply::Ok, fd.as_ref())?,
+                Ok((ok, fd)) => reply(&mut stream, &ok, fd.as_ref())?,
                 Err(why) => reply(&mut stream, &Reply::Err(why), None)?,
             }
         }
@@ -222,7 +234,8 @@ pub fn serve_connection(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::client::Helper;
+    use crate::client::{Hello, Helper};
+    use crate::protocol::Frames;
     use std::sync::{Arc, Mutex};
     use std::thread;
 
@@ -234,11 +247,12 @@ pub(crate) mod tests {
     }
 
     impl Backend for Fake {
-        fn open_tun(&mut self, name: &str, mtu: u32) -> io::Result<OwnedFd> {
+        fn open_tun(&mut self, name: &str, mtu: u32, frames: Frames) -> io::Result<OwnedFd> {
+            let mode = frames.word().map(|w| format!(" {w}")).unwrap_or_default();
             self.calls
                 .lock()
                 .unwrap()
-                .push(format!("open-tun {name} {mtu}"));
+                .push(format!("open-tun {name} {mtu}{mode}"));
             let (ours, theirs) = UnixStream::pair()?;
             self.ends.lock().unwrap().push(ours);
             Ok(theirs.into())
@@ -424,6 +438,62 @@ pub(crate) mod tests {
                 .unwrap()
                 .contains(&"route-del chisel0 192.168.0.0/16".to_string())
         );
+    }
+
+    /// crs-6jii: a client that asks for offloaded frames gets a device opened with
+    /// `IFF_VNET_HDR`, and the reply says so beside the descriptor.
+    #[test]
+    fn an_offloaded_tun_is_asked_of_the_backend_and_the_reply_names_its_mode() {
+        let (helper, fake, handle) = connect(allowing_me());
+        let _fd = helper.open_tun_offloaded("chisel0", 1400).unwrap();
+        let _plain = helper.open_tun("chisel1", 1400).unwrap();
+        assert_eq!(
+            fake.calls.lock().unwrap().as_slice(),
+            ["open-tun chisel0 1400 vnet-hdr", "open-tun chisel1 1400"]
+        );
+        assert_eq!(
+            helper
+                .raw_reply("open-tun chisel2 1400 vnet-hdr\n")
+                .unwrap()
+                .1,
+            "vnet-hdr"
+        );
+        drop(helper);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn hello_names_the_protocol_version_and_offloaded_frames() {
+        let (helper, _fake, handle) = connect(allowing_me());
+        assert_eq!(
+            helper.hello().unwrap(),
+            Hello {
+                version: 2,
+                vnet_hdr: true
+            }
+        );
+        drop(helper);
+        handle.join().unwrap();
+    }
+
+    /// A client newer than the helper is told which versions the helper speaks, rather than
+    /// sending it commands it would read another way.
+    #[test]
+    fn a_client_of_another_protocol_version_is_refused_by_name() {
+        let (helper, fake, handle) = connect(allowing_me());
+        for version in ["3", "1", "0"] {
+            let error = helper
+                .raw(&format!("hello {version}\n"))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains(&format!("protocol {version}")) && error.contains("speaks 2"),
+                "{error}"
+            );
+        }
+        drop(helper);
+        handle.join().unwrap();
+        assert!(fake.calls.lock().unwrap().is_empty());
     }
 
     #[test]

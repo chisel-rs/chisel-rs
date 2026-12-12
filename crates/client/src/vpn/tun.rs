@@ -198,6 +198,35 @@ impl IfReq {
     }
 }
 
+/// The flags and interface name of the TUN on `fd` (`TUNGETIFF`); `None` when `fd` is not a TUN.
+fn tun_flags(fd: &OwnedFd) -> Option<(i16, String)> {
+    let mut req = IfReq::new("");
+    // SAFETY: `req` is a valid, initialised `struct ifreq` for this ioctl; on a descriptor that
+    // is not a TUN it fails and the result is not read.
+    if unsafe { libc::ioctl(fd.as_raw_fd(), libc::TUNGETIFF as _, &mut req) } < 0 {
+        return None;
+    }
+    let len = req.name.iter().position(|b| *b == 0).unwrap_or(MAX_NAME);
+    let name = String::from_utf8_lossy(&req.name[..len]).into_owned();
+    Some((i16::from_ne_bytes([req.data[0], req.data[1]]), name))
+}
+
+/// Whether the TUN the kernel describes by `flags` and its interface name `kernel` can be this
+/// client's packet device: a TUN (not a TAP), without packet information, and the interface
+/// `want` when one was asked for. `Ok` says whether its frames lead with a `virtio_net_hdr`.
+fn check_tun(flags: i16, kernel: &str, want: Option<&str>) -> Result<bool, String> {
+    if flags & libc::IFF_TUN as i16 == 0 {
+        return Err(format!("{kernel} is not a TUN device"));
+    }
+    if flags & libc::IFF_NO_PI as i16 == 0 {
+        return Err(format!("TUN {kernel} carries packet information"));
+    }
+    if let Some(want) = want.filter(|w| *w != kernel) {
+        return Err(format!("the descriptor is TUN {kernel}, not {want}"));
+    }
+    Ok(flags & IFF_VNET_HDR != 0)
+}
+
 /// An opened TUN device, not yet carrying packets.
 #[derive(Debug)]
 pub struct Tun {
@@ -243,26 +272,28 @@ impl Tun {
             return Err(explain(name, Stage::Attach, io::Error::last_os_error()));
         }
         let mtu = interface_mtu(name).unwrap_or(1500);
-        let tun = Tun::from_fd(name, mtu, fd).map_err(|error| TunError::Io {
+        // `from_fd` sees `IFF_VNET_HDR` on the descriptor and sets the offloads once.
+        Tun::from_fd(name, mtu, fd).map_err(|error| TunError::Io {
             name: name.to_owned(),
             error,
-        })?;
-        Ok(if vnet { tun.with_offload() } else { tun })
+        })
     }
 
     /// This device, which was attached with `IFF_VNET_HDR`, as one that carries offloaded
-    /// frames: the kernel is told it may hand over large TCP packets. Without the offloads
-    /// the frames still lead with the header, and every one is a plain packet.
+    /// frames: the kernel is told it may hand over large TCP packets. If it refuses, the
+    /// frames still lead with the header (so the device stays `vnet`), and every one is a
+    /// plain packet.
     fn with_offload(self) -> Tun {
         // SAFETY: `TUNSETOFFLOAD` takes its flags by value; the descriptor is ours.
         unsafe { libc::ioctl(self.fd.as_raw_fd(), TUNSETOFFLOAD as _, OFFLOADS) };
         Tun { vnet: true, ..self }
     }
 
-    /// A device over `fd`, an open TUN that carries one packet per read and write (no
-    /// packet-information header): the descriptor the TUN helper's `open_tun` returns, for
-    /// the `name` and `mtu` it was asked for. The client takes the descriptor. A test double
-    /// is a datagram socket.
+    /// A device over `fd`, an open TUN without a packet-information header: the descriptor
+    /// the TUN helper's `open_tun` or `open_tun_offloaded` returns, for the `name` and `mtu`
+    /// it was asked for. The client takes the descriptor. The kernel says whether the TUN was
+    /// opened with `IFF_VNET_HDR`; if so, the device carries offloaded frames, so they are
+    /// never read as plain packets. A test double is a datagram socket (plain packets).
     pub fn from_fd(name: &str, mtu: usize, fd: OwnedFd) -> io::Result<Tun> {
         // SAFETY: plain fcntl calls on a descriptor we own.
         let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) };
@@ -271,12 +302,19 @@ impl Tun {
         {
             return Err(io::Error::last_os_error());
         }
-        Ok(Tun {
+        // A descriptor that is no TUN at all (a test double's socket) carries plain packets.
+        let vnet = match tun_flags(&fd) {
+            None => false,
+            Some((flags, kernel)) => check_tun(flags, &kernel, Some(name))
+                .map_err(|why| io::Error::new(io::ErrorKind::InvalidInput, why))?,
+        };
+        let tun = Tun {
             name: name.to_owned(),
             mtu,
             fd,
             vnet: false,
-        })
+        };
+        Ok(if vnet { tun.with_offload() } else { tun })
     }
 
     /// A device over `fd` like [`Tun::from_fd`], but one that carries a `virtio_net_hdr`
@@ -320,25 +358,14 @@ impl Tun {
         }
         // SAFETY: `raw` is a descriptor this call just made, which nothing else owns.
         let own = unsafe { OwnedFd::from_raw_fd(raw) };
-        let mut req = IfReq::new("");
-        // SAFETY: `req` is a valid, initialised `struct ifreq` for this ioctl.
-        if unsafe { libc::ioctl(own.as_raw_fd(), libc::TUNGETIFF as _, &mut req) } < 0 {
+        let Some((flags, name)) = tun_flags(&own) else {
             return Err(TunError::NotATun { fd });
-        }
-        let flags = i16::from_ne_bytes([req.data[0], req.data[1]]);
-        if flags & libc::IFF_TUN as i16 == 0 || flags & libc::IFF_NO_PI as i16 == 0 {
-            return Err(TunError::NotATun { fd });
-        }
-        let len = req.name.iter().position(|b| *b == 0).unwrap_or(MAX_NAME);
-        let name = String::from_utf8_lossy(&req.name[..len]).into_owned();
+        };
+        check_tun(flags, &name, None).map_err(|_| TunError::NotATun { fd })?;
         let mtu = interface_mtu(&name).unwrap_or(1500);
-        let tun = Tun::from_fd(&name, mtu, own).map_err(io)?;
-        // A launcher that opened the device with `IFF_VNET_HDR` chose offloaded frames.
-        Ok(if flags & IFF_VNET_HDR != 0 {
-            tun.with_offload()
-        } else {
-            tun
-        })
+        // `from_fd` sees the same flags: a launcher that opened the device with
+        // `IFF_VNET_HDR` chose offloaded frames.
+        Tun::from_fd(&name, mtu, own).map_err(io)
     }
 
     /// The device's name.
@@ -830,6 +857,41 @@ mod tests {
         let inherited = Tun::from_inherited_fd(tun.fd.as_raw_fd()).unwrap();
         assert!(inherited.offloaded());
         assert_eq!(inherited.name(), name);
+        // crs-6jii: the TUN helper's descriptor reaches `from_fd`, which asks the kernel for
+        // the frame mode rather than assume plain packets.
+        let handed = Tun::from_fd(&name, 1400, tun.fd.try_clone().unwrap()).unwrap();
+        assert!(handed.offloaded(), "from_fd read offloaded frames as plain");
+        // A descriptor of another interface than the one asked for is refused.
+        let other = Tun::from_fd("chisel-other0", 1400, tun.fd.try_clone().unwrap())
+            .unwrap_err()
+            .to_string();
+        assert!(
+            other.contains(&name) && other.contains("chisel-other0"),
+            "{other}"
+        );
+    }
+
+    /// crs-6jii review: a descriptor handed over (`from_fd`) is held to what
+    /// `from_inherited_fd` asks of one: a TUN, without packet information, of the interface
+    /// asked for. A TAP or a packet-information TUN would have every frame misread.
+    #[test]
+    fn a_handed_over_tun_is_checked_like_an_inherited_one() {
+        let (tun, no_pi, vnet) = (libc::IFF_TUN as i16, libc::IFF_NO_PI as i16, IFF_VNET_HDR);
+        let tap = libc::IFF_TAP as i16;
+        assert_eq!(check_tun(tun | no_pi, "tun7", Some("tun7")), Ok(false));
+        assert_eq!(
+            check_tun(tun | no_pi | vnet, "tun7", Some("tun7")),
+            Ok(true)
+        );
+        assert_eq!(check_tun(tun | no_pi, "tun7", None), Ok(false));
+        for (flags, kernel, want, why) in [
+            (tap | no_pi, "tun7", Some("tun7"), "not a TUN"),
+            (tun, "tun7", Some("tun7"), "packet information"),
+            (tun | no_pi, "tun8", Some("tun7"), "tun8"),
+        ] {
+            let error = check_tun(flags, kernel, want).unwrap_err();
+            assert!(error.contains(why), "{flags:#x} {kernel}: {error}");
+        }
     }
 
     /// crs-obsp: the packet device says the TUN's MTU, so the stack's TCP follows the link.

@@ -5,9 +5,9 @@ crates/cli/tests/logging.rs 1 tls_handshake_errors_reach_the_sink_without_a_pref
 crates/client/src/vpn/tun.rs 17 a_real_tun_carries_packets_both_ways
 crates/core/src/errno.rs 1 format_message_asks_for_us_english
 crates/tun-helper/src/fdpass.rs 8 a_descriptor_crosses_a_socketpair_with_its_message
-crates/tun-helper/src/linux.rs 1 a_tun_gets_its_mtu_address_and_routes_and_they_go_with_it
+crates/tun-helper/src/linux.rs 2 an_offloaded_tun_carries_the_offload_header_and_a_plain_one_does_not
 crates/tun-helper/src/main.rs 2 a_user_name_is_its_uid_and_an_unknown_one_is_an_error
 crates/tun-helper/src/server.rs 3 the_peers_uid_is_the_kernels
-crates/tun-helper/tests/real_tun.rs 1 a_tun_gets_its_mtu_address_and_routes_and_they_go_with_it
+crates/tun-helper/tests/real_tun.rs 2 a_tun_gets_its_mtu_address_and_routes_and_they_go_with_it
 crates/tunnel/src/udp.rs 1 a_bound_socket_does_not_report_icmp_port_unreachable
 vendor/russh/src/server/encrypted.rs 1 a_known_key_authenticates_with_an_empty_or_matching_username
