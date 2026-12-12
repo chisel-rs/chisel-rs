@@ -1,7 +1,9 @@
 # 0020: Remote node admin through the session a node already holds (v0.5)
 
 Status: proposed (bead crs-nnhn, role symmetry B10, label v0.5). Design only: the code comes from the beads of
-"Implementation order", cut on acceptance. It is the first of the three remote admin routes of
+"Implementation order", cut on acceptance. Revised on 2026-12-12 with the maintainer's answers (decision log at
+the end): wildcard carriers as an option, node names by default with fingerprints allowed, and relays through
+relays (§12). It is the first of the three remote admin routes of
 [0017](0017-role-symmetry.md) §3.7 (the maintainer's answer to its question 5): an admin reaches a node through
 the server the node is connected to, so a node behind NAT needs no listener, and **the node authenticates the
 admin end to end, by its own key and its own grant, never on the server's word.**
@@ -94,7 +96,9 @@ type with a refusal (and the capability exchange stops it being asked, §9).
 
 **The admin's own transport to the carrier.** Session A is whatever the admin has: a direct client session, or a
 chain (0012) to a carrier it cannot reach in one hop. A relay is one hop of "through the held session"; a path
-that needs more is a chain to the carrier first, then this route (§10). Nothing here nests relays.
+that needs more goes through several carriers (§12), or, where the first carrier cannot be dialed directly, a
+chain to it first (§10). However many carriers there are, there is **one** nested session, between the admin and
+the target.
 
 ### 3. Authentication and authorisation at the target
 
@@ -138,7 +142,8 @@ replayed to the target, and the reverse.
   every route and another only on the listener.
 
 **The target accepts a relayed channel only from a carrier it has granted that** (0017 §3.5: a peer that matches
-no peers entry has no grants). The peers entry for the carrier (0017 §4) gains one field:
+no peers entry has no grants). The entry that names the carrier on that session gains one field: the peers entry
+(0017 §4) when the target dialed the carrier, the identity entry when the carrier dialed the target:
 
 ```json
 "hub": { "keys": ["SHA256:…"], "carry": ["admin"] }
@@ -152,8 +157,9 @@ file, and reloads like the file.
 **The target's checks on the relayed channel, in order, each from its own state.**
 
 1. `--admin` is on and the session T was agreed with the `admin-relay` capability (§9). 
-2. The session's peer is a pinned peer with `carry: ["admin"]`. (A trust-on-first-use entry that has not yet
-   recorded a key never matches: 0017 §4.)
+2. The session's peer is a pinned peer (or an authenticated identity) with `carry: ["admin"]`, or a dialed peer
+   that only the wildcard entry matches (below). (A trust-on-first-use entry that has not yet recorded a key never
+   matches: 0017 §4.)
 3. The caps of §6 hold (nested sessions, unauthenticated handshakes).
 4. The channel is accepted and the **nested SSH server** starts on it. It has an authentication timeout (10 s,
    like the `config` timeout, B-109) and the throttle of 0017 §3.1, keyed by the offered key's
@@ -166,6 +172,41 @@ file, and reloads like the file.
 `from` in the channel open is **never an input**. It is logged, marked as the carrier's claim, because an
 operator reading the node's audit wants to see which admin the carrier believed it was relaying and to catch the
 mismatch if it lies.
+
+#### 3.1 Wildcard carriers (an option)
+
+An operator whose nodes attach to carriers that change (a fleet of relays behind one name, or a control plane
+that is re-keyed) may not want to name each. Naming them stays the rule. As an option, the peers file may hold
+**one entry under the reserved name `*`**:
+
+```json
+"*": { "carry": ["admin"] }
+```
+
+It means: **a peer this node dialed, and that no other entry matches, may carry admin to it.** It is syntax for
+exactly that and nothing more:
+
+- **Off by default, in two places.** The entry loads only with the node flag `--allow-any-carrier`; without it
+  the file fails to load and names the flag. `--peers-strict` refuses it too.
+- **Only `carry`.** Any other field (`keys`, `remotes`, `mappings`, `vpn`, an extension section) fails the load. A
+  wildcard peer gains no other peer feature, and the session stays otherwise ungranted (0017 §4).
+- **A specific entry wins, and is never merged with `*`.** A peer matched by name or key is judged by that entry
+  alone, so an entry without `carry` denies that peer even with `*` present.
+- **Dialed peers only.** The identities file has no wildcard: a carrier that dials the target must authenticate
+  there as it does today.
+- **It never reaches an admin identity by itself.** A relay whose carrier was matched only by `*` can sign in only
+  as an identity whose grant lists the route **`relay-any`** (which includes `relay`). `relay` alone means named
+  carriers. So an operator who adds `*` to the peers file changes nothing about which admins can be reached
+  through an unnamed carrier until a grant says so too.
+- **Logged.** A warning at every start and reload (`peers: any dialed peer may carry admin to this node`), and
+  every relay it admits is audited with `match: wildcard` and the carrier's presented key fingerprint, marked
+  unpinned when the node has no pin for it.
+- **Removing it, or `relay-any` from a grant, closes** the relayed sessions that depended on it (§8).
+
+What it gives up: the node no longer chooses who may open a nested SSH server on it. A man in the middle of an
+unpinned dial, or any server the node is told to connect to, can then try the sign-in (bounded by §6), see that
+the node is an admin target, and see the metadata of a relay. It still cannot sign in, impersonate the node or
+read anything (§4). The carrier's own `relay.admin` stays exact: there is no wildcard at the carrier.
 
 ### 4. What the carrier can and cannot do
 
@@ -211,23 +252,47 @@ Defaults off, on both of its parts, as everything else in 0017 §5:
 
   ```json
   "ops-laptop": { "keys": ["ssh-ed25519 AAAA…"],
-                  "relay": { "admin": ["gw-a", "lab-b"] } }
+                  "relay": { "admin": ["gw-a", "lab-b",
+                                       "SHA256:Zm9v…",
+                                       {"name": "vault", "fingerprint": "SHA256:YmFy…"}] } }
   ```
 
-  `relay.admin` lists the node names this identity may be relayed to. **Names only, exact, no patterns** (the
-  matchers of 0006 §11.1 are exact for the same reason). Absent means none. Key identities only: a password
-  user holds no extension feature (0006 §8). It reloads live with the identities file, and a removed name or key
-  closes the splice at once.
-- **Limits**, each with a default and a flag: relays per identity (default 4), relays per target (default 2), a
-  relay's idle time (none: the nested session keeps itself alive, §6), the bytes it will carry (none: an admin
-  session is small, a long `watch` is not a flood).
-- **The target must itself have offered `admin-relay`** (§9). The carrier never opens the channel to a session
+  `relay.admin` lists the next nodes this identity may be relayed to. **Names are the default; fingerprints are
+  allowed** (§5.1). Exact, no patterns (the matchers of 0006 §11.1 are exact for the same reason). Absent means
+  none. Key identities only: a password user holds no extension feature (0006 §8). It reloads live with the
+  identities file, and a removed entry or key closes the splice at once.
+- **Limits**, each with a default and a flag: relays per identity (default 4), relays per target (default 2),
+  carriers in one route (default 4, §12), a relay's idle time (none: the nested session keeps itself alive, §6),
+  the bytes it will carry (none: an admin session is small, a long `watch` is not a flood).
+- **The next node must itself have offered `admin-relay`** (§9). The carrier never opens the channel to a session
   that did not, so a node that never opted in sees nothing.
-- **The carrier relays to nodes it holds a session with, one hop.** It does not resolve a name through anyone
-  else.
+- **A carrier opens only on a session it holds.** It never resolves a name through anyone else and never searches
+  for a route: a longer route is named whole by the admin (§12).
 
 The carrier's rule is **not** `reach` (0013 §6): `reach` is about network flows. A relay discloses a node's
 existence and moves bytes out of the reach rules' sight, so it is its own field, as 0018 §5 argued for `direct`.
+
+#### 5.1 How a name or fingerprint resolves to a node
+
+The target in a request is one string: a name, or a `SHA256:…` fingerprint (a name cannot contain `:`, so the
+two never collide). The carrier accepts it only if `relay.admin` lists **that string**, or an object that has it
+as its name or fingerprint. It then picks from its **own** sessions:
+
+- **A name** is the carrier's own label: the identity name the session authenticated as (the node dialed the
+  carrier), or the peers entry the carrier dialed. The key behind it is the one the carrier verified on that
+  session, and the carrier's files say which keys a name may use.
+- **A fingerprint** is matched against that verified key: the node's login key when it dialed the carrier, its
+  host key when the carrier dialed it. It need not equal the node key the admin checks, when an operator keeps
+  two (0017 question 2).
+- **The object form pins both.** If the session under `name` authenticated with another key than `fingerprint`,
+  the carrier refuses (`denied`), logs both fingerprints and opens nothing. This catches a name whose keys were
+  changed or whose label moved to another machine.
+- **No live session** matching gives `offline`; several give the most recent (§8).
+
+**At the admin the name is never trusted.** The fleet file holds the node key's fingerprint, and the nested
+handshake is checked against it before anything is sent (§3): a carrier that maps a name to the wrong node, or a
+node whose key changed, ends in `HostKeyMismatch`, naming the expected and the presented fingerprint. The admin's
+tool never updates the fleet file by itself.
 
 ### 6. Limits on the target
 
@@ -251,7 +316,7 @@ this path too:
 
 | Where | What | Authority |
 |---|---|---|
-| **Target** (the admin audit file, 0015 §9) | every relay channel offered, accepted or refused (carrier's peer name and pinned fingerprint, the relay id, the carrier's claim `from`, the reason: no `carry`, no `--admin`, cap, no capability); each nested sign-in (key fingerprint, identity, success or the specific refusal: unknown key, expired grant, `relay` not in `routes`); then every op and result as 0015 §9, with `via: relay`, the carrier and whether the nested kex was post-quantum | the identity and key are what the **target verified**; `from` is labelled unverified |
+| **Target** (the admin audit file, 0015 §9) | every relay channel offered, accepted or refused (carrier's peer name and fingerprint, how it was matched (named or wildcard), the relay id, the carrier's claim `from`, the signed route if one came with it (§12), the reason: no `carry`, no `--admin`, cap, no capability); each nested sign-in (key fingerprint, identity, success or the specific refusal: unknown key, expired grant, `relay` not in `routes`); then every op and result as 0015 §9, with `via: relay`, the carrier and whether the nested kex was post-quantum | the identity and key are what the **target verified**; `from` is labelled unverified |
 | **Carrier** | open, close, refusal (the admin's identity and key fingerprint at the carrier, the target name, the relay id, duration, bytes each way, the cause of the close) | what the carrier authenticated: the admin's session, never an admin grant |
 | **Admin** | its own tool's log | not evidence (0015 principle 4) |
 
@@ -265,23 +330,27 @@ for the operator reading both, and nothing trusts it. No frame, bundle, key or s
 - A key removed from the target's identities file, an identity's `admin` removed, `relay` taken out of `routes`,
   or `not_after` reached: the target closes that identity's nested sessions (0006 §5), and the expiry is a timer
   per session, so a long `watch` does not outlive its grant.
-- `carry` removed from the carrier's peers entry, or the entry's key no longer listed: the target closes the
+- `carry` removed from the carrier's entry (or the `*` entry it was matched by), or the entry's key no longer
+  listed: the target closes the
   relayed sessions that peer carried (the transport lost its permission; the admin may reconnect by another
   route).
-- The admin's `relay.admin` name removed, or its key removed, at the carrier: the carrier closes the splice.
+- The admin's `relay.admin` entry removed, or its key removed, at any carrier of the route: that carrier closes
+  its splice. So does a carrier that loses `carry` for its predecessor. The closes propagate to both ends.
 - The target's `freeze` and `revoke` (0015 §7): as today, with no carrier.
 - A carrier's own revocation (session T or A ends): the splice ends, the nested transport ends, the session
   ends. The node's client then reconnects by its own backoff (0012 §5 style), and the admin's tool retries with
   its own.
 
 **The peers file and the `carry` field are local-only.** 0015 §6 lists what a bundle cannot touch (keys, the
-admin set, limits). This record adds the peers file, `carry` and the identity's `admin.routes` to that list: a
+admin set, limits). This record adds the peers file, `carry`, the identity's `admin.routes` and `relay` to that
+list: a
 relay grant, like the admin grant, is never pushed. A pushed policy can narrow an identity, never open a route.
 
 **Failure modes, and what each side sees:**
 
 | Failure | Admin sees | Node and carrier |
 |---|---|---|
+| A route too long for a carrier's limit, or without its fingerprint, or a repeated nonce | refused `denied` | that carrier logs which |
 | Admin has no session to the carrier, or it never agreed `admin-relay` | `NotNegotiated(carrier)` locally, before any request | none |
 | Carrier has no `relay.admin` entry for the name, or `--admin-relay` is off | channel open refused `denied` | carrier logs |
 | Target has no live session at the carrier, or has not offered `admin-relay` | refused `offline` (the two are indistinguishable: the carrier says no more) | carrier logs |
@@ -307,12 +376,14 @@ and rolls back.
 
 - **Capability** `admin-relay`, version 1, in the offer of 0005 §2, in the direction of the session in question
   (0017 §2: peers, whatever the transport role). The **target** offers it to its carrier if it has `--admin` and its
-  peers entry for that carrier carries `admin`. The **admin** offers it to its carrier. The **carrier** accepts the
-  admin's only if it has `--admin-relay` and the identity has a `relay` field, and accepts the target's only if
+  entry for that carrier carries `admin`. The **admin** offers it to its carrier. A **carrier** also offers it to
+  the carrier before it, if it has `--admin-relay` and `carry` for that peer (§12). The **carrier** accepts the
+  admin's only if it has `--admin-relay` and the identity has a `relay` field, and accepts a next node's only if
   it has `--admin-relay`. Then:
 - **Channel type** `admin-relay@D` (the runtime domain of 0005 §4, so the name never collides with Go's). On the
-  admin's session it is opened by the admin with `{"v":1,"node":…}`. On the target's session it is opened by the
-  carrier with `{"v":1,"id":…,"from":…}`. After the open succeeds the channel is a raw byte stream.
+  admin's session it is opened by the admin with `{"v":1,"node":…}`. On a session towards the target it is opened
+  by a carrier with `{"v":1,"id":…,"from":…}`. A route of more than one carrier adds `"route"`, the signed ticket
+  of §12, to both (and `node` is then ignored). After the open succeeds the channel is a raw byte stream.
 - **The nested SSH** uses the version strings `SSH-chisel-admin-v1-client` and `SSH-chisel-admin-v1-server`
   (never Go's, so a stream sent to the wrong place cannot be mistaken for a chisel session), the key exchange,
   ciphers and MACs of the vendored russh (`vendor/russh/CHISEL_PATCHES.md`), and no `config`. `--require-pq`
@@ -320,11 +391,12 @@ and rolls back.
   negotiated: the carrier's strength is not the route's strength.
 - **No change for anyone else.** A Go node or carrier never sees the capability (silence means plain chisel,
   0005 §2, 0017 §1); a chisel-rs node without `--extended` neither. With all of `--admin`, `carry` on the node,
-  `--admin-relay` and `relay.admin` on the carrier and a route in the admin's grant absent, **nothing is
+  `--admin-relay` and `relay.admin` on every carrier and a route in the admin's grant absent, **nothing is
   exchanged and no byte differs**: the four conformance combos are untouched (0017 §1 point 3). The new tests are
   extension-lane tests (0005 §6), rust-rust only, plus one that a Go peer is never offered the capability.
-  The route needs **three parties to opt in** (the node, the carrier, the admin) and **three files to say yes**
-  (the node's identities and peers files, the carrier's identities file).
+  The route needs **every party to opt in** (the node, each carrier, the admin) and **each one's files to say
+  yes** (the node's identities and peers files, each carrier's identities file and, past the first, the entry that
+  grants `carry` to the carrier before it).
 
 ### 10. How this relates to the other routes, and to the control socket
 
@@ -333,7 +405,7 @@ node knows the admin is who it claims.
 
 | Route | Transport | The node authenticates the admin by | The node is authenticated to the admin by | Needs | The middleman sees |
 |---|---|---|---|---|---|
-| 1. **Held session** (this record) | nested SSH in a channel the carrier splices | its key in the **nested SSH sign-in**, from the node's identities file | its node key, pinned in the fleet file | a carrier both can reach, three opt-ins | metadata, never content |
+| 1. **Held session** (this record) | nested SSH in a channel one or more carriers splice | its key in the **nested SSH sign-in**, from the node's identities file | its node key, pinned in the fleet file | a carrier both can reach, three opt-ins | metadata, never content |
 | 2. **Direct path** (0018 §9) | QUIC, mutual TLS | its key, proved by the QUIC handshake (a signature over a TLS key, 0018 §4), matched against the node's own file | the same, the other way | a punchable path, UDP, an introducer | none (the introducer sees the introduction) |
 | 3. **Node listener** (`--admin-listen`, 0015 §2) | an ordinary chisel session the node accepts | its key in the session's own SSH sign-in (0006 §4) | its host key (`--fingerprint` or the fleet file) | a reachable address | the network |
 | The **control socket** (0011 §8) | a Unix socket | peer credentials of the local OS user | n/a | being on the host | n/a |
@@ -347,17 +419,25 @@ node knows the admin is who it claims.
   `admin@D` session on the better one (the fleet file lists the preference). A relay is the route that always
   works when the node is online at its carrier. 0018 §9 can reuse this record's reasoning in one place: 0018 asks for
   a `direct` field on the node's identity; this record proposes `admin.routes` for all three (question 4).
-- **A longer path** is a chain (0012) from the admin to the carrier, then this route. The fleet file of 0015 §3
-  gains a node entry of kind `relay`, beside `via`:
+- **A longer path** is a route through several carriers (§12) when the next node is only reachable over a
+  session it holds, and a chain (0012) from the admin when the first carrier simply has to be dialed through
+  another server. The two combine. The fleet file of 0015 §3 gains a node entry of kind `relay`, beside `via`:
 
   ```json
   "lab-b": { "fingerprint": "SHA256:…",
-             "relay": { "carrier": "gw-a", "as": "lab-b" },
+             "relay": { "through": [ {"carrier": "gw-a", "as": "site-gw"},
+                                     {"carrier": "site-gw", "as": "lab-b"} ] },
              "routes": ["direct", "listen", "relay"] }
   ```
 
-  `carrier` is a fleet node the admin already reaches (its `url`, `fingerprint` and `via`), `as` the name the
-  carrier knows the target by. A node entry has an address (`url`, for `listen` and `direct`), a relay, or both.
+  Each `carrier` is a fleet node (its `fingerprint` is what a route ticket names; the first also gives `url` and
+  `via`), and `as` is the name, or fingerprint, that carrier knows the next node by. One element is the ordinary
+  one-carrier relay. A node entry has an address (`url`, for `listen` and `direct`), a relay, or both.
+- **A control plane is a carrier** ([0010](0010-gui.md) §15.2, revision 2 under review, crs-jnep.1): a
+  self-hosted service that nodes dial is exactly a carrier here. It splices ciphertext, holds no admin key and
+  signs nothing, and it needs no **admin** grant on any node. It does need the node's transport permission,
+  `carry` for its peers entry, and the operator's `relay.admin` at the service; 0010's status reports and release
+  store need neither. A multi-tenant carrier resolves names only among the signed-in operator's tenant's nodes.
 
 ### 11. And the other role? (0017)
 
@@ -369,6 +449,74 @@ node knows the admin is who it claims.
 - **The one asymmetry** is that the carrier must be a node that holds both sessions. That is a position, not a
   role, and any node can hold it.
 
+### 12. Relays through relays
+
+A node two NATs deep is reachable only through a node that is itself reached through another: admin to `gw-a`,
+`gw-a` to `site-gw` (which dialed it), `site-gw` to `lab-b` (which dialed `site-gw`). The same splice repeats.
+
+```text
+admin ---- gw-a (carrier 1) ---- site-gw (carrier 2) ---- lab-b (target)
+  |                  splice                splice              |
+  +------------------ one nested SSH session ------------------+
+```
+
+**The route is the admin's, named whole and signed.** There is no routing protocol, no discovery between carriers
+and no search: the admin's fleet file says the path. With more than one carrier the admin signs a **route
+ticket** with its login key (SSHSIG, namespace `chisel-admin-route@D`, the form of 0015 §5's signatures) over:
+
+```json
+{ "v": 1, "nonce": "<128 random bits>", "not_after": "<at most 5 minutes ahead; the tool uses 60 s>",
+  "route": [ {"carrier": "SHA256:<gw-a's node key>",    "next": "site-gw"},
+             {"carrier": "SHA256:<site-gw's node key>", "next": "lab-b"} ] }
+```
+
+**Authority at each hop. Every carrier decides for itself, from its own files, and no carrier's decision stands
+in for another's** (grants never compose, 0017 §2). Carrier *k* opens the next channel only if all hold:
+
+1. **The neighbour may ask.** Carrier 1: the session is the admin's own, and its authenticated key is the
+   ticket's signer. Carrier *k* > 1: the channel came from a peer for which this node has `carry: ["admin"]` (a
+   named entry, or `*` under `--allow-any-carrier`, §3.1).
+2. **The admin may be relayed.** The ticket's signature verifies under a key of an identity in **this carrier's
+   own** identities file, and that identity's `relay.admin` lists this entry's `next`. So a carrier learns who is
+   asking from a signature, not from its neighbour's word. An admin must be listed (keys and `relay`, no login
+   needed) at every carrier it passes.
+3. **The route is sound.** The ticket is in date, exactly one entry names this node's key, the carriers are all
+   different, their number is within this node's limit, and the nonce has not been seen here before.
+
+The target does none of this: it authenticates the admin in the nested session (§3) and its security does not
+depend on the route at all. If a ticket came with the channel it verifies and logs it, as what the admin asked
+for; it is not proof that the carriers followed it.
+
+**What each hop sends.** The same channel open, with `"route"`: the ticket, unchanged, and the carrier's own
+`id` and `from` claim. The first carrier picks the relay id and the others pass it on, for the logs.
+
+**Loops.** The route is finite and signed, its carriers must be distinct, and each carrier takes a nonce once. So
+a channel that comes back to an honest node, by a naming mistake or a hostile neighbour, is refused; two hostile
+carriers can only loop bytes between themselves, which they could do anyway.
+
+**Hop limit.** `--admin-relay-max-hops`, **default 4 carriers, hard maximum 8**, checked by every carrier against
+the whole route. A chain to the first carrier (0012) is counted by its own limit.
+
+**A stolen ticket** opens a path, not a session: without the admin's key the nested sign-in fails. It dies with
+`not_after` and is single use at each carrier. A hostile carrier can use it early at a later carrier it can
+reach, which costs the real relay a `denied` and nothing more than the carrier could already do by refusing.
+
+**Latency.** A splice adds no round trip of its own once open. Setting up costs one channel open along the whole
+route (about the sum of the links' round-trip times), then the nested SSH key exchange and sign-in, several
+end-to-end round trips; after that a request costs one. With three links of 50 ms that is of the order of a
+second to set up and 150 ms per request (an estimate, to be measured in R7). Each link has its own SSH flow
+control, so the slowest link bounds throughput, and nothing queues without bound. The admin tool's timeouts grow
+with the number of hops; the target's 10 s sign-in timeout (§6) stays.
+
+**What each carrier sees:** its two neighbours, **the whole route and the admin's key** (they are in the ticket),
+the time, duration, volume and timing, and the plaintext setup of the nested handshake. Never the content, and it
+cannot act as either end (§4). Hiding the route from each hop (layered encryption) would add a protocol for a
+fleet whose operator already runs the carriers; it is not proposed.
+
+**Failure.** A refusal at any hop comes back to the admin as `denied`, `offline` or `refused` (§8), without the
+hop's number: that carrier's log has the reason. Any link dropping closes the splices on both sides of it, and
+the nested session ends. Each carrier applies its own caps, keyed by the ticket's key past the first.
+
 ## Implementation order
 
 Proposed child beads (R1 to R6), to be cut on acceptance, each through red, green, refactor and its own pull
@@ -379,20 +527,23 @@ request. This design makes them in dependency order, and none is filed yet.
    key, the sign-in of 0006 §4, the throttle and caps of §6, version strings of §9, only `admin@D`. A refactor of
    the shared acceptor plus a unit-tested entry point; no new grants. Depends on B5 (crs-2zg0) and the read-only
    admin API (crs-rdqf.1, built).
-2. **R2: The grant fields.** `admin.routes` (identity), `carry` (peers), `relay.admin` (identity), their
+2. **R2: The grant fields.** `admin.routes` (identity, with `relay-any`), `carry` (peers and identity, and the `*`
+   entry behind `--allow-any-carrier`), `relay.admin` (identity, with names, fingerprints and pairs), their
    loaders with the refusals of §3 and §5, the "local-only, never pushed" list, reload and revocation. Depends
    on B2 (the peers file, crs-0cfq) and crs-rdqf.1; no network. Can run beside R1.
-3. **R3: The target.** The `admin-relay` capability, the relayed channel and its checks (§3 list), the nested
-   acceptor wired in, the caps, the audit lines and their `via: relay`, revocation closing relayed sessions.
-   Depends on R1 and R2.
-4. **R4: The carrier.** `--admin-relay`, the request, the session lookup, the splice with bounded buffers,
-   limits, audit, revocation. Depends on R2 and B5. Can run beside R3.
+3. **R3: The target.** The `admin-relay` capability, the relayed channel and its checks (§3 list, the wildcard
+   included), the nested acceptor wired in, the caps, the audit lines and their `via: relay`, revocation closing
+   relayed sessions. Depends on R1 and R2.
+4. **R4: The carrier, one hop.** `--admin-relay`, the request, the session lookup of §5.1, the splice with bounded
+   buffers, limits, audit, revocation. Depends on R2 and B5. Can run beside R3.
 5. **R5: The admin client.** `Fleet`'s `relay` node kind and route preference, the nested SSH client with the
    pinned host key, `NotNegotiated` and the error mapping of §8, `chisel admin --via` in the CLI and the control
    mirror. Depends on R3 and R4; shares the fleet client of crs-rdqf.5 and .6.
 6. **R6: The lane and the docs.** The rust-rust extension-lane tests (below), the Go-peer test, `docs/fleet.md`,
    behaviour rows and the threat-model rows moving from design to built. Rides with R3 to R5 where the rows are
    made true; collected by B9 (crs-mp4v) for the role-swapped combos.
+7. **R7: Relays through relays** (§12): the route ticket and its checks, the carrier-to-carrier channel, the hop
+   limit, the fleet file's `through` list, a two-carrier test and a latency measurement. Depends on R4 and R5.
 
 Tests that the slices carry:
 
@@ -403,6 +554,12 @@ Tests that the slices carry:
 - **Each opt-in missing in turn** (the node's flag, `carry`, the carrier's flag, `relay.admin`, the route in `admin.routes`,
   an expired grant): nothing is exchanged or the route refuses with the reason of §8's table, and the node's
   audit has the exact cause.
+- **Wildcard**: without the flag the file fails; with `*`, a grant listing only `relay` is refused over an unnamed
+  carrier and accepted over a named one; a named entry without `carry` beats `*`.
+- **Routes**: two and four carriers; over the limit; a repeated carrier; a replayed nonce; an expired or
+  re-signed ticket; a carrier whose identities file does not list the admin; a hostile carrier that rewrites the
+  route.
+- **Names and fingerprints**: each form, and the pair form with a key that moved.
 - **No oracle**: the admin's errors are identical for "not a node", "no `carry`" and "no `--admin`".
 - **Revocation**: each live-revocation line of §8, with a relayed session open.
 - **The caps and the throttle**: unauthenticated flood from a carrier, many relays to one node.
@@ -419,44 +576,67 @@ Tests that the slices carry:
 - **A new surface on a node that opts in:** an SSH server reachable by a carrier. It speaks only after a pinned
   peer with `carry` opens a channel, and only to an admin whose key it already lists. It is off by default in each
   of three places.
+- **Deeper NATs work** (§12), at the price of listing the admin at every carrier and one more signed object. Each
+  carrier learns the route.
 - **A carrier learns that a relay exists, between whom and when.** That cannot be hidden from the one moving the
   bytes. An operator who cannot accept it does not grant `relay`.
 - **Nothing in Go compatibility changes** (§9).
-- **One more field in two files,** and one more route name. The cost is the `routes` field, whose default keeps
+- **A few more fields in two files,** and two more route names. The cost is the `routes` field, whose default keeps
   existing grants as they are.
 - **0017 §3.7 and 0015 §2 gain a pointer.** The threat model gains §4.16.
 
-## Open questions for review, with a recommendation each
+## Open questions and the maintainer's decisions
 
 1. **Nested SSH, or a smaller end-to-end protocol (a Noise handshake between the node key and the admin key)?**
    **Recommendation: nested SSH** (§2). The acceptor, the sign-in, the pin and the PQ check already exist and are
    reviewed; a second authentication protocol is a second thing to get wrong. Cost: SSH's larger setup, which an
    admin session's length makes irrelevant.
+   **Decided (2026-12-12): as recommended.**
 2. **Which key does the target present?** The node key: `--keyfile`, else `--identity` (0017 question 2), no
    separate admin host key. **Recommendation: the node key.** One key per node, one fingerprint in the fleet file
    (0015 §3's node id). The same key signs the outer sign-in and the nested kex hash; the signed data differ in
    form and each is bound to its own session (§3), so neither can be replayed as the other. A dedicated
    `--admin-key` stays open for operators who want one, as a later addition.
+   **Decided (2026-12-12): as recommended.**
 3. **Does the target need `carry` in its peers entry, or is `--admin` enough?** **Recommendation: `carry`.**
    Without it any pinned peer, including a server it only asked for a tunnel, could open SSH servers on the node.
    Cost: one more field in a file the operator already writes.
+   **Decided (2026-12-12): `carry` stays required, and a wildcard carrier is offered as an option (§3.1).**
 4. **A route filter `admin.routes`, and 0018's `direct` field.** 0018 §9 asks for a `direct` field on the
    node's identity entry to allow admin over a direct path; this record proposes `routes` for all three.
    **Recommendation: `routes`, with absent meaning `["listen"]`**, and 0018 §9 changed to read
    `routes ∋ "direct"` when this record is accepted (a one-line amendment to a proposed record). 0018's `direct`
    field on the *server's* identity (the introduction grant) is a different thing and stays.
-5. **Does the carrier's `relay.admin` name nodes by identity name, or by fingerprint?** **Recommendation: name.**
-   It is the label the operator sees in the carrier's files and logs, and a wrong mapping fails the host-key
-   check at the admin, so the name cannot be abused. A fingerprint would need the carrier to know the node key,
-   which differs from the login key when the operator keeps two.
-6. **One carrier hop, or relays through relays?** **Recommendation: one hop** (§2, §5). A longer path is a chain
-   (0012) to the carrier, then a relay; a graph search for routes is a fleet-client feature, not the wire's.
+   **Decided (2026-12-12): as recommended (`relay-any` is added for §3.1).**
+5. **Does the carrier's `relay.admin` name nodes by name, or by fingerprint?** Both.
+   **Decided (2026-12-12): names by default, fingerprints also allowed** (§5, §5.1). A wrong mapping still fails
+   the host-key check at the admin.
+6. **One carrier hop, or relays through relays?** **Decided (2026-12-12): relays through relays** (§12),
+   replacing the earlier one-hop recommendation. The route is the admin's, signed, and every carrier authorises
+   itself.
 7. **A bound on a relayed session's life?** **Recommendation: none beyond the grant's `not_after`, the keepalive
    and live revocation** (§6, §8). A `watch` is long by design, and every way a session should end already
    closes it.
+   **Decided (2026-12-12): as recommended.**
 8. **What does the admin hear when the target says no?** **Recommendation: one code, `refused`** (§8): no oracle
    about whether a node has `--admin`, a peers entry or a grant. The audit on the node has the exact reason. The
    cost is a harder time debugging; `chisel admin` can print the checklist (which opt-ins to check) with the code.
+   **Decided (2026-12-12): as recommended.**
 9. **A different nested version string, or a chisel one?** **Recommendation: a distinct
    `SSH-chisel-admin-v1-*`** (§9), so a mis-routed stream is rejected at the banner and the carrier can see it is
    not an ordinary chisel session. The carrier learning that it is admin, not what, is stated in §4.
+   **Decided (2026-12-12): as recommended.**
+
+Raised by the amendment, open:
+
+10. **Is `relay-any` the right explicit grant for wildcard carriers** (§3.1), or should `relay` cover them once
+    the operator has set `--allow-any-carrier`? **Recommendation: `relay-any`**, so that a change to the peers
+    file alone never opens an admin identity to an unnamed carrier.
+11. **The default hop limit.** **Recommendation: 4 carriers, hard maximum 8.**
+12. **May each carrier see the whole route** (§12)? **Recommendation: yes**, without layered encryption.
+
+## Decision log
+
+- **2026-12-12, the maintainer:** Q3, keep `carry` and offer wildcard carriers as an option; Q5, names by
+  default, fingerprints allowed; Q6, design relays through relays; Q1, Q2, Q4, Q7, Q8 and Q9 as recommended. The
+  record stays proposed until the amendment is reviewed.
