@@ -8,7 +8,7 @@ VPN mode.
 > **How this guide was checked.** The flags are spelled as `chisel server --help` and
 > `chisel client --help` print them. Every JSON example below is loaded by the identities parser in
 > a unit test (`crates/core/tests/vpn_guide.rs`). The flows in the worked examples are the ones the
-> engine and conformance tests exercise (see [Where it is tested](#10-where-it-is-tested)). The
+> engine and conformance tests exercise (see [Where it is tested](#11-where-it-is-tested)). The
 > command lines were not run by hand for this guide.
 
 ## 1. What it is
@@ -18,6 +18,8 @@ sends a UDP datagram into the VPN, the *server* makes that connection or sends t
 its own network. The server never forwards raw IP packets, so it needs no TUN device, no routing
 changes and no root. The only packets it carries are ICMP echo (`ping`), which it answers through
 unprivileged ICMP sockets.
+
+([The L3 packet mode](#10-the-l3-packet-mode) is the opt-in exception: it carries packets, over QUIC.)
 
 What follows from that:
 
@@ -374,7 +376,131 @@ without discovery.
 
 Library users call `Offer::with_discovery`. Design: decision 0013 §16.
 
-## 10. Where it is tested
+## 10. The L3 packet mode
+
+Everything above is the **stream mode**. **L3 mode** ([decision 0019](decisions/0019-l3-packet-mode.md))
+is a second way to carry a session: a TUN device at **each** end, and every IP packet that enters one
+TUN and is allowed leaves through the other, inside a QUIC datagram. Both kernels run TCP themselves,
+so no userspace TCP stack or per-flow stream sits on the data path. It is off by default and chosen per
+session.
+
+**What is built so far** is narrower than the decision:
+
+- **IPv6 only.** No IPv4 inside the tunnel and no NAT.
+- **Routing only.** The server writes admitted packets to its TUN. Forwarding beyond the server host,
+  return routes and firewalling are the operator's.
+- **The client starts every flow.** A packet from the server's side goes to a client only as a reply.
+- **TCP, UDP and ICMPv6** (the allowed types), with `allow` judged per packet.
+- **One session per identity** (per address); a second one gets the stream mode, and so does a client
+  that reconnects before the server has dropped its old session.
+- **Linux**, with a binary built with the `vpn` feature (`cargo build --release -p chisel-rs
+  --features vpn`; the release archives are built without it).
+
+### Turning it on
+
+Three places opt in, and any one missing gives the stream mode:
+
+1. **The server** runs `--vpn-l3` (with `--vpn` and `--quic`) and is given its device with
+   `--vpn-tun-fd`.
+2. **The identity** has `"l3": true` in its `vpn` entry, and an `allow` entry for an IPv6 network.
+3. **The client** runs `--vpn-l3 auto` or `--vpn-l3 strict`, with `--quic` and its own device
+   (`--vpn-tun-fd`).
+
+`--vpn-tun-fd` takes the descriptor of an open TUN without packet information. No launcher that opens
+one for you ships yet, so use your own, for example this `tunfd` script.
+
+> **Not yet run end to end.** The script and the commands below are written from the flags and from
+> what the Bench-VPN harness does; they have not been run as written here.
+
+```python
+#!/usr/bin/env python3
+"""tunfd DEVICE COMMAND...: open the TUN on descriptor 3 and become COMMAND."""
+import fcntl, os, struct, sys
+
+fd = os.open("/dev/net/tun", os.O_RDWR)
+# TUNSETIFF with IFF_TUN | IFF_NO_PI
+fcntl.ioctl(fd, 0x400454CA, struct.pack("16sH22x", sys.argv[1].encode(), 0x1001))
+os.dup2(fd, 3)
+os.set_inheritable(3, True)
+os.execvp(sys.argv[2], sys.argv[2:])
+```
+
+An example with a pool of `fd64::/64`, a server whose own address `fd98::1` the client may reach, and
+a client at `fd64::2`. The identities file:
+
+```json
+{
+  "alice": {
+    "keys": ["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA… alice@laptop"],
+    "vpn": { "allow": ["fd98::1/128"], "address6": "fd64::2", "l3": true }
+  }
+}
+```
+
+On the server (the device and its route are made once, as root; `$USER` then opens it unprivileged):
+
+```sh
+sudo ip tuntap add dev chisel0 mode tun user "$USER"
+sudo ip link set dev chisel0 mtu 1400 up
+sudo ip addr add fd98::1/128 dev lo nodad
+sudo ip route add fd64::/64 dev chisel0
+./tunfd chisel0 chisel server --extended --extension-domain example.org --quic \
+  --vpn --vpn-l3 --vpn-tun-fd 3 --vpn-pool fd64::/64 --identities ./identities.json --port 8080
+```
+
+On the client:
+
+```sh
+sudo ip tuntap add dev chisel0 mode tun user "$USER"
+sudo ip link set dev chisel0 mtu 1400 up
+sudo ip addr add fd64::2/128 dev chisel0 nodad
+sudo ip route add fd98::1/128 dev chisel0
+./tunfd chisel0 chisel client --extended --extension-domain example.org --quic \
+  --identity ~/.chisel/id_ed25519 --vpn-l3 strict --vpn-tun-fd 3 server.example.com:8080
+ping fd98::1
+```
+
+The MTU of the mode is fixed when it is granted: the smaller of what one QUIC datagram carries and
+the server device's MTU, never below 1280. A larger packet is answered with ICMPv6 "packet too big".
+Changing `"l3"` in the identities file reloads with it: taking it away closes the lane of a running
+session.
+
+### When there is no L3: the fallback
+
+L3 never runs over a stream, because TCP inside TCP collapses under loss. It exists only where QUIC
+does, so a blocked UDP port or a proxy that passes only TCP means no L3:
+
+| Client flag | L3 unavailable | Result |
+|---|---|---|
+| `--vpn-l3 auto` | yes | the stream mode, and one log line, `L3 VPN unavailable (…): using the stream mode` |
+| `--vpn-l3 strict` | yes | the VPN setup fails with the reason; nothing is routed |
+| `off` (default) | n/a | the stream mode, as before |
+
+The server logs `vpn: L3 unavailable: <why>` when it cannot grant it. The mode never changes during a
+session: if QUIC drops, packets are dropped until the session ends and reconnects. With
+`--require-pq`, a QUIC handshake that is not post-quantum gives no L3.
+
+### Targets and measurements
+
+[Decision 0019 §10](decisions/0019-l3-packet-mode.md#10-benchmark-plan-with-targets) sets targets and
+floors. They do not gate anything; a missed floor files a tuning bead. The numbers that exist for L3
+are [the first local run](bench/vpn-l3.md) (2026-12-12: a laptop, one round, `lan` only, before the
+offload work of slice L6), where L3 is measured beside stream mode and **not** beside WireGuard:
+
+| Case | Target | Floor | Measured |
+|---|---|---|---|
+| `lan` throughput | now: at least 2x stream mode; after L6: at least WireGuard (kernel) | below 1.5x stream mode after L6 | **target missed**: download 1668 against 1039 Mbit/s (1.6x), upload 1511 against 2616 (0.6x); with offload 1.8x and 0.7x |
+| `lan` latency | within 50 µs of WireGuard | worse than stream mode | median 0.1 ms, as stream mode's; the report's precision cannot settle the 50 µs, and WireGuard was not in the run |
+| `wan` (100 Mbit, 20 ms) | within 5% of WireGuard | below stream mode | no recorded numbers yet |
+| `lossy` (1%) | at least WireGuard's | below stream mode | no recorded numbers yet |
+| CPU, memory | no worse than stream mode | a leak across sessions | host CPU 97 to 102 s against 72 to 76 s over the same time (more traffic moved downward, less upward); memory 46 to 47 MB for both |
+
+Connecting took about half a second against 90 ms for stream mode. The causes of the gaps have not
+been looked into. The Bench-VPN workflow runs a `vpn-l3` row beside WireGuard and the rest
+([vpn-bench.md](vpn-bench.md)); its results are in [bench/vpn-compare.md](bench/vpn-compare.md) once a
+run that includes it is recorded.
+
+## 11. Where it is tested
 
 - **Engine and flows:** `crates/client/tests/vpn.rs` (TCP, UDP, ICMP, closed ports, MTU, IPv4 and
   IPv6, bulk transfer, idle expiry) against a real server.
@@ -382,4 +508,7 @@ Library users call `Offer::with_discovery`. Design: decision 0013 §16.
   `crates/core/tests/vpn_guide.rs` (this guide's JSON).
 - **Server:** `crates/server/tests/handle.rs` (the domain rule) and the server's own VPN tests.
 - **Binaries:** the `conformance/ext` suite, run with `EXT=1 make ratchet`.
-- **Behaviour rows:** B-190 to B-197, B-370 to B-374 and B-380 to B-387 in [behaviour.md](behaviour.md).
+- **L3 mode:** `crates/client/tests/vpn.rs` (packets between two devices, the policy and flow checks,
+  packet too big, reload).
+- **Behaviour rows:** B-190 to B-197, B-370 to B-374, B-380 to B-387 and B-501 in
+  [behaviour.md](behaviour.md).
