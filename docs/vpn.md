@@ -483,22 +483,24 @@ session: if QUIC drops, packets are dropped until the session ends and reconnect
 ### Targets and measurements
 
 [Decision 0019 §10](decisions/0019-l3-packet-mode.md#10-benchmark-plan-with-targets) sets targets and
-floors. They do not gate anything; a missed floor files a tuning bead. The numbers that exist for L3
-are [the first local run](bench/vpn-l3.md) (2026-12-12: a laptop, one round, `lan` only, before the
-offload work of slice L6), where L3 is measured beside stream mode and **not** beside WireGuard:
+floors. They do not gate anything; a missed floor files a tuning bead. Below they are set beside one
+recorded Bench-VPN run, [49017796776](bench/history/2026-12-12-49017796776.md) (2026-12-12, commit
+`ca0a2a7`, a GitHub-hosted runner, one 5 s measurement each way per row). Throughput is download and
+upload in Mbit/s; "offload" is the `+offload` row. The `lan` target "after L6" waits for that slice,
+which is not built.
 
-| Case | Target | Floor | Measured |
-|---|---|---|---|
-| `lan` throughput | now: at least 2x stream mode; after L6: at least WireGuard (kernel) | below 1.5x stream mode after L6 | **target missed**: download 1668 against 1039 Mbit/s (1.6x), upload 1511 against 2616 (0.6x); with offload 1.8x and 0.7x |
-| `lan` latency | within 50 µs of WireGuard | worse than stream mode | median 0.1 ms, as stream mode's; the report's precision cannot settle the 50 µs, and WireGuard was not in the run |
-| `wan` (100 Mbit, 20 ms) | within 5% of WireGuard | below stream mode | no recorded numbers yet |
-| `lossy` (1%) | at least WireGuard's | below stream mode | no recorded numbers yet |
-| CPU, memory | no worse than stream mode | a leak across sessions | host CPU 97 to 102 s against 72 to 76 s over the same time (more traffic moved downward, less upward); memory 46 to 47 MB for both |
+| Case | Target | Floor | Measured: `vpn-l3`, beside WireGuard (kernel) and stream mode (`vpn-tun`) | Verdict |
+|---|---|---|---|---|
+| `lan` throughput | now: at least 2x stream mode; after L6: at least WireGuard | below 1.5x stream mode after L6 | L3 1805 / 1996, offload 2711 / 3034; WireGuard 2059 / 2059; stream 2792 / 2183, offload 3745 / 2631 | **2x missed**: 0.6x and 0.9x stream mode (offload 0.7x and 1.2x). Against WireGuard 0.9x and 1.0x (offload 1.3x and 1.5x) |
+| `wan` (100 Mbit, 20 ms) | within 5% of WireGuard | below stream mode | L3 77.8 / 86.0, offload 86.0 / 85.9; WireGuard 88.7 / 88.6; stream 93.3 / 91.6 | download **12% below** WireGuard (offload 3%), upload 3%; **below the floor**, stream mode being faster |
+| `lossy` (1%) | at least WireGuard's | below stream mode | L3 7.0 / 4.5, offload 4.5 / 3.1; WireGuard 3.1 / 6.9; stream 5.7 / 3.8, offload 3.7 / 6.3 | not settled: single runs here vary by several times |
+| `lan` latency, median | within 50 µs of WireGuard | worse than stream mode | L3 0.2 ms; WireGuard 0.1; stream 0.1 | not settled: the report rounds to 0.1 ms |
+| CPU and memory, `wan` | no worse than stream mode | a leak across sessions | host CPU 4.6 s against 2.0 s; tunnel memory 44 MB against 41 MB | **CPU missed** |
 
-Connecting took about half a second against 90 ms for stream mode. The causes of the gaps have not
-been looked into. The Bench-VPN workflow runs a `vpn-l3` row beside WireGuard and the rest
-([vpn-bench.md](vpn-bench.md)); its results are in [bench/vpn-compare.md](bench/vpn-compare.md) once a
-run that includes it is recorded.
+Connecting is slower too: 506 ms against stream mode's 68 on `lan`, and 1041 ms against 745 (WireGuard
+176) on `wan`. The causes of these gaps have not been looked into. The latest numbers are in
+[bench/vpn-compare.md](bench/vpn-compare.md), and [the first local run](bench/vpn-l3.md) records what
+slice L3 measured on a laptop.
 
 ## 11. Where it is tested
 
