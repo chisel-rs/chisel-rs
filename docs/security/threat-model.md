@@ -1,12 +1,11 @@
 # Threat model
 
-Status: v0.3, written for crs-wwxa.7 (security epic crs-wwxa). It covers the Go-compatible core and the
-`--extended` features of [0005](../decisions/0005-extension-mode.md) to
-[0013](../decisions/0013-reverse-vpn.md), the layer-2 VPN of [0014](../decisions/0014-layer-2-vpn.md) and the fleet admin of
-[0015](../decisions/0015-fleet-admin.md). The
-reverse VPN, the layer-2 VPN, the fleet admin and direct paths ([0018](../decisions/0018-direct-paths.md)) are **as designed**, not built; their rows say "design" where the control is
-not in code yet. How the pieces fit is in [architecture.md](../architecture.md);
-behaviour rows (B-nnn) are in [behaviour.md](../behaviour.md).
+Status: v0.3, written for crs-wwxa.7 (security epic crs-wwxa) and extended by each decision since. It covers
+the Go-compatible core and every `--extended` feature from [0005](../decisions/0005-extension-mode.md) on,
+one section of §4 per feature. Each section's heading says whether the feature is built, built in part or
+**as designed**; in a design section the rows say "design" where the control is not in code yet. How the
+pieces fit is in [architecture.md](../architecture.md); behaviour rows (B-nnn) are in
+[behaviour.md](../behaviour.md).
 
 Method: assets, trust boundaries and attackers first, then STRIDE (**S**poofing, **T**ampering,
 **R**epudiation, **I**nformation disclosure, **D**enial of service, **E**levation of privilege) per feature.
@@ -404,4 +403,4 @@ reporting process are crs-wwxa.13.
 
 When a decision changes a trust boundary, a feature or its policy, update the row. When a gap bead closes,
 move its row to mitigated with the test. The reverse-VPN rows turn from "design" to code references as
-crs-10g.21 to .26 land; the mTLS-binding rows (4.10) when 0006 §11 is accepted and built; the layer-2 rows (4.8) when the beads of 0014 are cut and land; the fleet-admin rows (4.9) when the child beads of crs-rdqf land; the extension-API rows (4.11) when 0016 is accepted and built; the direct-path rows (4.13) when 0018 is accepted and built.
+crs-10g.21 to .26 land; the mTLS-binding rows (4.10) when 0006 §11 is accepted and built; the layer-2 rows (4.8) when the beads of 0014 are cut and land; the fleet-admin rows (4.9) when the child beads of crs-rdqf land; the extension-API rows (4.11) when 0016 is accepted and built; the direct-path rows (4.13) when 0018 is accepted and built; the L3 packet-mode rows (4.15) as the beads of 0019 land; the control-plane rows (4.19) as the slices of 0023 land.
