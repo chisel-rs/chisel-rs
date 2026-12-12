@@ -841,6 +841,31 @@ mod tests {
         // the frame mode rather than assume plain packets.
         let handed = Tun::from_fd(&name, 1400, tun.fd.try_clone().unwrap()).unwrap();
         assert!(handed.offloaded(), "from_fd read offloaded frames as plain");
+        // A descriptor of another interface than the one asked for is refused.
+        let other = Tun::from_fd("chisel-other0", 1400, tun.fd.try_clone().unwrap())
+            .unwrap_err()
+            .to_string();
+        assert!(other.contains(&name) && other.contains("chisel-other0"), "{other}");
+    }
+
+    /// crs-6jii review: a descriptor handed over (`from_fd`) is held to what
+    /// `from_inherited_fd` asks of one: a TUN, without packet information, of the interface
+    /// asked for. A TAP or a packet-information TUN would have every frame misread.
+    #[test]
+    fn a_handed_over_tun_is_checked_like_an_inherited_one() {
+        let (tun, no_pi, vnet) = (libc::IFF_TUN as i16, libc::IFF_NO_PI as i16, IFF_VNET_HDR);
+        let tap = libc::IFF_TAP as i16;
+        assert_eq!(check_tun(tun | no_pi, "tun7", Some("tun7")), Ok(false));
+        assert_eq!(check_tun(tun | no_pi | vnet, "tun7", Some("tun7")), Ok(true));
+        assert_eq!(check_tun(tun | no_pi, "tun7", None), Ok(false));
+        for (flags, kernel, want, why) in [
+            (tap | no_pi, "tun7", Some("tun7"), "not a TUN"),
+            (tun, "tun7", Some("tun7"), "packet information"),
+            (tun | no_pi, "tun8", Some("tun7"), "tun8"),
+        ] {
+            let error = check_tun(flags, kernel, want).unwrap_err();
+            assert!(error.contains(why), "{flags:#x} {kernel}: {error}");
+        }
     }
 
     /// crs-obsp: the packet device says the TUN's MTU, so the stack's TCP follows the link.

@@ -263,6 +263,41 @@ mod tests {
         handle.join().unwrap();
     }
 
+    /// crs-6jii review: a hello naming another version is not taken for protocol 2.
+    #[test]
+    fn a_hello_of_another_version_is_refused() {
+        let (helper, lines, handle) = scripted(|line| match line {
+            "hello 2" => ("ok 3 vnet-hdr", false),
+            _ => ("ok vnet-hdr", true),
+        });
+        let error = helper
+            .open_tun_offloaded("chisel0", 1400)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("protocol 3"), "{error}");
+        drop(helper);
+        handle.join().unwrap();
+        assert_eq!(lines.lock().unwrap().as_slice(), ["hello 2"]);
+    }
+
+    /// crs-6jii review: a descriptor the client refuses is closed on the helper too, so the
+    /// name is free to ask for again.
+    #[test]
+    fn a_refused_descriptor_frees_its_name_on_the_helper() {
+        let (helper, lines, handle) = scripted(|line| match line {
+            "open-tun chisel0 1400" => ("ok vnet-hdr", true),
+            "close chisel0" => ("ok", false),
+            _ => ("err unexpected", false),
+        });
+        helper.open_tun("chisel0", 1400).unwrap_err();
+        drop(helper);
+        handle.join().unwrap();
+        assert_eq!(
+            lines.lock().unwrap().as_slice(),
+            ["open-tun chisel0 1400", "close chisel0"]
+        );
+    }
+
     /// A helper that speaks protocol 2 but does not offer offloaded frames is not asked for them.
     #[test]
     fn a_helper_without_offloaded_frames_is_not_asked_for_them() {
