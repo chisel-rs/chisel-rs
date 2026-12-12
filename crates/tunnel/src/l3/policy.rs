@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 pub use chisel_core::vpn::l3::Rate;
 
-use super::header::{DropReason, Parsed};
+use super::header::{DropReason, Parsed, Protocols};
 
 /// What a node's own files say about one packet, as they stand now (a reload applies to the
 /// next packet).
@@ -20,6 +20,21 @@ pub trait Policy {
     /// Check 5: whether the network behind the node may start the flow `packet`, toward the
     /// peer, opens: a `reach` rule.
     fn reach(&mut self, packet: &Parsed) -> bool;
+
+    /// The session's protocols and rate when they changed since the last call (a reload);
+    /// `None`: unchanged. Asked before each packet is judged.
+    fn limits(&mut self) -> Option<SessionLimits> {
+        None
+    }
+}
+
+/// What a reload may change in a session besides its policy (§6.3, §6.6).
+#[derive(Debug, Clone, Default)]
+pub struct SessionLimits {
+    /// The protocols the session carries.
+    pub protocols: Protocols,
+    /// Its rate; `None`: no limit.
+    pub rate: Option<Rate>,
 }
 
 /// A token bucket over packets and bytes (check 6): a burst of one second's worth passes,

@@ -104,6 +104,51 @@ impl Drop for Owned {
 /// The server's own addresses as last read (0019 §6.4).
 type Own = Arc<RwLock<Arc<Vec<Prefix>>>>;
 
+/// What one read of the kernel's local routes gave, per address family: `None` where its
+/// table could not be read.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct LocalRead {
+    pub(crate) v4: Option<Vec<Prefix>>,
+    pub(crate) v6: Option<Vec<Prefix>>,
+}
+
+/// Reads the kernel's local routes; the server's is [`read_local`], a test's its own.
+pub(crate) type Reader = Arc<dyn Fn() -> LocalRead + Send + Sync>;
+
+/// Where the server's own addresses come from.
+pub(crate) enum OwnSource {
+    /// As configured (`Config::vpn_local_addresses`): both families known.
+    Fixed(Vec<Prefix>),
+    /// Read now and every [`OWN_REFRESH`].
+    Read(Reader),
+}
+
+/// The server's own addresses per family, as last read; a family never read is unknown.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct OwnState {
+    v4: Option<Vec<Prefix>>,
+    v6: Option<Vec<Prefix>>,
+}
+
+impl OwnState {
+    /// Takes what `read` gave; a family it could not read keeps what it had.
+    pub(crate) fn update(&mut self, read: LocalRead) {
+        let _ = read;
+        todo!()
+    }
+
+    /// Every address known, both families.
+    pub(crate) fn all(&self) -> Vec<Prefix> {
+        todo!()
+    }
+
+    /// Whether the addresses of a family (`v6`, else IPv4) have never been read.
+    pub(crate) fn unknown(&self, v6: bool) -> bool {
+        let _ = v6;
+        todo!()
+    }
+}
+
 /// How often the kernel's local routes are read again.
 const OWN_REFRESH: Duration = Duration::from_secs(5);
 
@@ -129,7 +174,11 @@ impl Hub {
     /// Reads `device` in the background, handing each packet to the session it is for. The
     /// server's own addresses are `own`, or (`None`) the kernel's local routes, read now and
     /// again every few seconds.
-    pub(crate) fn start(device: PacketDevice, own: Option<Vec<Prefix>>) -> Arc<Hub> {
+    pub(crate) fn start(device: PacketDevice, own: OwnSource) -> Arc<Hub> {
+        let own = match own {
+            OwnSource::Fixed(own) => Some(own),
+            OwnSource::Read(_) => None,
+        };
         let peers = Peers::default();
         let system = own.is_none();
         let own: Own = Arc::new(RwLock::new(Arc::new(
@@ -151,6 +200,13 @@ impl Hub {
     /// The server's own addresses now.
     fn own(&self) -> Arc<Vec<Prefix>> {
         self.own.read().unwrap().clone()
+    }
+
+    /// Whether the server's own addresses of a family (`v6`, else IPv4) could not be read, so
+    /// a session of that family must not be granted L3 (0019 §6.4: fail closed).
+    pub(crate) fn own_unreadable(&self, v6: bool) -> bool {
+        let _ = v6;
+        todo!()
     }
 
     /// The device's own MTU, when it has said one.
@@ -342,7 +398,7 @@ mod tests {
     #[tokio::test]
     async fn an_address_has_one_claim_at_a_time() {
         let (device, end) = packet_device(4);
-        let hub = Hub::start(device, Some(Vec::new()));
+        let hub = Hub::start(device, OwnSource::Fixed(Vec::new()));
         let mut first = hub.claim(address()).expect("free");
         assert!(hub.claim(address()).is_none(), "taken");
         let packet = ipv6_to(address());
@@ -357,7 +413,7 @@ mod tests {
     #[tokio::test]
     async fn a_session_is_granted_l3_once() {
         let (device, _end) = packet_device(4);
-        let hub = Hub::start(device, Some(Vec::new()));
+        let hub = Hub::start(device, OwnSource::Fixed(Vec::new()));
         let session = SessionL3::default();
         assert!(session.renew());
         session.hold(hub.claim(address()).expect("free"));
@@ -368,11 +424,59 @@ mod tests {
         assert!(!session.renew(), "no second grant");
     }
 
+    fn reader(read: LocalRead) -> OwnSource {
+        OwnSource::Read(Arc::new(move || read.clone()))
+    }
+
+    fn p(s: &str) -> Prefix {
+        s.parse().unwrap()
+    }
+
+    /// 0019 §6.4, fail closed: a family whose own addresses cannot be read gets no L3, since
+    /// nothing would keep its sessions from the server's own services.
+    #[tokio::test]
+    async fn a_family_whose_own_addresses_cannot_be_read_gets_no_l3() {
+        let (device, _end) = packet_device(4);
+        let hub = Hub::start(
+            device,
+            reader(LocalRead {
+                v4: Some(vec![p("192.0.2.1/32")]),
+                v6: None,
+            }),
+        );
+        assert!(hub.own_unreadable(true));
+        assert!(!hub.own_unreadable(false));
+        assert_eq!(*hub.own(), [p("192.0.2.1/32")]);
+        let (device, _end) = packet_device(4);
+        let hub = Hub::start(device, OwnSource::Fixed(Vec::new()));
+        assert!(
+            !hub.own_unreadable(true) && !hub.own_unreadable(false),
+            "configured"
+        );
+    }
+
+    /// A later read that fails for a family keeps that family's last addresses.
+    #[test]
+    fn a_failed_read_keeps_the_last_addresses_of_its_family() {
+        let mut own = OwnState::default();
+        assert!(own.unknown(true) && own.unknown(false));
+        own.update(LocalRead {
+            v4: Some(vec![p("192.0.2.1/32")]),
+            v6: Some(vec![p("fd00::1/128")]),
+        });
+        own.update(LocalRead {
+            v4: Some(vec![p("192.0.2.2/32")]),
+            v6: None,
+        });
+        assert!(!own.unknown(true) && !own.unknown(false));
+        assert_eq!(own.all(), [p("192.0.2.2/32"), p("fd00::1/128")]);
+    }
+
     /// A session that ends before its lane opens frees its address.
     #[tokio::test]
     async fn the_end_of_a_session_frees_its_address() {
         let (device, _end) = packet_device(4);
-        let hub = Hub::start(device, Some(Vec::new()));
+        let hub = Hub::start(device, OwnSource::Fixed(Vec::new()));
         let session = SessionL3::default();
         let owner = Owned(session.clone());
         session.hold(hub.claim(address()).expect("free"));

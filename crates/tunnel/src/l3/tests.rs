@@ -839,6 +839,8 @@ struct Rules {
     own: Vec<IpAddr>,
     reach: Vec<u16>,
     asked: usize,
+    /// What the next packet finds changed in the session's limits (a reload).
+    limits: Option<SessionLimits>,
 }
 
 impl Policy for Rules {
@@ -856,6 +858,10 @@ impl Policy for Rules {
     fn reach(&mut self, packet: &Parsed) -> bool {
         self.asked += 1;
         self.reach.contains(&packet.dst_port)
+    }
+
+    fn limits(&mut self) -> Option<SessionLimits> {
+        self.limits.take()
     }
 }
 
@@ -986,13 +992,23 @@ fn a_reach_rule_lets_the_network_start_a_flow_and_the_peer_answer_it() {
         e.admit_from_peer(&other, t, &mut r),
         Err(DropReason::Denied)
     );
-    // An ICMP error the peer sends about the network's flow passes too.
+    // An ICMP error the peer sends about the network's flow passes too, but only to the
+    // flow's other end: quoting the flow does not carry an error anywhere else.
     let unreachable = v4(ICMP, CLIENT4, caller, &icmp(3, 3, 0, &syn));
     assert!(e.admit_from_peer(&unreachable, t, &mut r).is_ok());
+    let metadata = Ipv4Addr::new(169, 254, 169, 254);
+    let misdirected = v4(ICMP, CLIENT4, metadata, &icmp(3, 3, 0, &syn));
+    assert!(e.admit_from_peer(&misdirected, t, &mut r).is_err());
+    let at_the_node = v4(ICMP, CLIENT4, SERVER4, &icmp(3, 3, 0, &syn));
+    assert!(e.admit_from_peer(&at_the_node, t, &mut r).is_err());
     r.reach.clear();
     assert_eq!(
         e.admit_from_peer(&answer, t, &mut r),
         Err(DropReason::Denied)
+    );
+    assert!(
+        e.admit_from_peer(&unreachable, t, &mut r).is_err(),
+        "an error about a flow the rule no longer permits"
     );
     assert_eq!(
         e.admit_to_peer(&syn, t, &mut r),
@@ -1060,6 +1076,32 @@ fn the_sessions_protocols_change_with_a_reload() {
     e.set_protocols(Protocols::with_extra(&[47]));
     assert!(e.admit_from_peer(&gre, t, &mut r).is_ok());
     e.set_protocols(Protocols::default());
+    assert_eq!(
+        e.admit_from_peer(&gre, t, &mut r),
+        Err(DropReason::Protocol)
+    );
+}
+
+/// A reload of the limits applies to the very next packet: the engine asks the policy before
+/// it judges each one.
+#[test]
+fn a_reload_of_the_limits_applies_to_the_next_packet() {
+    let (mut e, mut r, t) = (engine(), rules(), Instant::now());
+    let gre = v4(47, CLIENT4, REMOTE4, &[0; 8]);
+    assert_eq!(
+        e.admit_from_peer(&gre, t, &mut r),
+        Err(DropReason::Protocol)
+    );
+    r.limits = Some(SessionLimits {
+        protocols: Protocols::with_extra(&[47]),
+        rate: Some(rate(Some(1), None)),
+    });
+    assert!(e.admit_from_peer(&gre, t, &mut r).is_ok());
+    assert_eq!(
+        e.admit_from_peer(&gre, t, &mut r),
+        Err(DropReason::RateLimited)
+    );
+    r.limits = Some(SessionLimits::default());
     assert_eq!(
         e.admit_from_peer(&gre, t, &mut r),
         Err(DropReason::Protocol)

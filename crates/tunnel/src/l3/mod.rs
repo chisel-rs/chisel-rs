@@ -25,7 +25,7 @@ pub mod policy;
 pub use flows::{FlowTable, Limits};
 pub use header::{DropReason, Parsed, Protocols, Sources, parse};
 pub use icmp::{ErrorLimit, Narrowing, send_or_answer, too_big};
-pub use policy::{Bucket, DropLog, Policy, Rate};
+pub use policy::{Bucket, DropLog, Policy, Rate, SessionLimits};
 
 /// The smallest MTU an L3 session runs with: IPv6's minimum (decision 0019 §2). A path whose
 /// datagrams cannot carry it gets no L3 session.

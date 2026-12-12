@@ -285,6 +285,10 @@ pub struct VpnPolicy {
     pub protocols: Vec<u8>,
     /// A packet and byte rate per L3 session (0019 §6.6); `None`: no limit.
     pub rate: Option<l3::Rate>,
+    /// Who may start a flow toward this identity's L3 session from the network behind the
+    /// server (0019 §6.5 as built): entries of the `allow` grammar whose prefix is the
+    /// flow's source and whose ports and protocol are this identity's. Empty: nobody.
+    pub inbound: Vec<AllowEntry>,
 }
 
 /// An identity's `vpn` entry as written: `allow` may be absent when the entry offers or
@@ -406,6 +410,7 @@ impl TryFrom<RawPolicy> for VpnPolicy {
             l3: raw.l3,
             protocols: raw.protocols,
             rate: raw.rate,
+            inbound: Vec::new(),
         })
     }
 }
@@ -569,6 +574,14 @@ impl VpnPolicy {
         let mut narrowed = self.clone();
         narrowed.allow.retain(|e| e.prefix == Prefix::host(ip));
         narrowed
+    }
+
+    /// Whether a flow from `src` in the network behind the server may start toward this
+    /// identity's L3 session (0019 §6.5 as built): an `inbound` entry covers `src` and, for
+    /// TCP and UDP (`flow`), the port and protocol; only a whole-host entry covers the rest.
+    pub fn admits_inbound(&self, src: IpAddr, flow: Option<(Proto, u16)>) -> bool {
+        let _ = (src, flow);
+        todo!()
     }
 
     /// Whether the network behind the node (`@local`) may start a flow toward this identity's

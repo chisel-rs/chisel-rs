@@ -2497,30 +2497,54 @@ async fn l3_never_reaches_the_servers_own_addresses_unless_allow_names_one() {
     l3.server.close();
 }
 
-/// T-L3-4, 0019 §6.5: the server's network starts a flow toward a client only through a
-/// `reach` rule from `@local` in the client's entry; the client's replies to such a flow pass,
-/// though its `allow` does not cover the caller.
+/// T-L3-4, 0019 §6.5 as built: the server's network starts a flow toward a client only
+/// through the client's own `vpn.inbound`, from a source and to a port it names; the client's
+/// replies to such a flow pass, though its `allow` does not cover the caller.
 #[tokio::test]
-async fn l3_lets_the_network_start_a_flow_only_by_a_reach_rule_from_local() {
+async fn l3_lets_the_network_start_a_flow_only_by_an_inbound_entry() {
     let vpn = serde_json::json!({"allow": L3_ALLOW, "l3": true,
-        "reach": [{"from": "@local", "to": "::/0", "ports": "5353", "proto": "udp"}]});
+        "inbound": ["2001:dead::/32:5353/udp"]});
     let mut l3 = l3_session_with(vpn, Some(&[])).await;
     let me = l3.address.clone();
     let caller = "2001:dead::7";
-    let refused = udp6((caller, 40000), (&me, 5354), 10);
+    let wrong_port = udp6((caller, 40000), (&me, 5354), 10);
+    let wrong_source = udp6(("2001:beef::7", 40000), (&me, 5353), 10);
     let permitted = udp6((caller, 40000), (&me, 5353), 10);
-    l3.at_server.to_tunnel.send(refused).await.unwrap();
-    l3.at_server
-        .to_tunnel
-        .send(permitted.clone())
-        .await
-        .unwrap();
+    for packet in [wrong_port, wrong_source, permitted.clone()] {
+        l3.at_server.to_tunnel.send(packet).await.unwrap();
+    }
     assert_eq!(delivered(&mut l3.at_client).await, permitted);
     let answer = udp6((&me, 5353), (caller, 40000), 10);
     let unasked = udp6((&me, 5353), (caller, 40001), 10);
     l3.at_client.to_tunnel.send(unasked).await.unwrap();
     l3.at_client.to_tunnel.send(answer.clone()).await.unwrap();
     assert_eq!(delivered(&mut l3.at_server).await, answer);
+    l3.client.close();
+    l3.server.close();
+}
+
+/// T-L3-4, 0013 §6: `reach` is what an identity may reach, never who may reach it. An identity
+/// that may reach every offer and the server's network (`@any -> *`) and is given `l3` is not
+/// reachable unsolicited: only the reply to its own flow arrives.
+#[tokio::test]
+async fn a_wide_reach_rule_does_not_make_an_l3_client_reachable() {
+    let vpn = serde_json::json!({"allow": L3_ALLOW, "l3": true,
+        "reach": [{"from": "@any", "to": "*"}]});
+    let mut l3 = l3_session_with(vpn, Some(&[])).await;
+    let me = l3.address.clone();
+    let out = udp6((&me, 1000), ("2001:db8::1", 53), 10);
+    l3.at_client.to_tunnel.send(out.clone()).await.unwrap();
+    assert_eq!(delivered(&mut l3.at_server).await, out);
+    let unsolicited = [
+        udp6(("2001:db8::9", 40000), (&me, 22), 10),
+        udp6(("2001:dead::7", 40000), (&me, 5353), 10),
+    ];
+    for packet in unsolicited {
+        l3.at_server.to_tunnel.send(packet).await.unwrap();
+    }
+    let reply = udp6(("2001:db8::1", 53), (&me, 1000), 10);
+    l3.at_server.to_tunnel.send(reply.clone()).await.unwrap();
+    assert_eq!(delivered(&mut l3.at_client).await, reply);
     l3.client.close();
     l3.server.close();
 }

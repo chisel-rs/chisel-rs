@@ -1142,7 +1142,10 @@ impl Server {
             vpn_offers: offers.clone(),
             vpn_l3: self.config.vpn_l3,
             vpn_l3_hub: self.config.vpn_device.clone().map(|device| {
-                let own = self.vpn.as_ref().and_then(|v| v.local.clone());
+                let own = match self.vpn.as_ref().and_then(|v| v.local.clone()) {
+                    Some(own) => crate::l3::OwnSource::Fixed(own),
+                    None => crate::l3::OwnSource::Read(std::sync::Arc::new(|| Default::default())),
+                };
                 crate::l3::Hub::start(device, own)
             }),
             tls,

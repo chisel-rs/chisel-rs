@@ -209,60 +209,68 @@ fn an_allow_entry_names_an_address_exactly_only_as_a_host_prefix() {
     assert!(!policy.names_exactly(ip("10.0.0.2")));
 }
 
-/// §6.5: the network behind the server starts a flow toward a client only through a `reach`
-/// rule from `@local` (or `@any`) in that client's entry. A rule for identities, which is
-/// what a `reach` rule without `from` is, never opens one, so existing files widen nothing.
+/// §6.5 as built: the network behind the server starts a flow toward a client only through
+/// the client's own `vpn.inbound`: entries of the `allow` grammar whose prefix is the source
+/// the flow may come from and whose ports and protocol are the client's. Absent, nothing.
 #[test]
-fn only_a_reach_rule_from_local_lets_the_network_start_a_flow() {
+fn only_an_inbound_entry_lets_the_network_start_a_flow() {
     use chisel_core::mappings::Proto;
-    use chisel_core::policy::{Denial, Lists};
     let ip = |s: &str| s.parse::<std::net::IpAddr>().unwrap();
-    let me = ip("fd00::2");
-    let global = Lists::default();
+    assert!(
+        l3_policy(r#"{"allow":["::/0"]}"#)
+            .unwrap()
+            .inbound
+            .is_empty()
+    );
     let policy = l3_policy(
-        r#"{"allow":["2001:db8::/32"],"reach":[
-            {"to":"fd00::/64"},
-            {"from":"@local","to":"fd00::2/128","ports":"22","proto":"tcp"},
-            {"from":"@any","to":"fd00::2/128","ports":"53","proto":"udp"}]}"#,
+        r#"{"allow":["::/0"],"inbound":["2001:db8:5::/48:22/tcp","192.0.2.0/24:53","2001:db8:9::7"]}"#,
     )
     .unwrap();
-    assert_eq!(
-        policy.decide_inbound(&global, me, Some((Proto::Tcp, 22))),
-        Ok(())
-    );
-    assert_eq!(
-        policy.decide_inbound(&global, me, Some((Proto::Udp, 53))),
-        Ok(())
-    );
+    let caller = ip("2001:db8:5::1");
+    assert!(policy.admits_inbound(caller, Some((Proto::Tcp, 22))));
     assert!(
-        policy
-            .decide_inbound(&global, me, Some((Proto::Tcp, 80)))
-            .is_err()
+        !policy.admits_inbound(caller, Some((Proto::Udp, 22))),
+        "tcp only"
     );
+    assert!(!policy.admits_inbound(caller, Some((Proto::Tcp, 23))));
     assert!(
-        policy.decide_inbound(&global, me, None).is_err(),
-        "a ported rule does not open the host to ICMP"
+        !policy.admits_inbound(caller, None),
+        "a ported entry is not the whole host"
     );
+    assert!(!policy.admits_inbound(ip("2001:db8:6::1"), Some((Proto::Tcp, 22))));
+    let v4 = ip("192.0.2.9");
+    assert!(policy.admits_inbound(v4, Some((Proto::Udp, 53))));
     assert!(
-        policy
-            .decide_inbound(&global, ip("fd00::3"), Some((Proto::Tcp, 22)))
-            .is_err()
+        policy.admits_inbound(v4, Some((Proto::Tcp, 53))),
+        "both protocols"
     );
-    // A rule for identities alone opens nothing from the network.
-    let identities_only = l3_policy(r#"{"allow":["::/0"],"reach":[{"to":"*"}]}"#).unwrap();
-    assert_eq!(
-        identities_only.decide_inbound(&global, me, Some((Proto::Tcp, 22))),
-        Err(Denial::NoAllowRule)
+    let host = ip("2001:db8:9::7");
+    assert!(
+        policy.admits_inbound(host, None),
+        "a whole-host entry opens ICMP too"
     );
-    // A whole-host rule opens ICMP too, and a deny from `@local` wins over it.
-    let host = l3_policy(
-        r#"{"allow":["::/0"],"reach":[{"from":"@local","to":"fd00::2/128"}],
-            "deny":[{"from":"@local","to":"fd00::2/128","ports":"23"}]}"#,
+    assert!(policy.admits_inbound(host, Some((Proto::Tcp, 8080))));
+    assert!(l3_policy(r#"{"allow":["::/0"],"inbound":["not a prefix"]}"#).is_err());
+}
+
+/// 0013 §6: `reach` is what an identity may reach as a consumer, never who may reach it. However
+/// wide, a `reach` rule opens nothing from the network toward the identity's L3 session.
+#[test]
+fn a_reach_rule_never_lets_the_network_start_a_flow() {
+    use chisel_core::mappings::Proto;
+    let ip = |s: &str| s.parse::<std::net::IpAddr>().unwrap();
+    let policy = l3_policy(
+        r#"{"allow":["::/0"],"l3":true,"reach":[
+            {"from":"@any","to":"*"},
+            {"from":"@local","to":"::/0"},
+            {"to":"fd00::/8"}]}"#,
     )
     .unwrap();
-    assert_eq!(host.decide_inbound(&global, me, None), Ok(()));
-    assert!(matches!(
-        host.decide_inbound(&global, me, Some((Proto::Tcp, 23))),
-        Err(Denial::Deny { global: false, .. })
-    ));
+    for caller in ["2001:db8::1", "fd00::9", "192.0.2.1"] {
+        assert!(
+            !policy.admits_inbound(ip(caller), Some((Proto::Tcp, 22))),
+            "{caller}"
+        );
+        assert!(!policy.admits_inbound(ip(caller), None), "{caller}");
+    }
 }
