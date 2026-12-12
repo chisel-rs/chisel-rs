@@ -74,7 +74,7 @@ jobs:
         run: python3 scripts/behaviour-check --check
       - name: README status matches the expectations files
         run: python3 scripts/readme-status --check
-      - name: README and perf page match the recorded Bench run
+      - name: README and perf page match the recorded benchmark runs
         run: python3 scripts/readme-perf --check
       - name: Decisions index lists every decision
         run: python3 scripts/decisions-index

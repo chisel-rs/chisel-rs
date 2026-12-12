@@ -4,8 +4,8 @@
 usage: bench-record RUN_ID [--history-only] [--pr]
 
 Downloads the artifacts of a Bench or Bench-VPN (Nightly, vpn-bench) run with `gh` and writes
-docs/bench/history/YYYY-MM-DD-<run>.md and the latest tables: docs/bench/vpn-compare.md for a
-VPN run, the "Latest run" block of docs/perf.md for a Bench run. --history-only writes the
+docs/bench/history/YYYY-MM-DD-<run>.md and the latest tables: docs/bench/vpn-compare.md and the
+README's VPN table for a VPN run, the "Latest run" block of docs/perf.md for a Bench run. --history-only writes the
 history file alone, for a baseline that must not become the latest numbers. --pr commits the
 files on a bench/<run> branch from origin/dev and opens the pull request.
 
@@ -22,6 +22,9 @@ from pathlib import Path
 
 from bench_report import REPO
 from generated_block import Missing, splice
+from script_module import load_script
+
+readme_perf = load_script(Path(__file__).resolve().with_name("readme-perf"))
 
 # Result file -> (the doc with the latest numbers, its markers' name).
 KINDS = {"vpn-bench.md": ("docs/bench/vpn-compare.md", "VPNBENCH"), "bench.md": ("docs/perf.md", "LATEST")}
@@ -56,11 +59,20 @@ def record(root, run, artifacts, history_only=False):
         return [history]
     latest = Path(root) / doc
     try:
-        _, updated = splice(latest, f"<!-- {markers}:START -->", f"<!-- {markers}:END -->", block)
+        written = [history, rewrite(latest, f"<!-- {markers}:START -->", f"<!-- {markers}:END -->", block)]
+        if markers == "VPNBENCH":
+            table = readme_perf.vpn_block(latest.read_text())
+            written.append(rewrite(Path(root) / "README.md", readme_perf.VPN_START, readme_perf.VPN_END, table))
     except Missing as e:
         raise SystemExit(f"bench-record: {e}")
-    latest.write_text(updated)
-    return [history, latest]
+    return written
+
+
+def rewrite(path, start, end, block):
+    """Put block between start and end in path; path."""
+    _, updated = splice(path, start, end, block)
+    path.write_text(updated)
+    return path
 
 
 def sh(*argv, cwd=None):
