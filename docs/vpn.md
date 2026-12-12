@@ -386,9 +386,12 @@ session.
 
 **What is built so far** is narrower than the decision:
 
-- **IPv6 only.** No IPv4 inside the tunnel and no NAT.
-- **Routing only.** The server writes admitted packets to its TUN. Forwarding beyond the server host,
-  return routes and firewalling are the operator's.
+- **IPv6 and IPv4.** Each family the identity has an address of; the IPv4 one is checked as a source
+  as the IPv6 one is, and an oversize IPv4 packet is answered with ICMP "fragmentation needed".
+- **Routing, and NAT if asked.** The server writes admitted packets to its TUN. Forwarding beyond the
+  server host, return routes and firewalling are the operator's, unless the server opens its TUN
+  through `chisel-tun-helper` (`--vpn-helper`) and asks it to masquerade the pool's IPv4
+  (`--vpn-l3-nat`, [vpn-helper.md](vpn-helper.md#forwarding-and-nat---allow-nat-crs-rqvn)).
 - **The client starts every flow.** A packet from the server's side goes to a client only as a reply.
 - **TCP, UDP and ICMPv6** (the allowed types), with `allow` judged per packet.
 - **One session per identity** (per address); a second one gets the stream mode, and so does a client
@@ -401,8 +404,10 @@ session.
 Three places opt in, and any one missing gives the stream mode:
 
 1. **The server** runs `--vpn-l3` (with `--vpn` and `--quic`) and is given its device with
-   `--vpn-tun-fd`.
-2. **The identity** has `"l3": true` in its `vpn` entry, and an `allow` entry for an IPv6 network.
+   `--vpn-tun-fd`, or opens it through the helper with `--vpn-helper`
+   ([vpn-helper.md](vpn-helper.md#the-servers-l3-device---vpn-helper)).
+2. **The identity** has `"l3": true` in its `vpn` entry, and an `allow` entry for a network of a
+   family it has an address of.
 3. **The client** runs `--vpn-l3 auto` or `--vpn-l3 strict`, with `--quic` and its own device
    (`--vpn-tun-fd`).
 
@@ -461,9 +466,9 @@ ping fd98::1
 ```
 
 The MTU of the mode is fixed when it is granted: the smaller of what one QUIC datagram carries and
-the server device's MTU, never below 1280. A larger packet is answered with ICMPv6 "packet too big".
-Changing `"l3"` in the identities file reloads with it: taking it away closes the lane of a running
-session.
+the server device's MTU, never below 1280. A larger packet is answered with ICMPv6 "packet too big"
+(ICMP "fragmentation needed" for IPv4). Changing `"l3"` in the identities file reloads with it:
+taking it away, or moving the session's address, closes the lane of a running session.
 
 ### When there is no L3: the fallback
 

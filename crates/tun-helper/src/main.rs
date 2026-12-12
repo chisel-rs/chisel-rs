@@ -2,6 +2,7 @@
 //!
 //! ```text
 //! chisel-tun-helper --allow-user alice [--allow-uid N]... [--socket PATH] [--tun-prefix chisel]
+//!     [--allow-nat PREFIX... --nat-out IFACE...] [--state PATH]
 //! ```
 
 #![deny(unsafe_code)]

@@ -387,6 +387,13 @@ request.
    below 1280 drops the packets over it, unanswered. `--quic-mtu-ceiling` and MSS clamping are not built.*
 4. **L4: IPv4, the pool and NAT** (§4): the helper's `forward` and `nat` commands with `--allow-nat`,
    `--vpn-l3-nat`, masquerade, operator documentation.
+   *Built (crs-rqvn, B-511 to B-513). Narrower than §4 in three places: `nat`'s interface is
+   required, and must be one the helper's start names (`--nat-out`); `forward` is IPv4 only (a
+   per-interface IPv6 switch does not make the kernel forward, and a routed IPv6 pool needs no NAT);
+   and the question of §4 is settled: IPv4 forwards by the incoming interface, so the masquerade's
+   replies need forwarding on the outgoing one too. The helper switches it on only if it was off,
+   with a guard that lets forwarded traffic from it reach only the TUNs masquerading through it.
+   Server only: a client that serves an offer (§5) gets the same when offers are built.*
 5. **L5: Policy per packet in full** (§6): `allow`, internal addresses including the server's own, reach
    and the stateful inbound rule, limits, reload.
    *Built (crs-z84y, B-510). The server's own addresses are the kernel's local and anycast routes,

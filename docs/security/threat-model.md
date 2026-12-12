@@ -354,7 +354,7 @@ identity made. Off by default.
 A server that adds to its identities file at run time needs write access to it: with `--invites`,
 whoever can write the invites file can add identities, so it needs the identities file's care.
 
-### 4.15 The L3 packet mode (0019, accepted; slices L3 and L5 built)
+### 4.15 The L3 packet mode (0019, accepted; slices L3, L4 and L5 built)
 
 A new trust boundary: **a peer hands the other side's kernel whole IP packets**, where stream mode only let
 it ask for a socket. Off unless the server, the identity and the client all opt in; QUIC only, so never on
@@ -366,14 +366,19 @@ the websocket path.
 | T-L3-2 | **E**: a client reaches the server's own services, loopback or metadata | every address of the server, the TUN's included, is internal and reachable only when `allow` names it exactly; the internal-address rule per packet; recommended `input` drop on the TUN as defence in depth (0019 §6.4) |
 | T-L3-3 | **E/T**: crafted packets attack the server's kernel (fragments, IP options, source routing, unusual protocols) | bounded header validation; options, routing headers and fragments dropped; only TCP, UDP, ICMP and ICMPv6 unless the identity lists more; fuzzed parser (0019 §6) |
 | T-L3-4 | **E**: the server's network starts connections to clients, or a routed pool exposes them | inbound to a client only as a reply to its own flow or by a `reach` rule; masquerade where used (0019 §6.5) |
-| T-L3-5 | **E**: a compromised server process abuses the helper to NAT or forward arbitrary traffic | the helper accepts `nat` only for prefixes named at its own start (`--allow-nat`), only on TUNs it opened, rules removed on close (0019 §4) |
+| T-L3-5 | **E**: a compromised server process abuses the helper to NAT or forward arbitrary traffic | the helper accepts `nat` only for prefixes inside those named at its own start (`--allow-nat`) and out of interfaces named there (`--nat-out`), only on TUNs it opened, at most 8 a connection; `forward` only on its own TUNs, never the global switch; rules removed on close (0019 §4) |
+| T-L3-11 | **E/T**: the unprivileged side steers the helper's root-capable tools into other rules or interfaces | every argument is parsed and checked (names of at most 15 `[A-Za-z0-9._-]`, prefixes parsed); the rules are rendered from those words into one table the helper owns, rebuilt whole; `ip` and `nft` run by absolute path, with an argument array and an empty environment, never a shell (vpn-helper.md) |
+| T-L3-12 | **E/D**: a crash leaves masquerades, or an outgoing interface forwarding, behind | interfaces are written to a state file before they are switched; startup removes the table and switches back what the file names before serving (vpn-helper.md) |
+| T-L3-13 | **E**: switching forwarding on for the outgoing interface opens other paths through the host | only if it was off, and then with a guard: forwarded traffic arriving on it may only reach the TUNs that masquerade through it, as replies (vpn-helper.md) |
+| T-L3-14 | **S**: a reload or a reconnect hands a session's address to another, which then receives its packets | an address has one session; a reload that moves a session's address closes its lane, and the address is claimed afresh, all of a session's addresses or none (0019 §5) |
 | T-L3-6 | **D**: packet floods, flow-table exhaustion | bounded queues with tail drop, flow table cap with LRU, optional per-identity rate (0019 §6.6) |
 | T-L3-7 | **I**: a classical handshake where post-quantum was required, or a plaintext lane | no plaintext lane; `--require-pq` allows only hybrid groups and otherwise gives no L3 session (0019 §2) |
 | T-L3-8 | **D/I**: a full tunnel leaks when QUIC drops | routes are held and packets dropped until it returns (0019 §3, as T-VPN-7) |
 | T-L3-9 | **S/E**: a compromised introducer names another node's address for a peer (0018) | the performer's own entry for the peer wins over the introducer's address (0019 §9) |
 | T-L3-10 | **T**: a translated offer rewrites wrongly (checksums, ICMP inner headers) | stateless 1:1 rewrite tested against kernel NETMAP; addresses inside payloads not rewritten, stated (0019 §5) |
 
-**Built so far (slices L3 and L5, IPv6 only, B-501, B-510).** Source check (T-L3-1); header validation
+**Built so far (slices L3, L4 and L5, B-501, B-510 to B-513).** Source check for each family the
+session has an address of (T-L3-1); header validation
 and the protocol filter, with an identity's `vpn.protocols` reloaded live (T-L3-3); **the server's own
 addresses are internal (T-L3-2)**: the kernel's local and anycast routes, read at start and every 5 s,
 and every multicast and broadcast address, are reached only through an `allow` entry that names the
@@ -385,13 +390,17 @@ wide), and a reply passes only while the client's `allow` still covers its other
 applies to the next packet; the client's ICMP errors about a flow the network started go to that
 flow's remote end alone, while its `inbound` entry holds, and errors toward the client about its
 replies in such a flow (path-MTU discovery) pass on the same condition; bounded flow
-tables with LRU, one for the flows each side starts, bounded queues with tail drop, an optional
+tables with LRU, one for the flows each side starts, bounded queues with tail drop, one lane a session
+and one session an address, rate-limited ICMP errors, an optional
 per-identity `vpn.rate` in packets and bytes (each direction on its own), and a drop log of one line every 10 s (T-L3-6; no
 per-session share of the TUN's ingress queue yet); no plaintext lane, with `--require-pq` held by the
-QUIC connection (T-L3-7). The recommended `input` drop on the TUN stays defence in depth. There is no
-NAT, helper `nat` command, offer, introducer or translation yet (T-L3-5, 9, 10). The server's device is
-handed in by the operator (`--vpn-tun-fd`), so the server itself stays unprivileged; anything the
-kernel forwards from that device is the operator's routing and firewall. Tests, in
+QUIC connection (T-L3-7). The recommended `input` drop on the TUN stays defence in depth. The helper's
+`forward` and `nat` (T-L3-5, 11 to 13; the masquerade is the helper's, with `--vpn-l3-nat`) and the
+address claims (T-L3-14) are built; there is no offer, introducer or translation yet (T-L3-9, 10).
+The server's device is handed in by the operator (`--vpn-tun-fd`) or opened through the helper
+(`--vpn-helper`), so the server itself stays unprivileged; anything the kernel forwards from that
+device is the operator's routing and firewall, or the helper's masquerade when the operator's helper
+start allows it. Tests, in
 `crates/client/tests/vpn.rs`: `l3_never_reaches_the_servers_own_addresses_unless_allow_names_one`
 (T-L3-2), `l3_carries_a_listed_protocol_until_a_reload_withdraws_it` (T-L3-3),
 `l3_lets_the_network_start_a_flow_only_by_an_inbound_entry` and
