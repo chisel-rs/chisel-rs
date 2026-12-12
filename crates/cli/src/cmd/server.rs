@@ -538,14 +538,10 @@ impl L3Helper {
     fn open(
         mut helper: chisel_rs::client::vpn::TunHelper,
     ) -> Result<(L3Helper, chisel_rs::server::PacketDevice), String> {
-        let fd = helper
-            .open_tun(L3_TUN, L3_TUN_MTU)
-            .map_err(|e| format!("--vpn-helper: {e}"))?;
-        let tun = chisel_rs::client::vpn::Tun::from_fd(L3_TUN, L3_TUN_MTU, fd)
-            .map_err(|e| format!("--vpn-helper: {e}"))?;
-        let (device, tasks) = tun
-            .into_device(1024)
-            .map_err(|e| format!("--vpn-helper: {e}"))?;
+        let fd = helper.open_tun(L3_TUN, L3_TUN_MTU).map_err(helper_failed)?;
+        let tun =
+            chisel_rs::client::vpn::Tun::from_fd(L3_TUN, L3_TUN_MTU, fd).map_err(helper_failed)?;
+        let (device, tasks) = tun.into_device(1024).map_err(helper_failed)?;
         let l3 = L3Helper {
             helper,
             _tasks: tasks,
@@ -560,16 +556,21 @@ impl L3Helper {
         pool: &chisel_core::vpn::pool::Pool,
         nat: Option<&str>,
     ) -> Result<(), String> {
-        let failed = |e: std::io::Error| format!("--vpn-helper: {e}");
         let helper = &mut self.helper;
-        helper.add_route(L3_TUN, pool.v4).map_err(failed)?;
-        helper.add_route(L3_TUN, pool.v6).map_err(failed)?;
+        helper.add_route(L3_TUN, pool.v4).map_err(helper_failed)?;
+        helper.add_route(L3_TUN, pool.v6).map_err(helper_failed)?;
         if let Some(oif) = nat {
-            helper.forward(L3_TUN, true).map_err(failed)?;
-            helper.nat(L3_TUN, pool.v4, oif).map_err(failed)?;
+            helper.forward(L3_TUN, true).map_err(helper_failed)?;
+            helper.nat(L3_TUN, pool.v4, oif).map_err(helper_failed)?;
         }
         Ok(())
     }
+}
+
+/// A `--vpn-helper` step's failure, as the server reports it.
+#[cfg(all(feature = "vpn", target_os = "linux"))]
+fn helper_failed(e: impl std::fmt::Display) -> String {
+    format!("--vpn-helper: {e}")
 }
 
 /// `--vpn-helper` needs Linux and a build with the `vpn` feature: without them there is never
