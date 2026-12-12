@@ -27,6 +27,10 @@
                  REAL=NET offers your LAN REAL under another range, NET.
   --vpn-discover Show the devices announced on offered networks on this local IPv4
                  address (mDNS and SSDP). Needs --vpn-socks, --vpn-http or --vpn-tun-fd.
+  --vpn-l3       Ask for the L3 packet mode: off (the default), auto (use it when QUIC is
+                 attached, else keep the stream mode and say so) or strict (fail instead).
+                 Needs a VPN, --quic, and a server with --vpn-l3 whose identity has
+                 "l3": true. Negotiation only for now: no packet is carried in the mode yet.
   --control      Serve mapping changes on this Unix socket (mode 0600, owner only), for
                  `chisel mapping --control <path> add|remove|list` or other tools, which
                  add and remove port mappings while the client runs (needs an --identity

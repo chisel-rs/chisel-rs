@@ -8,6 +8,10 @@ This is the changelog of chisel-rs, the Rust port. The history of the upstream G
 
 - **Breaking:** the `ServerExtension` trait is now the role-neutral `Extension`, with `on_request` and `on_channel` in place of `global_request` and `channel`, and `API_LEVEL` is 2. A client can register extensions too. The workspace is `0.5.0-dev`, because the rename is a breaking change for `chisel-rs-core`.
 
+### L3 VPN mode (negotiation only, off by default)
+
+- `--vpn-l3` on the server and `--vpn-l3 off|auto|strict` on the client, with `"l3": true` in an identity's `vpn` entry, negotiate decision 0019's L3 packet mode through a new `vpn-l3` capability and an optional `Mode` in the `vpn-setup` request and reply. `auto` falls back to the stream mode when QUIC is not attached; `strict` fails the VPN setup instead. No packet is carried in the mode yet, and a Go peer, or a chisel-rs peer without the flags, sees nothing new.
+
 ## [0.4.1] - unreleased
 
 chisel-rs 0.4.1 makes the new features easier to find and to set up: `chisel help <topic>`, `chisel setup` with invite and join, and reverse VPN offers for two sites with the same LAN. It also fixes a hang in the experimental QUIC data path. The wire protocol is unchanged, and without `--extended` it still interoperates with Go chisel in both directions. One change applies without `--extended`: `chisel server` and `chisel client` now read a config file when one exists (see Setting boxes up).

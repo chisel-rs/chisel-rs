@@ -90,8 +90,19 @@ async fn configured_server_at(
     config.verbose = true;
     config.log = Some(log);
     configure(&mut config);
-    let server = chisel_server::Server::new(config).unwrap();
-    server.start(host, "0").await.unwrap();
+    // With QUIC the UDP socket takes the TCP port's number, which another test's UDP socket may
+    // hold: try again on a new port.
+    let mut attempts = 0;
+    let server = loop {
+        let server = chisel_server::Server::new(config.clone()).unwrap();
+        match server.start(host, "0").await {
+            Ok(()) => break server,
+            Err(e) if attempts < 5 && e.to_string().contains("Address already in use") => {
+                attempts += 1;
+            }
+            Err(e) => panic!("{e}"),
+        }
+    };
     (server, lines, file)
 }
 
@@ -2067,4 +2078,94 @@ async fn the_consumers_file_reloads_live() {
         .ok();
     client.close();
     let _ = std::fs::remove_file(consumers);
+}
+
+/// 0019 §3, §8: the L3 mode is negotiated, with no data path yet. One server (`--vpn-l3`,
+/// the identity's `vpn.l3`) and one client (`--vpn-l3`) with or without QUIC; the client's
+/// outcome and its log.
+async fn l3_pair(
+    preference: chisel_client::vpn::L3Preference,
+    server_l3: bool,
+    identity_l3: bool,
+    quic: bool,
+) -> (Result<VpnSetup, VpnError>, Lines) {
+    let key = test_keys::ed25519();
+    let vpn = serde_json::json!({"allow": ["10.0.0.0/8"], "l3": identity_l3});
+    let (server, _, _file) = configured_server(&key, vpn, |config| {
+        config.vpn = true;
+        config.vpn_l3 = server_l3;
+        config.quic = quic;
+    })
+    .await;
+    let (device, _end) = packet_device(16);
+    let (log, lines) = sink();
+    let mut vpn = VpnConfig::new(device);
+    vpn.l3 = preference;
+    let mut config = vpn_client_config(
+        server.local_addr().unwrap(),
+        server.fingerprint(),
+        &key,
+        vpn,
+    );
+    config.quic = quic;
+    config.max_retry_count = Some(0);
+    config.log = Some(log);
+    let client = Client::new(config).unwrap();
+    client.start().await.unwrap();
+    assert!(timeout(LONG, client.ready()).await.expect("connects"));
+    let outcome = vpn_outcome(&client).await;
+    client.close();
+    (outcome, lines)
+}
+
+/// 0019 §8: with the server, the identity, the client and a QUIC path all opted in, the
+/// server grants L3 and the client reports it.
+#[tokio::test]
+async fn l3_is_granted_when_every_party_opts_in_and_quic_is_attached() {
+    use chisel_client::vpn::{L3Mode, L3Preference};
+    for preference in [L3Preference::Auto, L3Preference::Strict] {
+        let (outcome, _) = l3_pair(preference, true, true, true).await;
+        assert_eq!(outcome.expect("granted").mode, L3Mode::L3, "{preference}");
+    }
+}
+
+/// 0019 §3: without QUIC, `auto` falls back to stream mode with one log line, and the VPN
+/// still comes up; `off` is stream mode, as today.
+#[tokio::test]
+async fn auto_falls_back_to_stream_mode_without_quic() {
+    use chisel_client::vpn::{L3Mode, L3Preference};
+    let (outcome, lines) = l3_pair(L3Preference::Auto, true, true, false).await;
+    assert_eq!(outcome.expect("granted").mode, L3Mode::Stream);
+    logged(&lines, "L3 VPN unavailable (QUIC: ").await;
+    logged(&lines, "): using the stream mode").await;
+    let (outcome, lines) = l3_pair(L3Preference::Off, true, true, true).await;
+    assert_eq!(outcome.expect("granted").mode, L3Mode::Stream);
+    assert!(
+        !lines.lock().unwrap().iter().any(|l| l.contains("L3 VPN")),
+        "off says nothing about L3"
+    );
+}
+
+/// 0019 §3: `strict` fails the VPN setup with the reason, so nothing is routed.
+#[tokio::test]
+async fn strict_refuses_without_quic() {
+    use chisel_client::vpn::L3Preference;
+    let (outcome, _) = l3_pair(L3Preference::Strict, true, true, false).await;
+    let err = outcome.expect_err("refused").to_string();
+    assert!(err.contains("L3 VPN unavailable (QUIC: "), "{err}");
+}
+
+/// 0019 §8: any one of the three opt-ins missing gives stream mode, or under `strict` an
+/// error: a server without `--vpn-l3`, an identity without `vpn.l3`.
+#[tokio::test]
+async fn a_missing_opt_in_gives_stream_mode_or_a_strict_error() {
+    use chisel_client::vpn::{L3Mode, L3Preference};
+    for (server_l3, identity_l3) in [(false, true), (true, false), (false, false)] {
+        let (outcome, lines) = l3_pair(L3Preference::Auto, server_l3, identity_l3, true).await;
+        assert_eq!(outcome.expect("granted").mode, L3Mode::Stream);
+        logged(&lines, "L3 VPN unavailable").await;
+        let (outcome, _) = l3_pair(L3Preference::Strict, server_l3, identity_l3, true).await;
+        let err = outcome.expect_err("refused").to_string();
+        assert!(err.contains("L3 VPN unavailable"), "{err}");
+    }
 }

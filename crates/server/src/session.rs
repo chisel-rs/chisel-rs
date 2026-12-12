@@ -15,6 +15,7 @@ use chisel_core::mappings::wire as mappings_wire;
 use chisel_core::remote::{Remote, l4_proto};
 use chisel_core::users::User;
 use chisel_core::vpn;
+use chisel_core::vpn::l3;
 
 use chisel_core::keys::HostKey;
 use chisel_core::log::Logger;
@@ -162,6 +163,8 @@ pub struct Options {
     pub vpn_dns: Vec<std::net::IpAddr>,
     /// `--vpn-offer` (decision 0013): the networks clients offer. `None`: no offers.
     pub vpn_offers: Option<Arc<crate::vpn::Offers>>,
+    /// `--vpn-l3` (decision 0019 §8): the L3 mode may be granted.
+    pub vpn_l3: bool,
     /// `--quic` (decision 0008, amendment 1): the QUIC listener. `None`: no QUIC path.
     pub quic: Option<Arc<crate::quic::Quic>>,
     /// `CHISEL_UDP_MAX_SIZE`, `_MAX_CONNS` and `_DEADLINE`: the limits of UDP forwarding on
@@ -232,6 +235,7 @@ impl Default for Options {
             vpn: None,
             vpn_dns: Vec::new(),
             vpn_offers: None,
+            vpn_l3: false,
             quic: None,
             udp: Limits::default(),
             tls: None,
@@ -1250,6 +1254,15 @@ impl ChiselHandler {
                 offerers.iter().map(|(n, p)| (n.as_str(), p)).collect();
             g.policy.split_dns(&offerers, &g.global)
         };
+        // Decision 0019 §8: L3 needs the server's flag, the identity's `vpn.l3` and an attached
+        // QUIC connection; any one missing answers `stream`.
+        let requested = serde_json::from_slice::<vpn::SetupRequest>(payload)
+            .ok()
+            .and_then(|r| r.mode);
+        let served_l3 = self.options.vpn_l3
+            && self.agreed.version(l3::CAPABILITY.name).is_some()
+            && self.quic.is_some()
+            && grant.as_ref().is_some_and(|g| g.policy.l3);
         match crate::vpn::setup(
             grant.as_ref().map(|g| &g.policy),
             grant.as_ref().and_then(|g| g.addresses),
@@ -1259,6 +1272,7 @@ impl ChiselHandler {
         )
         .map(|mut reply| {
             reply.split = grant.as_ref().map(split).unwrap_or_default();
+            reply.mode = l3::grant(requested, served_l3);
             reply
         }) {
             Ok(reply) => {

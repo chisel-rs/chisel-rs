@@ -228,9 +228,9 @@ fn a_section_nobody_registered_still_fails_the_load() {
     );
     let err = rejected(
         &policy,
-        json!({"alice": {"keys": [key("a")], "vpn": {"allow": ["10.0.0.0/8"], "l3": {}}}}),
+        json!({"alice": {"keys": [key("a")], "vpn": {"allow": ["10.0.0.0/8"], "l9": {}}}}),
     );
-    assert!(err.contains("unknown field `l3`"), "{err}");
+    assert!(err.contains("unknown field `l9`"), "{err}");
 }
 
 #[test]
@@ -505,7 +505,7 @@ fn an_extension_may_not_claim_a_built_in_identity_field() {
 fn two_extensions_may_not_claim_the_same_section() {
     let err = registration(&[
         Demo::new("vpn-l2", &[&["vpn", "x"]]),
-        Demo::new("vpn-l3", &[&["vpn", "x"]]),
+        Demo::new("vpn-l9", &[&["vpn", "x"]]),
     ])
     .unwrap_err();
     assert!(
