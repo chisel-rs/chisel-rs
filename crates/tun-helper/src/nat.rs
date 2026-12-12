@@ -4,18 +4,21 @@
 //! names a prefix inside an allowed one and an allowed outgoing interface, nothing else. Every
 //! rule lives in one nftables table the helper owns ([`TABLE`]), rebuilt whole from [`Host`]'s
 //! entries on each change, so what is in the kernel is always exactly what live connections asked
-//! for. An outgoing interface whose IPv4 forwarding the helper had to switch on is noted in a state
-//! file before it is switched, and switched back when its last entry goes; a helper that starts
-//! after a crash removes the table and switches back what the file names ([`Host::cleanup`]).
+//! for. An outgoing interface whose IPv4 forwarding the helper had to switch on, and a TUN it
+//! forwards, is noted in a state file before it is switched, and switched back when its last
+//! entry goes; a helper that starts after a crash switches back what the file names, then removes
+//! the table ([`Host::cleanup`]).
 
 use std::collections::BTreeSet;
-use std::io;
-use std::path::PathBuf;
+use std::fs::OpenOptions;
+use std::io::{self, Read, Write};
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
 use crate::protocol::{self, Cidr};
-use crate::server::Backend;
+use crate::server::{Backend, Policy};
 
 /// The nftables table (family `ip`) that holds every rule the helper adds.
 pub const TABLE: &str = "chisel_tun_helper";
@@ -106,7 +109,8 @@ pub fn script(rules: &Rules) -> String {
 /// The helper's NAT entries across all its connections, and the forwarding it switched on.
 #[derive(Debug, Default)]
 pub struct Host {
-    /// Where the switched-on interfaces are noted, one name a line.
+    /// Where the switched-on interfaces are noted, one a line: `out NAME` for an outgoing
+    /// interface, `tun NAME` for a TUN.
     state: Option<PathBuf>,
     next: AtomicU64,
     inner: Mutex<Inner>,
@@ -133,6 +137,70 @@ impl Inner {
     fn uses(&self, oif: &str) -> bool {
         self.entries.iter().any(|(_, e)| e.oif == oif)
     }
+
+    /// The state file's text: every interface and TUN whose forwarding the helper switched on.
+    fn state(&self) -> String {
+        let tuns: BTreeSet<&String> = self.forwarded.iter().map(|(_, t)| t).collect();
+        let outs = self.guarded.iter().map(|n| format!("out {n}\n"));
+        outs.chain(tuns.iter().map(|t| format!("tun {t}\n")))
+            .collect()
+    }
+}
+
+/// Whether `e` says the interface is gone: there is nothing left to switch back.
+fn gone(e: &io::Error) -> bool {
+    matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ENODEV))
+}
+
+/// Refuse a state file whose directory others can write: they could swap the file under the
+/// helper.
+fn private_dir(path: &Path) -> io::Result<()> {
+    let dir = match path.parent() {
+        Some(d) if !d.as_os_str().is_empty() => d,
+        _ => Path::new("."),
+    };
+    if std::fs::metadata(dir)?.permissions().mode() & 0o022 != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "{} is writable by others: the state file could be swapped under the helper",
+                dir.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Replace `path` with `text`, never through a link: a fresh file, created new, then renamed over.
+fn write_state(path: &Path, text: &str) -> io::Result<()> {
+    let fresh = path.with_extension("new");
+    match std::fs::remove_file(&fresh) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        other => other?,
+    }
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&fresh)?
+        .write_all(text.as_bytes())?;
+    std::fs::rename(fresh, path)
+}
+
+/// `path`'s text, never through a link; `None` when there is no file.
+fn read_state(path: &Path) -> io::Result<Option<String>> {
+    let opened = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(path);
+    let mut file = match opened {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        other => other?,
+    };
+    let mut text = String::new();
+    file.read_to_string(&mut text)?;
+    Ok(Some(text))
 }
 
 impl Host {
@@ -148,39 +216,67 @@ impl Host {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// At startup: remove the table, and switch back the forwarding a run that ended without
-    /// cleaning up had switched on.
-    pub fn cleanup(&self, backend: &mut dyn Backend) -> io::Result<()> {
-        backend.apply_nat(&Rules::default())?;
-        let Some(path) = &self.state else {
-            return Ok(());
-        };
-        let text = match std::fs::read_to_string(path) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-            other => other?,
-        };
-        // The file is the helper's own; a line that is not an interface name is never used.
-        for name in text.lines().filter(|n| protocol::valid_iface(n).is_ok()) {
-            backend.set_forwarding(name, false)?;
+    /// At startup: switch back the forwarding a run that ended without cleaning up had switched
+    /// on, then remove the table. What it skipped comes back to be logged: a name this helper
+    /// could not have written (not of `--nat-out`, nor a TUN of its prefix), or an interface
+    /// that is gone. Any other failure leaves the table and its names in the file, and is an
+    /// error.
+    pub fn cleanup(&self, policy: &Policy, backend: &mut dyn Backend) -> io::Result<Vec<String>> {
+        let mut notes = Vec::new();
+        if let Some(path) = &self.state {
+            private_dir(path)?;
+            let text = read_state(path)?.unwrap_or_default();
+            let mut left = String::new();
+            let mut failed = None;
+            for line in text.lines() {
+                let name = match line.split_once(' ') {
+                    Some(("out", n)) if policy.nat_out.iter().any(|o| o == n) => n,
+                    Some(("tun", n)) if protocol::valid_name(n, &policy.name_prefix).is_ok() => n,
+                    _ => {
+                        notes.push(format!("ignored {line:?} in the state file"));
+                        continue;
+                    }
+                };
+                match backend.set_forwarding(name, false) {
+                    Ok(()) => {}
+                    Err(e) if gone(&e) => {
+                        notes.push(format!("{name} is gone: its forwarding went with it"));
+                    }
+                    Err(e) => {
+                        left.push_str(&format!("{line}\n"));
+                        failed.get_or_insert(io::Error::new(e.kind(), format!("{name}: {e}")));
+                    }
+                }
+            }
+            if let Some(e) = failed {
+                write_state(path, &left)?;
+                return Err(e);
+            }
         }
-        std::fs::remove_file(path)
+        backend.apply_nat(&Rules::default())?;
+        if let Some(path) = &self.state {
+            match std::fs::remove_file(path) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                other => other?,
+            }
+        }
+        Ok(notes)
     }
 
-    /// Note the switched-on interfaces before they are switched, so a crash cannot lose them.
-    fn note(&self, guarded: &BTreeSet<String>) -> io::Result<()> {
+    /// Note the switched-on interfaces and TUNs before they are switched, so a crash cannot
+    /// lose them.
+    fn note(&self, inner: &Inner) -> io::Result<()> {
         let Some(path) = &self.state else {
             return Ok(());
         };
-        if guarded.is_empty() {
+        let text = inner.state();
+        if text.is_empty() {
             return match std::fs::remove_file(path) {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
                 other => other,
             };
         }
-        let text: String = guarded.iter().map(|n| format!("{n}\n")).collect();
-        let fresh = path.with_extension("new");
-        std::fs::write(&fresh, text)?;
-        std::fs::rename(fresh, path)
+        write_state(path, &text)
     }
 
     /// A new connection's id.
@@ -219,7 +315,7 @@ impl Host {
                 .map_err(|e| format!("{oif}: {e}"))?;
         if switch {
             inner.guarded.insert(oif.clone());
-            if let Err(e) = self.note(&inner.guarded) {
+            if let Err(e) = self.note(&inner) {
                 inner.guarded.remove(&oif);
                 return Err(format!("the state file: {e}"));
             }
@@ -263,6 +359,10 @@ impl Host {
         }
         if !held {
             inner.forwarded.push((conn, tun.to_string()));
+            if let Err(e) = self.note(&inner) {
+                inner.forwarded.pop();
+                return Err(format!("the state file: {e}"));
+            }
             if let Err(e) = backend.apply_nat(&inner.rules()) {
                 inner.forwarded.pop();
                 self.settle(&mut inner, backend);
@@ -311,7 +411,7 @@ impl Host {
             }
         }
         let _ = backend.apply_nat(&inner.rules());
-        let _ = self.note(&inner.guarded);
+        let _ = self.note(inner);
     }
 }
 

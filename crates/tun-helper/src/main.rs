@@ -114,11 +114,15 @@ mod linux {
             .map_err(|e| e.to_string())?;
         policy.name_prefix = prefix;
 
-        // Undo what an earlier run that did not end cleanly left: its table and the forwarding it
-        // switched on.
+        // Undo what an earlier run that did not end cleanly left: the forwarding it switched on
+        // and its table.
         let host = Arc::new(Host::new(Some(state)));
-        host.cleanup(&mut Linux)
+        let skipped = host
+            .cleanup(&policy, &mut Linux)
             .map_err(|e| format!("undoing an earlier run's NAT: {e}"))?;
+        for note in skipped {
+            eprintln!("chisel-tun-helper: undoing an earlier run's NAT: {note}");
+        }
 
         // Replace a stale socket of an earlier run, and only a socket.
         if let Ok(meta) = std::fs::symlink_metadata(&socket) {
