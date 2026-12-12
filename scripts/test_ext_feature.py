@@ -15,7 +15,7 @@ import re
 import unittest
 
 from crate_manifest import manifest
-from workflow_jobs import ROOT, job, workflow
+from workflow_jobs import ROOT, job, one_line_runs, workflow
 
 
 def text(*parts):
@@ -54,7 +54,7 @@ class ExtFeature(unittest.TestCase):
                 "cargo test -p chisel-rs --features ext",
             ):
                 with self.subTest(job=name, command=command):
-                    self.assertIn(f"      - run: {command}\n", job(ci, name))
+                    self.assertIn(command, one_line_runs(job(ci, name)))
 
     def test_ci_runs_the_end_to_end_tests_of_the_example(self):
         # The workspace run leaves `ext` off, which compiles those tests to nothing. Linux only:
@@ -66,7 +66,7 @@ class ExtFeature(unittest.TestCase):
             f"cargo test {packages} --features chisel-rs-ext-example/ext",
         ):
             with self.subTest(command=command):
-                self.assertIn(f"      - run: {command}\n", job(ci, "rust"))
+                self.assertIn(command, one_line_runs(job(ci, "rust")))
 
     def test_semver_checks_it_through_all_features(self):
         semver = job(workflow("rust.yml"), "semver-checks")

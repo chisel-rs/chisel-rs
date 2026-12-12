@@ -14,7 +14,7 @@ brings in smoltcp, the userspace TCP/IP stack that terminates a packet device's 
 import unittest
 
 from crate_manifest import manifest
-from workflow_jobs import ROOT, job, workflow
+from workflow_jobs import job, one_line_runs, workflow
 
 
 class VpnFeature(unittest.TestCase):
@@ -39,7 +39,7 @@ class VpnFeature(unittest.TestCase):
                 "cargo test -p chisel-rs --features vpn --test tun_fd",
             ):
                 with self.subTest(job=name, command=command):
-                    self.assertIn(f"      - run: {command}\n", job(text, name))
+                    self.assertIn(command, one_line_runs(job(text, name)))
 
 
 if __name__ == "__main__":
