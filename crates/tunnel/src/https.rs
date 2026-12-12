@@ -11,7 +11,8 @@ use std::io;
 use std::sync::Arc;
 use std::time::Duration;
 
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio_rustls::TlsConnector;
 use tokio_rustls::rustls::ClientConfig;
 use tokio_rustls::rustls::pki_types::ServerName;
 
@@ -41,15 +42,131 @@ pub struct Response {
 
 /// The request's bytes. Refuses a field that could end a line or a header early.
 pub fn encode_request(request: &Request<'_>) -> Result<Vec<u8>, String> {
-    let _ = request;
-    Err("not implemented".into())
+    if request.method.is_empty() || !request.method.bytes().all(|b| b.is_ascii_uppercase()) {
+        return Err(format!("bad method {:?}", request.method));
+    }
+    if !request.path.starts_with('/') || !request.path.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err(format!("bad path {:?}", request.path));
+    }
+    if request.host.is_empty() || !request.host.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err(format!("bad host {:?}", request.host));
+    }
+    let mut headers = vec![
+        ("Host", request.host),
+        ("Connection", "close"),
+        ("Accept", "application/json"),
+    ];
+    headers.extend_from_slice(request.headers);
+    let length = request.body.len().to_string();
+    if let Some(content_type) = request.content_type {
+        headers.push(("Content-Type", content_type));
+    }
+    if !request.body.is_empty() || request.content_type.is_some() {
+        headers.push(("Content-Length", &length));
+    }
+    let mut out = format!("{} {} HTTP/1.1\r\n", request.method, request.path);
+    for (name, value) in headers {
+        if !is_token(name) || !is_field_value(value) {
+            return Err(format!("bad header {name:?}"));
+        }
+        out.push_str(&format!("{name}: {value}\r\n"));
+    }
+    out.push_str("\r\n");
+    let mut bytes = out.into_bytes();
+    bytes.extend_from_slice(request.body);
+    Ok(bytes)
+}
+
+/// An HTTP token (RFC 9110 §5.6.2): a header name.
+fn is_token(name: &str) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+}
+
+/// A header value: visible ASCII, spaces and tabs, so nothing can end the line.
+fn is_field_value(value: &str) -> bool {
+    value
+        .bytes()
+        .all(|b| b.is_ascii_graphic() || b == b' ' || b == b'\t')
 }
 
 /// Parses a complete response (everything read until the server closed), of at most `max`
 /// bytes.
 pub fn parse_response(raw: &[u8], max: usize) -> Result<Response, String> {
-    let _ = (raw, max);
-    Err("not implemented".into())
+    if raw.len() > max {
+        return Err(format!("the response is over {max} bytes"));
+    }
+    let end = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or("the response has no complete head")?;
+    let head = std::str::from_utf8(&raw[..end])
+        .ok()
+        .filter(|h| h.is_ascii())
+        .ok_or("the response head is not ASCII")?;
+    let mut lines = head.split("\r\n");
+    let status = parse_status(lines.next().unwrap_or(""))?;
+    let mut length = None;
+    for line in lines {
+        if line.starts_with([' ', '\t']) || line.contains(['\r', '\n']) {
+            return Err("a folded or broken header line".into());
+        }
+        let (name, value) = line.split_once(':').ok_or("a header line has no colon")?;
+        if !is_token(name) || !is_field_value(value) {
+            return Err(format!("a bad header {name:?}"));
+        }
+        let value = value.trim_matches([' ', '\t']);
+        if name.eq_ignore_ascii_case("transfer-encoding") {
+            return Err("a transfer-encoded response (only Content-Length is read)".into());
+        }
+        if name.eq_ignore_ascii_case("content-length") {
+            if length.is_some() {
+                return Err("more than one Content-Length".into());
+            }
+            if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(format!("a bad Content-Length {value:?}"));
+            }
+            length = Some(
+                value
+                    .parse::<usize>()
+                    .map_err(|_| format!("a bad Content-Length {value:?}"))?,
+            );
+        }
+    }
+    let length = length.ok_or("the response has no Content-Length")?;
+    let body = &raw[end + 4..];
+    if body.len() != length {
+        return Err(format!(
+            "the body is {} bytes, not the {length} its Content-Length says",
+            body.len()
+        ));
+    }
+    Ok(Response {
+        status,
+        body: body.to_vec(),
+    })
+}
+
+/// `HTTP/1.1 NNN reason` (or `HTTP/1.0`): a final status, 200 to 599.
+fn parse_status(line: &str) -> Result<u16, String> {
+    let bad = || format!("a bad status line {line:?}");
+    let rest = line
+        .strip_prefix("HTTP/1.1 ")
+        .or_else(|| line.strip_prefix("HTTP/1.0 "))
+        .ok_or_else(bad)?;
+    let (code, reason) = rest.split_at_checked(3).ok_or_else(bad)?;
+    if !code.bytes().all(|b| b.is_ascii_digit()) || !(reason.is_empty() || reason.starts_with(' '))
+    {
+        return Err(bad());
+    }
+    let code: u16 = code.parse().map_err(|_| bad())?;
+    if (200..=599).contains(&code) {
+        Ok(code)
+    } else {
+        Err(bad())
+    }
 }
 
 /// Sends `request` over a TLS connection on `tcp`, verifying `server_name` with `config`, and
@@ -65,8 +182,28 @@ pub async fn request<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let _ = (tcp, server_name, config, request, max, timeout);
-    Err(io::Error::other("not implemented"))
+    let bytes =
+        encode_request(request).map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+    let exchange = async {
+        let mut tls = TlsConnector::from(config).connect(server_name, tcp).await?;
+        tls.write_all(&bytes).await?;
+        tls.flush().await?;
+        let mut raw = Vec::new();
+        let read = (&mut tls).take(max as u64 + 1).read_to_end(&mut raw).await;
+        // A server that closes without TLS's close_notify still sent a framed response:
+        // Content-Length, checked below, is what says it is whole.
+        match read {
+            Err(e) if e.kind() != io::ErrorKind::UnexpectedEof || raw.is_empty() => return Err(e),
+            _ => {}
+        }
+        parse_response(&raw, max).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+    };
+    tokio::time::timeout(timeout, exchange).await.map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!("no answer within {timeout:?}"),
+        )
+    })?
 }
 
 #[cfg(test)]
@@ -168,23 +305,62 @@ mod tests {
             ("no blank line", b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n"),
             ("not http", b"SSH-2.0-x\r\nContent-Length: 0\r\n\r\n"),
             ("http/2", b"HTTP/2 200\r\nContent-Length: 0\r\n\r\n"),
-            ("short status", b"HTTP/1.1 20 OK\r\nContent-Length: 0\r\n\r\n"),
-            ("status text", b"HTTP/1.1 2x0 OK\r\nContent-Length: 0\r\n\r\n"),
+            (
+                "short status",
+                b"HTTP/1.1 20 OK\r\nContent-Length: 0\r\n\r\n",
+            ),
+            (
+                "status text",
+                b"HTTP/1.1 2x0 OK\r\nContent-Length: 0\r\n\r\n",
+            ),
             ("status 99", b"HTTP/1.1 099 OK\r\nContent-Length: 0\r\n\r\n"),
-            ("interim", b"HTTP/1.1 100 Continue\r\nContent-Length: 0\r\n\r\n"),
-            ("status 600", b"HTTP/1.1 600 OK\r\nContent-Length: 0\r\n\r\n"),
+            (
+                "interim",
+                b"HTTP/1.1 100 Continue\r\nContent-Length: 0\r\n\r\n",
+            ),
+            (
+                "status 600",
+                b"HTTP/1.1 600 OK\r\nContent-Length: 0\r\n\r\n",
+            ),
             ("no length", b"HTTP/1.1 200 OK\r\n\r\n{}"),
-            ("chunked", b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 2\r\n\r\n{}"),
-            ("two lengths", b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n{}"),
-            ("signed length", b"HTTP/1.1 200 OK\r\nContent-Length: +2\r\n\r\n{}"),
-            ("length list", b"HTTP/1.1 200 OK\r\nContent-Length: 2, 2\r\n\r\n{}"),
-            ("huge length", b"HTTP/1.1 200 OK\r\nContent-Length: 99999999999999999999999\r\n\r\n{}"),
-            ("short body", b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\n{}"),
-            ("long body", b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n{}"),
+            (
+                "chunked",
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 2\r\n\r\n{}",
+            ),
+            (
+                "two lengths",
+                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n{}",
+            ),
+            (
+                "signed length",
+                b"HTTP/1.1 200 OK\r\nContent-Length: +2\r\n\r\n{}",
+            ),
+            (
+                "length list",
+                b"HTTP/1.1 200 OK\r\nContent-Length: 2, 2\r\n\r\n{}",
+            ),
+            (
+                "huge length",
+                b"HTTP/1.1 200 OK\r\nContent-Length: 99999999999999999999999\r\n\r\n{}",
+            ),
+            (
+                "short body",
+                b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\n{}",
+            ),
+            (
+                "long body",
+                b"HTTP/1.1 200 OK\r\nContent-Length: 1\r\n\r\n{}",
+            ),
             ("no colon", b"HTTP/1.1 200 OK\r\nContent-Length 2\r\n\r\n{}"),
             ("bare lf", b"HTTP/1.1 200 OK\nContent-Length: 2\n\n{}"),
-            ("folded", b"HTTP/1.1 200 OK\r\nX: a\r\n b\r\nContent-Length: 2\r\n\r\n{}"),
-            ("binary header", b"HTTP/1.1 200 OK\r\nX: \xff\r\nContent-Length: 2\r\n\r\n{}"),
+            (
+                "folded",
+                b"HTTP/1.1 200 OK\r\nX: a\r\n b\r\nContent-Length: 2\r\n\r\n{}",
+            ),
+            (
+                "binary header",
+                b"HTTP/1.1 200 OK\r\nX: \xff\r\nContent-Length: 2\r\n\r\n{}",
+            ),
         ];
         for (why, raw) in cases {
             assert!(parse_response(raw, MAX).is_err(), "{why}: parsed");
@@ -236,9 +412,8 @@ mod tests {
         ) -> (std::net::SocketAddr, Arc<ClientConfig>) {
             let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
             let der = CertificateDer::from(cert.cert.der().to_vec());
-            let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
-                cert.signing_key.serialize_der(),
-            ));
+            let key =
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()));
             let config = ServerConfig::builder()
                 .with_no_client_auth()
                 .with_single_cert(vec![der.clone()], key)
@@ -326,7 +501,8 @@ mod tests {
 
         #[tokio::test]
         async fn an_oversized_response_is_refused() {
-            let mut reply = format!("HTTP/1.1 200 OK\r\nContent-Length: {MAX}\r\n\r\n").into_bytes();
+            let mut reply =
+                format!("HTTP/1.1 200 OK\r\nContent-Length: {MAX}\r\n\r\n").into_bytes();
             reply.extend(std::iter::repeat_n(b'x', MAX));
             let (addr, config) = server(reply, Duration::ZERO).await;
             let err = send(addr, "localhost", config, Duration::from_secs(5))
