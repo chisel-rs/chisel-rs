@@ -318,7 +318,7 @@ settings.
 
 ### 8. Threat model
 
-Rows T-WT-1 to T-WT-10 in [threat-model.md](../security/threat-model.md) §4.16. The new boundary:
+Rows T-WT-1 to T-WT-10 in [threat-model.md](../security/threat-model.md) §4.18. The new boundary:
 **a web page, holding only a grant, reaches destinations from the node's network position.** The
 page is public code on a device the operator does not control, so the grant, not the page, is the
 limit.
