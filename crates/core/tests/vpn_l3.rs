@@ -140,3 +140,129 @@ fn the_client_settles_on_what_the_server_granted() {
     );
     assert_eq!(l3::settle(Auto, None, None), Ok(Mode::Stream));
 }
+
+// ---- slice L5: the identity's per-packet policy (0019 §6) ----
+
+fn l3_policy(json: &str) -> Result<VpnPolicy, String> {
+    serde_json::from_str::<VpnPolicy>(json).map_err(|e| e.to_string())
+}
+
+/// §6.3: `vpn.protocols` lists the IP protocols an L3 session carries beyond the default
+/// four, by number or by name; absent, none.
+#[test]
+fn an_identity_lists_extra_protocols_by_number_or_name() {
+    let policy = l3_policy(r#"{"allow":["10.0.0.0/8"]}"#).unwrap();
+    assert!(policy.protocols.is_empty());
+    let policy =
+        l3_policy(r#"{"allow":["10.0.0.0/8"],"protocols":["gre",50,"ah","sctp",4]}"#).unwrap();
+    assert_eq!(policy.protocols, [47, 50, 51, 132, 4]);
+    for bad in [r#"["ipx"]"#, "[256]", "[-1]", r#""gre""#] {
+        let json = format!(r#"{{"allow":["10.0.0.0/8"],"protocols":{bad}}}"#);
+        let err = l3_policy(&json).expect_err(bad);
+        assert!(err.contains("protocol"), "{bad}: {err}");
+    }
+}
+
+/// §6.6: `vpn.rate` is a packet and a byte rate a second, each optional; absent, no limit. A
+/// rate of zero would drop everything and is refused, as is an unknown field.
+#[test]
+fn an_identity_sets_a_packet_and_byte_rate() {
+    assert_eq!(l3_policy(r#"{"allow":["10.0.0.0/8"]}"#).unwrap().rate, None);
+    let policy = l3_policy(r#"{"allow":["10.0.0.0/8"],"rate":{"packets":1000}}"#).unwrap();
+    assert_eq!(
+        policy.rate,
+        Some(l3::Rate {
+            packets: Some(1000),
+            bytes: None
+        })
+    );
+    let policy =
+        l3_policy(r#"{"allow":["10.0.0.0/8"],"rate":{"packets":10,"bytes":125000}}"#).unwrap();
+    assert_eq!(policy.rate.unwrap().bytes, Some(125_000));
+    for bad in [
+        r#"{"packets":0}"#,
+        r#"{"bytes":0}"#,
+        r#"{"pps":10}"#,
+        r#"{}"#,
+    ] {
+        let json = format!(r#"{{"allow":["10.0.0.0/8"],"rate":{bad}}}"#);
+        assert!(l3_policy(&json).is_err(), "{bad}");
+    }
+}
+
+/// §6.4: an address of the server itself is reached only through an `allow` entry that names
+/// it exactly: a prefix of that one address, with or without ports.
+#[test]
+fn an_allow_entry_names_an_address_exactly_only_as_a_host_prefix() {
+    let policy = l3_policy(
+        r#"{"allow":["2001:db8::/32","2001:db8:1::53/128:53/udp","10.0.0.1","10.9.0.0/16"]}"#,
+    )
+    .unwrap();
+    let ip = |s: &str| s.parse::<std::net::IpAddr>().unwrap();
+    assert!(policy.names_exactly(ip("2001:db8:1::53")));
+    assert!(policy.names_exactly(ip("10.0.0.1")));
+    assert!(!policy.names_exactly(ip("2001:db8::1")), "only covered");
+    assert!(
+        !policy.names_exactly(ip("10.9.0.0")),
+        "a network, not a host"
+    );
+    assert!(!policy.names_exactly(ip("10.0.0.2")));
+}
+
+/// §6.5: the network behind the server starts a flow toward a client only through a `reach`
+/// rule from `@local` (or `@any`) in that client's entry. A rule for identities, which is
+/// what a `reach` rule without `from` is, never opens one, so existing files widen nothing.
+#[test]
+fn only_a_reach_rule_from_local_lets_the_network_start_a_flow() {
+    use chisel_core::mappings::Proto;
+    use chisel_core::policy::{Denial, Lists};
+    let ip = |s: &str| s.parse::<std::net::IpAddr>().unwrap();
+    let me = ip("fd00::2");
+    let global = Lists::default();
+    let policy = l3_policy(
+        r#"{"allow":["2001:db8::/32"],"reach":[
+            {"to":"fd00::/64"},
+            {"from":"@local","to":"fd00::2/128","ports":"22","proto":"tcp"},
+            {"from":"@any","to":"fd00::2/128","ports":"53","proto":"udp"}]}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        policy.decide_inbound(&global, me, Some((Proto::Tcp, 22))),
+        Ok(())
+    );
+    assert_eq!(
+        policy.decide_inbound(&global, me, Some((Proto::Udp, 53))),
+        Ok(())
+    );
+    assert!(
+        policy
+            .decide_inbound(&global, me, Some((Proto::Tcp, 80)))
+            .is_err()
+    );
+    assert!(
+        policy.decide_inbound(&global, me, None).is_err(),
+        "a ported rule does not open the host to ICMP"
+    );
+    assert!(
+        policy
+            .decide_inbound(&global, ip("fd00::3"), Some((Proto::Tcp, 22)))
+            .is_err()
+    );
+    // A rule for identities alone opens nothing from the network.
+    let identities_only = l3_policy(r#"{"allow":["::/0"],"reach":[{"to":"*"}]}"#).unwrap();
+    assert_eq!(
+        identities_only.decide_inbound(&global, me, Some((Proto::Tcp, 22))),
+        Err(Denial::NoAllowRule)
+    );
+    // A whole-host rule opens ICMP too, and a deny from `@local` wins over it.
+    let host = l3_policy(
+        r#"{"allow":["::/0"],"reach":[{"from":"@local","to":"fd00::2/128"}],
+            "deny":[{"from":"@local","to":"fd00::2/128","ports":"23"}]}"#,
+    )
+    .unwrap();
+    assert_eq!(host.decide_inbound(&global, me, None), Ok(()));
+    assert!(matches!(
+        host.decide_inbound(&global, me, Some((Proto::Tcp, 23))),
+        Err(Denial::Deny { global: false, .. })
+    ));
+}

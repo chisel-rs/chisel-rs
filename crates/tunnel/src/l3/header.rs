@@ -61,11 +61,18 @@ pub enum DropReason {
     Protocol,
     /// Toward the peer: not a reply to a flow it started.
     Unsolicited,
+    /// A destination the internal-address rule keeps from the peer: loopback, link-local,
+    /// metadata, multicast, or an address of the node itself (§6.4).
+    Internal,
+    /// A destination the peer's `allow` list does not cover (§6.4).
+    Denied,
+    /// Over the session's packet or byte rate (§6.6).
+    RateLimited,
 }
 
 impl DropReason {
     /// Every reason, in a fixed order.
-    pub const ALL: [DropReason; 7] = [
+    pub const ALL: [DropReason; 10] = [
         DropReason::Malformed,
         DropReason::Options,
         DropReason::Fragment,
@@ -73,6 +80,9 @@ impl DropReason {
         DropReason::Spoofed,
         DropReason::Protocol,
         DropReason::Unsolicited,
+        DropReason::Internal,
+        DropReason::Denied,
+        DropReason::RateLimited,
     ];
 
     /// A short name for logs and counters.
@@ -85,6 +95,9 @@ impl DropReason {
             DropReason::Spoofed => "spoofed-source",
             DropReason::Protocol => "protocol",
             DropReason::Unsolicited => "unsolicited",
+            DropReason::Internal => "internal-address",
+            DropReason::Denied => "not-allowed",
+            DropReason::RateLimited => "rate-limit",
         }
     }
 
@@ -112,6 +125,14 @@ pub struct Parsed {
     pub quoted: Option<Tuple>,
     /// Where the upper-layer header starts.
     pub l4_offset: usize,
+}
+
+impl Parsed {
+    /// The packet a reply to this one would be, as far as the policy reads it: the addresses
+    /// and the ports swapped (an echo's identifier with them), the ICMP type kept.
+    pub fn reversed(&self) -> Parsed {
+        todo!()
+    }
 }
 
 /// A flow's 5-tuple as one packet shows it.

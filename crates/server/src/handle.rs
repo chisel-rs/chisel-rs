@@ -103,6 +103,10 @@ pub struct Config {
     /// a TUN, or an embedder's own end of a [`packet_device`](crate::packet_device). Without
     /// one the server grants no session the mode. Needs `vpn_l3`.
     pub vpn_device: Option<crate::PacketDevice>,
+    /// The server's own addresses, which the L3 mode treats as internal (decision 0019
+    /// §6.4): prefixes such as `192.0.2.1/32`. `None`: the kernel's local routes, read again
+    /// every few seconds (Linux). An embedder or a test that knows better sets them.
+    pub vpn_local_addresses: Option<Vec<String>>,
     /// Path to the global policy file (0013 §10): `{"allow": [..], "deny": [..]}`, rules that
     /// apply to every identity's VPN flows and mappings on top of its own, read and reloaded
     /// with the identities file. An extension setting that needs `identities`. `""`: none.
@@ -214,6 +218,7 @@ impl std::fmt::Debug for Config {
             .field("vpn_dns", &self.vpn_dns)
             .field("vpn_l3", &self.vpn_l3)
             .field("vpn_device", &self.vpn_device)
+            .field("vpn_local_addresses", &self.vpn_local_addresses)
             .field("require_pq", &self.require_pq)
             .field("admin", &self.admin)
             .field("admin_name", &self.admin_name)
@@ -269,6 +274,7 @@ impl Default for Config {
             vpn_offer: false,
             vpn_l3: false,
             vpn_device: None,
+            vpn_local_addresses: None,
             vpn_policy: String::new(),
             vpn_offer_socks: String::new(),
             vpn_offer_http: String::new(),

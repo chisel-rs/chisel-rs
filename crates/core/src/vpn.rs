@@ -280,6 +280,11 @@ pub struct VpnPolicy {
     /// The identity may use the L3 mode (0019 §8), when the server and the client opt in too;
     /// absent means stream mode only.
     pub l3: bool,
+    /// IP protocol numbers an L3 session carries beyond TCP, UDP, ICMP and ICMPv6 (0019 §6.3);
+    /// written as numbers or as `gre`, `esp`, `ah`, `sctp`.
+    pub protocols: Vec<u8>,
+    /// A packet and byte rate per L3 session (0019 §6.6); `None`: no limit.
+    pub rate: Option<l3::Rate>,
 }
 
 /// An identity's `vpn` entry as written: `allow` may be absent when the entry offers or
@@ -324,6 +329,8 @@ impl TryFrom<RawPolicy> for VpnPolicy {
             address6: raw.address6,
             dns: raw.dns,
             l3: raw.l3,
+            protocols: Vec::new(),
+            rate: None,
         })
     }
 }
@@ -472,6 +479,26 @@ impl VpnPolicy {
             }
         }
         granted
+    }
+
+    /// Whether an `allow` entry names `ip` exactly, as a prefix of that one address (0019
+    /// §6.4): what reaches an address of the server itself in L3 mode.
+    pub fn names_exactly(&self, ip: IpAddr) -> bool {
+        let _ = ip;
+        todo!()
+    }
+
+    /// Whether the network behind the node (`@local`) may start a flow toward this identity's
+    /// L3 session (0019 §6.5): a `reach` rule whose `from` is `@local` or `@any` covers `dst`,
+    /// on its port for TCP and UDP (`flow`), and no deny for `@local` stops it.
+    pub fn decide_inbound(
+        &self,
+        global: &Lists,
+        dst: IpAddr,
+        flow: Option<(Proto, u16)>,
+    ) -> Result<(), Denial> {
+        let _ = (global, dst, flow);
+        todo!()
     }
 
     /// [`decide`](Self::decide) for traffic with no port, a packet, an echo or a resolver,

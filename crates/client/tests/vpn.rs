@@ -2218,13 +2218,20 @@ struct L3 {
 }
 
 async fn l3_session() -> L3 {
+    let vpn = serde_json::json!({"allow": L3_ALLOW, "l3": true});
+    l3_session_with(vpn, None).await
+}
+
+/// [`l3_session`] for an identity whose `vpn` entry is `vpn`, on a server whose own addresses
+/// are `local` (`None`: the host's).
+async fn l3_session_with(vpn: serde_json::Value, local: Option<&[&str]>) -> L3 {
     let key = test_keys::ed25519();
     let (device_at_server, at_server) = packet_device(64);
-    let vpn = serde_json::json!({"allow": L3_ALLOW, "l3": true});
     let (server, server_lines, identities) = configured_server(&key, vpn, |config| {
         config.vpn = true;
         config.vpn_l3 = true;
         config.vpn_device = Some(device_at_server);
+        config.vpn_local_addresses = local.map(|l| l.iter().map(|a| a.to_string()).collect());
         config.quic = true;
     })
     .await;
@@ -2420,4 +2427,181 @@ async fn l3_needs_a_packet_device_at_both_ends() {
     logged(&lines, "L3 VPN unavailable").await;
     client.close();
     server.close();
+}
+
+// ---- slice L5: the per-packet policy in full (0019 §6, threat model 4.15) ----
+
+/// An IPv6 packet of protocol `next` from `src` to `dst`, with an 8-byte payload.
+fn ipv6_raw(next: u8, src: &str, dst: &str) -> Vec<u8> {
+    let mut p = udp6((src, 0), (dst, 0), 0);
+    p[6] = next;
+    p
+}
+
+/// Writes the identities file with `vpn` as alice's entry: a reload.
+fn reload_vpn(l3: &L3, vpn: serde_json::Value) {
+    let line = l3.key.public_key().to_openssh().unwrap();
+    let alice = serde_json::json!({"alice": {"keys": [line], "remotes": ["*"], "vpn": vpn}});
+    std::fs::write(l3.identities.path(), alice.to_string()).unwrap();
+}
+
+/// Sends `packet` from the client's device until the server's device has it, so a reload has
+/// been read: what was dropped before is not counted.
+async fn once_through(l3: &mut L3, packet: Vec<u8>) {
+    let got = timeout(LONG, async {
+        loop {
+            l3.at_client.to_tunnel.send(packet.clone()).await.unwrap();
+            let wait = Duration::from_millis(100);
+            if let Ok(Some(p)) = timeout(wait, l3.at_server.from_tunnel.recv()).await
+                && p == packet
+            {
+                return;
+            }
+        }
+    })
+    .await;
+    assert!(got.is_ok(), "the packet never came through");
+}
+
+/// T-L3-2, 0019 §6.4: every address of the server is internal. Inside `allow`, the server's
+/// own address, loopback and a multicast group are dropped, while an address beside them
+/// passes; once `allow` names the server's address exactly, a reload lets it through.
+#[tokio::test]
+async fn l3_never_reaches_the_servers_own_addresses_unless_allow_names_one() {
+    let vpn = serde_json::json!({"allow": ["::/0"], "l3": true});
+    let own = "2001:db8::53";
+    let mut l3 = l3_session_with(vpn, Some(&["2001:db8::53/128", "192.0.2.1/32"])).await;
+    let me = l3.address.clone();
+    let good = udp6((&me, 1000), ("2001:db8::1", 53), 10);
+    for dst in [own, "::1", "ff02::1", "fe80::1"] {
+        l3.at_client
+            .to_tunnel
+            .send(udp6((&me, 1000), (dst, 53), 10))
+            .await
+            .unwrap();
+    }
+    l3.at_client.to_tunnel.send(good.clone()).await.unwrap();
+    assert_eq!(delivered(&mut l3.at_server).await, good);
+    logged(&l3.server_lines, "internal-address").await;
+    reload_vpn(
+        &l3,
+        serde_json::json!({"allow": ["::/0", format!("{own}/128:53/udp")], "l3": true}),
+    );
+    once_through(&mut l3, udp6((&me, 1000), (own, 53), 10)).await;
+    // Named with a port: other ports of the server's address stay closed.
+    let other_port = udp6((&me, 1000), (own, 22), 10);
+    l3.at_client.to_tunnel.send(other_port).await.unwrap();
+    l3.at_client.to_tunnel.send(good.clone()).await.unwrap();
+    assert_eq!(delivered(&mut l3.at_server).await, good);
+    l3.client.close();
+    l3.server.close();
+}
+
+/// T-L3-4, 0019 §6.5: the server's network starts a flow toward a client only through a
+/// `reach` rule from `@local` in the client's entry; the client's replies to such a flow pass,
+/// though its `allow` does not cover the caller.
+#[tokio::test]
+async fn l3_lets_the_network_start_a_flow_only_by_a_reach_rule_from_local() {
+    let vpn = serde_json::json!({"allow": L3_ALLOW, "l3": true,
+        "reach": [{"from": "@local", "to": "::/0", "ports": "5353", "proto": "udp"}]});
+    let mut l3 = l3_session_with(vpn, Some(&[])).await;
+    let me = l3.address.clone();
+    let caller = "2001:dead::7";
+    let refused = udp6((caller, 40000), (&me, 5354), 10);
+    let permitted = udp6((caller, 40000), (&me, 5353), 10);
+    l3.at_server.to_tunnel.send(refused).await.unwrap();
+    l3.at_server
+        .to_tunnel
+        .send(permitted.clone())
+        .await
+        .unwrap();
+    assert_eq!(delivered(&mut l3.at_client).await, permitted);
+    let answer = udp6((&me, 5353), (caller, 40000), 10);
+    let unasked = udp6((&me, 5353), (caller, 40001), 10);
+    l3.at_client.to_tunnel.send(unasked).await.unwrap();
+    l3.at_client.to_tunnel.send(answer.clone()).await.unwrap();
+    assert_eq!(delivered(&mut l3.at_server).await, answer);
+    l3.client.close();
+    l3.server.close();
+}
+
+/// T-L3-3, 0019 §6.3: a protocol beyond the default four crosses only while the identity's
+/// `vpn.protocols` lists it, and a reload that withdraws it applies to the next packet.
+#[tokio::test]
+async fn l3_carries_a_listed_protocol_until_a_reload_withdraws_it() {
+    let vpn = serde_json::json!({"allow": L3_ALLOW, "l3": true, "protocols": ["gre"]});
+    let mut l3 = l3_session_with(vpn, Some(&[])).await;
+    let me = l3.address.clone();
+    let gre = ipv6_raw(47, &me, "2001:db8::1");
+    l3.at_client.to_tunnel.send(gre.clone()).await.unwrap();
+    assert_eq!(delivered(&mut l3.at_server).await, gre);
+    reload_vpn(&l3, serde_json::json!({"allow": L3_ALLOW, "l3": true}));
+    // A UDP packet to a destination only the new file allows proves the reload was read.
+    reload_vpn(
+        &l3,
+        serde_json::json!({"allow": [L3_ALLOW[0], L3_ALLOW[1], "2001:db9::/32"], "l3": true}),
+    );
+    once_through(&mut l3, udp6((&me, 1000), ("2001:db9::1", 53), 10)).await;
+    let good = udp6((&me, 1000), ("2001:db8::1", 53), 10);
+    l3.at_client.to_tunnel.send(gre).await.unwrap();
+    l3.at_client.to_tunnel.send(good.clone()).await.unwrap();
+    assert_eq!(delivered(&mut l3.at_server).await, good);
+    l3.client.close();
+    l3.server.close();
+}
+
+/// T-L3-6, 0019 §6.6: over the identity's `vpn.rate`, packets are dropped, and the drop is
+/// logged without a line for each.
+#[tokio::test]
+async fn l3_drops_what_is_over_the_identitys_rate() {
+    let vpn = serde_json::json!({"allow": L3_ALLOW, "l3": true, "rate": {"packets": 5}});
+    let mut l3 = l3_session_with(vpn, Some(&[])).await;
+    let me = l3.address.clone();
+    let out = udp6((&me, 1000), ("2001:db8::1", 53), 10);
+    for _ in 0..100 {
+        l3.at_client.to_tunnel.send(out.clone()).await.unwrap();
+    }
+    let mut passed = 0;
+    while timeout(Duration::from_millis(500), l3.at_server.from_tunnel.recv())
+        .await
+        .is_ok()
+    {
+        passed += 1;
+    }
+    assert!((5..=10).contains(&passed), "passed {passed}");
+    logged(&l3.server_lines, "rate-limit").await;
+    let said = l3.server_lines.lock().unwrap();
+    let lines = said.iter().filter(|l| l.contains("dropped")).count();
+    assert!(lines < 5, "{lines} drop lines for 90 drops");
+    drop(said);
+    l3.client.close();
+    l3.server.close();
+}
+
+/// 0019 §6, live reload: a reload that narrows `allow` stops a live flow's replies at the
+/// next packet, without closing the lane.
+#[tokio::test]
+async fn a_reload_that_narrows_allow_stops_a_live_flow() {
+    let mut l3 = l3_session().await;
+    let me = l3.address.clone();
+    let out = udp6((&me, 1000), ("2001:db8::1", 53), 10);
+    l3.at_client.to_tunnel.send(out.clone()).await.unwrap();
+    assert_eq!(delivered(&mut l3.at_server).await, out);
+    reload_vpn(
+        &l3,
+        serde_json::json!({"allow": ["2001:db9::/32"], "l3": true}),
+    );
+    let fresh = udp6((&me, 1000), ("2001:db9::1", 53), 10);
+    once_through(&mut l3, fresh).await;
+    let stale_reply = udp6(("2001:db8::1", 53), (&me, 1000), 10);
+    let fresh_reply = udp6(("2001:db9::1", 53), (&me, 1000), 10);
+    l3.at_server.to_tunnel.send(stale_reply).await.unwrap();
+    l3.at_server
+        .to_tunnel
+        .send(fresh_reply.clone())
+        .await
+        .unwrap();
+    assert_eq!(delivered(&mut l3.at_client).await, fresh_reply);
+    l3.client.close();
+    l3.server.close();
 }

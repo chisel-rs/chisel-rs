@@ -19,10 +19,13 @@
 pub mod flows;
 pub mod header;
 pub mod icmp;
+pub mod local;
+pub mod policy;
 
 pub use flows::{FlowTable, Limits};
 pub use header::{DropReason, Parsed, Protocols, Sources, parse};
 pub use icmp::{ErrorLimit, Narrowing, send_or_answer, too_big};
+pub use policy::{Bucket, DropLog, Policy, Rate};
 
 /// The smallest MTU an L3 session runs with: IPv6's minimum (decision 0019 §2). A path whose
 /// datagrams cannot carry it gets no L3 session.
@@ -131,6 +134,46 @@ impl Engine {
     /// The flows kept now.
     pub fn flows(&self) -> &FlowTable {
         &self.flows
+    }
+
+    /// The protocols the session carries from now on (a reload of `vpn.protocols`).
+    pub fn set_protocols(&mut self, protocols: Protocols) {
+        let _ = protocols;
+        todo!()
+    }
+
+    /// The session's rate from now on (a reload of `vpn.rate`); `None`: no limit. The same
+    /// rate as before keeps its bucket.
+    pub fn set_rate(&mut self, rate: Option<Rate>, now: Instant) {
+        let _ = (rate, now);
+        todo!()
+    }
+
+    /// All of §6 on a packet from the peer: the rate, checks 1 to 3, then a reply to a flow
+    /// the network started by a `reach` rule that still holds, or `policy.allow` (check 4),
+    /// which records the flow it opens.
+    pub fn admit_from_peer(
+        &mut self,
+        packet: &[u8],
+        now: Instant,
+        policy: &mut impl Policy,
+    ) -> Result<Parsed, DropReason> {
+        let _ = (packet, now, policy);
+        todo!()
+    }
+
+    /// All of §6 on a packet toward the peer from the kernel: the rate, the header and
+    /// protocol checks, then a reply to a flow the peer started that its `allow` still
+    /// covers (or an ICMP error about one), or a new flow `policy.reach` permits, which is
+    /// recorded so the peer's replies pass.
+    pub fn admit_to_peer(
+        &mut self,
+        packet: &[u8],
+        now: Instant,
+        policy: &mut impl Policy,
+    ) -> Result<Parsed, DropReason> {
+        let _ = (packet, now, policy);
+        todo!()
     }
 }
 
