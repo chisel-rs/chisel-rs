@@ -16,6 +16,11 @@ SCRIPT = Path(__file__).resolve().parent / "readme-perf"
 START = "<!-- PERF:START -->"
 END = "<!-- PERF:END -->"
 RUN = "46804292139"
+VPN_RUN = "48846666983"
+VPN_START = "<!-- VPN:START -->"
+VPN_END = "<!-- VPN:END -->"
+VPN_CONTENDERS = ("chisel-rs ws", "chisel-rs vpn-socks", "chisel-rs vpn-socks +require-pq",
+                  "chisel-rs vpn-tun", "go chisel ws", "go chisel socks", "wireguard (kernel)")
 
 
 def summary(median, p95=None, lo=None, hi=None):
@@ -60,10 +65,41 @@ def latest(**run):
     return data
 
 
+def vpn_table(base):
+    """A vpn_bench.py results table: contender i measures latency base+i, download base+100+i,
+    upload base+200+i, so every cell names its row and column."""
+    head = ("| Contender | connect ms | latency median ms | latency p95 ms | jitter ms "
+            "| download Mbit/s | upload Mbit/s | host CPU s | tunnel RSS MB |")
+    rows = [head, "|---|" + "---:|" * 8, "| **Better** |" + " x |" * 8]
+    for i, name in enumerate(VPN_CONTENDERS):
+        v = base + i
+        rows.append(f"| {name} | 1.0 | {v}.5 | 9.9 | 0.0 | {v + 100}.0 | {v + 200}.0 | 1.0 | 2.0 |")
+    return "\n".join(rows)
+
+
+def vpn_results():
+    """vpn-bench.md as vpn_bench.py renders it: a section per profile, each followed by the
+    post-quantum table, whose rows must not be read as contenders."""
+    pq = "Post-quantum against classical:\n\n| Mode | classical kex |\n|---|---|\n| vpn-tun | x |"
+    return "\n\n".join([
+        "### lan", vpn_table(1000), pq,
+        "### wan (delay 20ms rate 100mbit each way)", vpn_table(2000), pq,
+        "### lossy (delay 20ms loss 1% rate 100mbit each way)", vpn_table(3000),
+    ])
+
+
+def vpn_doc():
+    note = (f"Run [{VPN_RUN}](https://github.com/chisel-rs/chisel-rs/actions/runs/{VPN_RUN}) of the Nightly "
+            "workflow, 2026-12-11, from `dev`, measuring commit `66259cff21b1`, on a GitHub-hosted runner.")
+    return f"# vpn\n\n<!-- VPNBENCH:START -->\n{note}\n\n{vpn_results()}\n<!-- VPNBENCH:END -->\ntail\n"
+
+
 def tree(root, data=None):
     (root / "docs" / "bench").mkdir(parents=True)
     (root / "docs" / "bench" / "latest.json").write_text(json.dumps(data or latest()))
-    (root / "README.md").write_text(f"# t\n\n### Performance\n\n{START}\nold\n{END}\n\n## Install\n")
+    (root / "docs" / "bench" / "vpn-compare.md").write_text(vpn_doc())
+    (root / "README.md").write_text(f"# t\n\n### Performance\n\n{START}\nold\n{END}\n\n"
+                                    f"{VPN_START}\nstale\n{VPN_END}\n\n## Install\n")
     (root / "docs" / "perf.md").write_text(f"# Perf\n\n## Results\n\n{START}\nold\n{END}\n\ntail\n")
 
 
@@ -165,6 +201,60 @@ class ReadmePerf(unittest.TestCase):
         self.assertEqual(data["run"], {"id": "999", "sha": "abc1234def", "event": "schedule",
                                        "branch": "main", "date": "2026-12-03"})
         self.assertEqual(data["metrics"], bench()["metrics"])
+
+    def vpn_block(self):
+        return self.read("README.md").split(VPN_START)[1].split(VPN_END)[0]
+
+    def test_vpn_block_compares_the_four_contenders_on_lan_and_wan(self):
+        tree(self.root)
+        self.assertEqual(run(self.root, "--write").returncode, 0)
+        block = self.vpn_block()
+        self.assertIn("| Profile | Contender | download Mbit/s | upload Mbit/s | latency median ms |", block)
+        rows = [line for line in block.splitlines() if line.startswith(("| lan", "| wan", "| lossy"))]
+        self.assertEqual(rows, [
+            "| lan | chisel-rs `vpn-tun` | 1103.0 | 1203.0 | 1003.5 |",
+            "| lan | chisel-rs `vpn-socks` | 1101.0 | 1201.0 | 1001.5 |",
+            "| lan | WireGuard (kernel) | 1106.0 | 1206.0 | 1006.5 |",
+            "| lan | Go chisel (`socks`) | 1105.0 | 1205.0 | 1005.5 |",
+            "| wan | chisel-rs `vpn-tun` | 2103.0 | 2203.0 | 2003.5 |",
+            "| wan | chisel-rs `vpn-socks` | 2101.0 | 2201.0 | 2001.5 |",
+            "| wan | WireGuard (kernel) | 2106.0 | 2206.0 | 2006.5 |",
+            "| wan | Go chisel (`socks`) | 2105.0 | 2205.0 | 2005.5 |",
+        ])
+
+    def test_vpn_block_names_the_run_links_the_full_table_and_warns_of_noise(self):
+        tree(self.root)
+        run(self.root, "--write")
+        block = self.vpn_block()
+        self.assertIn(f"[run {VPN_RUN}](https://github.com/chisel-rs/chisel-rs/actions/runs/{VPN_RUN})", block)
+        self.assertIn("2026-12-11", block)
+        self.assertIn("`66259cf`", block)
+        self.assertIn("[docs/bench/vpn-compare.md](docs/bench/vpn-compare.md)", block)
+        self.assertIn("shared hosted runner is noisy", block)
+
+    def test_check_catches_a_stale_vpn_block_alone(self):
+        tree(self.root)
+        run(self.root, "--write")
+        doc = self.root / "docs" / "bench" / "vpn-compare.md"
+        doc.write_text(doc.read_text().replace("1103.0", "1104.0"))
+        stale = run(self.root, "--check")
+        self.assertEqual(stale.returncode, 1)
+        self.assertIn("README.md", stale.stderr)
+
+    def test_a_vpn_doc_without_a_wan_table_is_an_error(self):
+        tree(self.root)
+        doc = self.root / "docs" / "bench" / "vpn-compare.md"
+        doc.write_text(doc.read_text().replace("### wan", "### wam"))
+        result = run(self.root, "--write")
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("wan", result.stderr)
+
+    def test_a_contender_that_did_not_run_is_a_dash(self):
+        tree(self.root)
+        doc = self.root / "docs" / "bench" / "vpn-compare.md"
+        doc.write_text(doc.read_text().replace("| wireguard (kernel) |", "| wireguard (userspace) |"))
+        self.assertEqual(run(self.root, "--write").returncode, 0)
+        self.assertIn("| lan | WireGuard (kernel) | - | - | - |", self.vpn_block())
 
 
 if __name__ == "__main__":

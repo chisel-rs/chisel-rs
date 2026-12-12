@@ -11,6 +11,7 @@ import unittest
 from pathlib import Path
 
 from script_module import load_script
+from test_readme_perf import vpn_results
 
 ROOT = Path(__file__).resolve().parent.parent
 br = load_script(ROOT / "scripts" / "bench-record")
@@ -33,16 +34,21 @@ class Record(unittest.TestCase):
         self.vpn.write_text("# t\n<!-- VPNBENCH:START -->\nold\n<!-- VPNBENCH:END -->\ntail\n")
         self.perf = self.root / "docs" / "perf.md"
         self.perf.write_text("# p\n<!-- LATEST:START -->\nold\n<!-- LATEST:END -->\ntail\n")
+        self.readme = self.root / "README.md"
+        self.readme.write_text("# r\n<!-- VPN:START -->\nstale\n<!-- VPN:END -->\n")
 
     def history(self):
         return self.root / "docs" / "bench" / "history" / "2026-12-11-123.md"
 
     def test_a_vpn_run_gets_a_history_file_and_the_latest_tables(self):
-        (self.artifacts / "vpn-bench.md").write_text("### lan\n\nTABLE\n")
+        (self.artifacts / "vpn-bench.md").write_text(vpn_results() + "\n\nTABLE\n")
         (self.artifacts / "vpn-bench-sha.txt").write_text("b" * 40 + "\n")
         written = br.record(self.root, RUN, self.artifacts)
-        self.assertEqual(set(written), {self.history(), self.vpn})
-        for path in written:
+        self.assertEqual(set(written), {self.history(), self.vpn, self.readme})
+        readme = self.readme.read_text()
+        self.assertIn("| lan | chisel-rs `vpn-tun` |", readme)
+        self.assertIn(RUN["url"].rsplit("/", 1)[1], readme)
+        for path in (self.history(), self.vpn):
             text = path.read_text()
             self.assertIn("TABLE", text)
             self.assertIn(RUN["url"], text)
@@ -74,6 +80,11 @@ class Docs(unittest.TestCase):
             text = (ROOT / doc).read_text()
             self.assertIn(f"<!-- {name}:START -->", text)
             self.assertIn(f"<!-- {name}:END -->", text)
+
+    def test_the_readme_carries_the_vpn_markers(self):
+        text = (ROOT / "README.md").read_text()
+        self.assertIn("<!-- VPN:START -->", text)
+        self.assertIn("<!-- VPN:END -->", text)
 
     def test_agents_md_says_a_run_is_not_done_until_its_numbers_are_committed(self):
         text = " ".join((ROOT / "AGENTS.md").read_text().split())
