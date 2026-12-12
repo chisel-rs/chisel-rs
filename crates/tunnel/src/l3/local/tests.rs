@@ -35,12 +35,14 @@ Local:
         /16 link UNICAST
      |-- 192.0.2.0
         /24 host LOCAL
+     |-- 198.51.100.1
+        /32 host ANYCAST
 ";
 
-/// IPv4: every local and broadcast entry, the loopback block and an AnyIP range included;
+/// IPv4: every local, broadcast and anycast entry, the loopback block and an AnyIP range included;
 /// unicast routes are not the host's.
 #[test]
-fn the_ipv4_trie_gives_the_local_and_broadcast_entries() {
+fn the_ipv4_trie_gives_the_local_broadcast_and_anycast_entries() {
     let mut got = fib_trie(FIB_TRIE);
     got.sort();
     got.dedup();
@@ -53,6 +55,7 @@ fn the_ipv4_trie_gives_the_local_and_broadcast_entries() {
         p("100.64.0.1/32"),
         p("172.17.0.1/32"),
         p("192.0.2.0/24"),
+        p("198.51.100.1/32"),
     ];
     want.sort();
     assert_eq!(got, want);

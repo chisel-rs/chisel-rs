@@ -1017,6 +1017,36 @@ fn an_inbound_rule_lets_the_network_start_a_flow_and_the_peer_answer_it() {
 }
 
 /// An echo request from the network is a flow like any other: `inbound` lets it in, and the
+/// Check 5: an ICMP error about the peer's reply in a flow the network started (a router's
+/// "fragmentation needed" for the answer of an inbound SSH session) reaches the peer while the
+/// `inbound` rule holds, so path-MTU discovery works for it; an error about any other reply
+/// does not.
+#[test]
+fn an_error_about_the_peers_reply_in_an_inbound_flow_reaches_the_peer() {
+    let (mut e, mut r, t) = (engine(), rules(), Instant::now());
+    let caller = Ipv4Addr::new(192, 0, 2, 7);
+    let router = Ipv4Addr::new(198, 51, 100, 9);
+    r.inbound = vec![22];
+    let syn = tcp4(caller, 51000, CLIENT4, 22);
+    assert!(e.admit_to_peer(&syn, t, &mut r).is_ok());
+    let answer = tcp4(CLIENT4, 22, caller, 51000);
+    assert!(e.admit_from_peer(&answer, t, &mut r).is_ok());
+    let too_big = v4(ICMP, router, CLIENT4, &icmp(3, 4, 1400, &answer));
+    assert!(e.admit_to_peer(&too_big, t, &mut r).is_ok());
+    let stranger = tcp4(CLIENT4, 22, caller, 51001);
+    let about_a_stranger = v4(ICMP, router, CLIENT4, &icmp(3, 4, 1400, &stranger));
+    assert_eq!(
+        e.admit_to_peer(&about_a_stranger, t, &mut r),
+        Err(DropReason::Unsolicited)
+    );
+    r.inbound.clear();
+    assert_eq!(
+        e.admit_to_peer(&too_big, t, &mut r),
+        Err(DropReason::Unsolicited),
+        "an error about a flow the rule no longer permits"
+    );
+}
+
 /// peer's echo reply out.
 #[test]
 fn an_inbound_rule_lets_the_network_ping_the_peer() {
