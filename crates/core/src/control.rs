@@ -11,7 +11,7 @@
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-use russh::keys::ssh_key::{HashAlg, PrivateKey, PublicKey};
+use russh::keys::ssh_key::{Certificate, HashAlg, LineEnding, PrivateKey, PublicKey};
 use serde::{Deserialize, Serialize};
 
 /// The namespace prefix of a sign-in signature; the service appends its domain.
@@ -37,8 +37,44 @@ pub struct Origin {
 impl Origin {
     /// Parses the URL the operator typed.
     pub fn parse(url: &str) -> Result<Origin, String> {
-        let _ = url;
-        Err("not implemented".into())
+        let bad = |why: &str| format!("{url:?} is not a control plane address: {why}");
+        let (scheme, rest) = url
+            .split_once("://")
+            .ok_or_else(|| bad("give https://host[:port]"))?;
+        if !scheme.eq_ignore_ascii_case("https") {
+            return Err(bad(
+                "only https is accepted, so the service's certificate is always checked",
+            ));
+        }
+        let authority = rest.strip_suffix('/').unwrap_or(rest);
+        if authority.is_empty()
+            || !authority.bytes().all(|b| b.is_ascii_graphic())
+            || authority.contains(['/', '?', '#', '@', '\\'])
+        {
+            return Err(bad("only https://host[:port], with nothing after it"));
+        }
+        let (host, port) = split_authority(authority).ok_or_else(|| bad("a bad host or port"))?;
+        let port = match port {
+            None => 443,
+            Some(p) if !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()) => p
+                .parse::<u16>()
+                .ok()
+                .filter(|&p| p != 0)
+                .ok_or_else(|| bad("a bad port"))?,
+            Some(_) => return Err(bad("a bad port")),
+        };
+        let host = host.to_ascii_lowercase();
+        let shown = if host.contains(':') {
+            format!("[{host}]")
+        } else {
+            host.clone()
+        };
+        let origin = if port == 443 {
+            format!("https://{shown}")
+        } else {
+            format!("https://{shown}:{port}")
+        };
+        Ok(Origin { origin, host, port })
     }
 
     /// `https://host[:port]`.
@@ -64,6 +100,28 @@ impl Origin {
             format!("{}:{}", self.host, self.port)
         }
     }
+}
+
+/// `host[:port]` or `[v6][:port]`: the host (without brackets) and the port as written.
+fn split_authority(authority: &str) -> Option<(&str, Option<&str>)> {
+    if let Some(v6) = authority.strip_prefix('[') {
+        let (host, after) = v6.split_once(']')?;
+        let valid = !host.is_empty() && host.bytes().all(|b| b.is_ascii_hexdigit() || b == b':');
+        let port = match after {
+            "" => None,
+            _ => Some(after.strip_prefix(':')?),
+        };
+        return valid.then_some((host, port));
+    }
+    let (host, port) = match authority.split_once(':') {
+        Some((host, port)) => (host, Some(port)),
+        None => (authority, None),
+    };
+    let valid = !host.is_empty()
+        && host
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.');
+    valid.then_some((host, port))
 }
 
 impl fmt::Display for Origin {
@@ -104,8 +162,30 @@ pub enum Refused {
 
 impl fmt::Display for Refused {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let _ = f;
-        Ok(())
+        match self {
+            Refused::Format(why) => write!(
+                f,
+                "not signing: the service sent something that is not a sign-in challenge ({why})"
+            ),
+            Refused::Origin { pinned, named } => write!(
+                f,
+                "not signing: you asked to sign in to {pinned}, but the challenge is for {named}; \
+                 the service at {pinned} may be relaying another service's sign-in"
+            ),
+            Refused::Subject(why) => write!(f, "not signing: {why}"),
+            Refused::Namespace(namespace) => write!(
+                f,
+                "not signing: the service asked for a signature in {namespace:?}, not \
+                 {NAMESPACE_PREFIX}<domain>"
+            ),
+            Refused::Skew { service, local } => write!(
+                f,
+                "not signing: the service's clock and this machine's differ by {} seconds \
+                 (more than {MAX_SKEW}); set the clock right (here or on the service) and sign in \
+                 again",
+                service.abs_diff(*local)
+            ),
+        }
     }
 }
 
@@ -116,16 +196,101 @@ pub fn check_challenge(
     expected: Expected<'_>,
     now: u64,
 ) -> Result<Checked, Refused> {
-    let _ = (text, namespace, expected, now);
-    Err(Refused::Format("not implemented".into()))
+    let domain = namespace
+        .strip_prefix(NAMESPACE_PREFIX)
+        .filter(|d| is_domain(d))
+        .ok_or_else(|| Refused::Namespace(namespace.to_owned()))?;
+    let body = text
+        .strip_suffix('\n')
+        .ok_or_else(|| Refused::Format("no final newline".into()))?;
+    let mut lines = body.split('\n');
+    if lines.next() != Some("chisel-control-login") {
+        return Err(Refused::Format("no chisel-control-login header".into()));
+    }
+    let mut field = |name: &str| {
+        lines
+            .next()
+            .and_then(|l| l.strip_prefix(name)?.strip_prefix(": "))
+            .filter(|v| !v.is_empty() && !v.contains('\r'))
+            .ok_or_else(|| Refused::Format(format!("no {name} line")))
+    };
+    let service = field("service")?;
+    let tenant = field("tenant")?;
+    let operator = field("operator")?;
+    let nonce = field("nonce")?;
+    let time = field("time")?;
+    if lines.next().is_some() {
+        return Err(Refused::Format("lines after time".into()));
+    }
+    if nonce.len() != 64 || !nonce.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(Refused::Format("a bad nonce".into()));
+    }
+    let time: u64 = time
+        .bytes()
+        .all(|b| b.is_ascii_digit())
+        .then(|| time.parse().ok())
+        .flatten()
+        .ok_or_else(|| Refused::Format("a bad time".into()))?;
+    let named = Origin::parse(service).map_err(|_| Refused::Origin {
+        pinned: expected.origin.to_string(),
+        named: service.to_owned(),
+    })?;
+    if named != *expected.origin {
+        return Err(Refused::Origin {
+            pinned: expected.origin.to_string(),
+            named: named.to_string(),
+        });
+    }
+    if tenant != expected.tenant || operator != expected.operator {
+        return Err(Refused::Subject(format!(
+            "you asked to sign in as {}/{}, but the challenge is for {tenant}/{operator}",
+            expected.tenant, expected.operator
+        )));
+    }
+    if time.abs_diff(now) > MAX_SKEW {
+        return Err(Refused::Skew {
+            service: time,
+            local: now,
+        });
+    }
+    Ok(Checked {
+        domain: domain.to_owned(),
+        time,
+    })
+}
+
+/// A plain DNS name: letters, digits, `-` and `.`.
+fn is_domain(domain: &str) -> bool {
+    !domain.is_empty()
+        && domain.len() <= 253
+        && domain
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
 }
 
 /// What to tell the operator when the service refused the signed challenge. The service says
 /// only "refused" (so a refusal reveals nothing about who exists); the CLI adds the likely
 /// causes, and the clock difference when it is large enough to matter.
 pub fn refused_message(expected: Expected<'_>, service_time: u64, local: u64) -> String {
-    let _ = (expected, service_time, local);
-    String::new()
+    let mut message = format!(
+        "sign-in refused: {} does not accept this key for {}/{} (the key is not registered to \
+         the operator, or the certificate is expired, not yet valid, revoked, from a CA the \
+         tenant does not trust, or for another principal)",
+        expected.origin, expected.tenant, expected.operator
+    );
+    let skew = local.abs_diff(service_time);
+    if skew > NOTE_SKEW {
+        let way = if local > service_time {
+            "ahead of"
+        } else {
+            "behind"
+        };
+        message.push_str(&format!(
+            "; this machine's clock is {skew} seconds {way} the service's, which can make a \
+             certificate look expired or not yet valid"
+        ));
+    }
+    message
 }
 
 /// A key that signs sign-in challenges: a key file now, an agent or a hardware token behind
@@ -135,6 +300,11 @@ pub trait Signer {
     fn public_key(&self) -> PublicKey;
     /// An armored SSHSIG (SHA-512) of `message` in `namespace`.
     fn sign(&self, namespace: &str, message: &[u8]) -> Result<String, String>;
+
+    /// The public key's SHA-256 fingerprint, as `ssh-keygen -l` shows it.
+    fn fingerprint(&self) -> String {
+        self.public_key().fingerprint(HashAlg::Sha256).to_string()
+    }
 }
 
 /// An OpenSSH private key file.
@@ -145,8 +315,17 @@ pub struct KeyFile {
 impl KeyFile {
     /// Reads `path`. An encrypted key is refused with a clear error (no passphrase prompt yet).
     pub fn load(path: &Path) -> Result<KeyFile, String> {
-        let _ = path;
-        Err("not implemented".into())
+        let shown = path.display();
+        let text = std::fs::read_to_string(path).map_err(|e| format!("key {shown}: {e}"))?;
+        let key = PrivateKey::from_openssh(&text)
+            .map_err(|e| format!("key {shown}: not an OpenSSH private key: {e}"))?;
+        if key.is_encrypted() {
+            return Err(format!(
+                "key {shown} is encrypted: give an unencrypted key (signing through an agent \
+                 is not supported yet)"
+            ));
+        }
+        Ok(KeyFile { key })
     }
 
     /// A key already in memory.
@@ -161,16 +340,28 @@ impl Signer for KeyFile {
     }
 
     fn sign(&self, namespace: &str, message: &[u8]) -> Result<String, String> {
-        let _ = (namespace, message, HashAlg::Sha512);
-        Err("not implemented".into())
+        self.key
+            .sign(namespace, HashAlg::Sha512, message)
+            .and_then(|sig| sig.to_pem(LineEnding::LF))
+            .map_err(|e| format!("cannot sign: {e}"))
     }
 }
 
 /// The OpenSSH user certificate in `path`, checked to certify `key` (the `--key` it goes with);
 /// its one-line form, as the service takes it.
 pub fn read_certificate(path: &Path, key: &PublicKey) -> Result<String, String> {
-    let _ = (path, key);
-    Err("not implemented".into())
+    let shown = path.display();
+    let text = std::fs::read_to_string(path).map_err(|e| format!("certificate {shown}: {e}"))?;
+    let text = text.trim();
+    let certificate = Certificate::from_openssh(text)
+        .map_err(|e| format!("{shown} is not an OpenSSH certificate: {e}"))?;
+    if certificate.public_key() != key.key_data() {
+        return Err(format!(
+            "certificate {shown} certifies another key than --key ({})",
+            key.fingerprint(HashAlg::Sha256)
+        ));
+    }
+    Ok(text.to_owned())
 }
 
 /// A CLI session: what `chisel control login` keeps for later commands.
@@ -198,22 +389,73 @@ impl fmt::Debug for Session {
 /// Where the session for `origin` is kept under the config directory `base`
 /// (`~/.config` and so on): `<base>/chisel/control/<host>[_<port>].json`.
 pub fn session_path(base: &Path, origin: &Origin) -> PathBuf {
-    let _ = (base, origin);
-    PathBuf::new()
+    let name: String = origin
+        .authority()
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '.' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    base.join("chisel")
+        .join("control")
+        .join(format!("{name}.json"))
 }
 
 /// Writes `session` to `path`, readable by its owner only, through a file created new beside it
 /// and renamed into place: a link at either name is replaced, never followed.
 pub fn write_session(path: &Path, session: &Session) -> std::io::Result<()> {
-    let _ = (path, session);
-    Err(std::io::Error::other("not implemented"))
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        builder.create(dir)?;
+    }
+    let text = serde_json::to_string_pretty(session).map_err(std::io::Error::other)?;
+    let next = path.with_file_name(format!(
+        "{}.new",
+        path.file_name().unwrap_or_default().to_string_lossy()
+    ));
+    let _ = std::fs::remove_file(&next);
+    {
+        use std::io::Write;
+        let mut file = crate::fsperm::private_options()
+            .create_new(true)
+            .write(true)
+            .open(&next)?;
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+    }
+    std::fs::rename(&next, path)
 }
 
 /// Reads the session for `origin` from `path`, refusing one for another origin or one that has
 /// expired at `now`.
 pub fn read_session(path: &Path, origin: &Origin, now: u64) -> Result<Session, String> {
-    let _ = (path, origin, now);
-    Err("not implemented".into())
+    let shown = path.display();
+    let text = std::fs::read_to_string(path).map_err(|_| {
+        format!(
+            "not signed in to {origin} (no session in {shown}): run `chisel control login` first"
+        )
+    })?;
+    let session: Session = serde_json::from_str(&text)
+        .map_err(|e| format!("session {shown}: {e}: run `chisel control login` again"))?;
+    if session.origin != origin.as_str() {
+        return Err(format!(
+            "session {shown} is for {}, not {origin}",
+            session.origin
+        ));
+    }
+    if session.expires <= now {
+        return Err(format!(
+            "the session for {origin} expired: run `chisel control login` again"
+        ));
+    }
+    Ok(session)
 }
 
 #[cfg(test)]
