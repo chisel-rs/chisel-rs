@@ -150,19 +150,7 @@ fn echo_packet(echo: &Echo, request: bool) -> Vec<u8> {
         }
         (IpAddr::V4(src), IpAddr::V4(dst)) => {
             let kind = if request { ECHO_REQUEST } else { ECHO_REPLY };
-            let mut message = echo_message(kind, echo);
-            let sum = checksum(&[&message]);
-            set_checksum(&mut message, sum);
-            let total = u16::try_from(20 + message.len()).expect("an echo fits an IP packet");
-            let mut packet = vec![0x45, 0];
-            packet.extend_from_slice(&total.to_be_bytes());
-            packet.extend_from_slice(&[0, 0, 0, 0, TTL, ICMP, 0, 0]);
-            packet.extend_from_slice(&src.octets());
-            packet.extend_from_slice(&dst.octets());
-            let sum = checksum(&[&packet]);
-            packet[10..12].copy_from_slice(&sum.to_be_bytes());
-            packet.extend_from_slice(&message);
-            packet
+            icmpv4_packet(src, dst, echo_message(kind, echo))
         }
         _ => panic!("an echo's addresses are of one family"),
     }
