@@ -595,6 +595,7 @@ jobs:
           - identities
           - mappings_wire
           - chain
+          - control_response
     env:
       FUZZ_SECONDS: '60'
       TARGET: ${{ matrix.target }}

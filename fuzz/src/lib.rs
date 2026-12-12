@@ -22,7 +22,7 @@ pub use v03::{
 pub use libfuzzer_sys::fuzz_target;
 
 /// Every target, by its `fuzz_targets/<name>.rs` name.
-pub const TARGETS: [&str; 15] = [
+pub const TARGETS: [&str; 16] = [
     "remote",
     "config",
     "udp_frames",
@@ -38,6 +38,7 @@ pub const TARGETS: [&str; 15] = [
     "identities",
     "mappings_wire",
     "chain",
+    "control_response",
 ];
 
 /// Runs `target` on `data`.
@@ -58,6 +59,7 @@ pub fn run(target: &str, data: &[u8]) {
         "identities" => identities(data),
         "mappings_wire" => mappings_wire(data),
         "chain" => chain(data),
+        "control_response" => control_response(data),
         other => panic!("unknown fuzz target {other}"),
     }
 }
@@ -268,6 +270,14 @@ pub fn seeds(target: &str) -> Vec<Vec<u8>> {
                 .filter_map(|p| p.as_str().map(|s| s.as_bytes().to_vec()))
                 .collect()
         }
+        "control_response" => [
+            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 2\r\n\r\n{}",
+            "HTTP/1.1 401 Unauthorized\r\ncontent-length: 61\r\n\r\n{\"error\":{\"code\":\"sign-in-refused\",\"text\":\"sign-in refused\"}}",
+            "HTTP/1.0 204 No Content\r\nContent-Length: 0\r\n\r\n",
+        ]
+        .iter()
+        .map(|s| s.as_bytes().to_vec())
+        .collect(),
         other => v03::seeds(other).unwrap_or_else(|| panic!("unknown fuzz target {other}")),
     }
 }
@@ -286,6 +296,35 @@ fn hex(s: &str) -> Vec<u8> {
     (0..s.len() / 2)
         .map(|i| u8::from_str_radix(&s[2 * i..2 * i + 2], 16).expect("hex fixture"))
         .collect()
+}
+
+/// The control plane's answer to `chisel control login` (crs-jnep.25), read from the network:
+/// parsing never panics; an answer over the cap is refused; a parsed one has a final status and
+/// a body that is exactly the bytes after its head, as long as its `Content-Length` says.
+pub fn control_response(data: &[u8]) {
+    const MAX: usize = 4096;
+    let Ok(response) = chisel_core::fuzzing::control_response(data, MAX) else {
+        return;
+    };
+    assert!(
+        data.len() <= MAX,
+        "an answer of {} bytes was read",
+        data.len()
+    );
+    assert!(
+        (200..=599).contains(&response.status),
+        "status {}",
+        response.status
+    );
+    assert!(
+        data.ends_with(&response.body),
+        "the body is not the answer's tail"
+    );
+    let head = &data[..data.len() - response.body.len()];
+    assert!(
+        head.ends_with(b"\r\n\r\n"),
+        "the body does not follow a blank line"
+    );
 }
 
 #[cfg(test)]

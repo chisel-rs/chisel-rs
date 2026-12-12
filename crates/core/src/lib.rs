@@ -79,5 +79,6 @@ pub mod vpn;
 #[cfg(feature = "fuzzing")]
 #[doc(hidden)]
 pub mod fuzzing {
+    pub use crate::control::request::parse_response as control_response;
     pub use crate::go_regex::translate as go_regex_translate;
 }
