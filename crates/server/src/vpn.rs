@@ -417,36 +417,11 @@ impl LivePolicy {
     /// itself (`own`, multicast and broadcast with them) internal unless `allow` names it
     /// exactly; never into an offered or offerable prefix (0013 §8).
     pub(crate) fn allow_l3(&mut self, packet: &Parsed, own: &[Prefix]) -> Result<(), DropReason> {
-        let dst = packet.dst;
-        self.refresh();
-        let Some(grant) = &self.current else {
-            return Err(DropReason::Denied);
-        };
-        let own_only;
-        let policy = if is_own(dst, own) {
-            if !grant.policy.names_exactly(dst) {
-                return Err(DropReason::Internal);
-            }
-            own_only = grant.policy.naming_only(dst);
-            &own_only
-        } else {
-            &grant.policy
-        };
-        if Offers::is_offered_in(self.offers.as_ref(), dst) {
-            return Err(DropReason::Denied);
-        }
-        let consumer = grant.consumer(&self.name);
-        match l3_flow(packet) {
-            Some((proto, port)) => {
-                let dst = SocketAddr::new(dst, port);
-                policy.decide(&consumer, &grant.global, dst, proto)
-            }
-            None => policy.decide_host(&consumer, &grant.global, dst),
-        }
-        .map_err(|denial| match denial {
-            Denial::InternalAddress => DropReason::Internal,
-            _ => DropReason::Denied,
-        })
+        self.verdict(packet.dst, l3_flow(packet), Some(own))
+            .map_err(|refusal| match refusal {
+                Refusal::Own | Refusal::Policy(Denial::InternalAddress) => DropReason::Internal,
+                Refusal::Offered | Refusal::Policy(_) => DropReason::Denied,
+            })
     }
 
     /// Check 5 of 0019 §6: whether the network behind the server may start the flow an L3
@@ -464,22 +439,47 @@ impl LivePolicy {
     /// for TCP and UDP, the host alone for the rest, and never into an offered or offerable
     /// prefix (0013 §8).
     fn reaches(&mut self, dst: IpAddr, flow: Option<(Proto, u16)>) -> bool {
-        if Offers::is_offered_in(self.offers.as_ref(), dst) {
-            return false;
-        }
+        self.verdict(dst, flow, None).is_ok()
+    }
+
+    /// The one evaluation behind both modes: the identity's verdict on `dst` as the policy
+    /// stands now, on a port for TCP and UDP (`flow`) and the host alone otherwise, and never
+    /// into an offered or offerable prefix (0013 §8). With `own` (the L3 mode, 0019 §6.4), an
+    /// address of the server itself is decided by the `allow` entries that name it exactly,
+    /// and refused when none does.
+    fn verdict(
+        &mut self,
+        dst: IpAddr,
+        flow: Option<(Proto, u16)>,
+        own: Option<&[Prefix]>,
+    ) -> Result<(), Refusal> {
         self.refresh();
         let Some(grant) = &self.current else {
-            return false;
+            return Err(Refusal::Policy(Denial::NoAllowRule));
         };
+        let own_only;
+        let policy = match own {
+            Some(own) if is_own(dst, own) => {
+                if !grant.policy.names_exactly(dst) {
+                    return Err(Refusal::Own);
+                }
+                own_only = grant.policy.naming_only(dst);
+                &own_only
+            }
+            _ => &grant.policy,
+        };
+        if Offers::is_offered_in(self.offers.as_ref(), dst) {
+            return Err(Refusal::Offered);
+        }
         let consumer = grant.consumer(&self.name);
         match flow {
             Some((proto, port)) => {
                 let dst = SocketAddr::new(dst, port);
-                grant.policy.decide(&consumer, &grant.global, dst, proto)
+                policy.decide(&consumer, &grant.global, dst, proto)
             }
-            None => grant.policy.decide_host(&consumer, &grant.global, dst),
+            None => policy.decide_host(&consumer, &grant.global, dst),
         }
-        .is_ok()
+        .map_err(Refusal::Policy)
     }
 
     /// Whether `packet` may go to the egress: ICMP (the packet channel's only protocol in
@@ -488,6 +488,16 @@ impl LivePolicy {
     fn admits(&mut self, packet: &[u8]) -> bool {
         inspect(packet).is_some_and(|info| info.icmp && self.reaches(info.dst, None))
     }
+}
+
+/// Why [`LivePolicy::verdict`] refused a destination.
+enum Refusal {
+    /// An address of the server itself that no `allow` entry names exactly (L3 mode).
+    Own,
+    /// Inside an offered or offerable prefix.
+    Offered,
+    /// The identity's entry or the global lists.
+    Policy(Denial),
 }
 
 /// The protocol and destination port of an L3 packet, for TCP and UDP; `None` for the rest,
