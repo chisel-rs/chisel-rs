@@ -1,4 +1,5 @@
-"""Slicing a GitHub Actions workflow into its parts, for the tests that pin what CI runs.
+"""Slicing a GitHub Actions workflow into its parts, for the tests that pin what CI runs and for
+scripts/risk-tier, which runs some of it locally.
 
 Plain text slicing, not a YAML parser: the tests assert on the workflow's own wording (comments
 included), which a parsed document would lose.
@@ -55,6 +56,11 @@ def jobs(text):
 def job(text, name):
     """The `name` job's text, or None if the workflow has no such job."""
     return jobs(text).get(name)
+
+
+def one_line_runs(job_text):
+    """The commands of a job's one-line `- run:` steps, as written, in order."""
+    return re.findall(r"(?m)^      - run: (.+)$", job_text)
 
 
 NEEDS = re.compile(r"(?m)^    needs: (\[[^\]]*\]|[\w-]+)$")

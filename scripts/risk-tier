@@ -9,7 +9,8 @@ Prints the tier, the path that decided it and the commands to run from the repo 
 
   T0  docs and our help text: the scripts tests, the doc checks and spelling
   T1  tooling (scripts/, .github/, Makefile): T0, zizmor and commit-lint
-  T2  contained code in one crate: T1, and fmt, clippy and the tests of it and its dependents
+  T2  contained code in one crate: T1, and fmt, clippy and the tests of it and its dependents,
+      with the feature builds CI runs for those crates (read from rust.yml)
   T3  the wire, crypto, auth, Go parity, dependencies, several crates, release, and any path
       not classified here: everything, with `make ratchet` once
 
@@ -28,8 +29,8 @@ from pathlib import Path
 
 from cargo_manifest import dependency_tables
 from script_module import load_script
+from workflow_jobs import ROOT, job, one_line_runs, workflow
 
-ROOT = Path(__file__).resolve().parent.parent
 LOCK = "~/.cache/orch-checks/locked "
 matches = load_script(ROOT / "scripts" / "ci-gate").matches
 
@@ -120,7 +121,24 @@ def packages_with_dependents(crates):
 
 def zizmor_version():
     """The version CI audits the workflows with (checks.yml)."""
-    return re.search(r"zizmor==([\d.]+)", (ROOT / ".github/workflows/checks.yml").read_text())[1]
+    return re.search(r"zizmor==([\d.]+)", workflow("checks.yml"))[1]
+
+
+def feature_builds(packages=None):
+    """The `--features` builds of rust.yml's `rust` job (its other jobs repeat some of them),
+    narrowed to these packages; all of them as CI writes them without."""
+    found = [run for run in one_line_runs(job(workflow("rust.yml"), "rust"))
+             if re.match(r"cargo (?:clippy|test) .*--features ", run)]
+    if packages is None:
+        return found
+    narrowed = []
+    for command in found:
+        command = re.sub(r" -p (\S+)", lambda m: m[0] if m[1] in packages else "", command)
+        # Nothing left to build, or `--features package/feature` of a package no longer named.
+        named = re.findall(r" -p (\S+)", command)
+        if named and set(re.findall(r"--features (\S+)/", command)) <= set(named):
+            narrowed.append(command)
+    return narrowed
 
 
 def commands(tier, crates, paths, lock):
@@ -139,14 +157,14 @@ def commands(tier, crates, paths, lock):
             "python3 scripts/commit-lint origin/dev HEAD",
         ]
     if tier >= 2:
-        only = ""
-        if tier == 2:
-            only = "".join(f" -p {name}" for name in packages_with_dependents(crates))
+        packages = packages_with_dependents(crates) if tier == 2 else None
+        only = "".join(f" -p {name}" for name in packages or [])
         run += [
             "python3 scripts/unsafe-check",
             f"{lock}cargo fmt --check",
             f"{lock}cargo clippy{only} --all-targets -- -D warnings",
             f"{lock}cargo test{only}",
+            *(lock + build for build in feature_builds(packages)),
         ]
     if tier == 3:
         run.append(f"{lock}go -C conformance test ./...")

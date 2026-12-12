@@ -6,10 +6,11 @@ The tier of a change is the highest tier of its paths, and CI runs the same what
 
 import contextlib
 import io
+import re
 import unittest
 
 from script_module import load_script
-from workflow_jobs import ROOT
+from workflow_jobs import ROOT, jobs, workflow
 
 SCRIPT = ROOT / "scripts" / "risk-tier"
 LOCKED = "~/.cache/orch-checks/locked "
@@ -195,6 +196,46 @@ class Commands(unittest.TestCase):
         cmds = commands("Cargo.lock", ci="true")
         self.assert_runs(cmds, "cargo test", "make ratchet")
         self.assert_does_not_run(cmds, "locked")
+
+
+class FeatureBuilds(unittest.TestCase):
+    """The feature builds CI runs are part of the local run (crs-5z6f)."""
+
+    def ci_feature_builds(self):
+        """Every `cargo clippy|test ... --features` that rust.yml runs. The `tun` job is left
+        out: it needs a real TUN device, and only reruns tests of the client's `vpn` build."""
+        found = {
+            line
+            for name, text in jobs(workflow("rust.yml")).items()
+            if name != "tun"
+            for line in re.findall(r"cargo (?:clippy|test)\b.*--(?:all-)?features.*", text)
+        }
+        self.assertTrue(found, "no feature builds found in rust.yml")
+        return found
+
+    def test_t3_prints_every_feature_build_ci_runs(self):
+        cmds = commands("crates/tunnel/src/ssh.rs")
+        for build in sorted(self.ci_feature_builds()):
+            with self.subTest(build=build):
+                self.assertIn(LOCKED + build, cmds)
+
+    def test_t2_builds_the_features_of_the_crate_and_its_dependents(self):
+        cmds = commands("crates/server/src/watch.rs")
+        for build in (
+            "cargo clippy -p chisel-rs --all-targets --features vpn -- -D warnings",
+            "cargo test -p chisel-rs --features ext",
+            "cargo test -p chisel-rs-client --features vpn",
+            # CI names chisel-rs-core too, which a server change leaves alone.
+            "cargo test -p chisel-rs-server -p chisel-rs-client -p chisel-rs-ext-example"
+            " --features chisel-rs-ext-example/ext",
+        ):
+            with self.subTest(build=build):
+                self.assertIn(LOCKED + build, cmds)
+
+    def test_t2_leaves_out_the_features_of_crates_it_does_not_test(self):
+        cmds = commands("crates/cli/src/watch.rs")
+        self.assertIn(LOCKED + "cargo test -p chisel-rs --features ext", cmds)
+        self.assertFalse([c for c in cmds if "-p chisel-rs-client" in c or "ext-example" in c], cmds)
 
 
 class Patterns(unittest.TestCase):

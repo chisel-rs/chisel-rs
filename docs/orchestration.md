@@ -46,7 +46,7 @@ tmux new-window -d -n "$win" -c ~/code/chisel-rs/chisel-rs-wt/$id \
    - **Assess integration.** Does it fit the surrounding code? Does it duplicate something? Does landing it call for a wider refactoring? Do small refactors as a commit on the branch before merging. Larger ones become a bead.
    - **Refactors handed up.** If the PR has a "Refactor handed up" section, review that code in depth and do the refactor on the branch before merging; if it is too large for this PR, raise a bead and send the cycle back for a smaller real refactor.
    - **Test before merging.** In the main clone, check out the branch, rebase it on the latest `dev`, check the tier the PR states (raise it if the change deserves more) and run what `scripts/risk-tier` prints for it. At T3 that is:
-     - at the repo root: `cargo fmt --check`, clippy `--all-targets -D warnings`, and test (`CARGO_BUILD_JOBS=4`: the machine is shared);
+     - at the repo root: `cargo fmt --check`, clippy `--all-targets -D warnings`, and test (`CARGO_BUILD_JOBS=4`: the machine is shared), then CI's `vpn` and `ext` feature builds as printed;
      - in `conformance/`: `go test ./...` in a clean env;
      - `go test ./...` in `upstream/chisel/`, if the Go original was touched;
      - `make ratchet` once;
