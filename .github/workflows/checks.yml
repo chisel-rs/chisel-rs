@@ -207,22 +207,29 @@ jobs:
             build-mode: none
           - language: rust
             build-mode: none
+    # In the merge queue every step skips (crs-4ooh.1): the pull request was analysed, the push
+    # to dev is analysed again, and Analyze (rust) was the queue's longest job. The job itself
+    # still runs, because a matrix job skipped by its own `if:` reports one check under its
+    # unexpanded name, and the required `Analyze (<language>)` checks would never report.
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - if: github.event_name != 'merge_group'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - if: matrix.language == 'go'
+      - if: github.event_name != 'merge_group' && matrix.language == 'go'
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: stable
           check-latest: true
           cache: false
-      - uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+      - if: github.event_name != 'merge_group'
+        uses: github/codeql-action/init@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         with:
           languages: ${{ matrix.language }}
           build-mode: ${{ matrix.build-mode }}
           config-file: ./.github/codeql/codeql-config.yml
-      - uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+      - if: github.event_name != 'merge_group'
+        uses: github/codeql-action/analyze@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
         with:
           category: "/language:${{ matrix.language }}"
 

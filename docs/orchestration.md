@@ -37,6 +37,7 @@ tmux new-window -d -n "$win" -c ~/code/chisel-rs/chisel-rs-wt/$id \
    - Check usage (`/usage`). If a limit is reached, or extra usage would be needed, do nothing and wait until just after the reset. Never run on credit.
    - Respect the user's weekly cap, and pause dispatch above about 80% of the 5-hour window. The user runs other sessions on the same allowance.
 2. **Sync.** `bd sync`, and `git fetch origin` in the main clone.
+   - **Dev health.** Read the latest push runs on `dev` (see "CI tiers"). If one is red, stop queueing PRs, file a P0 bead for the failure, and queue nothing but its fix until `dev` is green again.
 3. **Integrate open PRs, one at a time, oldest first.** For each PR whose bead carries a `READY FOR ARCHIVAL` note:
    - **Review** the diff as a senior reviewer:
      - correctness and parity with the Go reference;
@@ -96,6 +97,21 @@ git merge-base --is-ancestor origin/dev HEAD && echo "dev fully on main"
 python3 scripts/commit-lint "$before" HEAD   # the range the push to main will lint
 ```
 All three checks print, the merge has no conflicts (`main` only ever moves by these merges, so it can't conflict), and commit-lint exits 0. Nothing is pushed or tagged; delete the scratch clone afterwards.
+
+## CI tiers
+The checks run in tiers (crs-4ooh.1), so the merge queue stays fast and a problem on `dev` is still found early. The required checks keep their names in every tier: a job a tier leaves out is skipped, and its gate reports the skip as a pass.
+- **Pull request:** the full suite. Each part is path-filtered, so a docs-only or scripts-only PR skips the Rust and conformance matrices (`scripts/` has its own unit tests in Checks, and the upstream Go tests run only when `upstream/chisel` changes); the gates still report.
+- **Merge queue (`merge_group`):** the fast gate, about 10 minutes on an idle runner pool: `fmt, clippy, test` (fmt, clippy and `cargo test` for the workspace; the vpn and ext feature builds skip), `Conformance smoke (go-rust, rust-rust)` (it builds both binaries, runs the whole parity suite once for the two combos with a Rust server, and ratchets them), and the cheap repository checks (commit lint, the scripts tests, spelling, gitleaks, cargo-deny and govulncheck when their paths changed). CodeQL's `Analyze` jobs report but analyse nothing. A merge group is path-filtered from its base (`merge_group.base_sha`), so a docs-only entry skips the Rust and conformance gates too. Everything else (rustdoc, vendored russh, macOS and Windows, the real TUN, the upstream Go tests, semver, the crates dry run, fuzz, the conformance tooling tests, the two lane shards, coverage and the e2e topology suite) is skipped there.
+- **Push to `dev` (and `main`):** the full suite, path-filtered from the push's `before`. It gates nothing (the queue has already merged), so a red run is a broken `dev`.
+- **Nightly:** Rust at 01:47 UTC (fuzz included) and conformance at 02:23 UTC (the Linux lanes and the macOS and Windows lanes) run everything whatever changed, alongside `nightly.yml`'s sanitizers, slow lane and the weekly VPN bench (WAN profiles) and long fuzz, and `bench.yml`'s weekly perf run. GitHub runs timers on the default branch, `main`, so these check released code against today's toolchains; `dev` is covered by its pushes.
+- The Linux conformance lanes run as one job per lane (`Suite (parity)`, `Suite (extended)`, the latter with the extension suite), all four combos side by side in each, every test twice, each lane ratcheting its own results.
+
+**Reading `dev`'s health (the sweep).** Every push run reports its result on the `dev` commit: `Rust (push)` and `Checks (push)` sum up their workflows, `Conformance gate` and `E2E gate` theirs. Check the newest run of each workflow:
+```bash
+gh run list --branch dev --event push --limit 20 --json workflowName,headSha,status,conclusion,url \
+  -q 'group_by(.workflowName)[] | .[0] | select(.conclusion != "success" and .conclusion != "") | [.workflowName, .conclusion, .headSha[:9], .url] | @tsv'
+```
+No output means every workflow's newest finished-or-running push run on `dev` is green or still running. A line is a red `dev`: open its URL, and the failed job's summary names the failing tests (`go run ./cmd/summary`) or step.
 
 ## Branch protection
 Set by the maintainer (admin rights). One ruleset per branch, both **active** with no bypass actors:

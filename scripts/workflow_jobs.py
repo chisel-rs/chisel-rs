@@ -69,12 +69,23 @@ def needs(job_text):
 
 
 CONDITION = re.compile(r"(?m)^    if: (.+)$")
+# The status functions: in a job's `if:`, one makes it run even when a job it needs was skipped.
+STATUS_FUNCTIONS = re.compile(r"always\(\)|cancelled\(\)|failure\(\)|success\(\)")
 
 
 def condition(job_text):
     """A job's own `if:` condition (not a step's), or "" if it runs unconditionally."""
     m = CONDITION.search(job_text)
     return m.group(1) if m else ""
+
+
+FILTER = re.compile(r"\n          (PATHS|PATHS_IGNORE): '(\[.+\])'\n")
+
+
+def filter_env(changes_job):
+    """{PATHS or PATHS_IGNORE: its JSON list} that a path filter job hands `ci-gate changes`, as
+    written in its step's env."""
+    return dict(FILTER.findall(changes_job))
 
 
 def gate_problems(text, gate_needs, name="gate"):

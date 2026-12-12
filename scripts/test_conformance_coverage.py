@@ -1,7 +1,8 @@
 """The Go coverage report stays off the conformance gate's path (bead pf-wrt).
 
 `make coverage` builds an instrumented Go chisel and runs the whole suite against it, which
-added a minute or more to the ratchet job, the check every PR waits on. It needs nothing that
+added a minute or more to the ratchet job, the check every PR waits on (the ratchets now run in
+the lane shards and the merge queue's smoke job). It needs nothing that
 job produces, so it runs as its own job that starts with the others (after the path filter), and
 neither the ratchet nor the workflow's gate job waits for it. The `go-coverage` artifact is still uploaded.
 """
@@ -18,10 +19,13 @@ class CoverageJob(unittest.TestCase):
         self.text = CONFORMANCE_CI.read_text()
 
     def test_the_gate_does_not_run_coverage(self):
-        ratchet = job(self.text, "ratchet")
-        self.assertIsNotNone(ratchet)
-        self.assertNotIn("make coverage", ratchet)
-        self.assertNotIn("go-coverage", ratchet)
+        # The ratchets run in the lane shards and the merge queue's smoke job (crs-4ooh.1).
+        for name in ("suite", "smoke"):
+            with self.subTest(job=name):
+                body = job(self.text, name)
+                self.assertIsNotNone(body)
+                self.assertNotIn("make coverage", body)
+                self.assertNotIn("go-coverage", body)
 
     def test_a_coverage_job_runs_the_report_and_uploads_it(self):
         coverage = job(self.text, "coverage")

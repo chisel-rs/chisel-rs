@@ -14,6 +14,8 @@ paths:` filter stops the whole workflow. So a gated workflow filters in a job in
                     `before`): its files are BEFORE..HEAD, PUSH_PATHS / PUSH_PATHS_IGNORE
                     replace the filter for a push, and a new branch, a force-push or a BEFORE
                     that cannot be diffed runs everything (crs-n0pf).
+                    A merge group is filtered like a push when the job sets BEFORE (the
+                    merge group's base_sha), with PATHS / PATHS_IGNORE (crs-4ooh.1).
   ci-gate verdict   Env: NEEDS, the gate's `toJSON(needs)`. Prints each job's result; exits 1
                     if one failed or was cancelled. A skipped job passes: the filter said no.
 """
@@ -69,7 +71,7 @@ def should_run(env, changed_files):
     if event == "pull_request":
         paths, ignore = env.get("PATHS"), env.get("PATHS_IGNORE")
         files = None
-    elif event == "push" and "BEFORE" in env:
+    elif event in ("push", "merge_group") and "BEFORE" in env:
         # A new branch or a force-push has no usable `before`: run everything.
         before = env["BEFORE"]
         if not before or set(before) == {"0"}:
@@ -77,7 +79,7 @@ def should_run(env, changed_files):
         files = changed_files(before)
         if files is None:
             return True
-        if "PUSH_PATHS" in env or "PUSH_PATHS_IGNORE" in env:
+        if event == "push" and ("PUSH_PATHS" in env or "PUSH_PATHS_IGNORE" in env):
             paths, ignore = env.get("PUSH_PATHS"), env.get("PUSH_PATHS_IGNORE")
         else:
             paths, ignore = env.get("PATHS"), env.get("PATHS_IGNORE")
