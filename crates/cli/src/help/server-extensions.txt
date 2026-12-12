@@ -36,6 +36,10 @@
                  "address6" in its "vpn" entry fix them.
   --vpn-dns      A resolver to offer VPN clients, repeatable. A client gets the ones its
                  identity's "allow" reaches, unless its "vpn" entry lists its own "dns".
+  --vpn-l3       Offer the L3 packet mode to VPN clients (requires --vpn). An identity
+                 also needs "l3": true in its "vpn" entry. Negotiation only for now: no
+                 packet is carried in the mode yet, and nothing changes for a client that
+                 does not ask for it.
   --vpn-offer    Accept networks that VPN clients offer to the server (requires --vpn).
                  Only identities with an "offer" entry may offer, and only within it.
                  Nothing in an offered network, or in a prefix an identity may offer, is

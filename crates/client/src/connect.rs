@@ -759,11 +759,6 @@ async fn run_session(
             *slot.lock().unwrap() = e;
         }
     };
-    // Decision 0007 §2.4: the VPN is set up once `config` succeeded, beside the remotes.
-    let vpn = opts
-        .vpn
-        .map(|v| tokio::spawn(v.clone().run(session.clone(), agreed.clone())));
-    ending.tasks.extend(vpn.as_ref().map(|t| t.abort_handle()));
     // Decision 0008, amendment 1: the QUIC data path, asked for once `quic` is agreed.
     let asks_quic = opts.quic && agreed.version(chisel_core::quic::CAPABILITY.name).is_some();
     // Said before the connection is announced, so a tunnel opened at once knows to wait.
@@ -774,6 +769,13 @@ async fn run_session(
             QuicState::Down
         });
     }
+    // Decision 0007 §2.4: the VPN is set up once `config` succeeded, beside the remotes. After
+    // the QUIC state above, which decision 0019 §3 has it read before asking for the L3 mode.
+    let vpn = opts.vpn.map(|v| {
+        let quic = opts.quic_link.map(|l| l.subscribe());
+        tokio::spawn(v.clone().run(session.clone(), agreed.clone(), quic))
+    });
+    ending.tasks.extend(vpn.as_ref().map(|t| t.abort_handle()));
     let quic = asks_quic.then(|| {
         let exit = Exit {
             log: log.clone(),

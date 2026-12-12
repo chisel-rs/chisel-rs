@@ -66,6 +66,7 @@ use std::time::Duration;
 
 use chisel_core::extensions::Extensions;
 use chisel_core::log::Logger;
+use chisel_core::vpn::l3;
 use chisel_core::vpn::{
     CAPABILITY, FlowOpen, PACKETS, Prefix, SETUP, SetupReply, SetupRequest, TCP, UDP, list,
     wire_name,
@@ -77,7 +78,8 @@ use tokio::sync::{mpsc, watch};
 
 use crate::log::{debug, info};
 
-use crate::connect::Handler;
+use crate::connect::{Handler, QuicSlot};
+use crate::quic::State as QuicState;
 
 mod discovery;
 mod dns;
@@ -130,6 +132,12 @@ pub struct VpnConfig {
     /// offerers' mDNS and SSDP answers on, and to hear local queries on. `None`: no discovery.
     /// The server's `reach` rule must opt in too.
     pub discover: Option<Ipv4Addr>,
+    /// Whether to ask for the L3 packet mode (decision 0019 §3, §8): `off`, the default, never
+    /// asks, so a Go-compatible server sees nothing new; `auto` asks when a QUIC connection is
+    /// attached and falls back to the stream mode with a log line; `strict` fails the VPN
+    /// setup instead of falling back. Needs a server started with `--vpn-l3` and an identity
+    /// with `vpn.l3`. Slice L1 negotiates the mode and carries no packets in it.
+    pub l3: L3Preference,
 }
 
 impl VpnConfig {
@@ -156,9 +164,17 @@ impl Default for VpnConfig {
             udp_deadline: None,
             offers: Vec::new(),
             discover: None,
+            l3: L3Preference::Off,
         }
     }
 }
+
+/// How a VPN session carries its traffic (decision 0019): the stream mode, or L3 packets.
+pub type L3Mode = l3::Mode;
+
+/// A client's wish for the L3 mode, from `--vpn-l3` (decision 0019 §3): `off`, `auto` or
+/// `strict`.
+pub type L3Preference = l3::Preference;
 
 /// A TCP connection through the VPN, from [`Client::vpn_connect`](crate::Client::vpn_connect):
 /// the server connected to the destination, and this is the byte stream. Shutting down the
@@ -268,6 +284,9 @@ pub struct VpnSetup {
     /// Resolvers for names at or under a suffix (0013 §15.3), asked through the VPN before
     /// `dns`: the names an offering client answers for.
     pub split: Vec<(String, Vec<IpAddr>)>,
+    /// How the session carries its traffic (decision 0019): [`L3Mode::Stream`] unless L3 was
+    /// asked for and granted.
+    pub mode: L3Mode,
 }
 
 impl VpnSetup {
@@ -305,6 +324,7 @@ impl VpnSetup {
                 .into_iter()
                 .map(|e| (e.domain, e.resolvers))
                 .collect(),
+            mode: L3Mode::Stream,
         }
     }
 }
@@ -451,6 +471,8 @@ pub(crate) struct Vpn {
     relays: discovery::Relays,
     /// The interface a consumer of discovery emits on.
     discover: Option<Ipv4Addr>,
+    /// The client's wish for the L3 mode (decision 0019 §3).
+    l3: L3Preference,
     /// The current connection's outcome: `None` while (re)connecting.
     state: watch::Sender<Option<Result<VpnSetup, VpnError>>>,
     /// Where flows open while the VPN is up: `None` otherwise.
@@ -491,6 +513,7 @@ impl Vpn {
             incoming: offer::Incoming::default(),
             relays: discovery::Relays::default(),
             discover: config.discover,
+            l3: config.l3,
             state: watch::Sender::new(None),
             flows: watch::Sender::new(None),
             log,
@@ -502,14 +525,21 @@ impl Vpn {
     }
 
     /// `vpn-setup@D` (§2.1): what the server grants, or why there is no VPN.
-    async fn setup(&self, session: &Session, agreed: &Extensions) -> Result<VpnSetup, VpnError> {
+    async fn setup(
+        &self,
+        session: &Session,
+        agreed: &Extensions,
+        quic: Option<QuicSlot>,
+    ) -> Result<VpnSetup, VpnError> {
         let domain = agreed
             .version(CAPABILITY.name)
             .and(agreed.domain())
             .ok_or(VpnError::NotNegotiated)?;
+        let mode = self.requested_mode(agreed, quic).await?;
         let request = SetupRequest {
             routes: self.routes.clone(),
             mtu: self.mtu,
+            mode,
         };
         let request = serde_json::to_vec(&request).expect("serialises");
         let reply = session
@@ -517,13 +547,54 @@ impl Vpn {
             .await
             .map_err(|e| VpnError::Failed(format!("vpn-setup: {e}")))?;
         match reply {
-            GlobalRequestReply::Success(payload) => serde_json::from_slice(&payload)
-                .map(VpnSetup::from_reply)
-                .map_err(|e| VpnError::Failed(format!("vpn-setup: invalid reply: {e}"))),
+            GlobalRequestReply::Success(payload) => {
+                let reply: SetupReply = serde_json::from_slice(&payload)
+                    .map_err(|e| VpnError::Failed(format!("vpn-setup: invalid reply: {e}")))?;
+                let granted = l3::settle(self.l3, mode, reply.mode).map_err(VpnError::Failed)?;
+                if mode.is_some() && granted == L3Mode::Stream {
+                    info!(
+                        self.log,
+                        "VPN: L3 VPN unavailable (the server did not grant it): using the stream mode"
+                    );
+                }
+                let mut setup = VpnSetup::from_reply(reply);
+                setup.mode = granted;
+                Ok(setup)
+            }
             GlobalRequestReply::Failure(why) => Err(VpnError::Refused(
                 String::from_utf8_lossy(&why).into_owned(),
             )),
         }
+    }
+
+    /// The `Mode` to ask for in `vpn-setup@D` (decision 0019 §3): `L3` only when the client
+    /// wants it, the server offers `vpn-l3` and a QUIC connection is attached (`auto` waits
+    /// for one for a moment). Otherwise `None`: stream mode and nothing new on the wire, or
+    /// under `strict` the error.
+    async fn requested_mode(
+        &self,
+        agreed: &Extensions,
+        quic: Option<QuicSlot>,
+    ) -> Result<Option<L3Mode>, VpnError> {
+        if self.l3 == L3Preference::Off {
+            return Ok(None);
+        }
+        let available: Result<(), &str> = match (agreed.version(l3::CAPABILITY.name), quic) {
+            (None, _) => Err("the server does not offer vpn-l3"),
+            (_, None) => Err("not asked for (no --quic)"),
+            (Some(_), Some(mut quic)) => {
+                let settled = quic.wait_for(|s| !matches!(s, QuicState::Pending));
+                match tokio::time::timeout(crate::quic::DEADLINE, settled).await {
+                    Ok(Ok(state)) if matches!(*state, QuicState::Up(_)) => Ok(()),
+                    _ => Err("no QUIC connection is attached"),
+                }
+            }
+        };
+        let mode = l3::request(self.l3, available).map_err(VpnError::Failed)?;
+        if let (None, Err(why)) = (mode, available) {
+            info!(self.log, "VPN: {}", l3::fallback_note(why));
+        }
+        Ok(mode)
     }
 
     /// The current connection's outcome, for [`crate::Client::vpn`].
@@ -540,12 +611,17 @@ impl Vpn {
 
     /// Set the VPN up on a connection that agreed `agreed`, then serve its packet channel
     /// until the connection ends.
-    pub(crate) async fn run(self: Arc<Self>, session: Arc<Session>, agreed: Extensions) {
+    pub(crate) async fn run(
+        self: Arc<Self>,
+        session: Arc<Session>,
+        agreed: Extensions,
+        quic: Option<QuicSlot>,
+    ) {
         let fail = |e: VpnError| {
             info!(self.log, "VPN: {e}");
             self.set(Some(Err(e)));
         };
-        let setup = self.setup(&session, &agreed).await;
+        let setup = self.setup(&session, &agreed, quic).await;
         // The offers stand whether or not this identity may reach anything (0013 §2).
         self.offer(&session, &agreed).await;
         let setup = match setup {
@@ -1065,6 +1141,7 @@ mod tests {
             mtu,
             dns: vec![],
             split: vec![],
+            mode: L3Mode::Stream,
         };
         vpn.set(Some(Ok(setup(1400))));
         let mut updates = vpn.updates();

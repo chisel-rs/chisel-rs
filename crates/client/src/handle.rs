@@ -359,6 +359,10 @@ fn capabilities(config: &Config) -> Vec<Capability> {
         if !vpn.offers.is_empty() {
             offered.push(chisel_core::vpn::OFFER_CAPABILITY);
         }
+        // Decision 0019 §8: the L3 mode is asked for only with `--vpn-l3 auto|strict`.
+        if vpn.l3 != chisel_core::vpn::l3::Preference::Off {
+            offered.push(chisel_core::vpn::l3::CAPABILITY);
+        }
     }
     // Decision 0008, amendment 1: the QUIC data path is asked for, and used once attached.
     if config.quic {
@@ -1131,6 +1135,34 @@ mod tests {
             ..Config::default()
         };
         assert_eq!(capabilities(&config), [chisel_core::vpn::CAPABILITY]);
+    }
+
+    /// Decision 0019 §8: a client offers `vpn-l3` v1 only when `--vpn-l3` is `auto` or
+    /// `strict`; `off`, the default, offers nothing a Go-compatible peer could notice.
+    #[test]
+    fn vpn_l3_is_offered_only_when_asked_for() {
+        let (device, _end) = crate::vpn::packet_device(1);
+        let mut vpn = crate::vpn::VpnConfig::new(device);
+        let config = |vpn: &crate::vpn::VpnConfig| Config {
+            extended: true,
+            vpn: Some(vpn.clone()),
+            ..Config::default()
+        };
+        assert_eq!(vpn.l3, chisel_core::vpn::l3::Preference::Off);
+        assert_eq!(capabilities(&config(&vpn)), [chisel_core::vpn::CAPABILITY]);
+        for asked in [
+            chisel_core::vpn::l3::Preference::Auto,
+            chisel_core::vpn::l3::Preference::Strict,
+        ] {
+            vpn.l3 = asked;
+            assert_eq!(
+                capabilities(&config(&vpn)),
+                [
+                    chisel_core::vpn::CAPABILITY,
+                    chisel_core::vpn::l3::CAPABILITY
+                ]
+            );
+        }
     }
 
     /// Decision 0013 §2: a client with offers also offers `vpn-offer` v1; one without never does.

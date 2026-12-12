@@ -437,8 +437,8 @@ impl Decision {
 const BUILT_IN_FIELDS: [&str; 4] = ["keys", "remotes", "mappings", "vpn"];
 
 /// The keys of an identity's `vpn` object that the core owns.
-const VPN_KEYS: [&str; 7] = [
-    "allow", "offer", "reach", "deny", "address4", "address6", "dns",
+const VPN_KEYS: [&str; 8] = [
+    "allow", "offer", "reach", "deny", "address4", "address6", "dns", "l3",
 ];
 
 /// Where an extension's section sits in an identity (0016 §6): `["vpn", "l2"]` is a sub-key of
@@ -997,10 +997,11 @@ pub fn negotiation_capability(cap: &Capability) -> crate::extensions::Capability
 
 /// The capability names of the built-in extensions and the planned ones: an extension may not
 /// take them (0016 §3).
-const RESERVED_NAMES: [&str; 7] = [
+const RESERVED_NAMES: [&str; 8] = [
     "identity",
     "vpn",
     "vpn-offer",
+    "vpn-l3",
     "mappings",
     "quic",
     "masque",

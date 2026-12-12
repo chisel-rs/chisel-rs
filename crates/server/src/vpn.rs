@@ -331,6 +331,7 @@ pub fn setup(
         mtu: granted_mtu(request.mtu),
         dns,
         split: Vec::new(),
+        mode: None,
     })
 }
 

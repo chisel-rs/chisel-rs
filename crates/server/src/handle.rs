@@ -95,6 +95,10 @@ pub struct Config {
     /// Accept `vpn-offer@D` from VPN clients (decision 0013 §2): identities offer networks
     /// they may reach to the server. An extension setting that needs `vpn`.
     pub vpn_offer: bool,
+    /// Offer the L3 packet mode (decision 0019 §8, slice L1: negotiation only, no data path):
+    /// `vpn-l3` is agreed with clients that ask, and granted to those whose identity has
+    /// `vpn.l3`. An extension setting that needs `vpn`.
+    pub vpn_l3: bool,
     /// Path to the global policy file (0013 §10): `{"allow": [..], "deny": [..]}`, rules that
     /// apply to every identity's VPN flows and mappings on top of its own, read and reloaded
     /// with the identities file. An extension setting that needs `identities`. `""`: none.
@@ -195,6 +199,7 @@ impl std::fmt::Debug for Config {
             .field("vpn", &self.vpn)
             .field("vpn_pool", &self.vpn_pool)
             .field("vpn_dns", &self.vpn_dns)
+            .field("vpn_l3", &self.vpn_l3)
             .field("require_pq", &self.require_pq)
             .field("admin", &self.admin)
             .field("admin_name", &self.admin_name)
@@ -245,6 +250,7 @@ impl Default for Config {
             vpn_pool: Vec::new(),
             vpn_dns: Vec::new(),
             vpn_offer: false,
+            vpn_l3: false,
             vpn_policy: String::new(),
             vpn_offer_socks: String::new(),
             vpn_offer_http: String::new(),
@@ -520,6 +526,10 @@ fn capabilities(config: &Config) -> Vec<Capability> {
         if config.vpn_offer {
             capabilities.push(chisel_core::vpn::OFFER_CAPABILITY);
         }
+        // Decision 0019 §8: the L3 mode is agreed only by a server started with `--vpn-l3`.
+        if config.vpn_l3 {
+            capabilities.push(chisel_core::vpn::l3::CAPABILITY);
+        }
     }
     // Decision 0015 §2: only a node started with `--admin`.
     if config.admin {
@@ -642,6 +652,9 @@ fn extension_settings(config: &Config) -> Vec<&'static str> {
     if config.vpn_offer {
         set.push("vpn_offer");
     }
+    if config.vpn_l3 {
+        set.push("vpn_l3");
+    }
     if !config.vpn_policy.is_empty() {
         set.push("vpn_policy");
     }
@@ -661,6 +674,7 @@ fn vpn_addressing(config: &Config, fingerprint: &str) -> Result<Option<VpnAddres
         (!config.vpn_pool.is_empty(), "vpn_pool"),
         (!config.vpn_dns.is_empty(), "vpn_dns"),
         (config.vpn_offer, "vpn_offer"),
+        (config.vpn_l3, "vpn_l3"),
     ] {
         if set && !config.vpn {
             return Err(Error::Extension(format!("{name} requires vpn")));
@@ -1068,6 +1082,7 @@ impl Server {
                 .then(|| crate::icmp::egress(self.log.clone())),
             vpn_dns: self.vpn.as_ref().map(|v| v.dns.clone()).unwrap_or_default(),
             vpn_offers: offers.clone(),
+            vpn_l3: self.config.vpn_l3,
             tls,
             backend: self.backend.clone(),
             extensions: self.extensions.clone(),
@@ -1859,6 +1874,31 @@ mod tests {
             ..Config::default()
         };
         assert_eq!(capabilities(&vpn), [chisel_core::vpn::CAPABILITY]);
+    }
+
+    /// Decision 0019 §8: `vpn-l3` is a capability only of a server started with `vpn` and
+    /// `vpn_l3`, and the setting needs `vpn`; a server without it never offers it.
+    #[test]
+    fn vpn_l3_is_a_capability_only_with_vpn_and_vpn_l3_set() {
+        let config = |vpn: bool, vpn_l3: bool| Config {
+            vpn,
+            vpn_l3,
+            ..vpn_config(&[], &[])
+        };
+        assert_eq!(
+            capabilities(&config(true, true)),
+            [
+                chisel_core::vpn::CAPABILITY,
+                chisel_core::vpn::l3::CAPABILITY
+            ]
+        );
+        assert_eq!(
+            capabilities(&config(true, false)),
+            [chisel_core::vpn::CAPABILITY]
+        );
+        assert_eq!(extension_error(config(false, true)), "vpn_l3 requires vpn");
+        assert!(super::extension_settings(&config(true, true)).contains(&"vpn_l3"));
+        assert!(!super::extension_settings(&config(true, false)).contains(&"vpn_l3"));
     }
 
     /// Decision 0013 §2: `vpn-offer` is a capability only of a server started with `vpn` and

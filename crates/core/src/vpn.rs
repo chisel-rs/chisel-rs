@@ -14,6 +14,7 @@ use crate::policy::{self, Consumer, Denial, Dest, Flow, Lists, Rule, Source};
 pub use crate::prefix::Prefix;
 
 pub mod icmp;
+pub mod l3;
 pub mod pool;
 
 /// The `vpn` extension (0007 §2): version 1. Its request and channel are named
@@ -276,6 +277,9 @@ pub struct VpnPolicy {
     /// Resolvers granted to the client, in place of the server's `--vpn-dns`; each must be
     /// inside `allow`.
     pub dns: Vec<IpAddr>,
+    /// The identity may use the L3 mode (0019 §8), when the server and the client opt in too;
+    /// absent means stream mode only.
+    pub l3: bool,
 }
 
 /// An identity's `vpn` entry as written: `allow` may be absent when the entry offers or
@@ -294,6 +298,8 @@ struct RawPolicy {
     address6: Option<Ipv6Addr>,
     #[serde(default)]
     dns: Vec<IpAddr>,
+    #[serde(default)]
+    l3: bool,
 }
 
 impl TryFrom<RawPolicy> for VpnPolicy {
@@ -317,6 +323,7 @@ impl TryFrom<RawPolicy> for VpnPolicy {
             address4: raw.address4,
             address6: raw.address6,
             dns: raw.dns,
+            l3: raw.l3,
         })
     }
 }
@@ -530,6 +537,10 @@ pub struct SetupRequest {
     /// The client's packet-device MTU; `0` for none.
     #[serde(rename = "Mtu", default)]
     pub mtu: usize,
+    /// The mode asked for (0019 §8); `None` is stream mode and is not sent, so a peer that
+    /// does not know the field sees the request it always did.
+    #[serde(rename = "Mode", default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<l3::Mode>,
 }
 
 /// The `vpn-setup@D` success reply (0007 §2.1): what the server grants.
@@ -549,6 +560,10 @@ pub struct SetupReply {
     /// Per-suffix resolvers for offered names (0013 §15.3); a version 1 peer ignores it.
     #[serde(rename = "Split", default, skip_serializing_if = "Vec::is_empty")]
     pub split: Vec<SplitEntry>,
+    /// The mode the server grants (0019 §8): present only in answer to a request that named
+    /// a mode.
+    #[serde(rename = "Mode", default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<l3::Mode>,
 }
 
 /// One suffix of [`SetupReply::split`]: names at or under `domain` go to `resolvers`, which
@@ -1542,7 +1557,8 @@ mod tests {
             req,
             SetupRequest {
                 routes: ps(&["10.0.0.0/8"]),
-                mtu: 1500
+                mtu: 1500,
+                mode: None,
             }
         );
         assert_eq!(
@@ -1574,6 +1590,7 @@ mod tests {
                 domain: "home.lan".into(),
                 resolvers: vec!["192.168.1.1".parse().unwrap()],
             }],
+            mode: None,
         };
         let json = serde_json::to_string(&full).unwrap();
         assert_eq!(

@@ -5,7 +5,7 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use chisel_core::duration::parse_duration;
-use chisel_rs::client::vpn::{Offer, Route, RouteError, VpnConfig};
+use chisel_rs::client::vpn::{L3Preference, Offer, Route, RouteError, VpnConfig};
 use chisel_rs::client::{Client, Config};
 use clap::Args;
 
@@ -114,6 +114,13 @@ pub struct ClientArgs {
     /// (`--vpn-socks`, `--vpn-http` or `--vpn-tun-fd`) and a `reach` rule with `discovery`.
     #[arg(long, value_name = "ADDR")]
     pub vpn_discover: Option<String>,
+    /// Ask for the L3 packet mode (decision 0019): `off` (the default) never asks, `auto` asks
+    /// when QUIC is attached and otherwise keeps the stream mode, `strict` fails the VPN
+    /// instead. Needs a VPN, `--quic`, and a server with `--vpn-l3` and `vpn.l3` for the
+    /// identity. Negotiation only for now: no packet is carried in the mode yet. Needs
+    /// `--extended`.
+    #[arg(long, value_name = "off|auto|strict")]
+    pub vpn_l3: Option<L3Preference>,
     /// Serve the mapping operations on this Unix socket (decision 0011 §8), for
     /// `chisel mapping`; needs `--extended`.
     #[arg(long)]
@@ -140,6 +147,7 @@ impl ClientArgs {
             (self.vpn_tun_fd.is_some(), "--vpn-tun-fd"),
             (!self.vpn_offer.is_empty(), "--vpn-offer"),
             (self.vpn_discover.is_some(), "--vpn-discover"),
+            (self.vpn_l3.is_some(), "--vpn-l3"),
             (self.control.is_some(), "--control"),
             (self.require_pq, "--require-pq"),
             (self.quic, "--quic"),
@@ -184,6 +192,16 @@ impl ClientArgs {
         }
         if !self.vpn_route.is_empty() && !proxies && self.vpn_tun_fd.is_none() {
             return Err("flag --vpn-route requires --vpn-socks or --vpn-http".into());
+        }
+        if self.vpn_l3.is_some()
+            && !proxies
+            && self.vpn_tun_fd.is_none()
+            && self.vpn_offer.is_empty()
+        {
+            return Err(
+                "flag --vpn-l3 requires --vpn-socks, --vpn-http, --vpn-tun-fd or --vpn-offer"
+                    .into(),
+            );
         }
         Ok(())
     }
@@ -250,6 +268,7 @@ fn vpn_config(args: &ClientArgs) -> Result<Option<VpnConfig>, String> {
     vpn.routes = routes(args)?;
     vpn.offers = offers(args)?;
     vpn.discover = discover(args)?;
+    vpn.l3 = args.vpn_l3.unwrap_or_default();
     Ok(Some(vpn))
 }
 
@@ -338,6 +357,7 @@ fn tun_vpn(
     vpn.routes = routes(args)?;
     vpn.discover = discover(args)?;
     vpn.offers = offers(args)?;
+    vpn.l3 = args.vpn_l3.unwrap_or_default();
     Ok(Some((vpn, tasks)))
 }
 
@@ -564,6 +584,42 @@ mod tests {
         assert_eq!((vpn.socks, vpn.http), (None, None));
         assert_eq!(args.extension_flags(), ["--vpn-offer"]);
         assert_eq!(args.vpn_flags_need_vpn_socks(), Ok(()));
+    }
+
+    /// Decision 0019 §8: `--vpn-l3 off|auto|strict` is an extension flag that reaches the VPN;
+    /// without it the VPN does not ask for L3, and it needs a VPN to carry.
+    #[test]
+    fn vpn_l3_is_an_extension_flag_passed_to_the_vpn() {
+        use chisel_rs::client::vpn::L3Preference;
+        let plain = parse(&["--extended", "--vpn-socks", "1080", "http://x"]).unwrap();
+        assert_eq!(vpn_config(&plain).unwrap().unwrap().l3, L3Preference::Off);
+        for (value, want) in [
+            ("off", L3Preference::Off),
+            ("auto", L3Preference::Auto),
+            ("strict", L3Preference::Strict),
+        ] {
+            let args = parse(&[
+                "--extended",
+                "--vpn-socks",
+                "1080",
+                "--vpn-l3",
+                value,
+                "http://x",
+            ])
+            .unwrap();
+            assert_eq!(args.extension_flags(), ["--vpn-socks", "--vpn-l3"]);
+            assert_eq!(vpn_config(&args).unwrap().unwrap().l3, want, "{value}");
+            assert_eq!(args.vpn_flags_need_vpn_socks(), Ok(()));
+        }
+        assert!(parse(&["--vpn-l3", "maybe", "http://x"]).is_err());
+        let alone = parse(&["--extended", "--vpn-l3", "auto", "http://x", "1"]).unwrap();
+        assert_eq!(
+            alone.vpn_flags_need_vpn_socks(),
+            Err(
+                "flag --vpn-l3 requires --vpn-socks, --vpn-http, --vpn-tun-fd or --vpn-offer"
+                    .into()
+            )
+        );
     }
 
     /// 0013 §16.2: the offer's discovery suffix reads at the command line.
