@@ -276,9 +276,10 @@ mod tests {
         );
     }
 
-    /// The table is replaced whole in one transaction: a masquerade for each entry, forwarded
-    /// traffic from the outgoing interface to the TUN only for flows that already exist, and on an
-    /// interface the helper switched forwarding on for, nothing forwarded but to its TUNs.
+    /// The table is replaced whole in one transaction: a masquerade for each entry, of what came
+    /// in on its TUN only (crs-rqvn review), forwarded traffic from the outgoing interface to the
+    /// TUN only for flows that already exist, and on an interface the helper switched forwarding
+    /// on for, nothing forwarded but to its TUNs.
     #[test]
     fn the_table_holds_each_entry_and_the_guards() {
         let rules = Rules {
@@ -288,6 +289,7 @@ mod tests {
                 entry("chisel1", "100.66.0.0/16", "eth0"),
             ],
             guarded: vec!["eth0".into()],
+            forwarded: Vec::new(),
         };
         let expected = "\
 add table ip chisel_tun_helper
@@ -295,9 +297,9 @@ delete table ip chisel_tun_helper
 add table ip chisel_tun_helper
 add chain ip chisel_tun_helper postrouting { type nat hook postrouting priority srcnat; policy accept; }
 add chain ip chisel_tun_helper forward { type filter hook forward priority filter; policy accept; }
-add rule ip chisel_tun_helper postrouting ip saddr 100.64.0.0/16 oifname \"eth0\" masquerade
-add rule ip chisel_tun_helper postrouting ip saddr 100.65.0.0/16 oifname \"eth0\" masquerade
-add rule ip chisel_tun_helper postrouting ip saddr 100.66.0.0/16 oifname \"eth0\" masquerade
+add rule ip chisel_tun_helper postrouting iifname \"chisel-l3\" ip saddr 100.64.0.0/16 oifname \"eth0\" masquerade
+add rule ip chisel_tun_helper postrouting iifname \"chisel-l3\" ip saddr 100.65.0.0/16 oifname \"eth0\" masquerade
+add rule ip chisel_tun_helper postrouting iifname \"chisel1\" ip saddr 100.66.0.0/16 oifname \"eth0\" masquerade
 add rule ip chisel_tun_helper forward iifname \"eth0\" oifname \"chisel-l3\" ct state established,related accept
 add rule ip chisel_tun_helper forward iifname \"eth0\" oifname \"chisel-l3\" drop
 add rule ip chisel_tun_helper forward iifname \"eth0\" oifname \"chisel1\" ct state established,related accept
@@ -305,5 +307,53 @@ add rule ip chisel_tun_helper forward iifname \"eth0\" oifname \"chisel1\" drop
 add rule ip chisel_tun_helper forward iifname \"eth0\" oifname != { \"chisel-l3\", \"chisel1\" } drop
 ";
         assert_eq!(script(&rules), expected);
+    }
+
+    /// T-L3-5 (crs-rqvn review): a TUN the helper forwards may send only its own prefixes, and
+    /// only out of the interfaces they are masqueraded through; anything else from it is dropped
+    /// (another interface, another TUN, a source outside its prefixes).
+    #[test]
+    fn a_forwarded_tun_sends_only_its_prefixes_out_of_their_interfaces() {
+        let rules = Rules {
+            entries: vec![
+                entry("chisel-l3", "100.64.0.0/16", "eth0"),
+                entry("chisel-l3", "100.65.0.0/16", "wg0"),
+                entry("chisel1", "100.66.0.0/16", "eth0"),
+            ],
+            guarded: Vec::new(),
+            forwarded: vec!["chisel-l3".into(), "chisel1".into()],
+        };
+        let script = script(&rules);
+        let forward: Vec<&str> = script
+            .lines()
+            .filter(|l| l.contains(" forward iifname \"chisel"))
+            .collect();
+        assert_eq!(
+            forward,
+            [
+                "add rule ip chisel_tun_helper forward iifname \"chisel-l3\" ip saddr 100.64.0.0/16 oifname \"eth0\" accept",
+                "add rule ip chisel_tun_helper forward iifname \"chisel-l3\" ip saddr 100.65.0.0/16 oifname \"wg0\" accept",
+                "add rule ip chisel_tun_helper forward iifname \"chisel-l3\" drop",
+                "add rule ip chisel_tun_helper forward iifname \"chisel1\" ip saddr 100.66.0.0/16 oifname \"eth0\" accept",
+                "add rule ip chisel_tun_helper forward iifname \"chisel1\" drop",
+            ],
+            "{script}"
+        );
+    }
+
+    /// A TUN forwarded before (or without) a masquerade forwards nothing: the table holds its
+    /// drop alone.
+    #[test]
+    fn a_forwarded_tun_without_masquerades_forwards_nothing() {
+        let rules = Rules {
+            forwarded: vec!["chisel0".into()],
+            ..Rules::default()
+        };
+        let script = script(&rules);
+        assert!(
+            script.ends_with("add rule ip chisel_tun_helper forward iifname \"chisel0\" drop\n"),
+            "{script}"
+        );
+        assert!(!script.contains("masquerade"), "{script}");
     }
 }

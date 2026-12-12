@@ -719,6 +719,7 @@ mod helper_tests {
                 .entries
                 .iter()
                 .map(|e| format!("nat {} {} {}", e.tun, e.prefix, e.oif))
+                .chain(rules.forwarded.iter().map(|tun| format!("hold {tun}")))
                 .collect();
             match entries.is_empty() {
                 true => self.push("nat none".into()),
@@ -783,15 +784,15 @@ mod helper_tests {
         let (mut l3, _device) = opened(helper);
         l3.egress(&pool(), Some("eth0")).unwrap();
         let mut expected: Vec<&str> = OPENED_AND_ROUTED.to_vec();
+        // The table holds the device to its masquerades before it forwards, and has the
+        // masquerade before eth0 is switched on (T-L3-5).
         expected.extend([
+            "hold chisel-l3",
             "forwarding chisel-l3 on",
+            "nat chisel-l3 100.64.0.0/16 eth0, hold chisel-l3",
             "forwarding eth0 on",
-            "nat chisel-l3 100.64.0.0/16 eth0",
         ]);
-        let mut calls = recorded.calls();
-        // The rules are applied before eth0 is switched on.
-        calls.swap(4, 5);
-        assert_eq!(calls, expected);
+        assert_eq!(recorded.calls(), expected);
         drop(l3);
         done.join().unwrap();
         let after = recorded.calls();

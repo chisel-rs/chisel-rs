@@ -61,6 +61,7 @@ fn the_table_and_forwarding_are_set_and_removed() {
             oif: out.0.into(),
         }],
         guarded: vec![out.0.into()],
+        forwarded: vec!["chiseltest0".into()],
     };
     linux.apply_nat(&rules).unwrap();
     // Applying the same rules again replaces the table rather than adding to it.
@@ -68,9 +69,19 @@ fn the_table_and_forwarding_are_set_and_removed() {
     let table = run("nft", &["list", "table", "ip", TABLE]);
     assert_eq!(table.matches("masquerade").count(), 1, "{table}");
     assert!(
-        table.contains("ip saddr 100.99.0.0/16 oifname \"chiseltestout0\""),
+        table.contains(
+            "iifname \"chiseltest0\" ip saddr 100.99.0.0/16 oifname \"chiseltestout0\" masquerade"
+        ),
         "{table}"
     );
+    // A forwarded TUN sends only its prefix out of its interface, and nothing else.
+    assert!(
+        table.contains(
+            "iifname \"chiseltest0\" ip saddr 100.99.0.0/16 oifname \"chiseltestout0\" accept"
+        ),
+        "{table}"
+    );
+    assert!(table.contains("iifname \"chiseltest0\" drop"), "{table}");
     assert!(
         table.contains("ct state established,related accept"),
         "{table}"

@@ -370,6 +370,10 @@ pub(crate) mod tests {
             Ok(())
         }
         fn apply_nat(&mut self, rules: &Rules) -> io::Result<()> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push(format!("nft forwarded {:?}", rules.forwarded));
             *self.rules.lock().unwrap() = rules.clone();
             Ok(())
         }
@@ -508,6 +512,38 @@ pub(crate) mod tests {
         drop(helper);
         handle.join().unwrap();
         assert!(fake.forwarding.lock().unwrap().is_empty());
+    }
+
+    /// T-L3-5 (crs-rqvn review): the table holds a TUN to its masquerades before its forwarding
+    /// is switched on, and its forwarding is switched off before the table lets go of it.
+    #[test]
+    fn a_tun_is_held_to_its_masquerades_while_it_forwards() {
+        let (helper, fake, handle) = connect(allowing_nat());
+        let _fd = helper.open_tun("chisel0", 1400).unwrap();
+        helper.forward("chisel0", true).unwrap();
+        assert_eq!(fake.rules.lock().unwrap().forwarded, ["chisel0"]);
+        helper.forward("chisel0", false).unwrap();
+        assert!(fake.rules.lock().unwrap().forwarded.is_empty());
+        helper.forward("chisel0", true).unwrap();
+        drop(helper);
+        handle.join().unwrap();
+        let calls = fake.calls.lock().unwrap().clone();
+        let at = |c: &str| {
+            calls
+                .iter()
+                .position(|x| x == c)
+                .unwrap_or_else(|| panic!("{c}: {calls:?}"))
+        };
+        let held = "nft forwarded [\"chisel0\"]";
+        assert!(at(held) < at("forwarding chisel0 on"), "{calls:?}");
+        assert!(
+            calls.ends_with(&[
+                "forwarding chisel0 off".to_string(),
+                "nft forwarded []".to_string()
+            ]),
+            "{calls:?}"
+        );
+        assert_eq!(*fake.rules.lock().unwrap(), Rules::default());
     }
 
     /// The outgoing interface forwards only while a masquerade needs it, and only if the helper
