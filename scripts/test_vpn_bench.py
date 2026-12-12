@@ -477,7 +477,7 @@ class Report(unittest.TestCase):
         doc = (ROOT / "docs" / "bench" / "vpn-compare.md").read_text()
         self.assertIn(vb.START, doc)
         self.assertIn(vb.END, doc)
-        out = vb.splice_doc(doc, "BLOCK")
+        out = vb.splice_text(doc, vb.START, vb.END, "BLOCK")
         self.assertIn(vb.START + "\nBLOCK\n" + vb.END, out)
 
 

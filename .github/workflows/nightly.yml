@@ -233,6 +233,30 @@ jobs:
             --profiles "$PROFILES" --duration "$DURATION" \
             --logs vpn-bench-logs --json vpn-bench.json --md vpn-bench.md
           sudo chown -R "$USER" vpn-bench-logs vpn-bench.json vpn-bench.md
+      # A pass of its own, so perf does not slow the numbers above. It never fails the job.
+      - name: Install perf and inferno
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        run: |
+          sudo apt-get install -y -qq linux-tools-common "linux-tools-$(uname -r)" \
+            || sudo apt-get install -y -qq linux-tools-generic
+          cargo install inferno --version 0.12.8 --locked
+      - name: Flamegraphs of the chisel client and server
+        if: ${{ !cancelled() }}
+        continue-on-error: true
+        run: |
+          sudo env "PATH=$PATH" python3 scripts/vpn_bench.py run --flame flame \
+            --chisel-rs "$RUNNER_TEMP/chisel-rs" --profiles lan \
+            --only "chisel-rs ws,chisel-rs vpn-socks,chisel-rs vpn-tun" \
+            --logs flame-logs --json flame.json --md flame.md
+          sudo chown -R "$USER" flame
+          cat flame/README.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: ${{ !cancelled() }}
+        with:
+          name: vpn-flamegraphs
+          path: flame/
+          retention-days: 90
       - name: Job summary
         if: always()
         run: test -f vpn-bench.md && cat vpn-bench.md >> "$GITHUB_STEP_SUMMARY" || true
@@ -246,6 +270,13 @@ jobs:
             vpn-bench-sha.txt
             vpn-bench-logs/
           retention-days: 90
+      # Last, so a regression never costs the run its artifacts. Not for another ref's code.
+      - name: Fail on a row more than 15% below the last recorded run
+        if: ${{ !cancelled() && !inputs.build_ref }}
+        run: |
+          set -o pipefail
+          python3 scripts/vpn_perf.py gate --json vpn-bench.json --history docs/bench/history \
+            | tee -a "$GITHUB_STEP_SUMMARY"
 
   # The weekly and manual long run. The pull-request replay and its short advisory run are the
   # `fuzz` job of rust.yml (the Fuzz gate).

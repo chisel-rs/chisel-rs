@@ -25,6 +25,9 @@ chisel contenders work and the kernel ones (WireGuard, OpenVPN, sshd) may not.
     scripts/vpn_bench.py run --chisel-rs <target dir>/release/chisel --chisel-go /path/chisel-go \
         --json vpn.json --md vpn.md
     scripts/vpn_bench.py doc --json vpn.json --doc docs/bench/vpn-compare.md
+
+`run --flame DIR` also profiles the chisel processes (scripts/vpn_flame.py); perf slows them, so
+its numbers are not for recording.
 """
 
 import argparse
@@ -47,7 +50,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
+import vpn_flame
 import vpn_tailscale as ts
+from generated_block import splice_text
 
 START = "<!-- VPNBENCH:START -->"
 END = "<!-- VPNBENCH:END -->"
@@ -62,6 +67,8 @@ VPN_PEER_IP, TUN_ADDR, TUN_DEV, TUN_FD = "10.98.0.1", "100.64.0.2", "vbtun", 3
 HANDSHAKES = 7
 QUIC_UP, QUIC_DOWN = "QUIC data path: connected", "QUIC unavailable"
 CHUNK = b"x" * 65536
+# This script, which runs itself again inside a namespace.
+HERE = str(Path(__file__).resolve())
 
 
 # ---- the emulated link -------------------------------------------------------------------
@@ -513,7 +520,7 @@ def tunexec_argv(client, offload):
     """The launcher command that opens the TUN device and becomes `client`: with `offload`,
     the device carries offloaded frames (IFF_VNET_HDR), which is how the client is asked for
     them (crs-obsp)."""
-    return [sys.executable, str(Path(__file__).resolve()), "tunexec", *(["--vnet-hdr"] if offload else []), "--", *client]
+    return [sys.executable, HERE, "tunexec", *(["--vnet-hdr"] if offload else []), "--", *client]
 
 
 def exec_with_tun(argv, offload=False):
@@ -570,8 +577,7 @@ class Procs:
 
 def wait_listen(ns, host, port, timeout=15):
     """Wait until host:port accepts, as seen from namespace ns."""
-    here = str(Path(__file__).resolve())
-    r = run(*ns_argv(ns, [sys.executable, here, "waitport", host, str(port), str(timeout)]), check=False)
+    r = run(*ns_argv(ns, [sys.executable, HERE, "waitport", host, str(port), str(timeout)]), check=False)
     return r.returncode == 0
 
 
@@ -657,6 +663,7 @@ class Env:
     wait: float = 30
     probe: float = 0.3
     keep: list = field(default_factory=list)  # the peer, which outlives every contender
+    flame: object = None  # a vpn_flame.Recorder, to profile the chisel processes
 
 
 def peer_target():
@@ -934,9 +941,8 @@ def contenders():
 def in_ns(tunnel, command, options, failed):
     """Run this script's `command` against the tunnel's peer from inside the client namespace
     and return the JSON it prints; `options` end the command line."""
-    here = str(Path(__file__).resolve())
     kind, proxy = tunnel.via
-    argv = [sys.executable, here, command, "--target", f"{tunnel.target[0]}:{tunnel.target[1]}"]
+    argv = [sys.executable, HERE, command, "--target", f"{tunnel.target[0]}:{tunnel.target[1]}"]
     if kind == "socks":
         argv += ["--socks", f"{proxy[0]}:{proxy[1]}"]
     r = run(*ns_argv(NS_CLIENT, argv + options), check=False)
@@ -979,10 +985,16 @@ def run_contender(c, env, duration, pings, wait):
         settled = tunnel.settle()
         sampler = RssSampler(tunnel.pids)
         sampler.start()
+        if env.flame and tunnel.client_argv:
+            for side, pid in zip(("server", "client"), tunnel.pids):
+                vpn_flame.wait_exec(pid, os.path.realpath(env.chisel_rs))
+                env.flame.start(f"{env.profile} {c.name} {side}", pid)
         cpu0 = busy_seconds()
         got = measure_in_ns(tunnel, duration, pings, wait, env.probe)
         cpu = busy_seconds() - cpu0
         rss_kb = sampler.finish()
+        if env.flame:
+            env.flame.stop()
         tunnel.check()
         result = {
             "connect_ms": ((settled or got["ready_ts"]) - tunnel.t0) * 1000,
@@ -998,6 +1010,8 @@ def run_contender(c, env, duration, pings, wait):
             result["handshake_ms"] = handshake_in_ns(tunnel, wait, env.probe)
         return result
     finally:
+        if env.flame:
+            env.flame.stop()
         if tunnel:
             tunnel.undo()
         env.procs.stop([p for p in env.procs.items if p not in env.keep])
@@ -1021,9 +1035,9 @@ def run_all(args):
             chisel_classical=args.chisel_classical, profile=profile, wait=args.wait,
             probe=netem.probe_timeout(),
             headscale=args.headscale, tailscale_dir=args.tailscale_dir,
+            flame=vpn_flame.Recorder(args.flame) if args.flame else None,
         )
-        here = str(Path(__file__).resolve())
-        procs.spawn(NS_SERVER, [sys.executable, here, "peer", "--port", str(PEER_PORT)], "peer")
+        procs.spawn(NS_SERVER, [sys.executable, HERE, "peer", "--port", str(PEER_PORT)], "peer")
         wait_listen(NS_SERVER, SERVER_IP, PEER_PORT)
         env.keep = list(procs.items)
         results[profile] = {}
@@ -1120,13 +1134,6 @@ def render_pq(rows):
     return out + [""]
 
 
-def splice_doc(doc, block):
-    i, j = doc.find(START), doc.find(END)
-    if i < 0 or j < i:
-        raise ValueError(f"the doc needs {START} and {END} markers")
-    return doc[: i + len(START)] + "\n" + block + "\n" + doc[j:]
-
-
 # ---- command line ------------------------------------------------------------------------
 
 
@@ -1141,7 +1148,8 @@ def main(argv=None):
     sub = p.add_subparsers(dest="cmd", required=True)
     r = sub.add_parser("run", help="run the contenders over each profile")
     r.add_argument("--chisel-rs", required=True)
-    r.add_argument("--chisel-go", required=True)
+    r.add_argument("--chisel-go", default="", help="for the go chisel contenders")
+    r.add_argument("--flame", default="", help="write perf flamegraphs of the chisel processes here")
     r.add_argument("--chisel-classical", default="", help="chisel-rs built without ML-KEM")
     r.add_argument("--headscale", default="", help="the headscale binary")
     r.add_argument("--tailscale-dir", default="", help="the directory with tailscale and tailscaled")
@@ -1215,14 +1223,20 @@ def main(argv=None):
         results = json.loads(Path(args.json).read_text())
         block = (args.note + "\n\n" if args.note else "") + render_markdown(results)
         path = Path(args.doc)
-        path.write_text(splice_doc(path.read_text(), block))
+        path.write_text(splice_text(path.read_text(), START, END, block))
     elif args.cmd == "run":
         if os.geteuid() != 0 and not args.in_userns:
             enter_rootless()
         if args.in_userns:
             subprocess.run(["mount", "-t", "tmpfs", "tmpfs", "/run"], check=True)
             Path("/run/netns").mkdir(exist_ok=True)
+        if args.flame and (reason := vpn_flame.unavailable()):
+            vpn_flame.note(args.flame, reason)
+            print(f"no flamegraphs: {reason}")
+            return 0
         results = run_all(args)
+        if args.flame:
+            vpn_flame.note(args.flame)
         Path(args.json).write_text(json.dumps(results, indent=2))
         md = render_markdown(results)
         Path(args.md).write_text(md)

@@ -21,17 +21,10 @@ import tempfile
 from pathlib import Path
 
 from bench_report import REPO
+from generated_block import Missing, splice
 
 # Result file -> (the doc with the latest numbers, its markers' name).
 KINDS = {"vpn-bench.md": ("docs/bench/vpn-compare.md", "VPNBENCH"), "bench.md": ("docs/perf.md", "LATEST")}
-
-
-def splice(text, name, block):
-    start, end = f"<!-- {name}:START -->", f"<!-- {name}:END -->"
-    i, j = text.find(start), text.find(end)
-    if i < 0 or j < i:
-        raise SystemExit(f"bench-record: the doc needs {start} and {end} markers")
-    return text[: i + len(start)] + "\n" + block + "\n" + text[j:]
 
 
 def find(artifacts, name):
@@ -62,7 +55,11 @@ def record(root, run, artifacts, history_only=False):
     if history_only:
         return [history]
     latest = Path(root) / doc
-    latest.write_text(splice(latest.read_text(), markers, block))
+    try:
+        _, updated = splice(latest, f"<!-- {markers}:START -->", f"<!-- {markers}:END -->", block)
+    except Missing as e:
+        raise SystemExit(f"bench-record: {e}")
+    latest.write_text(updated)
     return [history, latest]
 
 

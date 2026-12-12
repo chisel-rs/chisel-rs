@@ -91,6 +91,26 @@ need a runner that allows them. `--only "chisel-rs ws,openvpn udp"` runs a few. 
 Numbers from a laptop are for trying the harness, not for comparing: the host CPU column in
 particular counts everything the machine is doing. Use a runner.
 
+## Regressions
+
+**Nightly.** The `vpn-bench` job fails, naming the rows, when a chisel-rs row of the `lan` or `wan`
+profile is more than 15% below the last run that recorded that row in
+[bench/history](bench/history/) (download or upload), or now fails where it had numbers
+(`scripts/vpn_perf.py gate`). The `lossy` profile is not gated: identical builds differ there by
+several times. `lan` on a shared runner moves too, so read a failure by its flamegraphs and a
+second run before blaming a commit. The newest run that has a row is its baseline, so do not
+record a run of older code (`bench-record --history-only`) after newer ones without expecting
+that. A run dispatched with `build_ref` is not gated. A scheduled run uses the default branch's
+workflow and history.
+
+**Pull requests.** Label one `perf` to run the `lan` profile's chisel-rs rows on `dev` and on the
+pull request's head (the Bench workflow). One comment holds the before and after table and is
+updated on each push. Pull requests from forks are not measured.
+
+**Flamegraphs.** Both runs then profile the chisel client and server in a separate pass
+(`vpn_bench.py run --flame DIR`, `perf record` drawn by inferno) and upload them as the
+`vpn-flamegraphs` artifact. Where `perf` cannot run, the job summary says why and the job goes on.
+
 ## Not covered yet
 
 Userspace WireGuard (boringtun), `ssh -w` and IPsec (strongSwan) are follow-on contenders.

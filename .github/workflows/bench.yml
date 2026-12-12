@@ -1,6 +1,7 @@
 name: Bench
 # Benchmarks only ever run on a GitHub-hosted runner (an unloaded, standard
-# box), never on a developer machine and never on pull requests.
+# box), never on a developer machine. A pull request gets one only when it is
+# labelled `perf` (the `perf` jobs, docs/vpn-bench.md), and never from a fork.
 on:
   workflow_dispatch:
     inputs:
@@ -22,11 +23,14 @@ on:
     - cron: "17 3 * * 1" # weekly, Monday 03:17 UTC
   push:
     tags: ["v*"]
+  pull_request:
+    types: [labeled, opened, reopened, synchronize]
 permissions:
   contents: read
 jobs:
   bench:
     name: Rust vs Go benchmark
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
@@ -156,3 +160,120 @@ jobs:
           fi
           python3 "$GITHUB_WORKSPACE/scripts/bench-history" trend --history history.jsonl --last 12 \
             >> "$GITHUB_STEP_SUMMARY"
+
+  # A pull request labelled `perf` (crs-2yzn): the lan profile of the VPN benchmark on dev and on
+  # the head, then the two side by side in one comment. It builds and runs the pull request's
+  # code, so it reads only; the job that may comment runs none of what it built. A fork's pull
+  # request is left out (its token could not comment anyway). Adding another label starts nothing.
+  perf:
+    name: VPN perf (dev and head)
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      contains(github.event.pull_request.labels.*.name, 'perf') &&
+      (github.event.action != 'labeled' || github.event.label.name == 'perf')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    concurrency:
+      group: bench-perf-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
+    env:
+      ROWS: "chisel-rs ws,chisel-rs socks,chisel-rs quic ws,chisel-rs vpn-socks,chisel-rs vpn-tun,chisel-rs vpn-tun +offload,chisel-rs vpn-tun +jumbo"
+    steps:
+      # The harness is this checkout's; dev/ and head/ are only built.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: dev
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: head
+          persist-credentials: false
+      - run: rustup toolchain install stable --profile minimal --no-self-update && rustup default stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3  # zizmor: ignore[cache-poisoning] benchmark numbers only, no release artifact is built here
+        with:
+          workspaces: |
+            dev
+            head
+      - name: Build dev and head
+        run: |
+          for side in dev head; do
+            (cd "$side" && cargo build --release -p chisel-rs --features vpn)
+            cp "$side/target/release/chisel" "$RUNNER_TEMP/chisel-$side"
+          done
+      - name: Measure both
+        run: |
+          for side in dev head; do
+            sudo env "PATH=$PATH" python3 scripts/vpn_bench.py run \
+              --chisel-rs "$RUNNER_TEMP/chisel-$side" --profiles lan --only "$ROWS" \
+              --logs "logs-$side" --json "$side.json" --md "$side.md"
+          done
+          sudo chown -R "$USER" dev.json head.json dev.md head.md logs-dev logs-head
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: vpn-perf-results
+          path: |
+            dev.json
+            head.json
+            dev.md
+            head.md
+            logs-dev/
+            logs-head/
+      - name: Install perf and inferno
+        continue-on-error: true
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq linux-tools-common "linux-tools-$(uname -r)" \
+            || sudo apt-get install -y -qq linux-tools-generic
+          cargo install inferno --version 0.12.8 --locked
+      - name: Flamegraphs of the head's client and server
+        continue-on-error: true
+        run: |
+          sudo env "PATH=$PATH" python3 scripts/vpn_bench.py run --flame flame \
+            --chisel-rs "$RUNNER_TEMP/chisel-head" --profiles lan \
+            --only "chisel-rs ws,chisel-rs vpn-socks,chisel-rs vpn-tun" \
+            --logs flame-logs --json flame.json --md flame.md
+          sudo chown -R "$USER" flame
+          cat flame/README.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: vpn-flamegraphs
+          path: flame/
+
+  perf-comment:
+    name: VPN perf comment
+    needs: perf
+    if: >-
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      contains(github.event.pull_request.labels.*.name, 'perf')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: vpn-perf-results
+          path: results
+      - name: Post or update the before and after table
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          python3 scripts/vpn_perf.py compare --before results/dev.json --after results/head.json \
+            --base "$BASE_SHA" --head "$HEAD_SHA" --run-url "$RUN_URL" > comment.md
+          cat comment.md >> "$GITHUB_STEP_SUMMARY"
+          python3 scripts/vpn_perf.py comment --repo "$GITHUB_REPOSITORY" --pr "$PR" --body comment.md

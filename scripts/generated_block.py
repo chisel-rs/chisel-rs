@@ -1,7 +1,8 @@
 """Shared plumbing for the scripts that keep a generated block between marker comments in a doc
-(readme-status, readme-perf): splice the block in, and either write it or report it stale.
+(readme-status, readme-perf, bench-record, vpn_bench.py): splice the block in, and for the README
+scripts either write it or report it stale.
 
-Exit statuses follow those scripts: 0 fresh or written, 1 stale (--check), 2 file or marker missing.
+Their exit statuses: 0 fresh or written, 1 stale (--check), 2 file or marker missing.
 """
 
 import sys
@@ -11,16 +12,21 @@ class Missing(Exception):
     """A file or marker the generator needs is absent (exit status 2)."""
 
 
+def splice_text(text, start, end, block, name="the doc"):
+    """text with block between the start and end markers."""
+    i, j = text.find(start), text.find(end)
+    if i < 0 or j < i:
+        raise Missing(f"{name} needs {start} and {end} markers")
+    return text[: i + len(start)] + "\n" + block + "\n" + text[j:]
+
+
 def splice(path, start, end, block):
     """(current text, text with block between the markers) for the doc at path."""
     try:
         text = path.read_text()
     except OSError as e:
         raise Missing(f"cannot read {path}: {e}")
-    i, j = text.find(start), text.find(end)
-    if i < 0 or j < i:
-        raise Missing(f"{path.name} needs {start} and {end} markers")
-    return text, text[: i + len(start)] + "\n" + block + "\n" + text[j:]
+    return text, splice_text(text, start, end, block, path.name)
 
 
 def fail(script, err):
