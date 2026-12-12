@@ -205,13 +205,15 @@ struct Service {
 }
 
 impl Service {
-    fn start(
+    /// Starts the service, or says why it did not come up on `port`: a port picked with
+    /// [`common::free_port`] is only free until the next bind, and a parallel test may take it.
+    fn try_start(
         dir: &Path,
         origin: &str,
         owner: &test_keys::PrivateKey,
         ca: &test_keys::PrivateKey,
         port: u16,
-    ) -> Service {
+    ) -> Result<Service, String> {
         let database = dir.join("control.sqlite");
         let listen = format!("127.0.0.1:{port}");
         let proc = Proc::start(
@@ -230,7 +232,7 @@ impl Service {
         );
         let host = origin.split_once("://").unwrap().1.to_string();
         let setup_file = dir.join("control.sqlite.setup-url");
-        let deadline = Instant::now() + Duration::from_secs(30);
+        let deadline = Instant::now() + Duration::from_secs(15);
         let token = loop {
             if let Some(token) = std::fs::read_to_string(&setup_file)
                 .ok()
@@ -238,7 +240,9 @@ impl Service {
             {
                 break token;
             }
-            assert!(Instant::now() < deadline, "no set-up file: {}", proc.logs());
+            if Instant::now() > deadline {
+                return Err(format!("no set-up file: {}", proc.logs()));
+            }
             std::thread::sleep(Duration::from_millis(20));
         };
         let public_key = owner.public_key().to_openssh().unwrap();
@@ -251,19 +255,35 @@ impl Service {
         loop {
             match http(port, "POST", "/api/v1/setup", &host, &[], &body) {
                 Ok((200, _, _)) => break,
-                Ok(other) => panic!("set-up refused: {other:?}"),
+                Ok(other) => return Err(format!("set-up refused: {other:?}")),
                 Err(_) if Instant::now() < deadline => {
                     std::thread::sleep(Duration::from_millis(20))
                 }
-                Err(e) => panic!("the control plane is not answering: {e}\n{}", proc.logs()),
+                Err(e) => {
+                    return Err(format!("not answering: {e}\n{}", proc.logs()));
+                }
             }
         }
-        Service {
+        Ok(Service {
             _proc: proc,
             port,
             host,
+        })
+    }
+}
+
+/// `attempt` in a fresh subdirectory of `dir`, on fresh ports, until it comes up (five tries).
+fn retrying<T>(dir: &Path, mut attempt: impl FnMut(&Path) -> Result<T, String>) -> T {
+    let mut why = Vec::new();
+    for n in 0..5 {
+        let sub = dir.join(format!("service-{n}"));
+        std::fs::create_dir_all(&sub).unwrap();
+        match attempt(&sub) {
+            Ok(up) => return up,
+            Err(e) => why.push(e),
         }
     }
+    panic!("the control plane did not come up: {why:#?}")
 }
 
 /// A test's world: a temp dir (also the CLI's config dir), the owner's key file, the service
@@ -284,9 +304,12 @@ impl World {
         let ca = test_keys::ed25519();
         let key = write_key(&dir, "id_owner", &owner);
         // The front's port is the origin's: bind it first, then start the service for it.
-        let backend = common::free_port();
-        let front = Front::start(&dir, backend, None);
-        let service = Service::start(&dir, &front.url(), &owner, &ca, backend);
+        let (front, service) = retrying(&dir, |sub| {
+            let backend = common::free_port();
+            let front = Front::start(sub, backend, None);
+            let service = Service::try_start(sub, &front.url(), &owner, &ca, backend)?;
+            Ok((front, service))
+        });
         World {
             dir,
             key,
@@ -587,13 +610,10 @@ fn a_challenge_relayed_from_another_service_is_never_signed() {
     let owner = test_keys::ed25519();
     let key = write_key(&dir, "id_owner", &owner);
     let real = "https://control.example";
-    let service = Service::start(
-        &dir,
-        real,
-        &owner,
-        &test_keys::ed25519(),
-        common::free_port(),
-    );
+    let ca = test_keys::ed25519();
+    let service = retrying(&dir, |sub| {
+        Service::try_start(sub, real, &owner, &ca, common::free_port())
+    });
     let hostile = Front::start(&dir, service.port, Some("control.example"));
     let url = hostile.url();
     let o = chisel_in(
