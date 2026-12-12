@@ -167,6 +167,19 @@ pub struct Tuple {
     pub dst_port: u16,
 }
 
+impl Tuple {
+    /// The tuple of the packets that answer this one.
+    pub fn reversed(self) -> Tuple {
+        Tuple {
+            proto: self.proto,
+            src: self.dst,
+            src_port: self.dst_port,
+            dst: self.src,
+            dst_port: self.src_port,
+        }
+    }
+}
+
 /// Validates `packet`'s header (§6.1): bounded work, no checksum.
 pub fn parse(packet: &[u8]) -> Result<Parsed, DropReason> {
     let ip = match packet.first().map(|b| b >> 4) {

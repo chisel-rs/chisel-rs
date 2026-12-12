@@ -259,6 +259,19 @@ impl Engine {
             }
             return Ok(parsed);
         }
+        if let Some(quoted) = parsed.quoted {
+            // An error about the peer's reply in a flow the network started (a router's
+            // packet-too-big, say), while the flow's `inbound` rule holds.
+            let flow = quoted.reversed();
+            let ours = parsed.dst == quoted.src
+                && self.inbound.live(flow, false, now)
+                && policy.inbound(&Parsed::of_flow(flow));
+            return if ours {
+                Ok(parsed)
+            } else {
+                Err(DropReason::Unsolicited)
+            };
+        }
         if policy.inbound(&parsed) {
             self.inbound.outbound(&parsed, now);
             return Ok(parsed);

@@ -12,8 +12,8 @@ const RTF_LOCAL: u32 = 0x8000_0000;
 /// address a router joins for each prefix it forwards.
 const RTF_ANYCAST: u32 = 0x0010_0000;
 
-/// The local and broadcast entries of `/proc/net/fib_trie` (IPv4), as prefixes: the
-/// interface addresses, the loopback block and any route of type `local`.
+/// The local, broadcast and anycast entries of `/proc/net/fib_trie` (IPv4), as prefixes:
+/// the interface addresses, the loopback block and any route of type `local` or `anycast`.
 pub fn fib_trie(text: &str) -> Vec<Prefix> {
     let mut leaf: Option<Ipv4Addr> = None;
     let mut found = Vec::new();
@@ -26,7 +26,8 @@ pub fn fib_trie(text: &str) -> Vec<Prefix> {
             continue;
         };
         let words: Vec<&str> = entry.split_whitespace().collect();
-        let (Some(addr), [len, _scope, "LOCAL" | "BROADCAST", ..]) = (leaf, words.as_slice())
+        let (Some(addr), [len, _scope, "LOCAL" | "BROADCAST" | "ANYCAST", ..]) =
+            (leaf, words.as_slice())
         else {
             continue;
         };
