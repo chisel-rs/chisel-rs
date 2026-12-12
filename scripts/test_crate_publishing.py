@@ -80,9 +80,10 @@ def packaged(crate):
 
 
 def dev_only(crate, spec):
-    """Whether the path dependency `spec` of `crate` points at a dev-only crate."""
+    """Whether the path dependency `spec` of `crate` points at a crate that is never published: a
+    dev-dependency on one carries no version, so `cargo package` drops it (crs-3cx5)."""
     target = (crate / spec["path"]).resolve()
-    return any(target == (ROOT / "crates" / dev).resolve() for dev in DEV_ONLY)
+    return any(target == (ROOT / "crates" / dev).resolve() for dev in DEV_ONLY + UNPUBLISHED)
 
 
 class CrateManifests(unittest.TestCase):
