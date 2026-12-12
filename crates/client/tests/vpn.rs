@@ -2579,29 +2579,32 @@ async fn l3_drops_what_is_over_the_identitys_rate() {
 }
 
 /// 0019 §6, live reload: a reload that narrows `allow` stops a live flow's replies at the
-/// next packet, without closing the lane.
+/// next packet, without closing the lane. (Both flows stay inside the routes granted at
+/// setup, which the client itself holds replies to.)
 #[tokio::test]
 async fn a_reload_that_narrows_allow_stops_a_live_flow() {
     let mut l3 = l3_session().await;
     let me = l3.address.clone();
-    let out = udp6((&me, 1000), ("2001:db8::1", 53), 10);
-    l3.at_client.to_tunnel.send(out.clone()).await.unwrap();
-    assert_eq!(delivered(&mut l3.at_server).await, out);
+    for dst in ["2001:db8::2", "2001:db8::1"] {
+        let out = udp6((&me, 1000), (dst, 53), 10);
+        l3.at_client.to_tunnel.send(out.clone()).await.unwrap();
+        assert_eq!(delivered(&mut l3.at_server).await, out);
+    }
     reload_vpn(
         &l3,
-        serde_json::json!({"allow": ["2001:db9::/32"], "l3": true}),
+        serde_json::json!({"allow": ["2001:db8::1/128", "2001:db9::/32"], "l3": true}),
     );
-    let fresh = udp6((&me, 1000), ("2001:db9::1", 53), 10);
-    once_through(&mut l3, fresh).await;
-    let stale_reply = udp6(("2001:db8::1", 53), (&me, 1000), 10);
-    let fresh_reply = udp6(("2001:db9::1", 53), (&me, 1000), 10);
+    // Only the new file allows this one: once through, the reload has been read.
+    once_through(&mut l3, udp6((&me, 1000), ("2001:db9::1", 53), 10)).await;
+    let stale_reply = udp6(("2001:db8::2", 53), (&me, 1000), 10);
+    let kept_reply = udp6(("2001:db8::1", 53), (&me, 1000), 10);
     l3.at_server.to_tunnel.send(stale_reply).await.unwrap();
     l3.at_server
         .to_tunnel
-        .send(fresh_reply.clone())
+        .send(kept_reply.clone())
         .await
         .unwrap();
-    assert_eq!(delivered(&mut l3.at_client).await, fresh_reply);
+    assert_eq!(delivered(&mut l3.at_client).await, kept_reply);
     l3.client.close();
     l3.server.close();
 }
