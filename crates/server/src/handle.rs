@@ -974,7 +974,7 @@ impl Server {
     /// The VPN address pool (decision 0007 §3), with `vpn`: what the L3 device routes
     /// (decision 0019 §4).
     pub fn vpn_pool(&self) -> Option<chisel_core::vpn::pool::Pool> {
-        None
+        self.vpn.as_ref().map(|v| v.pool)
     }
 
     /// The host key's SHA256 fingerprint, for clients' `--fingerprint` (Go `GetFingerprint`).

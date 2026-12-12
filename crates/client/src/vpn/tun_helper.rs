@@ -4,12 +4,14 @@
 //! TUN's descriptor comes back with the reply to `open-tun`. What the connection added goes when
 //! it closes, so holding a [`TunHelper`] holds the routes and rules.
 
-use std::io;
+use std::io::{self, Write};
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 
 use chisel_core::prefix::Prefix;
+
+use super::tun::recv_with_fd;
 
 /// The longest command or reply line, newline included.
 const MAX_LINE: usize = 256;
@@ -56,9 +58,42 @@ impl TunHelper {
             .map(drop)
     }
 
-    /// Stub (cycle 3's red): no command reaches the helper yet.
-    fn command(&mut self, _line: &str) -> io::Result<Option<OwnedFd>> {
-        let _ = (&self.stream, MAX_LINE);
-        Err(io::Error::other("not yet"))
+    /// Send `line` and read the reply; the descriptor that came with it, if any. An `err`
+    /// reply is an error with the helper's reason.
+    fn command(&mut self, line: &str) -> io::Result<Option<OwnedFd>> {
+        if line.contains(['\n', '\r']) || line.len() >= MAX_LINE {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "not one command line",
+            ));
+        }
+        self.stream.write_all(format!("{line}\n").as_bytes())?;
+        // A descriptor arrives with the first byte of its reply, so read byte by byte.
+        let (mut reply, mut fd) = (Vec::new(), None);
+        loop {
+            let mut byte = [0u8; 1];
+            let (n, got) = recv_with_fd(&self.stream, &mut byte)?;
+            if n == 0 {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            fd = fd.or(got);
+            if byte[0] == b'\n' {
+                break;
+            }
+            reply.push(byte[0]);
+            if reply.len() >= MAX_LINE {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "the TUN helper's reply is too long",
+                ));
+            }
+        }
+        match String::from_utf8_lossy(&reply).as_ref() {
+            "ok" => Ok(fd),
+            other => Err(io::Error::other(match other.strip_prefix("err ") {
+                Some(why) => format!("the TUN helper refused {line:?}: {why}"),
+                None => format!("the TUN helper answered {other:?}"),
+            })),
+        }
     }
 }

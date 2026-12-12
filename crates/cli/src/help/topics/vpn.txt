@@ -30,12 +30,18 @@
     --vpn-dns     a name server offered to clients
     --vpn-policy  a file of allow and deny rules that apply to everyone
 
-  L3 mode: raw IPv6 packets in QUIC datagrams, between a TUN at each end (Linux,
-  routing only for now). The identity's "vpn" entry adds "l3": true:
+  L3 mode: raw IP packets (IPv6 and IPv4) in QUIC datagrams, between a TUN at each
+  end (Linux). The identity's "vpn" entry adds "l3": true:
     chisel server --extended --extension-domain example.org --vpn --vpn-l3 --quic \
       --identities identities.json --vpn-pool fd12:3456::/64 --vpn-tun-fd 3
     chisel client --extended --extension-domain example.org --quic --vpn-l3 auto \
       --identity ~/.chisel/id_ed25519 --vpn-tun-fd 3 http://server.example.com:8080
+  Or let chisel-tun-helper open the server's TUN, route the pool into it and, with
+  --vpn-l3-nat, masquerade the pool's IPv4 out of eth0 (the helper must run with
+  --allow-nat 100.64.0.0/16 --nat-out eth0, see docs/vpn-helper.md):
+    chisel server --extended --extension-domain example.org --vpn --vpn-l3 --quic \
+      --identities identities.json --vpn-pool 100.64.0.0/16 --vpn-pool fd12:3456::/64 \
+      --vpn-helper /run/chisel-tun-helper/sock --vpn-l3-nat eth0
   In L3 mode every address of the server is off limits unless "allow" names it
   exactly (for example "fd12:3456::1/128:53/udp"). The server's network starts a
   flow to a client only by an "inbound" entry in that client's entry ("reach" never

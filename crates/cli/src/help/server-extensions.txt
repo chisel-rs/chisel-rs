@@ -38,12 +38,19 @@
                  identity's "allow" reaches, unless its "vpn" entry lists its own "dns".
   --vpn-l3       Offer the L3 packet mode to VPN clients (requires --vpn). An identity
                  also needs "l3": true in its "vpn" entry. Raw IPv6 packets then travel
-                 in QUIC datagrams (needs --quic and --vpn-tun-fd). Nothing changes for a
+                 in QUIC datagrams (needs --quic and --vpn-tun-fd or --vpn-helper). Nothing changes for a
                  client that does not ask for it.
   --vpn-tun-fd   The L3 mode's TUN (requires --vpn-l3; Linux, a build with the vpn
                  feature): the number of an open file descriptor of a TUN created without
                  packet information. Its addresses, the route to the pool into it and
                  forwarding are yours to set up.
+  --vpn-helper   The TUN helper's socket (requires --vpn-l3; not with --vpn-tun-fd; Linux,
+                 a build with the vpn feature): the server opens the L3 mode's TUN,
+                 chisel-l3, through chisel-tun-helper and routes the VPN pool into it.
+                 Forwarding and NAT stay yours unless --vpn-l3-nat.
+  --vpn-l3-nat   Have the TUN helper forward chisel-l3 and masquerade the pool's IPv4
+                 prefix out of this interface (requires --vpn-helper). The helper must
+                 have been started with --allow-nat and --nat-out allowing both.
   --vpn-offer    Accept networks that VPN clients offer to the server (requires --vpn).
                  Only identities with an "offer" entry may offer, and only within it.
                  Nothing in an offered network, or in a prefix an identity may offer, is

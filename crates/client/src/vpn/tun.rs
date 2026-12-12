@@ -29,6 +29,7 @@
 use std::fmt;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 
 use tokio::io::Interest;
@@ -36,6 +37,57 @@ use tokio::io::unix::AsyncFd;
 use tokio::task::JoinHandle;
 
 use super::gso::{self, VNET_HDR_LEN, VnetHdr};
+
+/// Receive up to `buf.len()` bytes from `socket` and the descriptor that came with them, if
+/// any (`SCM_RIGHTS`): how the TUN helper hands a TUN over ([`super::TunHelper`]). Every
+/// descriptor that came is taken, so none leaks; the first is kept.
+pub(super) fn recv_with_fd(
+    socket: &UnixStream,
+    buf: &mut [u8],
+) -> io::Result<(usize, Option<OwnedFd>)> {
+    let mut control = [0u64; 16];
+    let mut iov = libc::iovec {
+        iov_base: buf.as_mut_ptr().cast(),
+        iov_len: buf.len(),
+    };
+    // SAFETY: an all-zero msghdr is valid (integers and null pointers).
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_iov = &mut iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = control.as_mut_ptr().cast();
+    msg.msg_controllen = std::mem::size_of_val(&control) as _;
+    let n = loop {
+        // SAFETY: `msg` points at `iov` and `control`, both writable and live through the call.
+        let n = unsafe { libc::recvmsg(socket.as_raw_fd(), &mut msg, libc::MSG_CMSG_CLOEXEC) };
+        if n >= 0 {
+            break n as usize;
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    };
+    let mut first = None;
+    // SAFETY: the kernel filled `control` with the headers CMSG_NXTHDR walks, and each SCM_RIGHTS descriptor is new and owned by this process, taken once.
+    unsafe {
+        let mut cmsg = libc::CMSG_FIRSTHDR(&msg);
+        while !cmsg.is_null() {
+            if (*cmsg).cmsg_level == libc::SOL_SOCKET && (*cmsg).cmsg_type == libc::SCM_RIGHTS {
+                let bytes = (*cmsg).cmsg_len as usize - libc::CMSG_LEN(0) as usize;
+                let data = libc::CMSG_DATA(cmsg).cast::<RawFd>();
+                for i in 0..bytes / std::mem::size_of::<RawFd>() {
+                    let fd = OwnedFd::from_raw_fd(std::ptr::read_unaligned(data.add(i)));
+                    first.get_or_insert(fd);
+                }
+            }
+            cmsg = libc::CMSG_NXTHDR(&msg, cmsg);
+        }
+    }
+    if msg.msg_flags & libc::MSG_CTRUNC != 0 {
+        return Err(io::Error::other("descriptors were truncated"));
+    }
+    Ok((n, first))
+}
 use super::{DeviceEnd, PacketDevice, VpnSetup, packet_device};
 
 /// `IFF_VNET_HDR`: each frame leads with a `virtio_net_hdr`, so it may be a large TCP packet.
