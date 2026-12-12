@@ -43,8 +43,7 @@ func tunClient(t *testing.T, name string, dsts ...string) {
 	t.Helper()
 	process(t, "client", name, "probe with-tun "+tunDevice+" -- "+
 		rust("--identity /tmp/id_ed25519 --vpn-tun-fd 3 gw:8081"))
-	waitLog(t, "client", name, "VPN: routes")
-	log, _ := run("client", "cat", "/tmp/"+name+".log")
+	log := waitLog(t, "client", name, "VPN: routes")
 	m := grantedAddress.FindStringSubmatch(log)
 	if m == nil {
 		t.Fatalf("the client was granted no IPv4 address:\n%s", log)

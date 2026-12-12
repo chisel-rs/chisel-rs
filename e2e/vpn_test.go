@@ -16,7 +16,6 @@ import (
 	"fmt"
 	"strings"
 	"testing"
-	"time"
 )
 
 const (
@@ -76,19 +75,6 @@ func put(t *testing.T, svc, path, content string) {
 	t.Helper()
 	b64 := base64.StdEncoding.EncodeToString([]byte(content))
 	must(t, svc, "sh", "-c", fmt.Sprintf("echo %s | base64 -d > %[2]s && chmod 600 %[2]s", b64, path))
-}
-
-// waitLog waits for text in the log of process name in container svc.
-func waitLog(t *testing.T, svc, name, text string) {
-	t.Helper()
-	var log string
-	for deadline := time.Now().Add(15 * time.Second); time.Now().Before(deadline); time.Sleep(200 * time.Millisecond) {
-		log, _ = run(svc, "cat", "/tmp/"+name+".log")
-		if strings.Contains(log, text) {
-			return
-		}
-	}
-	t.Fatalf("%s in %s never logged %q:\n%s", name, svc, text, log)
 }
 
 // ip is the first address of container svc.

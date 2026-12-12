@@ -128,6 +128,22 @@ func rust(args string) string {
 	return "chisel-rs client --extended --extension-domain " + domain + " " + args
 }
 
+// waitLog waits for text in the log of process name in container svc, and returns the log. The
+// wait is long enough for the slowest thing a test waits on: a transfer draining through a slow
+// emulated link.
+func waitLog(t *testing.T, svc, name, text string) string {
+	t.Helper()
+	var log string
+	for deadline := time.Now().Add(30 * time.Second); time.Now().Before(deadline); time.Sleep(200 * time.Millisecond) {
+		log, _ = run(svc, "cat", "/tmp/"+name+".log")
+		if strings.Contains(log, text) {
+			return log
+		}
+	}
+	t.Fatalf("%s in %s never logged %q:\n%s", name, svc, text, log)
+	return ""
+}
+
 // stopProcess ends the process `name` that process started in container svc, and waits until it
 // is gone (so a server sees its client leave, and a TUN or a port is free again).
 func stopProcess(t *testing.T, svc, name string) {
