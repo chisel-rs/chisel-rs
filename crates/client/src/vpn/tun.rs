@@ -272,16 +272,17 @@ impl Tun {
             return Err(explain(name, Stage::Attach, io::Error::last_os_error()));
         }
         let mtu = interface_mtu(name).unwrap_or(1500);
-        let tun = Tun::from_fd(name, mtu, fd).map_err(|error| TunError::Io {
+        // `from_fd` sees `IFF_VNET_HDR` on the descriptor and sets the offloads once.
+        Tun::from_fd(name, mtu, fd).map_err(|error| TunError::Io {
             name: name.to_owned(),
             error,
-        })?;
-        Ok(if vnet { tun.with_offload() } else { tun })
+        })
     }
 
     /// This device, which was attached with `IFF_VNET_HDR`, as one that carries offloaded
-    /// frames: the kernel is told it may hand over large TCP packets. Without the offloads
-    /// the frames still lead with the header, and every one is a plain packet.
+    /// frames: the kernel is told it may hand over large TCP packets. If it refuses, the
+    /// frames still lead with the header (so the device stays `vnet`), and every one is a
+    /// plain packet.
     fn with_offload(self) -> Tun {
         // SAFETY: `TUNSETOFFLOAD` takes its flags by value; the descriptor is ours.
         unsafe { libc::ioctl(self.fd.as_raw_fd(), TUNSETOFFLOAD as _, OFFLOADS) };
