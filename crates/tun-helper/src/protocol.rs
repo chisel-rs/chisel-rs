@@ -1,14 +1,22 @@
 //! The helper's commands and replies: one text line each, at most [`MAX_LINE`] bytes.
 //!
 //! ```text
-//! open-tun <name> <mtu>        create the TUN <name> with this MTU, up; the reply carries its fd
+//! hello <version>             name the client's protocol version; the reply is `ok <version>
+//!                              <offer>...`, what the helper speaks and offers (`vnet-hdr`)
+//! open-tun <name> <mtu> [vnet-hdr]
+//!                              create the TUN <name> with this MTU, up; the reply carries its fd,
+//!                              and is `ok vnet-hdr` when the device carries offloaded frames
 //! addr <name> <address>/<len>  give the TUN an address
 //! route-add <name> <prefix>    route a prefix through the TUN
 //! route-del <name> <prefix>    remove such a route
 //! close <name>                 remove the routes this connection added and forget the TUN
 //! ```
 //!
-//! A reply is `ok` or `err <why>`.
+//! A reply is `ok`, `ok <words>` or `err <why>`.
+//!
+//! Protocol 1 had no `hello` and no frame mode; a client that needs neither still speaks it, so a
+//! plain TUN opens on any helper. A client that wants offloaded frames says `hello` first, and an
+//! older helper's `err unknown command` tells it the helper cannot give them.
 
 use std::fmt;
 use std::net::IpAddr;
@@ -19,6 +27,30 @@ pub const MAX_LINE: usize = 256;
 pub const MTU_RANGE: std::ops::RangeInclusive<u32> = 576..=9000;
 /// The longest interface name (`IFNAMSIZ` less the terminating NUL).
 pub const MAX_NAME: usize = 15;
+/// The protocol this helper speaks: 2 added `hello` and the `vnet-hdr` frame mode.
+pub const PROTOCOL_VERSION: u32 = 2;
+
+/// How the packets on a TUN's descriptor are framed. The client names a mode, never the
+/// kernel's flags: the helper turns a mode into a fixed set of them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Frames {
+    /// One packet per read and write (`IFF_TUN | IFF_NO_PI`): the default.
+    #[default]
+    Plain,
+    /// Each frame leads with a `virtio_net_hdr` and may be a large TCP packet (`IFF_VNET_HDR`,
+    /// with TCP segmentation offload).
+    VnetHdr,
+}
+
+impl Frames {
+    /// The word that names the mode on the wire; the plain mode has none.
+    pub fn word(self) -> Option<&'static str> {
+        match self {
+            Frames::Plain => None,
+            Frames::VnetHdr => Some("vnet-hdr"),
+        }
+    }
+}
 
 /// An address and prefix length: `10.0.0.0/8`, `fd00::/8`, an address as `/32` or `/128`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,11 +75,29 @@ impl std::str::FromStr for Cidr {
 /// One request of the client.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
-    OpenTun { name: String, mtu: u32 },
-    Addr { name: String, cidr: Cidr },
-    RouteAdd { name: String, prefix: Cidr },
-    RouteDel { name: String, prefix: Cidr },
-    Close { name: String },
+    Hello {
+        version: u32,
+    },
+    OpenTun {
+        name: String,
+        mtu: u32,
+        frames: Frames,
+    },
+    Addr {
+        name: String,
+        cidr: Cidr,
+    },
+    RouteAdd {
+        name: String,
+        prefix: Cidr,
+    },
+    RouteDel {
+        name: String,
+        prefix: Cidr,
+    },
+    Close {
+        name: String,
+    },
 }
 
 /// Why a line is not a command.
@@ -108,7 +158,17 @@ pub fn parse(line: &str) -> Result<Command, ProtocolError> {
     let err = |why: &str| Err(ProtocolError(why.to_string()));
     match words.as_slice() {
         [""] => err("empty command"),
-        ["open-tun", name, mtu] => {
+        ["hello", version] => match version.parse() {
+            Ok(version) => Ok(Command::Hello { version }),
+            Err(_) => err("hello takes a protocol version"),
+        },
+        ["hello", ..] => err("hello takes a protocol version"),
+        ["open-tun", name, mtu, mode @ ..] if mode.len() <= 1 => {
+            let frames = match mode {
+                [] => Frames::Plain,
+                [word] if Some(*word) == Frames::VnetHdr.word() => Frames::VnetHdr,
+                _ => return err("the only frame mode is vnet-hdr"),
+            };
             let mtu = mtu
                 .parse::<u32>()
                 .ok()
@@ -123,6 +183,7 @@ pub fn parse(line: &str) -> Result<Command, ProtocolError> {
             Ok(Command::OpenTun {
                 name: (*name).into(),
                 mtu,
+                frames,
             })
         }
         ["open-tun", ..] => err("open-tun takes a name and an mtu"),
@@ -167,7 +228,11 @@ impl Command {
     /// The command's line, newline included.
     pub fn encode(&self) -> String {
         match self {
-            Command::OpenTun { name, mtu } => format!("open-tun {name} {mtu}\n"),
+            Command::Hello { version } => format!("hello {version}\n"),
+            Command::OpenTun { name, mtu, frames } => match frames.word() {
+                Some(word) => format!("open-tun {name} {mtu} {word}\n"),
+                None => format!("open-tun {name} {mtu}\n"),
+            },
             Command::Addr { name, cidr } => format!("addr {name} {cidr}\n"),
             Command::RouteAdd { name, prefix } => format!("route-add {name} {prefix}\n"),
             Command::RouteDel { name, prefix } => format!("route-del {name} {prefix}\n"),
@@ -180,6 +245,8 @@ impl Command {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Reply {
     Ok,
+    /// `ok` with words: what `hello` offers, or the frame mode of an opened TUN.
+    OkWith(String),
     Err(String),
 }
 
@@ -187,6 +254,7 @@ impl Reply {
     pub fn encode(&self) -> String {
         match self {
             Reply::Ok => "ok\n".into(),
+            Reply::OkWith(words) => format!("ok {}\n", words.replace(['\n', '\r'], " ")),
             // A reply is one line whatever the error says.
             Reply::Err(why) => format!("err {}\n", why.replace(['\n', '\r'], " ")),
         }
@@ -195,10 +263,15 @@ impl Reply {
     pub fn parse(line: &str) -> Result<Reply, ProtocolError> {
         match line {
             "ok" => Ok(Reply::Ok),
-            _ => match line.strip_prefix("err ") {
-                Some(why) => Ok(Reply::Err(why.into())),
-                None => Err(ProtocolError(format!("unexpected reply {line:?}"))),
-            },
+            _ => {
+                if let Some(words) = line.strip_prefix("ok ") {
+                    Ok(Reply::OkWith(words.into()))
+                } else if let Some(why) = line.strip_prefix("err ") {
+                    Ok(Reply::Err(why.into()))
+                } else {
+                    Err(ProtocolError(format!("unexpected reply {line:?}")))
+                }
+            }
         }
     }
 }
@@ -263,7 +336,10 @@ mod tests {
             ("shell chisel0", "unknown command"),
             ("open-tun chisel0", "takes a name and an mtu"),
             ("open-tun chisel0 1400 extra", "vnet-hdr"),
-            ("open-tun chisel0 1400 vnet-hdr extra", "takes a name and an mtu"),
+            (
+                "open-tun chisel0 1400 vnet-hdr extra",
+                "takes a name and an mtu",
+            ),
             ("hello", "hello takes a protocol version"),
             ("hello two", "hello takes a protocol version"),
             ("hello 2 3", "hello takes a protocol version"),

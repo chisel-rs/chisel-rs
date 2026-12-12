@@ -11,7 +11,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::process::Command;
 
-use crate::protocol::Cidr;
+use crate::protocol::{Cidr, Frames};
 use crate::server::Backend;
 
 const TUN_DEVICE: &str = "/dev/net/tun";
@@ -19,6 +19,13 @@ const TUN_DEVICE: &str = "/dev/net/tun";
 const TUNSETIFF: libc::c_ulong = 0x4004_54ca;
 const IFF_TUN: libc::c_short = 0x0001;
 const IFF_NO_PI: libc::c_short = 0x1000;
+/// Each frame leads with a `virtio_net_hdr` (10 bytes, the kernel's default size).
+const IFF_VNET_HDR: libc::c_short = 0x4000;
+/// `_IOW('T', 208, unsigned int)`: which offloads the device may hand over (and take).
+const TUNSETOFFLOAD: libc::c_ulong = 0x4004_54d0;
+/// `TUN_F_CSUM | TUN_F_TSO4 | TUN_F_TSO6`: partial checksums, and large IPv4 and IPv6 TCP
+/// packets. Fixed here: the client names a frame mode, never these flags.
+const OFFLOADS: libc::c_ulong = 0x1 | 0x2 | 0x4;
 const IP_PATHS: [&str; 4] = ["/usr/sbin/ip", "/sbin/ip", "/usr/bin/ip", "/bin/ip"];
 
 /// `struct ifreq`, as far as `TUNSETIFF` reads it.
@@ -51,7 +58,7 @@ fn ip(args: &[&str]) -> io::Result<()> {
 }
 
 impl Backend for Linux {
-    fn open_tun(&mut self, name: &str, mtu: u32) -> io::Result<OwnedFd> {
+    fn open_tun(&mut self, name: &str, mtu: u32, frames: Frames) -> io::Result<OwnedFd> {
         let device = OpenOptions::new()
             .read(true)
             .write(true)
@@ -59,7 +66,10 @@ impl Backend for Linux {
             .open(TUN_DEVICE)?;
         let mut request = IfReq {
             name: [0; libc::IFNAMSIZ],
-            flags: IFF_TUN | IFF_NO_PI,
+            flags: match frames {
+                Frames::Plain => IFF_TUN | IFF_NO_PI,
+                Frames::VnetHdr => IFF_TUN | IFF_NO_PI | IFF_VNET_HDR,
+            },
             _rest: [0; 22],
         };
         let bytes = name.as_bytes();
@@ -69,6 +79,12 @@ impl Backend for Linux {
         request.name[..bytes.len()].copy_from_slice(bytes);
         // SAFETY: `request` is a live ifreq of the layout TUNSETIFF reads, and the fd is the open /dev/net/tun.
         if unsafe { libc::ioctl(device.as_raw_fd(), TUNSETIFF as _, &mut request) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: TUNSETOFFLOAD takes its flags by value, and the fd is the TUN just attached.
+        if frames == Frames::VnetHdr
+            && unsafe { libc::ioctl(device.as_raw_fd(), TUNSETOFFLOAD as _, OFFLOADS) } < 0
+        {
             return Err(io::Error::last_os_error());
         }
         // The device goes with its last descriptor, so a failure below drops `device` and it is gone.

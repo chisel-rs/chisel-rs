@@ -259,10 +259,11 @@ impl Tun {
         Tun { vnet: true, ..self }
     }
 
-    /// A device over `fd`, an open TUN that carries one packet per read and write (no
-    /// packet-information header): the descriptor the TUN helper's `open_tun` returns, for
-    /// the `name` and `mtu` it was asked for. The client takes the descriptor. A test double
-    /// is a datagram socket.
+    /// A device over `fd`, an open TUN without a packet-information header: the descriptor
+    /// the TUN helper's `open_tun` or `open_tun_offloaded` returns, for the `name` and `mtu`
+    /// it was asked for. The client takes the descriptor. The kernel says whether the TUN was
+    /// opened with `IFF_VNET_HDR`; if so, the device carries offloaded frames, so they are
+    /// never read as plain packets. A test double is a datagram socket (plain packets).
     pub fn from_fd(name: &str, mtu: usize, fd: OwnedFd) -> io::Result<Tun> {
         // SAFETY: plain fcntl calls on a descriptor we own.
         let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) };
@@ -271,12 +272,18 @@ impl Tun {
         {
             return Err(io::Error::last_os_error());
         }
-        Ok(Tun {
+        let mut req = IfReq::new("");
+        // SAFETY: `req` is a valid, initialised `struct ifreq` for this ioctl; on a descriptor
+        // that is not a TUN it fails and leaves `req` alone.
+        let vnet = unsafe { libc::ioctl(fd.as_raw_fd(), libc::TUNGETIFF as _, &mut req) } == 0
+            && i16::from_ne_bytes([req.data[0], req.data[1]]) & IFF_VNET_HDR != 0;
+        let tun = Tun {
             name: name.to_owned(),
             mtu,
             fd,
             vnet: false,
-        })
+        };
+        Ok(if vnet { tun.with_offload() } else { tun })
     }
 
     /// A device over `fd` like [`Tun::from_fd`], but one that carries a `virtio_net_hdr`
@@ -829,7 +836,7 @@ mod tests {
         assert!(tun.offloaded(), "the kernel refused IFF_VNET_HDR");
         let inherited = Tun::from_inherited_fd(tun.fd.as_raw_fd()).unwrap();
         assert!(inherited.offloaded());
-        assert_eq!(inherited.name(), name);        // crs-6jii: the TUN helper's descriptor reaches `from_fd`, which asks the kernel for
+        assert_eq!(inherited.name(), name); // crs-6jii: the TUN helper's descriptor reaches `from_fd`, which asks the kernel for
         // the frame mode rather than assume plain packets.
         let handed = Tun::from_fd(&name, 1400, tun.fd.try_clone().unwrap()).unwrap();
         assert!(handed.offloaded(), "from_fd read offloaded frames as plain");
