@@ -361,8 +361,8 @@ impl Policy for Rules<'_> {
         self.policy.allow_l3(packet, &self.own)
     }
 
-    fn reach(&mut self, packet: &Parsed) -> bool {
-        self.policy.reach_l3(packet)
+    fn inbound(&mut self, packet: &Parsed) -> bool {
+        self.policy.inbound_l3(packet)
     }
 
     fn limits(&mut self) -> Option<SessionLimits> {

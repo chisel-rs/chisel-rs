@@ -837,7 +837,7 @@ fn icmp_errors_are_rate_limited() {
 struct Rules {
     allow: Vec<Prefix>,
     own: Vec<IpAddr>,
-    reach: Vec<u16>,
+    inbound: Vec<u16>,
     asked: usize,
     /// What the next packet finds changed in the session's limits (a reload).
     limits: Option<SessionLimits>,
@@ -855,9 +855,9 @@ impl Policy for Rules {
         }
     }
 
-    fn reach(&mut self, packet: &Parsed) -> bool {
+    fn inbound(&mut self, packet: &Parsed) -> bool {
         self.asked += 1;
-        self.reach.contains(&packet.dst_port)
+        self.inbound.contains(&packet.dst_port)
     }
 
     fn limits(&mut self) -> Option<SessionLimits> {
@@ -965,11 +965,11 @@ fn a_narrowed_allow_stops_a_live_flow_both_ways() {
     assert!(e.admit_to_peer(&unreachable, t, &mut r).is_ok());
 }
 
-/// Check 5: the network starts a flow toward the peer only when `reach` permits it; then the
-/// peer's replies pass though its `allow` does not cover the remote end, until `reach` is
+/// Check 5: the network starts a flow toward the peer only when `inbound` permits it; then the
+/// peer's replies pass though its `allow` does not cover the remote end, until `inbound` is
 /// withdrawn.
 #[test]
-fn a_reach_rule_lets_the_network_start_a_flow_and_the_peer_answer_it() {
+fn an_inbound_rule_lets_the_network_start_a_flow_and_the_peer_answer_it() {
     let (mut e, mut r, t) = (engine(), rules(), Instant::now());
     let caller = Ipv4Addr::new(192, 0, 2, 7);
     let syn = tcp4(caller, 51000, CLIENT4, 22);
@@ -982,7 +982,7 @@ fn a_reach_rule_lets_the_network_start_a_flow_and_the_peer_answer_it() {
         e.admit_from_peer(&answer, t, &mut r),
         Err(DropReason::Denied)
     );
-    r.reach = vec![22];
+    r.inbound = vec![22];
     assert!(e.admit_to_peer(&syn, t, &mut r).is_ok());
     assert!(e.admit_from_peer(&answer, t, &mut r).is_ok());
     // The peer's answer opened no flow of its own: a later packet to that address on
@@ -1001,7 +1001,7 @@ fn a_reach_rule_lets_the_network_start_a_flow_and_the_peer_answer_it() {
     assert!(e.admit_from_peer(&misdirected, t, &mut r).is_err());
     let at_the_node = v4(ICMP, CLIENT4, SERVER4, &icmp(3, 3, 0, &syn));
     assert!(e.admit_from_peer(&at_the_node, t, &mut r).is_err());
-    r.reach.clear();
+    r.inbound.clear();
     assert_eq!(
         e.admit_from_peer(&answer, t, &mut r),
         Err(DropReason::Denied)
@@ -1016,13 +1016,13 @@ fn a_reach_rule_lets_the_network_start_a_flow_and_the_peer_answer_it() {
     );
 }
 
-/// An echo request from the network is a flow like any other: `reach` lets it in, and the
+/// An echo request from the network is a flow like any other: `inbound` lets it in, and the
 /// peer's echo reply out.
 #[test]
-fn a_reach_rule_lets_the_network_ping_the_peer() {
+fn an_inbound_rule_lets_the_network_ping_the_peer() {
     let (mut e, mut r, t) = (engine(), rules(), Instant::now());
     let caller = Ipv4Addr::new(192, 0, 2, 7);
-    r.reach = vec![0];
+    r.inbound = vec![0];
     let request = v4(ICMP, caller, CLIENT4, &icmp(8, 0, 9, b"hi"));
     let reply = v4(ICMP, CLIENT4, caller, &icmp(0, 0, 9, b"hi"));
     assert!(e.admit_to_peer(&request, t, &mut r).is_ok());
@@ -1038,7 +1038,7 @@ fn a_reach_rule_lets_the_network_ping_the_peer() {
 #[test]
 fn flows_the_network_starts_are_bounded_too() {
     let (mut e, mut r, t) = (small(2), rules(), Instant::now());
-    r.reach = vec![22];
+    r.inbound = vec![22];
     let caller = Ipv4Addr::new(192, 0, 2, 7);
     for port in 1..=50 {
         assert!(
@@ -1046,15 +1046,15 @@ fn flows_the_network_starts_are_bounded_too() {
                 .is_ok()
         );
     }
-    r.reach.clear();
+    r.inbound.clear();
     let answered = (1..=50)
         .filter(|port| {
             e.admit_from_peer(&tcp4(CLIENT4, 22, caller, *port), t, &mut r)
                 .is_ok()
         })
         .count();
-    assert_eq!(answered, 0, "reach withdrawn");
-    r.reach = vec![22];
+    assert_eq!(answered, 0, "inbound withdrawn");
+    r.inbound = vec![22];
     let answered = (1..=50)
         .filter(|port| {
             e.admit_from_peer(&tcp4(CLIENT4, 22, caller, *port), t, &mut r)

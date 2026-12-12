@@ -216,8 +216,10 @@ impl Engine {
         if self.inbound.inbound(&parsed, now) {
             let holds = match parsed.quoted {
                 // An error goes to the quoted flow's other end alone, while the grant holds.
-                Some(quoted) => parsed.dst == quoted.src && policy.reach(&Parsed::of_flow(quoted)),
-                None => policy.reach(&parsed.reversed()),
+                Some(quoted) => {
+                    parsed.dst == quoted.src && policy.inbound(&Parsed::of_flow(quoted))
+                }
+                None => policy.inbound(&parsed.reversed()),
             };
             if holds {
                 return Ok(parsed);
@@ -257,7 +259,7 @@ impl Engine {
             }
             return Ok(parsed);
         }
-        if policy.reach(&parsed) {
+        if policy.inbound(&parsed) {
             self.inbound.outbound(&parsed, now);
             return Ok(parsed);
         }

@@ -426,7 +426,7 @@ impl LivePolicy {
 
     /// Check 5 of 0019 §6: whether the network behind the server may start the flow an L3
     /// packet toward the client opens: an `inbound` entry in the identity's own entry.
-    pub(crate) fn reach_l3(&mut self, packet: &Parsed) -> bool {
+    pub(crate) fn inbound_l3(&mut self, packet: &Parsed) -> bool {
         self.refresh();
         self.current
             .as_ref()

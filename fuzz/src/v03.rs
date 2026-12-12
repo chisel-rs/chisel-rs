@@ -370,7 +370,7 @@ impl chisel_tunnel::l3::Policy for FuzzRules {
         allowed.then_some(()).ok_or(DropReason::Denied)
     }
 
-    fn reach(&mut self, packet: &chisel_tunnel::l3::Parsed) -> bool {
+    fn inbound(&mut self, packet: &chisel_tunnel::l3::Parsed) -> bool {
         packet.dst_port == 22 && !FuzzRules::own(packet.src)
     }
 }

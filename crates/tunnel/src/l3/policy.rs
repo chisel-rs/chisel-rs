@@ -18,8 +18,8 @@ pub trait Policy {
     fn allow(&mut self, packet: &Parsed) -> Result<(), DropReason>;
 
     /// Check 5: whether the network behind the node may start the flow `packet`, toward the
-    /// peer, opens: a `reach` rule.
-    fn reach(&mut self, packet: &Parsed) -> bool;
+    /// peer, opens: an `inbound` entry of the peer's (never `reach`, a grant to the peer).
+    fn inbound(&mut self, packet: &Parsed) -> bool;
 
     /// The session's protocols and rate when they changed since the last call (a reload);
     /// `None`: unchanged. Asked before each packet is judged.
