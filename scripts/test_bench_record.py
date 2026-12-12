@@ -11,14 +11,14 @@ import unittest
 from pathlib import Path
 
 from script_module import load_script
-from test_readme_perf import vpn_results
+from test_readme_perf import bench, vpn_results
 
 ROOT = Path(__file__).resolve().parent.parent
 br = load_script(ROOT / "scripts" / "bench-record")
 
 RUN = {
     "databaseId": 123, "url": "https://github.com/o/r/actions/runs/123", "workflowName": "Nightly",
-    "headBranch": "dev", "headSha": "a" * 40, "createdAt": "2026-12-11T10:00:00Z",
+    "headBranch": "dev", "headSha": "a" * 40, "createdAt": "2026-12-11T10:00:00Z", "event": "schedule",
 }
 
 
@@ -33,9 +33,11 @@ class Record(unittest.TestCase):
         self.vpn = self.root / "docs" / "bench" / "vpn-compare.md"
         self.vpn.write_text("# t\n<!-- VPNBENCH:START -->\nold\n<!-- VPNBENCH:END -->\ntail\n")
         self.perf = self.root / "docs" / "perf.md"
-        self.perf.write_text("# p\n<!-- LATEST:START -->\nold\n<!-- LATEST:END -->\ntail\n")
+        self.perf.write_text("# p\n<!-- PERF:START -->\nold\n<!-- PERF:END -->\n"
+                             "<!-- LATEST:START -->\nold\n<!-- LATEST:END -->\ntail\n")
+        self.latest = self.root / "docs" / "bench" / "latest.json"
         self.readme = self.root / "README.md"
-        self.readme.write_text("# r\n<!-- VPN:START -->\nstale\n<!-- VPN:END -->\n")
+        self.readme.write_text("# r\n<!-- PERF:START -->\nold\n<!-- PERF:END -->\n<!-- VPN:START -->\nstale\n<!-- VPN:END -->\n")
 
     def history(self):
         return self.root / "docs" / "bench" / "history" / "2026-12-11-123.md"
@@ -57,12 +59,42 @@ class Record(unittest.TestCase):
         self.assertIn("tail\n", self.vpn.read_text())
         self.assertNotIn("old", self.vpn.read_text())
 
+    def bench_artifacts(self):
+        results = self.artifacts / "bench-results"
+        results.mkdir()
+        (results / "bench.md").write_text("| BENCH |\n")
+        (results / "bench.json").write_text(json.dumps(bench()))
+
     def test_a_bench_run_updates_perf_md(self):
-        (self.artifacts / "bench.md").write_text("| BENCH |\n")
+        self.bench_artifacts()
         written = br.record(self.root, RUN, self.artifacts)
-        self.assertEqual(set(written), {self.history(), self.perf})
+        self.assertIn(self.perf, written)
         self.assertIn("| BENCH |", self.perf.read_text())
         self.assertIn("a" * 12, self.perf.read_text())
+
+    def test_a_bench_run_becomes_the_recorded_comparison_in_one_step(self):
+        self.bench_artifacts()
+        written = br.record(self.root, RUN, self.artifacts)
+        self.assertEqual(set(written), {self.history(), self.perf, self.latest, self.readme})
+        recorded = json.loads(self.latest.read_text())
+        self.assertEqual(recorded["run"], {"id": "123", "sha": "a" * 40, "event": "schedule",
+                                           "branch": "dev", "date": "2026-12-11"})
+        self.assertEqual(recorded["metrics"], bench()["metrics"])
+        for doc in (self.readme, self.perf):
+            block = doc.read_text().split("<!-- PERF:START -->")[1].split("<!-- PERF:END -->")[0]
+            self.assertIn("actions/runs/123", block)
+        self.assertIn("stale", self.readme.read_text())  # a Bench run says nothing about the VPN
+
+    def test_a_bench_run_without_its_report_is_an_error(self):
+        (self.artifacts / "bench.md").write_text("| BENCH |\n")
+        with self.assertRaisesRegex(SystemExit, "bench.json"):
+            br.record(self.root, RUN, self.artifacts)
+
+    def test_a_baseline_bench_run_leaves_the_recorded_comparison(self):
+        self.bench_artifacts()
+        self.assertEqual(br.record(self.root, RUN, self.artifacts, history_only=True), [self.history()])
+        self.assertFalse(self.latest.exists())
+        self.assertNotIn("actions/runs/123", self.perf.read_text())
 
     def test_a_baseline_run_goes_to_history_alone(self):
         (self.artifacts / "vpn-bench.md").write_text("TABLE\n")
