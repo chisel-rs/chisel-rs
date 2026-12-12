@@ -12,6 +12,10 @@ Read the rows by what they are, not by their names. The row ids are kept as they
 - **`vpn-tun` is the VPN.** A real TUN device with an address, routes and ICMP, for every program on
   the machine. It is the like-for-like comparison with **WireGuard (kernel)** and **Tailscale
   kernel**, which are interfaces too.
+- **`vpn-l3` is the VPN's L3 packet mode** ([vpn.md](../vpn.md#10-the-l3-packet-mode)), off by default:
+  a TUN device at **each** end and IPv6 packets over QUIC datagrams, so both kernels run TCP and no
+  userspace stack is in the path. `vpn-tun` has a TUN on the client only and carries IPv4, so the two
+  differ in more than the transport. It is the closer comparison with WireGuard (kernel).
 - **`vpn-socks` is not a VPN.** It is a SOCKS5 proxy whose connections are routed over the mesh by a
   userspace TCP/IP stack: no interface, no ICMP, and only the programs pointed at the proxy use it.
   It matches **Tailscale userspace**, which is also a userspace stack with a SOCKS5 server, and is
@@ -21,7 +25,7 @@ Read the rows by what they are, not by their names. The row ids are kept as they
 - **WireGuard (kernel)** and **OpenVPN** are interfaces; **ssh socks** is a SOCKS5 proxy over one
   SSH connection.
 - **`+ext`, `+require-pq` and `+classical`** are a chisel-rs row with only its key exchange changed
-  (see [vpn-bench.md](../vpn-bench.md)).
+  (see [vpn-bench.md](../vpn-bench.md)); `+offload` and `+jumbo` change how the TUN device is opened.
 
 <!-- VPNBENCH:START -->
 Run [49017796776](https://github.com/chisel-rs/chisel-rs/actions/runs/49017796776) of the Nightly workflow, 2026-12-12, from `dev`, measuring commit `ca0a2a71079e`, on a GitHub-hosted runner. A shared runner is noisy: read the ratios, not the digits.
