@@ -13,7 +13,6 @@ RELEASE = load_script(ROOT / "scripts" / "release-version")
 workspace_version = RELEASE.workspace_version
 
 
-
 def read(name):
     return (ROOT / name).read_text()
 

@@ -4,10 +4,14 @@
 usage: bench-record RUN_ID [--history-only] [--pr]
 
 Downloads the artifacts of a Bench or Bench-VPN (Nightly, vpn-bench) run with `gh` and writes
-docs/bench/history/YYYY-MM-DD-<run>.md and the latest tables: docs/bench/vpn-compare.md and the
-README's VPN table for a VPN run, the "Latest run" block of docs/perf.md for a Bench run. --history-only writes the
-history file alone, for a baseline that must not become the latest numbers. --pr commits the
-files on a bench/<run> branch from origin/dev and opens the pull request.
+docs/bench/history/YYYY-MM-DD-<run>.md and the latest tables:
+
+  VPN run    docs/bench/vpn-compare.md and the README's VPN table
+  Bench run  docs/bench/latest.json, the README and perf.md tables generated from it, and
+             perf.md's "Latest run" block
+
+--history-only writes the history file alone, for a baseline that must not become the latest
+numbers. --pr commits the files on a bench/<run> branch from origin/dev and opens the pull request.
 
 The workflows cannot open that pull request themselves: the repository does not let Actions
 create pull requests, and a token that pushes would need more than reading.
@@ -43,6 +47,9 @@ def record(root, run, artifacts, history_only=False):
             break
     else:
         raise SystemExit(f"bench-record: no {' or '.join(KINDS)} in the run's artifacts")
+    report = path.with_name("bench.json")
+    if result == "bench.md" and not history_only and not report.is_file():
+        raise SystemExit("bench-record: the run's artifacts have bench.md but no bench.json beside it")
     sha_file = find(artifacts, "vpn-bench-sha.txt")
     sha = sha_file.read_text().strip() if sha_file else run["headSha"]
     date = run["createdAt"][:10]
@@ -63,6 +70,13 @@ def record(root, run, artifacts, history_only=False):
         if markers == "VPNBENCH":
             table = readme_perf.vpn_block(latest.read_text())
             written.append(rewrite(Path(root) / "README.md", readme_perf.VPN_START, readme_perf.VPN_END, table))
+        else:
+            data = json.loads(report.read_text())
+            written.append(readme_perf.save_latest(Path(root), data, run["databaseId"], run))
+            for doc_path, table in readme_perf.perf_blocks(Path(root), data).items():
+                rewrite(doc_path, readme_perf.START, readme_perf.END, table)
+                if doc_path not in written:
+                    written.append(doc_path)
     except Missing as e:
         raise SystemExit(f"bench-record: {e}")
     return written
@@ -86,7 +100,7 @@ def main(argv=None):
     parser.add_argument("--pr", action="store_true")
     args = parser.parse_args(argv)
     root = Path(__file__).resolve().parent.parent
-    fields = "databaseId,url,workflowName,headBranch,headSha,createdAt"
+    fields = "databaseId,url,workflowName,headBranch,headSha,createdAt,event"
     run = json.loads(sh("gh", "run", "view", args.run_id, "-R", REPO, "--json", fields))
     branch = f"bench/{run['databaseId']}"
     if args.pr:

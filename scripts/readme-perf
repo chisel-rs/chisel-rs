@@ -9,7 +9,7 @@ README.md's VPN table comes from the Bench-VPN results bench-record spliced into
 docs/bench/vpn-compare.md, between <!-- VPNBENCH:START --> and <!-- VPNBENCH:END -->.
 
   --import RUN_ID  download that run's bench-results artifact with `gh` and record it as
-                   docs/bench/latest.json (then run --write).
+                   docs/bench/latest.json (then run --write). bench-record does both.
   --write          rewrite the blocks between <!-- PERF:START --> and <!-- PERF:END --> in
                    README.md and docs/perf.md, and between <!-- VPN:START --> and
                    <!-- VPN:END --> in README.md.
@@ -242,11 +242,23 @@ def import_run(root, run_id):
     with tempfile.TemporaryDirectory() as tmp:
         gh("run", "download", run_id, "-n", "bench-results", "-D", tmp)
         data = json.loads((Path(tmp) / "bench.json").read_text())
-    data["run"] = {"id": run_id, "sha": view["headSha"], "event": view["event"],
+    save_latest(root, data, run_id, view)
+
+
+def save_latest(root, data, run_id, view):
+    """Record a bench.json, with the run that produced it (as `gh run view --json` gives it), as
+    docs/bench/latest.json; the path written."""
+    data["run"] = {"id": str(run_id), "sha": view["headSha"], "event": view["event"],
                    "branch": view["headBranch"], "date": view["createdAt"][:10]}
     out = root / "docs" / "bench" / "latest.json"
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(data, indent=2) + "\n")
+    return out
+
+
+def perf_blocks(root, data):
+    """{doc: its block between the PERF markers} for a recorded Bench run."""
+    return {root / "README.md": readme_block(data), root / "docs" / "perf.md": perf_block(data)}
 
 
 def main():
@@ -268,7 +280,7 @@ def main():
     except subprocess.CalledProcessError as e:
         return fail("readme-perf", f"gh failed: {e.stderr.strip()}")
     readme = args.root / "README.md"
-    blocks = {readme: readme_block(data), args.root / "docs" / "perf.md": perf_block(data)}
+    blocks = perf_blocks(args.root, data)
     if not (args.write or args.check):
         print(blocks[readme])
         return 0
