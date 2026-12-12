@@ -106,7 +106,8 @@ both say so. Not gated: `lossy` (identical builds differ there by several times)
 path), and rows the baseline cannot run, such as a new mode (the report lists them). A baseline
 that does not build fails the gate as "nothing to compare". Record a run to move the baseline. A
 run dispatched with `build_ref` is not gated. A scheduled run uses the default branch's workflow
-and history.
+and history. The gate's checks against a real baseline are in
+[bench/vpn-gate.md](bench/vpn-gate.md).
 
 **Pull requests.** Label one `perf` to run the `lan` profile's chisel-rs rows on `dev` and on the
 pull request's head (the Bench workflow). One comment holds the before and after table and is
