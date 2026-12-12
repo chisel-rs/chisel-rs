@@ -102,6 +102,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "l3_packets"
+path = "fuzz_targets/l3_packets.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "identities"
 path = "fuzz_targets/identities.rs"
 test = false
