@@ -975,14 +975,26 @@ impl Server {
             self.config.require_pq,
             &self.log,
         );
-        let listener = match bind(host, port).await {
-            Ok(listener) => listener,
+        let (listener, addr, quic) = match bind_serving(host, port, |udp| {
+            if !self.config.quic {
+                return Ok(None);
+            }
+            crate::quic::Quic::start(
+                udp,
+                self.config.quic_advertise.clone(),
+                self.config.require_pq,
+                self.log.clone(),
+            )
+            .map(Some)
+        })
+        .await
+        {
+            Ok(bound) => bound,
             Err(e) => {
                 stop_watchers();
-                return Err(Error::Listen(e));
+                return Err(e);
             }
         };
-        let addr = listener.local_addr().map_err(Error::Listen)?;
         let proto = if tls.is_some() { "https" } else { "http" };
         info!(self.log, "Listening on {proto}://{host}:{port}{extra}");
         if let Some(vpn) = &self.vpn {
@@ -1031,6 +1043,9 @@ impl Server {
                 }
                 Err(e) => {
                     stop_watchers();
+                    if let Some(quic) = &quic {
+                        quic.close();
+                    }
                     return Err(Error::Listen(e));
                 }
             }
@@ -1048,26 +1063,9 @@ impl Server {
             let warnings = tokio::spawn(admin.clone().warn_hourly(self.log.clone()));
             offer_tasks.lock().unwrap().push(warnings);
         }
-        let quic = if self.config.quic {
-            let udp = SocketAddr::new(addr.ip(), addr.port());
-            match crate::quic::Quic::start(
-                udp,
-                self.config.quic_advertise.clone(),
-                self.config.require_pq,
-                self.log.clone(),
-            ) {
-                Ok(quic) => {
-                    info!(self.log, "QUIC listening on udp://{}", quic.local_addr());
-                    Some(quic)
-                }
-                Err(e) => {
-                    stop_watchers();
-                    return Err(Error::Listen(std::io::Error::other(e)));
-                }
-            }
-        } else {
-            None
-        };
+        if let Some(quic) = &quic {
+            info!(self.log, "QUIC listening on udp://{}", quic.local_addr());
+        }
         let options = session::Options {
             quic: quic.clone(),
             keepalive: self.config.keepalive,
@@ -1457,6 +1455,32 @@ async fn bind(host: &str, port: &str) -> std::io::Result<tokio::net::TcpListener
     chisel_tunnel::listen::tcp(&format!("{host}:{port}")).await
 }
 
+/// Listen on `host:port`, then bind the UDP side (QUIC) to the same port number with `udp`, which
+/// answers `Ok(None)` when there is none; the address it listens on comes with it. With port `0` the OS picks the TCP port, and the UDP
+/// port of that number can belong to someone else, so another port is picked (the busy one is
+/// held until the next is bound, so it is never picked twice). A port that was named is tried
+/// once.
+async fn bind_serving<Q>(
+    host: &str,
+    port: &str,
+    mut udp: impl FnMut(SocketAddr) -> Result<Option<Q>, String>,
+) -> Result<(tokio::net::TcpListener, SocketAddr, Option<Q>), Error> {
+    const AUTOMATIC_ATTEMPTS: usize = 16;
+    let attempts = if port == "0" { AUTOMATIC_ATTEMPTS } else { 1 };
+    let mut busy = Vec::new();
+    loop {
+        let listener = bind(host, port).await.map_err(Error::Listen)?;
+        let addr = listener.local_addr().map_err(Error::Listen)?;
+        match udp(addr) {
+            Ok(quic) => return Ok((listener, addr, quic)),
+            Err(e) if busy.len() + 1 >= attempts => {
+                return Err(Error::Listen(std::io::Error::other(e)));
+            }
+            Err(_) => busy.push(listener),
+        }
+    }
+}
+
 /// Listen for an offer proxy on `[ADDR:]PORT`, by default on `127.0.0.1`. Anyone who can
 /// reach the port is `@local` (decision 0013 §5), so an address that is not loopback is warned
 /// about.
@@ -1574,7 +1598,44 @@ fn with_acme(
 
 #[cfg(test)]
 mod tests {
-    use super::{Config, Server, User, capabilities};
+    use super::{Config, Server, User, bind_serving, capabilities};
+
+    /// crs-ik9j: with port `0` the OS picks the TCP port, and the UDP port of that number can
+    /// belong to someone else (another test's socket, another process). Starting the server then
+    /// failed, flaking `crates/client/tests/quic.rs`. It must take another port instead.
+    #[tokio::test]
+    async fn an_automatic_port_is_picked_again_when_its_udp_twin_is_taken() {
+        let mut tried = Vec::new();
+        let (listener, _, quic) = bind_serving("127.0.0.1", "0", |udp| {
+            tried.push(udp);
+            if tried.len() == 1 {
+                Err("Address already in use".to_owned())
+            } else {
+                Ok(Some(udp))
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(tried.len(), 2);
+        assert_ne!(tried[0], tried[1]);
+        assert_eq!(quic, Some(listener.local_addr().unwrap()));
+    }
+
+    /// A port the operator named is theirs to fix: no other port is served instead.
+    #[tokio::test]
+    async fn a_named_port_whose_udp_twin_is_taken_is_an_error() {
+        let named = super::bind("127.0.0.1", "0").await.unwrap();
+        let port = named.local_addr().unwrap().port().to_string();
+        drop(named);
+        let mut tries = 0;
+        let result = bind_serving::<()>("127.0.0.1", &port, |_| {
+            tries += 1;
+            Err("Address already in use".to_owned())
+        })
+        .await;
+        assert!(result.is_err());
+        assert_eq!(tries, 1);
+    }
 
     /// Decision 0006 §6: the server implements `identity` only when it has an identities file.
     #[test]
