@@ -1,6 +1,7 @@
 # 0023: The control plane, a self-hostable multi-tenant service for fleets and teams (v0.8)
 
-Status: proposed (bead crs-jnep.12, epic crs-jnep). Design only: no code until the maintainer accepts it and
+Status: proposed, with the maintainer's answers of 2026-12-12 (bead crs-jnep.12, epic crs-jnep; decision log at
+the end): eight of the ten questions are decided, two wait. Design only: no code until the maintainer accepts it and
 the beads of "Implementation order" are taken. It is the service that [0010](0010-gui.md) §15 recommends and
 that the maintainer made the GUI's MVP on 2026-12-12: a separate, self-hostable, multi-tenant service that
 operators sign in to, that hosts the fleet model's revisions and the team's workflow, acts as a store and
@@ -132,6 +133,13 @@ form a co-signer compiles), so moving to C later is pushing those trees into rep
 stays the proposer's workspace (a directory, usually under version control), and the service keeps the
 revisions it was given. Drafts and editing in the browser come with C (slice C8).
 
+**SQLite is the service's own index and state, not a new format for anything chisel already defines.** It
+holds tenants, operators, roles, sign-in sessions, proposals and approvals, rollout state, status reports and
+the audit. The fleet model, bundles and signed releases keep their JSON and on-disk forms byte for byte
+(0015 §5, 0021 §3, §4, §12) and are stored as blobs, so a revision or a release taken out of the service is
+the same file an operator's CLI made. **The storage engine changes no wire format**: nodes, CLIs and stores
+see exactly the bytes they would see with no control plane.
+
 #### 2.4 Sign-in
 
 | | **A. SSH key or OpenSSH certificate, through the `chisel` CLI** | B. OIDC with the tenant's identity provider | C. Passkeys | D. Passwords |
@@ -259,6 +267,12 @@ This is the complete list. Anything not here is a bug in the service.
 | the service's audit (§9) | yes, append-only | yes | |
 | the address and timing of each node's and browser's connection | in logs, for a retention period | yes | the service sees who is online, from where and when |
 | later, as a carrier (C6): who relayed to which node, when, how many bytes | in the audit | yes | **never** the nested session's content (0020 §4) |
+
+**Where each kind of data lives** (decided 2026-12-12, §2.3): the service's own records above (tenants,
+operators, memberships, sessions, tokens, proposals, signatures collected, approvals, node records, rollout
+state, status reports, the audit) are rows in SQLite. Model revisions, release candidates, release parts and
+halts are blobs in the blob directory, in their unchanged JSON and on-disk forms, addressed by hash. No wire
+format depends on the storage engine.
 
 **Never stored or seen:** any private key (operators', nodes', a CA's, sealing keys); any node secret (0015
 §6: nothing secret is pushable, so no release contains one); a node's local-only config; the content of an
@@ -574,31 +588,41 @@ desktop and phone apps.
 
 ### 13. Open questions, with a recommendation each
 
+The maintainer answered on 2026-12-12 (decision log at the end). Numbers are this section's; the pull
+request's list ordered the same ten questions differently, and the log gives both.
+
 Inherited from 0010 (its revision 2 numbers them 3, 4, 6, 7 and 8; its list ends at 8):
 
-1. **A hosted control plane** (0010 question 3). Recommended: designed for (§10) and not built in the MVP;
-   whether anyone runs one is an operations and cost decision, taken after the MVP.
-2. **Where the code lives** (0010 question 4). Recommended: this repository, in its own Cargo workspace at
-   `apps/control-plane`, with its own lock file and dependency checks; split into a separate repository when
-   its release rhythm parts from chisel's (§2.2). This refines 0010 §15.7's recommendation of a separate
-   repository, for the MVP's month only.
-3. **May a tenant let the control plane sign for it** (0010 question 6)? Recommended: no. If it is ever
-   wanted, only as one signer among at least two with a person as the other, and never in a hosted service.
-4. **Does the control plane hold the model in the clear** (0010 question 7)? Recommended: yes, self-hosted and
-   hosted alike, stated plainly (§5, §10); it is what makes review in the browser possible, and the model
-   holds no secret and no key.
-5. **Signing from a browser** (0010 question 8). Recommended: not now (§6.3).
+1. **A hosted control plane** (0010 question 3). **Decided, as recommended:** designed for (§10) and not built
+   in the MVP; whether anyone runs one is an operations and cost decision, taken after the MVP.
+2. **Where the code lives** (0010 question 4). **Decided, as recommended:** this repository, in its own Cargo
+   workspace at `apps/control-plane`, with its own lock file and dependency checks; split into a separate
+   repository when its release rhythm parts from chisel's (§2.2). This refines 0010 §15.7's recommendation
+   of a separate repository.
+3. **May a tenant let the control plane sign for it** (0010 question 6)? **Decided, as recommended:** no, the
+   control plane never signs.
+4. **Does the control plane hold the model in the clear** (0010 question 7)? **Open.** Recommended: yes,
+   self-hosted and hosted alike, stated plainly (§5, §10); it is what makes review in the browser possible,
+   and the model holds no secret and no key. In plain words: whoever runs the service, or breaks into it, can
+   read each fleet's structure (which nodes exist, how they are grouped and linked, and who may reach what),
+   but no key, no password and nothing that lets them change a node. The alternative, encrypting the model so
+   that only operators' CLIs can read it, would leave the browser nothing to show but node status.
+5. **Signing from a browser** (0010 question 8). **Decided, as recommended:** not now (§6.3).
 
 New in this record:
 
-6. **Sign-in for the MVP** (§2.4). Recommended: SSH key or OpenSSH certificate through the CLI only; OIDC and
-   passkeys in C7, straight after the MVP.
-7. **Storage** (§2.3). Recommended: SQLite and a blob directory behind a storage trait; PostgreSQL in C10.
-8. **Staging without D6** (§6.4). Recommended: allow the fallback of staging by publication, marked in the
-   browser, only until D6 lands.
-9. **The CLI's command group.** Recommended: `chisel cp …` (`login`, `propose`, `sign`, `halt`, `enrol`),
-   beside `chisel admin …`, decided finally in C1.
-10. **Status report retention.** Recommended: 30 days of history by default, configurable per tenant.
+6. **Sign-in for the MVP** (§2.4). **Decided, as recommended:** SSH key or OpenSSH certificate through the
+   CLI only; OIDC and passkeys in C7, straight after the MVP.
+7. **Storage** (§2.3). **Decided, as recommended:** SQLite and a blob directory behind a storage trait;
+   PostgreSQL in C10. SQLite holds only the service's own index and state; the model, bundles and releases
+   keep their JSON and on-disk forms as blobs, and no wire format changes (§2.3, §5).
+8. **Staging without D6** (§6.4). **Decided, as recommended:** staging by publication is allowed, marked in
+   the browser as weaker, only until D6 lands.
+9. **The CLI's command group.** **Open.** Recommended: `chisel cp …` (`login`, `propose`, `sign`, `halt`,
+   `enrol`), beside `chisel admin …`; `cp` stands for control plane.
+   The spelled-out alternative is `chisel control …`, at the cost of a longer command for every use.
+10. **Status report retention.** **Decided, as recommended:** 30 days of history by default, configurable
+    per tenant.
 
 ## Consequences
 
@@ -613,3 +637,20 @@ New in this record:
 - The MVP's date depends on the fleet slices (apply, D1 to D4, D6) more than on the control plane's own.
 - New code: a Rust service with a database, an HTTP framework and sign-in, kept out of the tunnel's
   workspace; one hook slice in `chisel_rs`; a few `chisel cp` commands; an extension to `chisel join`.
+
+## Decision log
+
+**2026-12-12, the maintainer's answers.** Numbered as in the pull request, beside this record's §13 number:
+
+| PR | §13 | Question | Answer |
+|---|---|---|---|
+| 1 | 2 | where the code lives | as recommended: this repository, its own Cargo workspace at `apps/control-plane` |
+| 2 | 6 | sign-in for the MVP | as recommended: SSH key or OpenSSH certificate through the CLI only |
+| 3 | 7 | storage | as recommended: SQLite plus a blob directory behind a storage trait; SQLite is only the service's index and state, the model, bundles and releases stay JSON and on-disk forms as blobs, no wire format changes (§2.3, §5 clarified) |
+| 4 | 8 | staging without D6 | as recommended: staging by publication until D6, marked weaker in the browser |
+| 5 | 1 | a hosted control plane | as recommended: designed for, not built |
+| 6 | 3 | may the control plane sign | as recommended: never |
+| 7 | 4 | the model held in the clear | **open**: the maintainer asked what it means; §13 item 4 now says it in plain words |
+| 8 | 5 | signing from a browser | as recommended: not now |
+| 9 | 9 | the CLI's command group | **open**: the maintainer asked what `cp` stands for; §13 item 9 answers and offers `chisel control` |
+| 10 | 10 | status report retention | as recommended: 30 days |
