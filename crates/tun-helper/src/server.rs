@@ -222,7 +222,8 @@ pub fn serve_connection(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::client::Helper;
+    use crate::client::{Hello, Helper};
+    use crate::protocol::Frames;
     use std::sync::{Arc, Mutex};
     use std::thread;
 
@@ -234,11 +235,12 @@ pub(crate) mod tests {
     }
 
     impl Backend for Fake {
-        fn open_tun(&mut self, name: &str, mtu: u32) -> io::Result<OwnedFd> {
+        fn open_tun(&mut self, name: &str, mtu: u32, frames: Frames) -> io::Result<OwnedFd> {
+            let mode = frames.word().map(|w| format!(" {w}")).unwrap_or_default();
             self.calls
                 .lock()
                 .unwrap()
-                .push(format!("open-tun {name} {mtu}"));
+                .push(format!("open-tun {name} {mtu}{mode}"));
             let (ours, theirs) = UnixStream::pair()?;
             self.ends.lock().unwrap().push(ours);
             Ok(theirs.into())
@@ -424,6 +426,59 @@ pub(crate) mod tests {
                 .unwrap()
                 .contains(&"route-del chisel0 192.168.0.0/16".to_string())
         );
+    }
+
+    /// crs-6jii: a client that asks for offloaded frames gets a device opened with
+    /// `IFF_VNET_HDR`, and the reply says so beside the descriptor.
+    #[test]
+    fn an_offloaded_tun_is_asked_of_the_backend_and_the_reply_names_its_mode() {
+        let (helper, fake, handle) = connect(allowing_me());
+        let _fd = helper.open_tun_offloaded("chisel0", 1400).unwrap();
+        let _plain = helper.open_tun("chisel1", 1400).unwrap();
+        assert_eq!(
+            fake.calls.lock().unwrap().as_slice(),
+            ["open-tun chisel0 1400 vnet-hdr", "open-tun chisel1 1400"]
+        );
+        assert_eq!(
+            helper.raw_reply("open-tun chisel2 1400 vnet-hdr\n").unwrap().1,
+            "vnet-hdr"
+        );
+        drop(helper);
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn hello_names_the_protocol_version_and_offloaded_frames() {
+        let (helper, _fake, handle) = connect(allowing_me());
+        assert_eq!(
+            helper.hello().unwrap(),
+            Hello {
+                version: 2,
+                vnet_hdr: true
+            }
+        );
+        drop(helper);
+        handle.join().unwrap();
+    }
+
+    /// A client newer than the helper is told which versions the helper speaks, rather than
+    /// sending it commands it would read another way.
+    #[test]
+    fn a_client_of_another_protocol_version_is_refused_by_name() {
+        let (helper, fake, handle) = connect(allowing_me());
+        for version in ["3", "1", "0"] {
+            let error = helper
+                .raw(&format!("hello {version}\n"))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains(&format!("protocol {version}")) && error.contains("speaks 2"),
+                "{error}"
+            );
+        }
+        drop(helper);
+        handle.join().unwrap();
+        assert!(fake.calls.lock().unwrap().is_empty());
     }
 
     #[test]

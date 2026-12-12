@@ -220,6 +220,8 @@ mod tests {
             "route-add chisel0 10.0.0.0/8",
             "route-del chisel0 fd00::/8",
             "close chisel0",
+            "open-tun chisel0 1400 vnet-hdr",
+            "hello 2",
         ] {
             let command = parse(line).unwrap_or_else(|e| panic!("{line}: {e}"));
             assert_eq!(command.encode(), format!("{line}\n"));
@@ -232,9 +234,19 @@ mod tests {
             parse("open-tun chisel0 1400").unwrap(),
             Command::OpenTun {
                 name: "chisel0".into(),
-                mtu: 1400
+                mtu: 1400,
+                frames: Frames::Plain,
             }
         );
+        assert_eq!(
+            parse("open-tun chisel0 1400 vnet-hdr").unwrap(),
+            Command::OpenTun {
+                name: "chisel0".into(),
+                mtu: 1400,
+                frames: Frames::VnetHdr,
+            }
+        );
+        assert_eq!(parse("hello 2").unwrap(), Command::Hello { version: 2 });
         assert_eq!(
             parse("route-add chisel0 10.0.0.0/8").unwrap(),
             Command::RouteAdd {
@@ -250,7 +262,11 @@ mod tests {
             ("", "empty"),
             ("shell chisel0", "unknown command"),
             ("open-tun chisel0", "takes a name and an mtu"),
-            ("open-tun chisel0 1400 extra", "takes a name and an mtu"),
+            ("open-tun chisel0 1400 extra", "vnet-hdr"),
+            ("open-tun chisel0 1400 vnet-hdr extra", "takes a name and an mtu"),
+            ("hello", "hello takes a protocol version"),
+            ("hello two", "hello takes a protocol version"),
+            ("hello 2 3", "hello takes a protocol version"),
             ("open-tun chisel0 100", "mtu"),
             ("open-tun chisel0 99999", "mtu"),
             ("open-tun chisel0 big", "mtu"),
@@ -299,5 +315,16 @@ mod tests {
         assert_eq!(err.encode(), "err not allowed\n");
         assert_eq!(Reply::parse("err not allowed").unwrap(), err);
         assert!(Reply::parse("maybe").is_err());
+        let said = Reply::OkWith("2 vnet-hdr".into());
+        assert_eq!(said.encode(), "ok 2 vnet-hdr\n");
+        assert_eq!(Reply::parse("ok 2 vnet-hdr").unwrap(), said);
+    }
+
+    /// The offload set is fixed by the helper: a client names a frame mode, never the flags.
+    #[test]
+    fn the_frame_modes_are_two_named_words() {
+        assert_eq!(Frames::Plain.word(), None);
+        assert_eq!(Frames::VnetHdr.word(), Some("vnet-hdr"));
+        assert_eq!(PROTOCOL_VERSION, 2);
     }
 }

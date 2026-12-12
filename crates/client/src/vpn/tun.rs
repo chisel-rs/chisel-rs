@@ -829,7 +829,10 @@ mod tests {
         assert!(tun.offloaded(), "the kernel refused IFF_VNET_HDR");
         let inherited = Tun::from_inherited_fd(tun.fd.as_raw_fd()).unwrap();
         assert!(inherited.offloaded());
-        assert_eq!(inherited.name(), name);
+        assert_eq!(inherited.name(), name);        // crs-6jii: the TUN helper's descriptor reaches `from_fd`, which asks the kernel for
+        // the frame mode rather than assume plain packets.
+        let handed = Tun::from_fd(&name, 1400, tun.fd.try_clone().unwrap()).unwrap();
+        assert!(handed.offloaded(), "from_fd read offloaded frames as plain");
     }
 
     /// crs-obsp: the packet device says the TUN's MTU, so the stack's TCP follows the link.

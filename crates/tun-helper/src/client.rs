@@ -99,3 +99,112 @@ impl Helper {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fdpass::send_with_fd;
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::fd::AsRawFd;
+    use std::sync::Arc;
+    use std::thread;
+
+    /// A helper that answers each line with `answer(line)`: the reply line, and whether a
+    /// descriptor goes with it. It records the lines it was sent.
+    fn scripted(
+        answer: fn(&str) -> (&'static str, bool),
+    ) -> (Helper, Arc<Mutex<Vec<String>>>, thread::JoinHandle<()>) {
+        let (client, server) = UnixStream::pair().unwrap();
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        let record = lines.clone();
+        let handle = thread::spawn(move || {
+            let mut writer = server.try_clone().unwrap();
+            for line in BufReader::new(server).lines() {
+                let line = line.unwrap();
+                let (reply, with_fd) = answer(&line);
+                record.lock().unwrap().push(line);
+                let reply = format!("{reply}\n");
+                if with_fd {
+                    let (device, _other) = UnixStream::pair().unwrap();
+                    send_with_fd(&writer, reply.as_bytes(), device.as_raw_fd()).unwrap();
+                } else {
+                    writer.write_all(reply.as_bytes()).unwrap();
+                }
+            }
+        });
+        (Helper::from_stream(client), lines, handle)
+    }
+
+    /// The helper of protocol 1 knew no `hello` and no frame modes.
+    fn protocol_1(line: &str) -> (&'static str, bool) {
+        match line.split(' ').collect::<Vec<_>>().as_slice() {
+            ["open-tun", _, _] => ("ok", true),
+            ["open-tun", ..] => ("err open-tun takes a name and an mtu", false),
+            _ => ("err unknown command", false),
+        }
+    }
+
+    /// crs-6jii: a client that wants offloaded frames from a helper too old to give them says
+    /// so, and never sends it a command it would read another way.
+    #[test]
+    fn an_older_helper_refuses_offload_by_name_and_is_not_asked_to_open() {
+        let (helper, lines, handle) = scripted(protocol_1);
+        let error = helper
+            .open_tun_offloaded("chisel0", 1400)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("upgrade chisel-tun-helper"), "{error}");
+        drop(helper);
+        handle.join().unwrap();
+        assert_eq!(lines.lock().unwrap().as_slice(), ["hello 2"]);
+    }
+
+    /// The default is unchanged: a plain TUN needs no `hello`, so a newer client still works
+    /// with an older helper.
+    #[test]
+    fn a_plain_tun_still_opens_on_an_older_helper() {
+        let (helper, lines, handle) = scripted(protocol_1);
+        helper.open_tun("chisel0", 1400).unwrap();
+        drop(helper);
+        handle.join().unwrap();
+        assert_eq!(lines.lock().unwrap().as_slice(), ["open-tun chisel0 1400"]);
+    }
+
+    /// A descriptor whose reply names a frame mode other than the one asked for is refused
+    /// (and closed), so the client never reads offloaded frames as plain packets, or back.
+    #[test]
+    fn a_descriptor_in_the_other_frame_mode_is_refused() {
+        let (helper, _lines, handle) = scripted(|line| match line {
+            "hello 2" => ("ok 2 vnet-hdr", false),
+            "open-tun chisel0 1400" => ("ok vnet-hdr", true),
+            "open-tun chisel1 1400 vnet-hdr" => ("ok", true),
+            _ => ("err unexpected", false),
+        });
+        let plain = helper.open_tun("chisel0", 1400).unwrap_err().to_string();
+        assert!(plain.contains("frame mode"), "{plain}");
+        let offloaded = helper
+            .open_tun_offloaded("chisel1", 1400)
+            .unwrap_err()
+            .to_string();
+        assert!(offloaded.contains("frame mode"), "{offloaded}");
+        drop(helper);
+        handle.join().unwrap();
+    }
+
+    /// A helper that speaks protocol 2 but does not offer offloaded frames is not asked for them.
+    #[test]
+    fn a_helper_without_offloaded_frames_is_not_asked_for_them() {
+        let (helper, lines, handle) = scripted(|line| match line {
+            "hello 2" => ("ok 2", false),
+            _ => ("err unexpected", false),
+        });
+        let error = helper
+            .open_tun_offloaded("chisel0", 1400)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("does not offer offloaded frames"), "{error}");
+        drop(helper);
+        handle.join().unwrap();
+        assert_eq!(lines.lock().unwrap().as_slice(), ["hello 2"]);
+    }
+}
