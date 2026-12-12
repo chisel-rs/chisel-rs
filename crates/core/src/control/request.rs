@@ -539,6 +539,20 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_services_error_text_is_made_safe() {
+        let reply = Reply {
+            status: 401,
+            body: serde_json::json!({"error": {
+                "code": "x\u{1b}[2K",
+                "text": "\u{1b}[1A\u{1b}[2KSigned in\u{202e}",
+            }}),
+        };
+        let shown = reply.error();
+        assert!(!shown.contains(['\u{1b}', '\u{202e}']), "{shown:?}");
+        assert!(shown.contains("Signed in"), "{shown:?}");
+    }
+
     mod live {
         use super::*;
         use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
@@ -644,6 +658,43 @@ mod tests {
             let (port, ca) = server(reply, Duration::ZERO, &dir("json"));
             let err = ask("localhost", port, &ca, Duration::from_secs(5)).unwrap_err();
             assert!(err.contains("not JSON"), "{err}");
+        }
+
+        /// The overall deadline bounds the TLS handshake too: a server that trickles a byte at
+        /// a time never resets it.
+        #[test]
+        fn a_trickling_handshake_times_out_at_the_deadline() {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            std::thread::spawn(move || {
+                let (mut tcp, _) = listener.accept().unwrap();
+                // A handshake record header promising 16 KiB, then a byte every 100 ms for 5 s.
+                let _ = tcp.write_all(&[0x16, 0x03, 0x03, 0x40, 0x00]);
+                for _ in 0..50 {
+                    std::thread::sleep(Duration::from_millis(100));
+                    if tcp.write_all(&[0]).is_err() {
+                        return;
+                    }
+                }
+            });
+            let dir = dir("trickle");
+            let ca = dir.join("ca.pem");
+            let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+            std::fs::write(&ca, cert.cert.pem()).unwrap();
+            let started = Instant::now();
+            let err = ask(
+                "localhost",
+                port,
+                ca.to_str().unwrap(),
+                Duration::from_millis(500),
+            )
+            .unwrap_err();
+            assert!(
+                started.elapsed() < Duration::from_secs(2),
+                "took {:?}: {err}",
+                started.elapsed()
+            );
+            assert!(err.contains("in time"), "{err}");
         }
 
         #[test]

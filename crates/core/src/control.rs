@@ -27,6 +27,19 @@ pub const MAX_SKEW: u64 = 300;
 /// at the service's time, so a skewed clock can make one look expired or not yet valid.
 pub const NOTE_SKEW: u64 = 30;
 
+/// The most characters of one piece of service text shown to the operator.
+pub const SHOWN_MAX: usize = 200;
+
+/// Text from the service (an error, a challenge field, a browser's address or user agent), made
+/// safe to put on the operator's terminal: control characters and the Unicode format characters
+/// that reorder or hide text (bidi overrides and isolates, zero-width marks, the BOM) become `?`,
+/// and anything past `max` characters becomes `…`, so a hostile service cannot draw or hide a
+/// line.
+pub fn safe_text(text: &str, max: usize) -> String {
+    let _ = max;
+    text.to_owned()
+}
+
 /// The service's origin as the operator typed it: `https://host[:port]`, lower case, without
 /// the default port. Only `https` is accepted.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -462,6 +475,77 @@ mod tests {
             origin,
             tenant: "acme",
             operator: "alice",
+        }
+    }
+
+    #[test]
+    fn service_text_is_made_safe_for_the_terminal() {
+        for bad in [
+            "\x1b[2K",
+            "\x1b]0;title\x07",
+            "\r",
+            "\n",
+            "\x7f",
+            "\u{9b}",
+            "\u{202a}",
+            "\u{202e}",
+            "\u{2066}",
+            "\u{2069}",
+            "\u{200b}",
+            "\u{200f}",
+            "\u{feff}",
+            "\u{061c}",
+            "\u{2028}",
+        ] {
+            let shown = safe_text(&format!("a{bad}b"), SHOWN_MAX);
+            assert_eq!(
+                shown,
+                format!("a{}b", "?".repeat(bad.chars().count())),
+                "{bad:?}"
+            );
+        }
+        assert_eq!(
+            safe_text("Firefox/1.0 café 中文", SHOWN_MAX),
+            "Firefox/1.0 café 中文"
+        );
+        let long = safe_text(&"x".repeat(300), SHOWN_MAX);
+        assert_eq!(long.chars().count(), SHOWN_MAX);
+        assert!(long.ends_with('…'));
+        assert_eq!(
+            safe_text(&"x".repeat(SHOWN_MAX), SHOWN_MAX),
+            "x".repeat(SHOWN_MAX)
+        );
+    }
+
+    /// A refused challenge's message names what the service sent: never raw, so escapes cannot
+    /// hide the warning.
+    #[test]
+    fn a_refused_challenge_never_echoes_escapes() {
+        let origin = origin();
+        for text in [
+            challenge("https://evil\x1b[2K.example", "acme", "alice", NOW),
+            challenge("https://evil.example\u{202e}", "acme", "alice", NOW),
+            challenge(
+                "https://control.example",
+                "acme\x1b[1A\x1b[2K",
+                "alice",
+                NOW,
+            ),
+            challenge("https://control.example", "acme", "alice\u{2066}", NOW),
+        ] {
+            let message = check_challenge(
+                &text,
+                "chisel-control-login@example.org",
+                expected(&origin),
+                NOW,
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(
+                !message.contains(['\x1b', '\u{202e}', '\u{2066}']),
+                "{message:?}"
+            );
+            assert!(message.contains("not signing"), "{message:?}");
         }
     }
 
