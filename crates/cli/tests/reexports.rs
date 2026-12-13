@@ -65,7 +65,7 @@ pins!(chisel_rs_log_keeps_its_names: chisel_rs::log => Level, LogSink, Record);
 
 pins!(
     #[cfg(feature = "server")]
-    chisel_rs_server_keeps_its_names: chisel_rs::server => Config, DeviceEnd, Error, PacketDevice, Server, TlsConfig, User
+    chisel_rs_server_keeps_its_names: chisel_rs::server => Config, DeviceEnd, Error, PacketDevice, Server, SessionChanges, SessionStats, Status, StatusChanges, TlsConfig, User
 );
 
 pin_fns!(
