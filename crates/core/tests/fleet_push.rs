@@ -1618,3 +1618,105 @@ async fn an_unreachable_or_hostile_node_is_unknown_with_safe_text() {
         );
     }
 }
+
+#[tokio::test]
+async fn a_local_edit_while_a_retry_waits_is_refused_never_overwritten() {
+    for repush in [false, true] {
+        let test = format!("drift-retry-{repush}");
+        let (fleet, nodes, signer) = tracked(&test, &[]);
+        adopt(&fleet, &nodes, "gw-a").await;
+        // The first apply never arrives; meanwhile the node's operator edits its files.
+        let edit: fn(&mut Node) = |node| node.local = canonical::digest(b"edited meanwhile");
+        let lossy = Lossy::new(&nodes, 1, 0, Some(edit));
+        let mut options = options();
+        if repush {
+            options.repush.insert("gw-a".into());
+        }
+        let report = fleet
+            .push(lossy, signer, &desired(&["gw-a"]), &options, |_| {})
+            .await
+            .unwrap();
+        let outcome = &report.results[0].outcome;
+        assert!(
+            is_drift_conflict(outcome),
+            "repush {repush}: an edit made after the push read the node is never overwritten: {outcome:?}"
+        );
+        assert!(
+            nodes.config("gw-a").is_empty(),
+            "repush {repush}: nothing applied"
+        );
+        assert_eq!(
+            view(&fleet, &nodes).await["gw-a"].drift,
+            Drift::Drifted {
+                bundle: false,
+                local: true
+            },
+            "repush {repush}: the record still holds what the admin saw"
+        );
+    }
+}
+
+#[tokio::test]
+async fn drift_tracked_after_watch_starts_is_still_reloaded() {
+    let (fleet, nodes, _) = setup("drift-watch-order", &[]);
+    let _ = std::fs::remove_file(drift_file(&fleet));
+    let watch = tokio::spawn(fleet.watch(|_| {}));
+    let fleet = fleet.track_drift();
+    let other = Fleet::load(fleet.path(), Arc::new(NoDescribe))
+        .unwrap()
+        .track_drift();
+    adopt(&other, &nodes, "pi").await;
+    let mut in_sync = false;
+    for _ in 0..50 {
+        if view(&fleet, &nodes).await["pi"].drift == Drift::InSync {
+            in_sync = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    watch.abort();
+    assert!(
+        in_sync,
+        "a watch made before track_drift reloads the drift file too"
+    );
+}
+
+#[tokio::test]
+async fn a_held_push_records_nothing_and_leaves_the_record_as_it_was() {
+    let held = Script {
+        local_approval: true,
+        ..Script::default()
+    };
+    let (fleet, nodes, signer) = tracked("drift-held", &[("nas", held)]);
+    adopt(&fleet, &nodes, "nas").await;
+    let before = std::fs::read_to_string(drift_file(&fleet)).unwrap();
+    let (outcome, report) = push_one(&fleet, &nodes, &signer, "nas", &options()).await;
+    assert_eq!(outcome, Outcome::Pending);
+    assert!(report.unrecorded.is_empty(), "{:?}", report.unrecorded);
+    assert_eq!(std::fs::read_to_string(drift_file(&fleet)).unwrap(), before);
+    assert_eq!(view(&fleet, &nodes).await["nas"].drift, Drift::InSync);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_link_at_the_drift_path_is_replaced_never_written_through() {
+    use std::os::unix::fs::PermissionsExt;
+    let (fleet, nodes, _) = setup("drift-link", &[]);
+    let path = drift_file(&fleet);
+    let _ = std::fs::remove_file(&path);
+    let target = path.with_extension("elsewhere");
+    let planted = r#"{"format":1,"nodes":{}}"#;
+    std::fs::write(&target, planted).unwrap();
+    std::os::unix::fs::symlink(&target, &path).unwrap();
+    let fleet = fleet.track_drift();
+    adopt(&fleet, &nodes, "gw-a").await;
+    assert_eq!(
+        std::fs::read_to_string(&target).unwrap(),
+        planted,
+        "the link's target is untouched"
+    );
+    let meta = std::fs::symlink_metadata(&path).unwrap();
+    assert!(meta.file_type().is_file(), "the link is replaced by a file");
+    assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+    assert_eq!(view(&fleet, &nodes).await["gw-a"].drift, Drift::InSync);
+}
