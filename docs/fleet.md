@@ -71,7 +71,7 @@ Each frame is a 4-byte big-endian length and one JSON object, at most 1 MiB, one
 ```
 
 Codes: `denied`, `invalid`, `limit`, `conflict`, `not-in-scope`, `need-approvals`, `stale`,
-`rate-limited`. A session may hold four admin channels and one `watch`.
+`rate-limited`, `not-yet` (a release part ahead of the node's clock). A session may hold four admin channels and one `watch`.
 
 | Op | Answer |
 |---|---|
@@ -233,8 +233,10 @@ neighbour's view from the hashes in its own proof.
 
 The node checks, in order: the signatures against its own grant's `signers` and `approvals` (as for a
 bundle); the fleet and the release number against the release it accepted last (lower is `stale`, equal
-is a no-op); `not_after`, and that the release lives no longer than its `max_release_days`; the proof;
-that the view's `target` is its own id; that `not_before` has passed. Then the view's `config` is planned
+is a no-op while the node runs that release's view); that `issued` is at most five minutes ahead of its
+clock (`not-yet`); `not_after`, and that the release lives no longer than `max_release_days`, counted
+from `issued` and from the node's clock alike; the proof; that the view's `target` is its own id; that
+`not_before` has passed (`not-yet`: send it again then). Then the view's `config` is planned
 and applied as a bundle's is, as a new generation named by the view's hash:
 
 ```json
@@ -243,14 +245,18 @@ and applied as a bundle's is, as a new generation named by the view's hash:
 ```
 
 **Release numbers replace `seq` and `prev`.** Any higher release replaces any lower one, so a node that
-was offline may jump from 120 to 128. A release that is applied and then rolled back stays accepted:
-send a newer one. An equal release number with a different root is `conflict`.
+was offline may jump from 120 to 128. A release whose confirm window closed, that was rolled back, or
+whose node died before the swap is not in force, and its whole part sent again applies again. An equal
+release number with a different root is `conflict`.
 
 **An unchanged node** is sent the new header and its proof alone (no `view`, `salt` or `rollout`): it
 proves the leaf it already holds against the new root, records the new release, applies nothing and
 answers `{"release": 129, "current": true}`. If it no longer runs that view (it rolled back since), it
-answers `conflict` and needs its whole part. The release accepted last is kept in the store as
-`release.json`.
+answers `conflict` and needs its whole part. Under `apply: "local-approval"` the new release is held
+for the operator like any other part (`{"pending": true, "release": 129, "hash": …}`, accepted by
+writing the view's hash to `accept`). The release accepted last is kept in the store as `release.json`,
+with the generation its view was put in force as: it speaks for the node only while that generation is
+current.
 
 ## The node's last word
 
