@@ -27,7 +27,7 @@ use serde_json::{Map, Value};
 use tokio::time::Instant;
 
 use super::bundle::{Body, Bundle};
-use super::topology::{Fleet, NodeEntry};
+use super::topology::{Fleet, FleetFile, NodeEntry};
 use crate::admin::{Code, Refusal};
 
 /// One request to a node's `admin@D` channel (0015 §4).
@@ -280,17 +280,8 @@ impl Fleet {
     /// through (deepest first), then by name.
     pub fn push_order(&self, names: &[String]) -> Vec<String> {
         let file = self.file();
-        let depth = |name: &str| {
-            let mut hops = 0;
-            let mut at = name;
-            while let Some(via) = file.nodes.get(at).and_then(|e| e.via.as_deref()) {
-                hops += 1;
-                at = via;
-            }
-            hops
-        };
         let mut order = names.to_vec();
-        order.sort_by(|a, b| depth(b).cmp(&depth(a)).then_with(|| a.cmp(b)));
+        order.sort_by(|a, b| file.hops(b).cmp(&file.hops(a)).then_with(|| a.cmp(b)));
         order
     }
 
@@ -304,29 +295,12 @@ impl Fleet {
         desired: &Map<String, Value>,
         options: &PushOptions,
     ) -> Result<NodePlan, Failure> {
-        let file = self.file();
-        let entry = file.nodes.get(name).ok_or_else(|| {
-            Failure::Refused(Refusal::new(
-                Code::Invalid,
-                format!("{name:?} is not a node of the fleet file"),
-            ))
-        })?;
-        let node = Conversation {
-            admin,
-            signer,
-            name: name.to_owned(),
-            entry: entry.clone(),
-            fleet: file.fleet.clone(),
-            desired: desired.clone(),
-            options: options.clone(),
-        };
+        let node = Conversation::new(admin, signer, &self.file(), name, desired, options)
+            .ok_or_else(|| Failure::Refused(Refusal::new(Code::Invalid, stranger(name))))?;
         let chain = node.chain().await?;
         let bundle = node.bundle(&chain, options.valid_for).await?;
-        let plan = node
-            .ask(Call::Plan {
-                bundle: node.document(&bundle)?,
-            })
-            .await?;
+        let (document, _) = sealed(&bundle)?;
+        let plan = node.ask(Call::Plan { bundle: document }).await?;
         Ok(NodePlan { bundle, plan })
     }
 
@@ -341,8 +315,8 @@ impl Fleet {
         mut on: impl FnMut(&PushEvent),
     ) -> Result<PushReport, String> {
         let file = self.file();
-        if let Some(stranger) = desired.keys().find(|n| !file.nodes.contains_key(*n)) {
-            return Err(format!("{stranger:?} is not a node of the fleet file"));
+        if let Some(stranger_name) = desired.keys().find(|n| !file.nodes.contains_key(*n)) {
+            return Err(stranger(stranger_name));
         }
         let names: Vec<String> = desired.keys().cloned().collect();
         let order = self.push_order(&names);
@@ -366,20 +340,25 @@ impl Fleet {
             } else {
                 let mut running = tokio::task::JoinSet::new();
                 for name in &wave {
-                    let node = Conversation {
-                        admin: admin.clone(),
-                        signer: signer.clone(),
-                        name: name.to_string(),
-                        entry: file.nodes[*name].clone(),
-                        fleet: file.fleet.clone(),
-                        desired: desired[*name].clone(),
-                        options: options.clone(),
-                    };
+                    let node = Conversation::new(
+                        admin.clone(),
+                        signer.clone(),
+                        &file,
+                        name,
+                        &desired[*name],
+                        options,
+                    )
+                    .expect("every name was checked against the file");
                     running.spawn(async move { (node.name.clone(), node.push().await) });
                 }
                 while let Some(done) = running.join_next().await {
                     let (name, outcome) = done.map_err(|e| format!("a push task failed: {e}"))?;
-                    on(&PushEvent::Node(result(&file.nodes[&name], &name, index, &outcome)));
+                    on(&PushEvent::Node(result(
+                        &file.nodes[&name],
+                        &name,
+                        index,
+                        &outcome,
+                    )));
                     outcomes.insert(name, outcome);
                 }
             }
@@ -387,7 +366,12 @@ impl Fleet {
             for name in &wave {
                 let outcome = outcomes.remove(*name).unwrap_or(Outcome::Skipped);
                 if outcome == Outcome::Skipped {
-                    on(&PushEvent::Node(result(&file.nodes[*name], name, index, &outcome)));
+                    on(&PushEvent::Node(result(
+                        &file.nodes[*name],
+                        name,
+                        index,
+                        &outcome,
+                    )));
                 }
                 report
                     .results
@@ -443,6 +427,26 @@ enum Attempt {
 }
 
 impl Conversation {
+    /// The conversation with node `name`; `None` if the fleet file does not pin it.
+    fn new(
+        admin: Arc<dyn Admin>,
+        signer: Arc<dyn Signer>,
+        file: &FleetFile,
+        name: &str,
+        desired: &Map<String, Value>,
+        options: &PushOptions,
+    ) -> Option<Conversation> {
+        Some(Conversation {
+            admin,
+            signer,
+            name: name.to_owned(),
+            entry: file.nodes.get(name)?.clone(),
+            fleet: file.fleet.clone(),
+            desired: desired.clone(),
+            options: options.clone(),
+        })
+    }
+
     async fn ask(&self, call: Call) -> Result<Value, Failure> {
         self.admin
             .call(&self.name, &self.entry, call)
@@ -504,13 +508,6 @@ impl Conversation {
             .map_err(|e| Failure::Error(format!("signing: {e}")))
     }
 
-    fn document(&self, bundle: &Bundle) -> Result<String, Failure> {
-        let bytes = bundle
-            .to_json()
-            .map_err(|e| Failure::Error(e.to_string()))?;
-        String::from_utf8(bytes).map_err(|e| Failure::Error(e.to_string()))
-    }
-
     /// Pushes to the node, retrying while it is unreachable, until the bundle would expire.
     async fn push(self) -> Outcome {
         let deadline = Instant::now() + self.options.valid_for;
@@ -554,10 +551,7 @@ impl Conversation {
             Ok(bundle) => bundle,
             Err(failure) => return failed(failure, None),
         };
-        let (document, hash) = match self
-            .document(&bundle)
-            .and_then(|d| Ok((d, bundle.hash().map_err(|e| Failure::Error(e.to_string()))?)))
-        {
+        let (document, hash) = match sealed(&bundle) {
             Ok(both) => both,
             Err(failure) => return failed(failure, None),
         };
@@ -577,7 +571,10 @@ impl Conversation {
                 text: "a malformed apply answer: no generation".into(),
             });
         };
-        let window = answer.get("confirm_secs").and_then(Value::as_u64).unwrap_or(0);
+        let window = answer
+            .get("confirm_secs")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
         if window == 0 {
             return Attempt::Done(Outcome::Applied {
                 generation,
@@ -595,6 +592,19 @@ impl Conversation {
             },
         })
     }
+}
+
+/// The signed bundle's document, and its hash (the next bundle's `prev`).
+fn sealed(bundle: &Bundle) -> Result<(String, String), Failure> {
+    let error = |e: String| Failure::Error(format!("the bundle: {e}"));
+    let document = bundle.to_json().map_err(|e| error(e.to_string()))?;
+    let document = String::from_utf8(document).map_err(|e| error(e.to_string()))?;
+    let hash = bundle.hash().map_err(|e| error(e.to_string()))?;
+    Ok((document, hash))
+}
+
+fn stranger(name: &str) -> String {
+    format!("{name:?} is not a node of the fleet file")
 }
 
 /// A failed step as an attempt's end: unreachable is retried, the rest is final.

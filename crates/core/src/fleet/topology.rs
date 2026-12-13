@@ -67,6 +67,21 @@ impl FleetFile {
         FleetFile::parse(&bytes)
     }
 
+    /// How many `via` hops reach node `name`: 0 for a node dialled at its own url. The walk stops
+    /// at one hop per node, which only a cycle reaches.
+    pub fn hops(&self, name: &str) -> usize {
+        let mut at = name;
+        let mut hops = 0;
+        while let Some(via) = self.nodes.get(at).and_then(|e| e.via.as_deref()) {
+            if hops == self.nodes.len() {
+                break;
+            }
+            hops += 1;
+            at = via;
+        }
+        hops
+    }
+
     fn check(&self) -> Result<(), String> {
         if !is_name(&self.fleet) {
             return Err(format!("fleet name {:?} {NAME_RULE}", self.fleet));
@@ -105,14 +120,8 @@ impl FleetFile {
             }
         }
         for name in self.nodes.keys() {
-            let mut at = name;
-            for _ in 0..self.nodes.len() {
-                match self.nodes[at].via.as_ref() {
-                    Some(next) => at = next,
-                    None => break,
-                }
-            }
-            if self.nodes[at].via.is_some() {
+            // A route without a cycle has at most one hop fewer than there are nodes.
+            if self.hops(name) == self.nodes.len() {
                 return Err(format!("node {name}: its via route is a cycle"));
             }
         }
