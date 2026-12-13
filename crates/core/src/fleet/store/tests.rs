@@ -279,7 +279,7 @@ fn a_held_bundle_survives_a_restart_until_released() {
     drop(store);
     let (store, _) = dir.open();
     assert_eq!(store.pending().unwrap(), Some(pending));
-    store.release().unwrap();
+    store.forget_pending().unwrap();
     assert_eq!(store.pending().unwrap(), None);
 }
 
@@ -357,4 +357,31 @@ fn a_store_others_can_write_is_refused() {
     std::fs::create_dir_all(&dir.0).unwrap();
     std::fs::set_permissions(&dir.0, std::fs::Permissions::from_mode(0o755)).unwrap();
     Store::open(&dir.0).unwrap();
+}
+
+/// 0021 §4: the release a node last accepted is kept beside the generations, survives a
+/// restart and a rollback, and a damaged record fails closed.
+#[test]
+fn the_accepted_release_survives_a_restart_and_a_rollback() {
+    let dir = Dir::new("release");
+    let (mut store, _) = dir.open();
+    assert_eq!(store.release().unwrap(), None);
+    let record = Release {
+        fleet: "home".into(),
+        release: 128,
+        root: format!("sha256:{:064x}", 1),
+        leaf: format!("sha256:{:064x}", 2),
+        view: format!("sha256:{:064x}", 3),
+        generation: 1,
+    };
+    store.build(&generation(1)).unwrap();
+    store.swap(1, at(60), "alice").unwrap();
+    store.set_release(&record).unwrap();
+    store.roll_back().unwrap();
+    assert_eq!(store.release().unwrap(), Some(record.clone()));
+    drop(store);
+    let (store, _) = dir.open();
+    assert_eq!(store.release().unwrap(), Some(record));
+    std::fs::write(dir.0.join("release.json"), b"{\"release\": 1}").unwrap();
+    assert!(store.release().is_err(), "a damaged record is an error");
 }

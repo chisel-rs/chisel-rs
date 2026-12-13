@@ -15,6 +15,7 @@ use chisel_core::admin::{AdminGrant, Code, Refusal, Request, read_frame, write_f
 use chisel_core::fleet::bundle::{self, Applied, Bundle, Expect, Verified};
 use chisel_core::fleet::limits::Limits;
 use chisel_core::fleet::plan::{self as planner, Current, Plan};
+use chisel_core::fleet::release::{self, Form};
 use chisel_core::fleet::store::Store;
 use chisel_core::log::Logger;
 use serde_json::{Map, Value, json};
@@ -689,6 +690,12 @@ impl Context {
             .ok_or_else(|| Refusal::new(Code::Invalid, "plan needs a bundle"))?;
         self.take_write()?;
         let limits = self.hub.limits();
+        if admit(document.as_bytes(), &limits)? == Form::Release {
+            return Err(Refusal::new(
+                Code::Invalid,
+                "plan takes a single bundle; apply checks a release part",
+            ));
+        }
         let bundle = Bundle::parse(document.as_bytes()).map_err(refusal)?;
         let need = limits.approvals_for(grant.approvals);
         let verified = self.hub.verify(&bundle, &grant, need, true)?;
@@ -790,6 +797,33 @@ fn audited(seq: u64, hash: &str, signers: &[String], plan: &Plan) -> Value {
     json!({"seq": seq, "hash": hash, "signers": signers, "paths": paths})
 }
 
+/// The form of a pushed `document`, if the node takes it (decision 0021 §4): bounded by the
+/// larger of a bundle's cap and the node's `max_bundle_bytes` before it is read, and refused
+/// `denied` in a form the limits' `accept` leaves out.
+fn admit(document: &[u8], limits: &Limits) -> Result<Form, Refusal> {
+    let largest = limits.max_bundle_bytes.max(bundle::MAX_BYTES);
+    if document.len() > largest {
+        let why = format!("a document over {largest} bytes");
+        return Err(Refusal::new(Code::Limit, why));
+    }
+    let (form, taken, refused) = match release::form(document) {
+        Some(Form::Release) => (
+            Form::Release,
+            limits.accept.release,
+            "the node does not accept releases",
+        ),
+        _ => (
+            Form::Bundle,
+            limits.accept.bundle,
+            "the node does not accept single bundles",
+        ),
+    };
+    if !taken {
+        return Err(Refusal::new(Code::Denied, refused));
+    }
+    Ok(form)
+}
+
 /// A bundle's refusal in the channel's shape: its code and its one-line reason.
 fn refusal(error: bundle::Error) -> Refusal {
     let code = match error {
@@ -797,6 +831,7 @@ fn refusal(error: bundle::Error) -> Refusal {
         bundle::Error::NeedApprovals { .. } => Code::NeedApprovals,
         bundle::Error::Stale(_) => Code::Stale,
         bundle::Error::Conflict(_) => Code::Conflict,
+        bundle::Error::NotYet(_) => Code::NotYet,
         bundle::Error::Limit(_) => Code::Limit,
         _ => Code::Invalid,
     };

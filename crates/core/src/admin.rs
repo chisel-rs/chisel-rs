@@ -153,6 +153,7 @@ pub enum Code {
     NeedApprovals,
     Stale,
     RateLimited,
+    NotYet,
 }
 
 impl Code {
@@ -166,6 +167,7 @@ impl Code {
             Code::NeedApprovals => "need-approvals",
             Code::Stale => "stale",
             Code::RateLimited => "rate-limited",
+            Code::NotYet => "not-yet",
         }
     }
 }

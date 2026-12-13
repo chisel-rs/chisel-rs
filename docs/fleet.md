@@ -6,8 +6,10 @@ designs it. It is a chisel-rs extension: Go chisel peers and sessions without `-
 **What exists today:** a node can describe itself, show its pushable config and its admin audit, and
 stream events; it bounds every admin by its own limits file; it can **plan** a signed bundle (verify it
 and answer the diff it would make, which changes nothing) and **apply** it as a new generation, with a
-confirm window, rollback, a local freeze and local approval. Discovery, push from the admin's side and
-the GUI follow.
+confirm window, rollback, a local freeze and local approval. It also takes a **release part**
+([decision 0021](decisions/0021-fleet-config-distribution.md) §4): one signed header over the whole fleet,
+and only this node's view of it (below). Discovery, push from the admin's side, the release tooling, stores
+and the GUI follow.
 
 ## Turning it on
 
@@ -69,7 +71,7 @@ Each frame is a 4-byte big-endian length and one JSON object, at most 1 MiB, one
 ```
 
 Codes: `denied`, `invalid`, `limit`, `conflict`, `not-in-scope`, `need-approvals`, `stale`,
-`rate-limited`. A session may hold four admin channels and one `watch`.
+`rate-limited`, `not-yet` (a release part ahead of the node's clock). A session may hold four admin channels and one `watch`.
 
 | Op | Answer |
 |---|---|
@@ -113,6 +115,9 @@ changes; a change that does not load is logged and the previous limits stay.
 | `approvals` | a floor for distinct signers, raising the grant's | 1 |
 | `apply` | `auto` or `local-approval` (read now, acted on by `apply`) | `auto` |
 | `max_grant_days` | a grant ending later, or never, is not agreed | the `--admin-max-grant` bound only |
+| `accept` | the forms of push the node takes: `bundle`, `release` or both; `["release"]` keeps every change inside the release history | both |
+| `max_release_days` | a release living longer, from `issued` to `not_after`, is refused (`limit`) | 7 |
+| `max_bundle_bytes` | the largest release part the node reads, 4096 to 67108864 | 1048576 |
 
 Unknown keys fail the load, as in the identities file; the keys of later steps (`pull`, `join_*`) are
 refused until a node acts on them.
@@ -200,6 +205,59 @@ its confirm, is `conflict`. `rollback` shares the token bucket of `plan` and `ap
 kept), `fleet` (the pushed config in force) and `pending`; `describe`'s `config` gives `seq` and when
 it was `applied`. `watch` streams `applied`, `confirmed`, `rolled-back` and `pending` events.
 
+## Releases
+
+A **release** is one version of the whole fleet's desired state, signed once ([decision
+0021](decisions/0021-fleet-config-distribution.md) §4). The node is sent only its **part**: the signed
+header, its own view, its salt, its rollout entry and its inclusion proof. `apply` takes a part in
+`bundle` exactly as it takes a single bundle; the node tells them apart by `format` (1 or 2).
+
+```json
+{ "format": 2, "kind": "release-part",
+  "header": { "format": 2, "kind": "release", "fleet": "home", "release": 128,
+              "model": "sha256:…", "root": "sha256:…",
+              "issued": "2026-12-12T10:00:00Z", "not_after": "2026-12-19T10:00:00Z",
+              "signatures": [ { "key": "SHA256:…", "sig": "-----BEGIN SSH SIGNATURE-----…" } ] },
+  "view": { "format": 2, "fleet": "home", "target": "SHA256:<this node>", "config": { … } },
+  "salt": "<64 hex digits>",
+  "rollout": { "wave": 0, "not_before": "2026-12-12T10:00:00Z" },
+  "proof": [ { "side": "right", "hash": "sha256:…" }, … ] }
+```
+
+The header is signed over its canonical JSON without `signatures`, in the namespace
+`chisel-fleet-release@<domain>`, so `ssh-keygen -Y sign -n chisel-fleet-release@<domain>` makes a
+signature the node takes, and a bundle signature is not one. The node's leaf is
+`SHA-256(0x00 ‖ salt ‖ SHA-256(view) ‖ rollout)` and the proof's steps hash it up to `root`
+(`SHA-256(0x01 ‖ left ‖ right)`). The salt is what keeps a node from confirming a guess about a
+neighbour's view from the hashes in its own proof.
+
+The node checks, in order: the signatures against its own grant's `signers` and `approvals` (as for a
+bundle); the fleet and the release number against the release it accepted last (lower is `stale`, equal
+is a no-op while the node runs that release's view); that `issued` is at most five minutes ahead of its
+clock (`not-yet`); `not_after`, and that the release lives no longer than `max_release_days`, counted
+from `issued` and from the node's clock alike; the proof; that the view's `target` is its own id; that
+`not_before` has passed (`not-yet`: send it again then). Then the view's `config` is planned
+and applied as a bundle's is, as a new generation named by the view's hash:
+
+```json
+{"id": 3, "ok": {"release": 128, "hash": "sha256:…", "generation": 5, "diff": […], "effects": […],
+                 "confirm_secs": 0}}
+```
+
+**Release numbers replace `seq` and `prev`.** Any higher release replaces any lower one, so a node that
+was offline may jump from 120 to 128. A release whose confirm window closed, that was rolled back, or
+whose node died before the swap is not in force, and its whole part sent again applies again. An equal
+release number with a different root is `conflict`.
+
+**An unchanged node** is sent the new header and its proof alone (no `view`, `salt` or `rollout`): it
+proves the leaf it already holds against the new root, records the new release, applies nothing and
+answers `{"release": 129, "current": true}`. If it no longer runs that view (it rolled back since), it
+answers `conflict` and needs its whole part. Under `apply: "local-approval"` the new release is held
+for the operator like any other part (`{"pending": true, "release": 129, "hash": …}`, accepted by
+writing the view's hash to `accept`). The release accepted last is kept in the store as `release.json`,
+with the generation its view was put in force as: it speaks for the node only while that generation is
+current.
+
 ## The node's last word
 
 These are local acts: they need no admin, and no admin can undo them.
@@ -233,7 +291,9 @@ the audit file, readable by its owner only: `seq`, `time`, `session`, `identity`
 `role`, `peer`, `pq` (the key exchange was post-quantum), `op`, `result` and, for a refusal,
 `reason`. A plan's entry adds `bundle`: its `seq`, `hash`, `signers`, the diff's `paths` and the
 `verdict` (`ok`, `refused` or `need-approvals`). An apply's entry adds the same with the verdict
-`applied` (and its `generation`) or `pending`; confirm and rollback name the generation. The node's own
+`applied` (and its `generation`) or `pending`, and its `form`: `bundle`, or `release` with the
+`release`, `root` and the node's `leaf` (a part that applies nothing has the verdict `current` or
+`unchanged`); confirm and rollback name the generation. The node's own
 acts have entries without a session: `auto-rollback` (`from`, `to`), `freeze`, `thaw`, `accept` (in
 the sender's name) and `revoke`. No entry holds a bundle's text or signatures. The API cannot edit or
 clear it.
@@ -252,4 +312,5 @@ it. The two hops authenticate and pin independently, and the gateway only relays
 same grant and audit, on a session it accepts or dials: [decision 0017](decisions/0017-role-symmetry.md)
 §3.8 and the beads after it. The wire types, the grant, the limits and the planner already live in the
 shared core crate (`chisel_core::fleet`, the generation store included), so a client node will bound,
-plan and apply exactly as a server does.
+plan and apply exactly as a server does, and check a release part with the same
+`chisel_core::fleet::release`.

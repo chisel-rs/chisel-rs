@@ -60,6 +60,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "fleet_release"
+path = "fuzz_targets/fleet_release.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "authfile"
 path = "fuzz_targets/authfile.rs"
 test = false

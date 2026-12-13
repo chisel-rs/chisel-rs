@@ -2,8 +2,8 @@
 //! `ssh-keygen` and `openssl` made, the checks a node makes, and interop with `ssh-keygen -Y`
 //! both ways. Every private key here is made at run time.
 
-use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+#[path = "common/sshsig.rs"]
+mod sshsig;
 
 use chisel_core::fleet::bundle::{
     self, Applied, Body, Bundle, Error, Expect, MAX_BYTES, MAX_SIGNATURES,
@@ -12,8 +12,8 @@ use chisel_core::fleet::canonical;
 use chisel_core::identities::fingerprint;
 use jiff::Timestamp;
 use russh::keys::PrivateKey;
-use russh::keys::ssh_key::private::Ed25519Keypair;
 use serde_json::{Value, json};
+use sshsig::{Scratch, key, print, ssh_keygen, ssh_keygen_verify};
 
 const DOMAIN: &str = "chisel.test";
 const NODE: &str = "SHA256:node";
@@ -35,16 +35,6 @@ fn text(v: &Value) -> &str {
 
 fn time(s: &str) -> Timestamp {
     s.parse().unwrap()
-}
-
-fn key() -> PrivateKey {
-    let mut seed = [0u8; 32];
-    getrandom::fill(&mut seed).expect("system randomness");
-    PrivateKey::from(Ed25519Keypair::from_seed(&seed))
-}
-
-fn print(key: &PrivateKey) -> String {
-    fingerprint(key.public_key())
 }
 
 fn body() -> Body {
@@ -352,74 +342,6 @@ fn size_and_signature_count_are_capped() {
     refused(&bundle, &expect(&[print(&admin)]), "Limit");
 }
 
-/// A directory for one test's `ssh-keygen` files, removed on drop.
-struct Scratch(PathBuf);
-
-impl Scratch {
-    fn new(name: &str) -> Scratch {
-        let dir =
-            Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        Scratch(dir)
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-/// Run `ssh-keygen` with `input` on stdin; its stdout, or its stderr as the error.
-fn ssh_keygen(dir: &Path, args: &[&str], input: &[u8]) -> Result<String, String> {
-    use std::io::Write;
-    let mut child = Command::new("ssh-keygen")
-        .args(args)
-        .current_dir(dir)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("OpenSSH's ssh-keygen is on PATH");
-    child.stdin.take().unwrap().write_all(input).unwrap();
-    let out = child.wait_with_output().unwrap();
-    if out.status.success() {
-        Ok(String::from_utf8(out.stdout).unwrap())
-    } else {
-        Err(String::from_utf8_lossy(&out.stderr).into_owned())
-    }
-}
-
-/// `ssh-keygen -Y verify` of `armored` over `message` for the key line `public`.
-fn ssh_keygen_verify(
-    dir: &Path,
-    public: &str,
-    domain: &str,
-    message: &[u8],
-    armored: &str,
-) -> Result<String, String> {
-    let key: Vec<&str> = public.split_whitespace().take(2).collect();
-    std::fs::write(dir.join("allowed"), format!("admin {}\n", key.join(" "))).unwrap();
-    std::fs::write(dir.join("message.sig"), armored).unwrap();
-    let ns = bundle::namespace(domain);
-    ssh_keygen(
-        dir,
-        &[
-            "-Y",
-            "verify",
-            "-f",
-            "allowed",
-            "-I",
-            "admin",
-            "-n",
-            &ns,
-            "-s",
-            "message.sig",
-        ],
-        message,
-    )
-}
-
 #[test]
 fn ssh_keygen_verifies_our_signatures() {
     let dir = Scratch::new("fleet-verify");
@@ -427,7 +349,8 @@ fn ssh_keygen_verifies_our_signatures() {
     let bundle = signed(body(), &[&admin]);
     let public = admin.public_key().to_openssh().unwrap();
     let message = bundle.signed_bytes().unwrap();
-    ssh_keygen_verify(&dir.0, &public, DOMAIN, &message, &bundle.signatures[0].sig).unwrap();
+    let ns = bundle::namespace(DOMAIN);
+    ssh_keygen_verify(&dir.0, &public, &ns, &message, &bundle.signatures[0].sig).unwrap();
 }
 
 #[test]
@@ -465,7 +388,7 @@ fn ssh_keygen_verifies_the_fixture_signatures() {
             ssh_keygen_verify(
                 &dir.0,
                 public,
-                text(&file["domain"]),
+                &bundle::namespace(text(&file["domain"])),
                 text(&case["signed_bytes"]).as_bytes(),
                 text(&case["document"]["signatures"][i]["sig"]),
             )

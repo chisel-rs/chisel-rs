@@ -847,6 +847,7 @@ async fn apply_puts_a_bundle_in_force_and_a_restart_loads_the_same() {
     assert_eq!(
         entry["bundle"],
         json!({
+            "form": "bundle",
             "seq": 1,
             "hash": hash,
             "signers": [alice().fingerprint],
@@ -1250,4 +1251,422 @@ async fn a_held_bundle_asks_for_a_bounded_confirm_window() {
         .apply(&bundle(mappings(2), &node_id(), &[alice()]), Some(4000))
         .await;
     assert_eq!(reply["error"]["Code"], "invalid", "{reply}");
+}
+
+/// This node's view of `config` in fleet `home`.
+fn view(config: &Value) -> chisel_core::fleet::release::View {
+    chisel_core::fleet::release::View {
+        fleet: "home".into(),
+        target: node_id(),
+        config: config.as_object().unwrap().clone(),
+    }
+}
+
+/// Release `number` of `config` for this node beside a neighbour, live for a day and signed by
+/// `signers`: this node's part with its view, and the bare part an unchanged node gets.
+fn release_parts(number: u64, config: &Value, signers: &[&TestKey]) -> (String, String) {
+    use chisel_core::fleet::release::{self, Header, Own, Part, Rollout, View};
+    let now = jiff::Timestamp::from_second(jiff::Timestamp::now().as_second()).unwrap();
+    // Fixed, as the leaf covers it: an unchanged node's leaf must not move with the clock.
+    let rollout = Rollout {
+        wave: 0,
+        not_before: "2026-01-01T00:00:00Z".parse().unwrap(),
+    };
+    let neighbour = View {
+        target: "SHA256:neighbour".into(),
+        ..view(&json!({}))
+    };
+    let owns = [
+        Own {
+            view: view(config),
+            salt: salt_of("this node"),
+            rollout: rollout.clone(),
+        },
+        Own {
+            view: neighbour,
+            salt: salt_of("its neighbour"),
+            rollout,
+        },
+    ];
+    let leaves: Vec<_> = owns
+        .iter()
+        .map(|o| release::leaf(&o.salt, &o.view, &o.rollout).unwrap())
+        .collect();
+    let (root, proofs) = release::tree(&leaves).unwrap();
+    let mut header = Header {
+        fleet: "home".into(),
+        release: number,
+        model: "sha256:model".into(),
+        root,
+        issued: now - jiff::SignedDuration::from_mins(1),
+        not_after: now + jiff::SignedDuration::from_hours(24),
+        signatures: Vec::new(),
+    };
+    for key in signers {
+        header.sign(&key.private, DOMAIN).unwrap();
+    }
+    let part = Part {
+        header,
+        own: Some(owns[0].clone()),
+        proof: proofs[0].clone(),
+    };
+    let bare = Part {
+        own: None,
+        ..part.clone()
+    };
+    let text = |p: &Part| String::from_utf8(p.to_json().unwrap()).unwrap();
+    (text(&part), text(&bare))
+}
+
+/// 0021 §4: `apply` takes a release part, checks it, and runs the same apply as for a
+/// bundle; the generation is named by its view's hash, the audit says which form it was with
+/// the release, root, leaf and signers, and a restart loads the same.
+#[tokio::test]
+async fn apply_puts_a_release_part_in_force_and_audits_it() {
+    let node = node("release", &fleet());
+    let (handle, _, _stop) = login(options(&node, true), alice()).await;
+    let mut admin = Admin::open(&handle).await.unwrap();
+    let (part, _) = release_parts(128, &mappings(2), &[alice()]);
+    let hash = view(&mappings(2)).hash().unwrap();
+    let reply = admin.apply(&part, None).await;
+    assert_eq!(
+        reply["ok"],
+        json!({
+            "release": 128,
+            "hash": hash,
+            "generation": 1,
+            "diff": [{"path": "identities.bob.mappings", "from": null, "to": {"max": 2}}],
+            "effects": ["re-checks the live sessions of identity bob against its new policy"],
+            "confirm_secs": 0,
+        }),
+        "{reply}"
+    );
+    assert_eq!(bob_max(&node.ids), Some(2));
+    let config = admin.call(json!({"id": 2, "op": "config.get"})).await;
+    assert_eq!(config["ok"]["applied"], hash, "{config}");
+
+    let parsed = chisel_core::fleet::release::Part::parse(part.as_bytes(), 1 << 20).unwrap();
+    let own = parsed.own.as_ref().unwrap();
+    let leaf = chisel_core::fleet::release::leaf(&own.salt, &own.view, &own.rollout).unwrap();
+    let entry = audit_entries(&node)
+        .into_iter()
+        .find(|e| e["op"] == "apply")
+        .unwrap();
+    assert_eq!(entry["result"], "ok", "{entry}");
+    assert_eq!(
+        entry["bundle"],
+        json!({
+            "form": "release",
+            "release": 128,
+            "root": parsed.header.root.to_string(),
+            "leaf": leaf.to_string(),
+            "hash": hash,
+            "signers": [alice().fingerprint],
+            "paths": ["identities.bob.mappings"],
+            "verdict": "applied",
+            "generation": 1,
+        })
+    );
+    assert!(
+        !std::fs::read_to_string(&node.audit)
+            .unwrap()
+            .contains("SSH SIGNATURE")
+    );
+    let (ids, _hub) = restart(&node);
+    assert_eq!(bob_max(&ids), Some(2));
+}
+
+/// 0021 §4: an equal release is a no-op, a lower one is `stale`; an unchanged node handed a
+/// newer header and its proof alone records it and applies nothing; a changed view applies.
+#[tokio::test]
+async fn release_numbers_only_go_up_and_an_unchanged_node_applies_nothing() {
+    let node = node("release-order", &fleet());
+    let (handle, _, _stop) = login(options(&node, true), alice()).await;
+    let mut admin = Admin::open(&handle).await.unwrap();
+    let (part, _) = release_parts(128, &mappings(2), &[alice()]);
+    assert_eq!(admin.apply(&part, None).await["ok"]["generation"], 1);
+
+    let again = admin.apply(&part, None).await;
+    assert_eq!(
+        again["ok"],
+        json!({"release": 128, "current": true}),
+        "{again}"
+    );
+    let (older, _) = release_parts(127, &mappings(2), &[alice()]);
+    let stale = admin.apply(&older, None).await;
+    assert_eq!(stale["error"]["Code"], "stale", "{stale}");
+
+    let (_, bare) = release_parts(129, &mappings(2), &[alice()]);
+    let unchanged = admin.apply(&bare, None).await;
+    assert_eq!(
+        unchanged["ok"],
+        json!({"release": 129, "current": true}),
+        "{unchanged}"
+    );
+    let config = admin.call(json!({"id": 3, "op": "config.get"})).await;
+    assert_eq!(config["ok"]["generations"], json!([1]), "{config}");
+    let verdicts: Vec<Value> = audit_entries(&node)
+        .into_iter()
+        .filter(|e| e["op"] == "apply" && e["result"] == "ok")
+        .map(|e| e["bundle"]["verdict"].clone())
+        .collect();
+    assert_eq!(verdicts, ["applied", "current", "unchanged"]);
+    let stale = admin
+        .apply(&release_parts(128, &mappings(2), &[alice()]).1, None)
+        .await;
+    assert_eq!(stale["error"]["Code"], "stale", "{stale}");
+
+    let (changed, _) = release_parts(130, &mappings(3), &[alice()]);
+    let reply = admin.apply(&changed, None).await;
+    assert_eq!(reply["ok"]["generation"], 2, "{reply}");
+    assert_eq!(bob_max(&node.ids), Some(3));
+}
+
+/// An unchanged node's bare part names the view of its last release: one that no longer runs
+/// that view (it rolled back) must be sent its whole part.
+#[tokio::test]
+async fn a_bare_part_is_refused_by_a_node_that_moved_off_its_release() {
+    let node = node("release-moved", &fleet());
+    let (handle, _, _stop) = login(options(&node, true), alice()).await;
+    let mut admin = Admin::open(&handle).await.unwrap();
+    let (part, _) = release_parts(128, &mappings(2), &[alice()]);
+    assert_eq!(admin.apply(&part, None).await["ok"]["generation"], 1);
+    let rollback = admin.call(json!({"id": 4, "op": "rollback"})).await;
+    assert_eq!(rollback["ok"]["generation"], 2, "{rollback}");
+    let (_, bare) = release_parts(129, &mappings(2), &[alice()]);
+    let reply = admin.apply(&bare, None).await;
+    assert_eq!(reply["error"]["Code"], "conflict", "{reply}");
+    assert_eq!(bob_max(&node.ids), None);
+}
+
+/// 0021 §4: refusals keep their codes: an unknown signer is `denied`, too few signers
+/// `need-approvals`, another node's part `invalid`.
+#[tokio::test]
+async fn a_release_part_the_node_cannot_take_is_refused_with_its_code() {
+    let limits = json!({"scopes": ["identities", "policy"], "approvals": 2});
+    let node = limited("release-refused", &fleet(), Some(&limits));
+    let (handle, _, _stop) = login(options(&node, true), alice()).await;
+    let mut admin = Admin::open(&handle).await.unwrap();
+    for (signers, code) in [(vec![phone()], "denied"), (vec![alice()], "need-approvals")] {
+        let (part, _) = release_parts(128, &mappings(2), &signers);
+        let reply = admin.apply(&part, None).await;
+        assert_eq!(reply["error"]["Code"], code, "{reply}");
+    }
+    let (part, _) = release_parts(128, &mappings(2), &[alice(), ci()]);
+    assert_eq!(admin.apply(&part, None).await["ok"]["generation"], 1);
+    assert_eq!(bob_max(&node.ids), Some(2));
+}
+
+/// 0021 §4: under `accept: ["release"]` a single bundle is `denied`, and under
+/// `accept: ["bundle"]` a release part is; both refusals are audited.
+#[tokio::test]
+async fn accept_chooses_the_forms_a_node_takes() {
+    let only = |form: &str| json!({"scopes": ["identities", "policy"], "accept": [form]});
+    let releases = limited("accept-release", &fleet(), Some(&only("release")));
+    let (handle, _, _stop) = login(options(&releases, true), alice()).await;
+    let mut admin = Admin::open(&handle).await.unwrap();
+    let reply = admin
+        .apply(&bundle(mappings(2), &node_id(), &[alice()]), None)
+        .await;
+    assert_eq!(reply["error"]["Code"], "denied", "{reply}");
+    assert_eq!(
+        reply["error"]["Text"],
+        "the node does not accept single bundles"
+    );
+    let (part, _) = release_parts(128, &mappings(2), &[alice()]);
+    assert_eq!(admin.apply(&part, None).await["ok"]["generation"], 1);
+
+    let bundles = limited("accept-bundle", &fleet(), Some(&only("bundle")));
+    let (handle, _, _stop) = login(options(&bundles, true), alice()).await;
+    let mut admin = Admin::open(&handle).await.unwrap();
+    let reply = admin.apply(&part, None).await;
+    assert_eq!(reply["error"]["Code"], "denied", "{reply}");
+    assert_eq!(reply["error"]["Text"], "the node does not accept releases");
+    let refused: Vec<Value> = audit_entries(&bundles)
+        .into_iter()
+        .filter(|e| e["op"] == "apply")
+        .map(|e| e["result"].clone())
+        .collect();
+    assert_eq!(refused, ["denied"]);
+}
+
+/// 0021 §3: a release part is bounded by the node's `max_bundle_bytes` before it is read.
+#[tokio::test]
+async fn a_release_part_over_max_bundle_bytes_is_refused() {
+    let limits = json!({"scopes": ["identities", "policy"], "max_bundle_bytes": 4096});
+    let node = limited("release-size", &fleet(), Some(&limits));
+    let (handle, _, _stop) = login(options(&node, true), alice()).await;
+    let mut admin = Admin::open(&handle).await.unwrap();
+    let (part, _) = release_parts(128, &mappings(2), &[alice()]);
+    let padded = format!("{part}{}", " ".repeat(4096));
+    let reply = admin.apply(&padded, None).await;
+    assert_eq!(reply["error"]["Code"], "limit", "{reply}");
+    assert_eq!(admin.apply(&part, None).await["ok"]["generation"], 1);
+}
+
+/// 0021 §9: under `local-approval` a release part is held like a bundle, and the operator's
+/// accept applies it, re-verified.
+#[tokio::test]
+async fn local_approval_holds_a_release_part_until_the_operator_accepts_it() {
+    let limits = json!({"scopes": ["identities", "policy"], "apply": "local-approval"});
+    let node = limited("release-approval", &fleet(), Some(&limits));
+    let watching = tokio::spawn(node.hub.clone().watch_local(crate::log::stderr()));
+    let (handle, _, _stop) = login(options(&node, true), alice()).await;
+    let mut admin = Admin::open(&handle).await.unwrap();
+    let (part, _) = release_parts(128, &mappings(2), &[alice()]);
+    let hash = view(&mappings(2)).hash().unwrap();
+    let reply = admin.apply(&part, None).await;
+    assert_eq!(
+        reply["ok"],
+        json!({"pending": true, "release": 128, "hash": hash}),
+        "{reply}"
+    );
+    assert_eq!(bob_max(&node.ids), None);
+    std::fs::write(format!("{}/accept", node.store), format!("{hash}\n")).unwrap();
+    eventually("the part is accepted", || bob_max(&node.ids) == Some(2)).await;
+    let again = admin.apply(&part, None).await;
+    assert_eq!(
+        again["ok"],
+        json!({"release": 128, "current": true}),
+        "{again}"
+    );
+    // The operator's accept is audited with what the apply that held it named.
+    let entries = audit_entries(&node);
+    let held = entries.iter().find(|e| e["op"] == "apply").unwrap();
+    let accepted = entries
+        .iter()
+        .find(|e| e["op"] == "accept" && e["result"] == "ok")
+        .unwrap();
+    for field in ["form", "release", "root", "leaf", "hash", "signers"] {
+        assert_eq!(
+            accepted["bundle"][field], held["bundle"][field],
+            "{field}: {accepted}"
+        );
+    }
+    assert_eq!(accepted["bundle"]["verdict"], "applied", "{accepted}");
+    watching.abort();
+}
+
+/// A node whose generations reached the last number refuses a release part with `limit`; it
+/// never overflows the number or panics.
+#[tokio::test]
+async fn a_node_out_of_generation_numbers_refuses_a_release_part() {
+    let node = node("release-last", &fleet());
+    let (handle, _, _stop) = login(options(&node, true), alice()).await;
+    let mut admin = Admin::open(&handle).await.unwrap();
+    let last = chained(mappings(2), u64::MAX, None, &[alice()]);
+    assert_eq!(admin.apply(&last, None).await["ok"]["generation"], u64::MAX);
+    let (part, _) = release_parts(128, &mappings(3), &[alice()]);
+    let reply = admin.apply(&part, None).await;
+    assert_eq!(reply["error"]["Code"], "limit", "{reply}");
+    assert_eq!(bob_max(&node.ids), Some(2));
+}
+
+/// A rollback makes a generation of its own, so it too is refused with `limit` once the
+/// numbers run out.
+#[tokio::test]
+async fn a_node_out_of_generation_numbers_refuses_a_rollback() {
+    let node = node("rollback-last", &fleet());
+    let (handle, _, _stop) = login(options(&node, true), alice()).await;
+    let mut admin = Admin::open(&handle).await.unwrap();
+    let last = chained(mappings(2), u64::MAX, None, &[alice()]);
+    assert_eq!(admin.apply(&last, None).await["ok"]["generation"], u64::MAX);
+    let reply = admin.call(json!({"id": 5, "op": "rollback"})).await;
+    assert_eq!(reply["error"]["Code"], "limit", "{reply}");
+    assert_eq!(bob_max(&node.ids), Some(2));
+}
+
+/// A salt of its own for each `label`, derived rather than written out.
+fn salt_of(label: &str) -> [u8; 32] {
+    use chisel_core::fleet::{canonical, release::Digest};
+    Digest::parse(&canonical::digest(label.as_bytes()))
+        .unwrap()
+        .0
+}
+
+/// The release this node accepted last, as its store keeps it.
+fn accepted_release(node: &Node) -> Value {
+    let text = std::fs::read_to_string(format!("{}/release.json", node.store)).unwrap();
+    serde_json::from_str(&text).unwrap()
+}
+
+/// Review of PR 444: a release whose confirm window closed is rolled back, and pushing the same
+/// release again applies it again; the record never makes a view it does not run current.
+#[tokio::test]
+async fn an_equal_release_whose_view_rolled_back_applies_again() {
+    let node = node("release-expired", &fleet());
+    let (handle, _, _stop) = login(options(&node, true), alice()).await;
+    let mut admin = Admin::open(&handle).await.unwrap();
+    let (part, _) = release_parts(128, &mappings(2), &[alice()]);
+    assert_eq!(admin.apply(&part, Some(60)).await["ok"]["generation"], 1);
+    node.hub.expire(1);
+    assert_eq!(bob_max(&node.ids), None);
+    let again = admin.apply(&part, None).await;
+    assert_eq!(again["ok"]["generation"], 2, "{again}");
+    assert_eq!(bob_max(&node.ids), Some(2));
+    assert_eq!(accepted_release(&node)["generation"], 2);
+}
+
+/// Review of PR 444: a node that recorded a release and died before the swap runs the older
+/// config; the same release pushed again is applied, not taken as current.
+#[tokio::test]
+async fn a_record_written_before_a_crash_does_not_make_its_release_current() {
+    use chisel_core::fleet::release::Part;
+    let node = node("release-crash", &fleet());
+    let (handle, _, _stop) = login(options(&node, true), alice()).await;
+    let mut admin = Admin::open(&handle).await.unwrap();
+    let (part, _) = release_parts(128, &mappings(2), &[alice()]);
+    let parsed = Part::parse(part.as_bytes(), 1 << 20).unwrap();
+    let own = parsed.own.as_ref().unwrap();
+    let leaf = chisel_core::fleet::release::leaf(&own.salt, &own.view, &own.rollout).unwrap();
+    let record = chisel_core::fleet::store::Release {
+        fleet: "home".into(),
+        release: 128,
+        root: parsed.header.root.to_string(),
+        leaf: leaf.to_string(),
+        view: own.view.hash().unwrap(),
+        generation: 1,
+    };
+    node.hub.store().set_release(&record).unwrap();
+    let reply = admin.apply(&part, None).await;
+    assert_eq!(reply["ok"]["generation"], 1, "{reply}");
+    assert_eq!(bob_max(&node.ids), Some(2));
+}
+
+/// Review of PR 444: under `local-approval` an unchanged release, which moves the node's
+/// release floor, is held for the operator like any other part.
+#[tokio::test]
+async fn local_approval_holds_an_unchanged_release_too() {
+    let limits = json!({"scopes": ["identities", "policy"], "apply": "local-approval"});
+    let node = limited("release-held-bare", &fleet(), Some(&limits));
+    let watching = tokio::spawn(node.hub.clone().watch_local(crate::log::stderr()));
+    let (handle, _, _stop) = login(options(&node, true), alice()).await;
+    let mut admin = Admin::open(&handle).await.unwrap();
+    let hash = view(&mappings(2)).hash().unwrap();
+    let accept = format!("{}/accept", node.store);
+    let (part, _) = release_parts(128, &mappings(2), &[alice()]);
+    assert_eq!(admin.apply(&part, None).await["ok"]["pending"], true);
+    std::fs::write(&accept, format!("{hash}\n")).unwrap();
+    eventually("128 is accepted", || bob_max(&node.ids) == Some(2)).await;
+
+    let (_, bare) = release_parts(129, &mappings(2), &[alice()]);
+    let reply = admin.apply(&bare, None).await;
+    assert_eq!(
+        reply["ok"],
+        json!({"pending": true, "release": 129, "hash": hash}),
+        "{reply}"
+    );
+    assert_eq!(accepted_release(&node)["release"], 128);
+    std::fs::write(&accept, format!("{hash}\n")).unwrap();
+    eventually("129 is accepted", || {
+        accepted_release(&node)["release"] == 129
+    })
+    .await;
+    let entry = audit_entries(&node)
+        .into_iter()
+        .rfind(|e| e["op"] == "accept" && e["result"] == "ok")
+        .unwrap();
+    assert_eq!(entry["bundle"]["verdict"], "unchanged", "{entry}");
+    assert_eq!(entry["bundle"]["release"], 129, "{entry}");
+    watching.abort();
 }

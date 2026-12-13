@@ -11,7 +11,7 @@ a finding is triaged, not a reason to block an unrelated change.
 
 One job per fuzz target (`remote`, `config`, `udp_frames`, `http_head`, `authfile`, `go_regex`, `chain`, `extensions`,
 `identities`, `l3_packets`, `mappings_wire`, `vpn_allow`, `vpn_flow`, `vpn_packets`, `vpn_setup`,
-`control_response`)
+`control_response`, `fleet_release`)
 builds it with `cargo fuzz run -s address` and replays its seeds (`fixtures/`, written by
 `cargo run --example seed`) and its saved findings (`fuzz/regressions/<target>/`) once, with
 `-runs=0`. The inputs are fixed, so the result is the same every time; random exploration stays in
