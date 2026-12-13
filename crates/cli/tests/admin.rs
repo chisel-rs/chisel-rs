@@ -35,7 +35,10 @@ impl World {
     fn new(tag: &str) -> World {
         let admin = test_keys::ed25519();
         let bob = test_keys::ed25519();
-        let signer = admin.public_key().fingerprint(Default::default()).to_string();
+        let signer = admin
+            .public_key()
+            .fingerprint(Default::default())
+            .to_string();
         let ids = json!({
             "ops": {
                 "keys": [admin.public_key().to_openssh().unwrap()],
@@ -65,7 +68,12 @@ impl World {
         let pin = node
             .logs()
             .lines()
-            .find_map(|l| l.split("Fingerprint ").nth(1).map(str::trim).map(str::to_owned))
+            .find_map(|l| {
+                l.split("Fingerprint ")
+                    .nth(1)
+                    .map(str::trim)
+                    .map(str::to_owned)
+            })
             .expect("the node prints its fingerprint");
         let dir = TempDir::new(tag);
         let fleet = dir.join("fleet.json");
@@ -155,7 +163,10 @@ fn plan_push_drift_adopt_and_rollback_against_a_real_node() {
     assert_eq!(code(&o), 0, "{}", err(&o));
     let reply: Value = serde_json::from_str(out(&o).lines().last().unwrap()).unwrap();
     assert_eq!(reply["cmd"], "fleet.plan", "{reply}");
-    assert_eq!(reply["result"]["nodes"][0]["drift"]["drift"], "in-sync", "{reply}");
+    assert_eq!(
+        reply["result"]["nodes"][0]["drift"]["drift"], "in-sync",
+        "{reply}"
+    );
 
     let o = w.admin(&["push", "--desired", path(&three)]);
     assert_eq!(code(&o), 0, "{}{}", out(&o), err(&o));
@@ -174,7 +185,11 @@ fn plan_push_drift_adopt_and_rollback_against_a_real_node() {
 
     let o = w.admin(&["adopt", "gw", "--desired", path(&three)]);
     assert_eq!(code(&o), 0, "{}{}", out(&o), err(&o));
-    assert!(out(&o).contains("identities.bob.mappings.max"), "{}", out(&o));
+    assert!(
+        out(&o).contains("identities.bob.mappings.max"),
+        "{}",
+        out(&o)
+    );
     assert!(out(&o).contains("unverified"), "{}", out(&o));
 
     let o = w.admin(&["push", "--desired", path(&three)]);
@@ -261,5 +276,8 @@ fn serve_and_control_answer_as_the_cli_does() {
         .unwrap();
     assert_eq!(code(&o), 0, "{}", err(&o));
     let reply: Value = serde_json::from_str(out(&o).lines().last().unwrap()).unwrap();
-    assert_eq!(reply["result"]["topology"]["nodes"][0]["name"], "gw", "{reply}");
+    assert_eq!(
+        reply["result"]["topology"]["nodes"][0]["name"], "gw",
+        "{reply}"
+    );
 }

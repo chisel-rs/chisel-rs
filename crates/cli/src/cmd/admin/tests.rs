@@ -175,8 +175,10 @@ impl Describe for Fake {
             if node.unreachable {
                 return Err(format!("unreachable: {HOSTILE}"));
             }
-            Ok(json!({"node": node.id, "name": node.label, "version": "0.4.1",
-                      "extensions": ["admin"], "listen": ["127.0.0.1:1"]}))
+            Ok(
+                json!({"node": node.id, "name": node.label, "version": "0.4.1",
+                      "extensions": ["admin"], "listen": ["127.0.0.1:1"]}),
+            )
         })
     }
 }
@@ -193,7 +195,8 @@ fn setup(fake: Fake, drift: bool) -> Setup {
         .iter()
         .enumerate()
         .map(|(i, n)| {
-            let entry = json!({"url": format!("http://{n}.example:8080"), "fingerprint": fp(i as u8)});
+            let entry =
+                json!({"url": format!("http://{n}.example:8080"), "fingerprint": fp(i as u8)});
             (n.to_string(), entry)
         })
         .collect();
@@ -304,7 +307,10 @@ async fn plan_shows_each_nodes_drift_its_diff_and_the_waves_with_the_rest_named(
     )
     .await;
     let waves = &reply.result.unwrap()["waves"];
-    assert_eq!(waves[1]["rest"], false, "every node in a counted wave: {waves}");
+    assert_eq!(
+        waves[1]["rest"], false,
+        "every node in a counted wave: {waves}"
+    );
 }
 
 #[tokio::test]
@@ -321,7 +327,11 @@ async fn push_applies_and_records_and_the_next_plan_is_in_sync() {
         .iter()
         .map(|e| e["event"]["event"].as_str().unwrap())
         .collect();
-    assert_eq!(kinds, ["wave", "node", "wave", "node", "node"], "{events:?}");
+    assert_eq!(
+        kinds,
+        ["wave", "node", "wave", "node", "node"],
+        "{events:?}"
+    );
     let (out, _) = shown(&reply, &events);
     assert!(out.contains("applied generation 1"), "{out}");
 
@@ -340,24 +350,48 @@ async fn push_applies_and_records_and_the_next_plan_is_in_sync() {
 #[tokio::test]
 async fn exit_codes_say_success_partial_failure_and_refusal() {
     let s = setup(Fake::new(), false);
-    let (reply, _) = run(&s.ops, json!({"cmd": "fleet.push", "desired": desired(&NAMES)})).await;
+    let (reply, _) = run(
+        &s.ops,
+        json!({"cmd": "fleet.push", "desired": desired(&NAMES)}),
+    )
+    .await;
     assert_eq!((reply.status, reply.exit_code()), (Some(Status::Ok), 0));
 
     let refuse = |n: &mut FakeNode| {
         n.refuse_apply = Some(Refusal::new(Code::Denied, "the node is frozen"));
     };
     let s = setup(Fake::new().with("b", refuse), false);
-    let (reply, _) = run(&s.ops, json!({"cmd": "fleet.push", "desired": desired(&NAMES)})).await;
-    assert_eq!((reply.status, reply.exit_code()), (Some(Status::Partial), 3));
+    let (reply, _) = run(
+        &s.ops,
+        json!({"cmd": "fleet.push", "desired": desired(&NAMES)}),
+    )
+    .await;
+    assert_eq!(
+        (reply.status, reply.exit_code()),
+        (Some(Status::Partial), 3)
+    );
 
     let s = setup(
-        Fake::new().with("a", refuse).with("b", refuse).with("c", refuse),
+        Fake::new()
+            .with("a", refuse)
+            .with("b", refuse)
+            .with("c", refuse),
         false,
     );
-    let (reply, _) = run(&s.ops, json!({"cmd": "fleet.push", "desired": desired(&NAMES)})).await;
-    assert_eq!((reply.status, reply.exit_code()), (Some(Status::Refused), 4));
+    let (reply, _) = run(
+        &s.ops,
+        json!({"cmd": "fleet.push", "desired": desired(&NAMES)}),
+    )
+    .await;
+    assert_eq!(
+        (reply.status, reply.exit_code()),
+        (Some(Status::Refused), 4)
+    );
     let (_, err) = shown(&reply, &[]);
-    assert!(err.contains("refused (denied): the node is frozen"), "{err}");
+    assert!(
+        err.contains("refused (denied): the node is frozen"),
+        "{err}"
+    );
 
     let (reply, _) = run(&s.ops, json!({"cmd": "fleet.rollback", "node": "a"})).await;
     assert_eq!((reply.status, reply.exit_code()), (Some(Status::Ok), 0));
@@ -414,7 +448,10 @@ async fn node_written_text_is_escaped_in_every_output() {
         assert_safe(&err);
     }
     let (out, _) = shown(&all[0].0, &all[0].1);
-    assert!(out.contains("evil?[2J?gnp.exe?31m"), "shown, made safe: {out}");
+    assert!(
+        out.contains("evil?[2J?gnp.exe?31m"),
+        "shown, made safe: {out}"
+    );
 }
 
 #[tokio::test]
@@ -427,11 +464,18 @@ async fn a_drifted_node_is_pushed_over_only_when_named_with_repush() {
         n.local = canonical::digest(b"a-files-2");
     });
 
-    let (reply, _) = run(&s.ops, json!({"cmd": "fleet.plan", "desired": desired(&["a"])})).await;
+    let (reply, _) = run(
+        &s.ops,
+        json!({"cmd": "fleet.plan", "desired": desired(&["a"])}),
+    )
+    .await;
     let node = &reply.result.clone().unwrap()["nodes"][0];
     assert_eq!(node["drift"]["drift"], "drifted", "{node}");
     let (out, _) = shown(&reply, &[]);
-    assert!(out.contains("--repush a"), "the plan says how to push over it: {out}");
+    assert!(
+        out.contains("--repush a"),
+        "the plan says how to push over it: {out}"
+    );
 
     let (reply, _) = run(&s.ops, push).await;
     assert_eq!(reply.status, Some(Status::Refused), "{reply:?}");
@@ -452,7 +496,11 @@ async fn a_push_that_went_in_unrecorded_is_loud_and_partial() {
     let drift = s.ops.fleet().drift_file().unwrap().path().to_owned();
     std::fs::write(&drift, "not json").unwrap();
     s.ops.fleet().reload_drift().unwrap_err();
-    let (reply, events) = run(&s.ops, json!({"cmd": "fleet.push", "desired": desired(&["a"])})).await;
+    let (reply, events) = run(
+        &s.ops,
+        json!({"cmd": "fleet.push", "desired": desired(&["a"])}),
+    )
+    .await;
     assert_eq!(reply.status, Some(Status::Partial), "{reply:?}");
     assert_eq!(reply.exit_code(), 3);
     let (_, err) = shown(&reply, &events);
@@ -483,8 +531,15 @@ async fn adopt_shows_the_claimed_config_as_a_diff_against_the_desired_one() {
     assert!(out.contains("identities"), "{out}");
 
     // And the next plan is in sync: what it has is the base now.
-    let (reply, _) = run(&s.ops, json!({"cmd": "fleet.plan", "desired": desired(&["a"])})).await;
-    assert_eq!(reply.result.unwrap()["nodes"][0]["drift"]["drift"], "in-sync");
+    let (reply, _) = run(
+        &s.ops,
+        json!({"cmd": "fleet.plan", "desired": desired(&["a"])}),
+    )
+    .await;
+    assert_eq!(
+        reply.result.unwrap()["nodes"][0]["drift"]["drift"],
+        "in-sync"
+    );
 
     let (reply, _) = run(
         &s.ops,
@@ -513,22 +568,40 @@ async fn adopt_needs_drift_tracking() {
 #[tokio::test]
 async fn rollback_reports_the_generation_it_went_back_to() {
     let s = setup(Fake::new(), false);
-    run(&s.ops, json!({"cmd": "fleet.push", "desired": desired(&["a"])})).await;
-    run(&s.ops, json!({"cmd": "fleet.push", "desired": desired(&["a"])})).await;
+    run(
+        &s.ops,
+        json!({"cmd": "fleet.push", "desired": desired(&["a"])}),
+    )
+    .await;
+    run(
+        &s.ops,
+        json!({"cmd": "fleet.push", "desired": desired(&["a"])}),
+    )
+    .await;
     let (reply, _) = run(&s.ops, json!({"cmd": "fleet.rollback", "node": "a"})).await;
     assert_eq!(reply.status, Some(Status::Ok), "{reply:?}");
     let (out, _) = shown(&reply, &[]);
-    assert!(out.contains("a: rolled back to generation 1, as generation 3"), "{out}");
+    assert!(
+        out.contains("a: rolled back to generation 1, as generation 3"),
+        "{out}"
+    );
     let s2 = setup(Fake::new().with("a", |n| n.unreachable = true), false);
     let (reply, _) = run(&s2.ops, json!({"cmd": "fleet.rollback", "node": "a"})).await;
-    assert_eq!((reply.status, reply.exit_code()), (Some(Status::Refused), 4));
+    assert_eq!(
+        (reply.status, reply.exit_code()),
+        (Some(Status::Refused), 4)
+    );
 }
 
 #[tokio::test]
 async fn describe_maps_the_fleet_or_shows_one_node() {
     let s = setup(Fake::new().with("c", |n| n.unreachable = true), false);
     let (reply, _) = run(&s.ops, json!({"cmd": "fleet.describe"})).await;
-    assert_eq!(reply.status, Some(Status::Partial), "one node down: {reply:?}");
+    assert_eq!(
+        reply.status,
+        Some(Status::Partial),
+        "one node down: {reply:?}"
+    );
     let topology = &reply.result.clone().unwrap()["topology"];
     assert_eq!(topology["nodes"].as_array().unwrap().len(), 3, "{topology}");
     let (out, _) = shown(&reply, &[]);
@@ -543,12 +616,19 @@ async fn describe_maps_the_fleet_or_shows_one_node() {
 #[tokio::test]
 async fn watch_tells_each_node_once_and_then_only_what_changed() {
     let s = setup(Fake::new(), true);
-    run(&s.ops, json!({"cmd": "fleet.push", "desired": desired(&NAMES)})).await;
+    run(
+        &s.ops,
+        json!({"cmd": "fleet.push", "desired": desired(&NAMES)}),
+    )
+    .await;
     let (tx, mut rx) = mpsc::channel(64);
     let ops = s.ops.clone();
     let watch = tokio::spawn(async move {
-        ops.run(request(json!({"cmd": "fleet.watch", "interval": "1s"})), &tx)
-            .await
+        ops.run(
+            request(json!({"cmd": "fleet.watch", "interval": "1s"})),
+            &tx,
+        )
+        .await
     });
     let mut first = Vec::new();
     for _ in 0..3 {
@@ -564,9 +644,13 @@ async fn watch_tells_each_node_once_and_then_only_what_changed() {
         assert_eq!(event["event"]["state"], "up", "{event}");
         assert_eq!(event["event"]["drift"]["drift"], "in-sync", "{event}");
     }
-    s.fake.edit("b", |n| n.local = canonical::digest(b"b-files-2"));
+    s.fake
+        .edit("b", |n| n.local = canonical::digest(b"b-files-2"));
     let next = rx.recv().await.unwrap();
-    assert_eq!(next["event"]["name"], "b", "only the node that changed: {next}");
+    assert_eq!(
+        next["event"]["name"], "b",
+        "only the node that changed: {next}"
+    );
     assert_eq!(next["event"]["drift"]["drift"], "drifted", "{next}");
     s.fake.edit("c", |n| n.unreachable = true);
     let next = rx.recv().await.unwrap();
@@ -651,7 +735,10 @@ async fn the_socket_answers_a_line_with_the_same_lines_as_the_cli() {
 async fn a_line_over_the_cap_is_refused_and_the_connection_closed() {
     let s = setup(Fake::new(), true);
     let (mut lines, mut write) = connect(&s.ops, &bounds());
-    let long = format!(r#"{{"cmd":"fleet.describe","node":"{}"}}"#, "a".repeat(1000));
+    let long = format!(
+        r#"{{"cmd":"fleet.describe","node":"{}"}}"#,
+        "a".repeat(1000)
+    );
     send(&mut write, &long).await;
     let reply = next(&mut lines).await.unwrap();
     assert_eq!(reply["error"]["code"], "bad-request", "{reply}");
@@ -670,20 +757,29 @@ async fn operations_past_the_limit_are_busy_and_one_push_runs_at_a_time() {
     let (mut l1, mut w1) = connect(&s.ops, &bounds);
     send(&mut w1, r#"{"cmd":"fleet.push","desired":{"c":{}}}"#).await;
     let wave = next(&mut l1).await.unwrap();
-    assert_eq!(wave["event"]["event"], "wave", "the push is running: {wave}");
+    assert_eq!(
+        wave["event"]["event"], "wave",
+        "the push is running: {wave}"
+    );
 
     let (mut l2, mut w2) = connect(&s.ops, &bounds);
     send(&mut w2, r#"{"cmd":"fleet.push","desired":{"a":{}}}"#).await;
     let reply = next(&mut l2).await.unwrap();
-    assert_eq!(reply["error"]["code"], "busy", "one push at a time: {reply}");
+    assert_eq!(
+        reply["error"]["code"], "busy",
+        "one push at a time: {reply}"
+    );
 
-    let (mut l3, mut w3) = connect(&s.ops, &bounds);
+    let (l3, mut w3) = connect(&s.ops, &bounds);
     send(&mut w3, r#"{"cmd":"fleet.rollback","node":"c"}"#).await;
     let (mut l4, mut w4) = connect(&s.ops, &bounds);
     tokio::time::sleep(Duration::from_millis(100)).await;
     send(&mut w4, r#"{"cmd":"fleet.describe","node":"a"}"#).await;
     let reply = next(&mut l4).await.unwrap();
-    assert_eq!(reply["error"]["code"], "busy", "two operations at most: {reply}");
+    assert_eq!(
+        reply["error"]["code"], "busy",
+        "two operations at most: {reply}"
+    );
     drop((l3, w3));
 }
 
