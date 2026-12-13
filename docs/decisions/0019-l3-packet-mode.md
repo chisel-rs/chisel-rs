@@ -407,7 +407,8 @@ request.
    flow the network started passes only toward that flow's remote end, while the `inbound` rule holds,
    and an ICMP error toward the client about its reply in such a flow (a router's packet-too-big)
    passes on the same condition, so path-MTU discovery works for it. The server's IPv4 own addresses
-   include fib_trie's anycast entries, ahead of L4.
+   include fib_trie's anycast entries; with L4 (crs-rqvn) an IPv4 session fails closed on them
+   as an IPv6 one does on its own.
    `protocols`, `rate` and `l3: false` reload to the next packet. The flows the network
    starts have their own table with the same cap; `vpn.rate` has a full bucket in each direction, so a session moves up to twice the rate in all. The client
    end still screens what it is sent by its routes alone.*
