@@ -60,7 +60,11 @@ async fn a_client_connects_and_reports_the_latency_go_logs() {
     let mut changes = client.status_changes();
     client.start().await.unwrap();
     let seen = until(&mut changes, |s| matches!(s, Status::Connected { .. })).await;
-    assert_eq!(seen[0], Status::Idle, "the first is the status at subscription");
+    assert_eq!(
+        seen[0],
+        Status::Idle,
+        "the first is the status at subscription"
+    );
     assert!(seen.contains(&Status::Connecting), "{seen:?}");
     let Status::Connected { latency, .. } = client.status() else {
         panic!("{:?}", client.status());
