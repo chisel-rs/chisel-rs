@@ -63,7 +63,10 @@ fn small() -> Vec<(&'static str, Value)> {
     ]
 }
 
-fn with(mut entries: Vec<(&'static str, Value)>, extra: (&'static str, Value)) -> Vec<(&'static str, Value)> {
+fn with(
+    mut entries: Vec<(&'static str, Value)>,
+    extra: (&'static str, Value),
+) -> Vec<(&'static str, Value)> {
     entries.retain(|(p, _)| *p != extra.0);
     entries.push(extra);
     entries
@@ -175,13 +178,19 @@ fn a_fleet_file_alone_is_a_valid_model() {
     );
     std::fs::write(&path, &text).unwrap();
     let model = Model::load(&path).expect("a fleet file is a model");
-    assert_eq!(model.fleet_file(), FleetFile::parse(text.as_bytes()).unwrap());
+    assert_eq!(
+        model.fleet_file(),
+        FleetFile::parse(text.as_bytes()).unwrap()
+    );
     let compiled = compile(&model).expect("compiles");
     assert_eq!(compiled.views.len(), 2);
     for (id, view) in &compiled.views {
         assert_eq!(&view.target, id);
         assert_eq!(view.fleet, "home");
-        assert!(view.config.is_empty(), "no relation, nothing to tell a node");
+        assert!(
+            view.config.is_empty(),
+            "no relation, nothing to tell a node"
+        );
     }
 }
 
@@ -309,8 +318,17 @@ fn sharing_members_widens_exactly_that_group() {
 fn a_group_policy_is_inherited_from_the_nearest_group_and_an_override_wins() {
     let entries = with(
         with(
-            with(small(), ("groups/g.json", json!({"policy": {"deny": ["10.1.0.0/16"]}}))),
-            ("groups/g/edge.json", json!({"policy": {"deny": ["10.2.0.0/16"]}})),
+            with(
+                small(),
+                (
+                    "groups/g.json",
+                    json!({"policy": {"deny": ["10.1.0.0/16"]}}),
+                ),
+            ),
+            (
+                "groups/g/edge.json",
+                json!({"policy": {"deny": ["10.2.0.0/16"]}}),
+            ),
         ),
         (
             "nodes/b.json",
@@ -320,9 +338,18 @@ fn a_group_policy_is_inherited_from_the_nearest_group_and_an_override_wins() {
     );
     let m = model(&entries).unwrap();
     let c = compile(&m).unwrap();
-    assert_eq!(c.views[&fp(0)].config["policy"], json!({"deny": ["10.1.0.0/16"]}));
-    assert_eq!(c.views[&fp(1)].config["policy"], json!({"deny": ["10.2.0.0/16"]}));
-    assert_eq!(c.views[&fp(2)].config["policy"], json!({"deny": ["10.3.0.0/16"]}));
+    assert_eq!(
+        c.views[&fp(0)].config["policy"],
+        json!({"deny": ["10.1.0.0/16"]})
+    );
+    assert_eq!(
+        c.views[&fp(1)].config["policy"],
+        json!({"deny": ["10.2.0.0/16"]})
+    );
+    assert_eq!(
+        c.views[&fp(2)].config["policy"],
+        json!({"deny": ["10.3.0.0/16"]})
+    );
     assert!(c.views[&fp(3)].config.get("policy").is_none());
 }
 
@@ -341,7 +368,11 @@ fn an_override_that_is_not_pushable_is_refused() {
 
 #[test]
 fn rollout_defaults_are_read_and_checked() {
-    let m = model(&with(small(), ("rollout.json", json!({"waves": "1,3,rest"})))).unwrap();
+    let m = model(&with(
+        small(),
+        ("rollout.json", json!({"waves": "1,3,rest"})),
+    ))
+    .unwrap();
     assert_eq!(m.rollout(), Some("1,3,rest"));
     let e = err(&with(small(), ("rollout.json", json!({"waves": "zero"}))));
     assert!(e.contains("rollout.json"), "{e}");
@@ -381,7 +412,10 @@ fn the_model_holds_no_secret() {
         ),
     ));
     assert!(e.contains("private key"), "{e}");
-    assert!(!e.contains("BEGIN"), "the refusal does not repeat the secret: {e}");
+    assert!(
+        !e.contains("BEGIN"),
+        "the refusal does not repeat the secret: {e}"
+    );
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -393,7 +427,13 @@ fn unknown_fields_and_unknown_files_are_refused() {
     assert!(e.contains("color"), "{e}");
     let e = err(&with(small(), ("notes.json", json!({}))));
     assert!(e.contains("notes.json"), "{e}");
-    let e = err(&with(small(), ("nodes/bad name.json", json!({"fingerprint": fp(7), "url": "https://x.example"}))));
+    let e = err(&with(
+        small(),
+        (
+            "nodes/bad name.json",
+            json!({"fingerprint": fp(7), "url": "https://x.example"}),
+        ),
+    ));
     assert!(e.contains("bad name"), "{e}");
     let e = err(&with(
         small(),
@@ -407,7 +447,12 @@ fn unknown_fields_and_unknown_files_are_refused() {
 
 #[test]
 fn paths_stay_inside_the_model_root() {
-    for path in ["../fleet.json", "nodes/../../x.json", "/etc/x.json", "nodes/./a.json"] {
+    for path in [
+        "../fleet.json",
+        "nodes/../../x.json",
+        "/etc/x.json",
+        "nodes/./a.json",
+    ] {
         let e = err(&with(small(), (path, json!({}))));
         assert!(e.contains("path"), "{path}: {e}");
     }
@@ -429,7 +474,7 @@ fn a_symlink_in_the_model_is_refused() {
     )
     .unwrap();
     std::os::unix::fs::symlink(outside.0.join("x.json"), scratch.0.join("nodes/x.json")).unwrap();
-    let e = Model::load(&scratch.0).err().expect("a symlink is refused");
+    let e = Model::load(&scratch.0).expect_err("a symlink is refused");
     assert!(e.contains("symlink"), "{e}");
 }
 
@@ -466,21 +511,30 @@ fn every_size_is_bounded() {
     let deep = "a/b/c/d/e/f/g/h/i";
     let e = err(&with(
         small(),
-        ("nodes/c.json", json!({"fingerprint": fp(3), "url": "https://c.example", "group": deep})),
+        (
+            "nodes/c.json",
+            json!({"fingerprint": fp(3), "url": "https://c.example", "group": deep}),
+        ),
     ));
     assert!(e.contains("deep"), "{e}");
 
     let many: Vec<String> = (0..65).map(|_| "node:a".to_string()).collect();
     let e = err(&with(
         small(),
-        ("relations/edges.json", json!({"kind": "link", "from": many, "to": ["node:hub"], "remotes": []})),
+        (
+            "relations/edges.json",
+            json!({"kind": "link", "from": many, "to": ["node:hub"], "remotes": []}),
+        ),
     ));
     assert!(e.contains("selectors"), "{e}");
 
-    let labels = format!("label:{}", vec!["edge"; 9].join("+"));
+    let labels = format!("label:{}", ["edge"; 9].join("+"));
     let e = err(&with(
         small(),
-        ("relations/edges.json", json!({"kind": "link", "from": [labels], "to": ["node:hub"], "remotes": []})),
+        (
+            "relations/edges.json",
+            json!({"kind": "link", "from": [labels], "to": ["node:hub"], "remotes": []}),
+        ),
     ));
     assert!(e.contains("labels"), "{e}");
 }
@@ -508,9 +562,18 @@ fn the_index_resolves_selectors_groups_and_neighbours() {
     let m = golden();
     let index = Index::new(&m);
     let set = |names: &[&str]| names.iter().map(|s| s.to_string()).collect::<BTreeSet<_>>();
-    assert_eq!(index.select("label:hub").unwrap(), set(&["hub-nyc", "hub-paris"]));
-    assert_eq!(index.select("group:emea").unwrap(), set(&["edge-p1", "edge-p2", "hub-paris"]));
-    assert_eq!(index.select("group:emea/paris/edge").unwrap(), set(&["edge-p1", "edge-p2"]));
+    assert_eq!(
+        index.select("label:hub").unwrap(),
+        set(&["hub-nyc", "hub-paris"])
+    );
+    assert_eq!(
+        index.select("group:emea").unwrap(),
+        set(&["edge-p1", "edge-p2", "hub-paris"])
+    );
+    assert_eq!(
+        index.select("group:emea/paris/edge").unwrap(),
+        set(&["edge-p1", "edge-p2"])
+    );
     assert_eq!(index.select("node:lab").unwrap(), set(&["lab"]));
     assert_eq!(index.select("label:edge+hub").unwrap(), set(&[]));
     assert!(index.select("bogus").is_err());
@@ -565,7 +628,11 @@ async fn a_model_that_changes_is_read_again_and_a_bad_one_keeps_the_last() {
         outcomes.lock().unwrap().iter().any(Result::is_err)
     })
     .await;
-    assert_eq!(workspace.model().hash(), second, "a bad model keeps the last good one");
+    assert_eq!(
+        workspace.model().hash(),
+        second,
+        "a bad model keeps the last good one"
+    );
     watcher.abort();
 }
 
@@ -604,8 +671,15 @@ struct GenNode {
 
 #[derive(Clone, Debug)]
 enum GenRelation {
-    Link { from: Vec<String>, to: Vec<String>, remotes: Vec<String> },
-    Reach { from: Vec<String>, networks: Vec<String> },
+    Link {
+        from: Vec<String>,
+        to: Vec<String>,
+        remotes: Vec<String>,
+    },
+    Reach {
+        from: Vec<String>,
+        networks: Vec<String>,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -661,7 +735,10 @@ impl Generated {
             if !networks.is_empty() && rng.chance(30) {
                 let from = side(rng);
                 let network = networks[rng.below(networks.len())].0.clone();
-                relations.push(GenRelation::Reach { from, networks: vec![network] });
+                relations.push(GenRelation::Reach {
+                    from,
+                    networks: vec![network],
+                });
             } else {
                 let from = side(rng);
                 let to = side(rng);
@@ -669,7 +746,13 @@ impl Generated {
                 relations.push(GenRelation::Link { from, to, remotes });
             }
         }
-        Generated { nodes, shared, policies, networks, relations }
+        Generated {
+            nodes,
+            shared,
+            policies,
+            networks,
+            relations,
+        }
     }
 
     fn files(&self) -> BTreeMap<String, Vec<u8>> {
@@ -701,7 +784,10 @@ impl Generated {
             }
         }
         for (name, cidr, owner) in &self.networks {
-            put(format!("networks/{name}.json"), json!({"cidr": cidr, "owner": owner}));
+            put(
+                format!("networks/{name}.json"),
+                json!({"cidr": cidr, "owner": owner}),
+            );
         }
         for (i, r) in self.relations.iter().enumerate() {
             let value = match r {
@@ -739,8 +825,11 @@ impl Generated {
     }
 
     fn neighbours(&self) -> BTreeMap<String, BTreeSet<String>> {
-        let mut out: BTreeMap<String, BTreeSet<String>> =
-            self.nodes.iter().map(|n| (n.name.clone(), BTreeSet::new())).collect();
+        let mut out: BTreeMap<String, BTreeSet<String>> = self
+            .nodes
+            .iter()
+            .map(|n| (n.name.clone(), BTreeSet::new()))
+            .collect();
         let mut pair = |a: &String, b: &String| {
             if a != b {
                 out.get_mut(a).unwrap().insert(b.clone());
@@ -812,7 +901,9 @@ fn no_view_names_a_stranger() {
     for seed in 1..=CASES {
         let mut rng = Rng(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
         let g = Generated::new(&mut rng, seed);
-        let Some((_, compiled)) = compiled(&g) else { continue };
+        let Some((_, compiled)) = compiled(&g) else {
+            continue;
+        };
         checked += 1;
         let neighbours = g.neighbours();
         for node in &g.nodes {
@@ -822,8 +913,18 @@ fn no_view_names_a_stranger() {
                 if other.name == node.name {
                     continue;
                 }
-                assert!(!text.contains(&other.fp), "seed {seed}: {} names {}'s key", node.name, other.name);
-                assert!(!text.contains(&other.url), "seed {seed}: {} names {}'s address", node.name, other.name);
+                assert!(
+                    !text.contains(&other.fp),
+                    "seed {seed}: {} names {}'s key",
+                    node.name,
+                    other.name
+                );
+                assert!(
+                    !text.contains(&other.url),
+                    "seed {seed}: {} names {}'s address",
+                    node.name,
+                    other.name
+                );
             }
             let named: BTreeSet<String> = view
                 .config
@@ -841,7 +942,11 @@ fn no_view_names_a_stranger() {
             let allowed = g.networks_of(&node.name);
             for (_, cidr, _) in &g.networks {
                 if text.contains(cidr.as_str()) {
-                    assert!(allowed.contains(cidr), "seed {seed}: {} names network {cidr}", node.name);
+                    assert!(
+                        allowed.contains(cidr),
+                        "seed {seed}: {} names network {cidr}",
+                        node.name
+                    );
                 }
             }
             for word in GROUPS.iter().chain(LABELS.iter()) {
@@ -853,7 +958,10 @@ fn no_view_names_a_stranger() {
             }
         }
     }
-    assert!(checked > CASES / 3, "only {checked} of {CASES} generated models compiled");
+    assert!(
+        checked > CASES / 3,
+        "only {checked} of {CASES} generated models compiled"
+    );
 }
 
 /// Changing a node changes only its own view and its neighbours' (before or after the change).
@@ -863,7 +971,9 @@ fn changing_a_node_changes_only_its_own_and_its_neighbours_views() {
     for seed in 1..=CASES {
         let mut rng = Rng(seed.wrapping_mul(0xd1b5_4a32_d192_ed03));
         let g = Generated::new(&mut rng, seed);
-        let Some((model, before)) = compiled(&g) else { continue };
+        let Some((model, before)) = compiled(&g) else {
+            continue;
+        };
         let i = rng.below(g.nodes.len());
         let mut h = g.clone();
         let target = h.nodes[i].name.clone();
@@ -880,7 +990,9 @@ fn changing_a_node_changes_only_its_own_and_its_neighbours_views() {
             }
             _ => h.nodes[i].group = rng.chance(80).then(|| GROUPS[rng.below(GROUPS.len())]),
         }
-        let Some((changed_model, after)) = compiled(&h) else { continue };
+        let Some((changed_model, after)) = compiled(&h) else {
+            continue;
+        };
         checked += 1;
         let (old, new) = (g.neighbours(), h.neighbours());
         let allowed: BTreeSet<&String> = old[&target]
@@ -898,7 +1010,10 @@ fn changing_a_node_changes_only_its_own_and_its_neighbours_views() {
             }
         }
     }
-    assert!(checked > CASES / 4, "only {checked} of {CASES} generated pairs compiled");
+    assert!(
+        checked > CASES / 4,
+        "only {checked} of {CASES} generated pairs compiled"
+    );
 }
 
 struct Scratch(PathBuf);
