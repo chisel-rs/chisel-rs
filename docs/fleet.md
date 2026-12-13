@@ -377,7 +377,7 @@ every label named). What a view holds:
 
 A node never learns the group tree, its own group or labels, or how many nodes there are. A selector
 that covers no node is an error. The files are read strictly and boundedly, a symlink or a path out of
-the directory is refused, `.git` and other hidden entries are skipped, and no file may hold a secret.
+the directory is refused, so are FIFOs, hard links and names that differ only in case, `.git` and other hidden entries are skipped, and no file may hold a secret. An `override` may change what a relation gives a peer, never name a node no relation connects.
 `Model::files` writes the model one field per line with sorted keys (merges stay small), and
 `Model::hash` names a revision by its content, whatever tool keeps the history. `Workspace::watch`
 reloads the model when a file changes. Signing views into a release comes with the release tooling

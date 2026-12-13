@@ -712,7 +712,7 @@ proposed.
   `networks/<name>.json`, `relations/<name>.json` and `rollout.json`; selectors are `node:`, `group:` (the
   subtree) and `label:A+B` (all of them). The canonical tree hash is SHA-256 over the canonical JSON of
   `{"format": 1, "tree": {<path>: <value>}}` in the model's normal form, where a fleet file's inline nodes
-  are files of their own, so a fleet file and the same nodes as a directory are one revision. Relations
+  are files of their own, so a fleet file and the same nodes as a directory are one revision; the lists that are sets (labels, selectors, remotes, networks) are sorted without repeats and an empty group file is none, so a co-signer compares meaning rather than formatting, while policy lists keep their order because a refusal names its rule by position. Names that differ only in case are refused rather than lower-cased, which keeps every fleet file of 0015 valid. Relations
   compile to what a node can take today: a `link` to identity entries with `remotes` on the accepting side,
   a `reach` to `vpn.allow` on the network's owner. The dialling side's view gains its hubs when
   `forwards` becomes pushable (0015 §6 lists it as later); until then, a view's identities are always on
