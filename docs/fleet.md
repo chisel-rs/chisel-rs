@@ -329,7 +329,7 @@ the admin trusts ([decision 0015](decisions/0015-fleet-admin.md) §3; [decision 
 
 A node needs a `url`, a `via` or both: a node that is only a client has no address and is reached
 through its server. The file is read strictly (an unknown key, a bad fingerprint, a `via` to nowhere or
-round a cycle, two names for one key: each refused, with the reason), and reloaded when it changes; a file
+round a cycle, a name given twice, two names for one key: each refused, with the reason), and reloaded when it changes; a file
 that does not load leaves the last one in force.
 
 **The map.** `chisel_core::fleet::topology::Fleet::topology` asks each pinned node to `describe` itself
@@ -340,7 +340,8 @@ never adds trust:
 - a neighbour a node reports that the file does not pin is a **hint** ("`lab-b` reports a chain to an
   unknown node `SHA256:…`; add it to the fleet file?"), never dialled;
 - a node that answers as another node id is shown as a mismatch, and nothing it said is used;
-- a report is bounded (4096 entries of a kind, short strings), and what is dropped is a hint;
+- a report is bounded (4096 entries of a kind, short strings), and what is dropped is a hint; the
+  conflicts are bounded too (4096, marked truncated past that);
 - the same or an overlapping network on two nodes is a **conflict**. A node already refuses an overlap
   of its own; the map is where an overlap across nodes shows.
 
