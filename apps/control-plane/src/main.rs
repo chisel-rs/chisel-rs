@@ -2,8 +2,13 @@
 //!
 //! ```text
 //! chisel-control-plane --origin https://control.example --domain example.org \
-//!     --database control.sqlite [--listen 127.0.0.1:8443] [--frontend DIR] [--new-tenant]
+//!     --database control.sqlite [--listen 127.0.0.1:8443] [--frontend DIR] [--new-tenant] \
+//!     [--limit NAME=BURST/PER_MINUTE]... [--trusted-proxy ADDR[/PREFIX]]... [--max-body BYTES] \
+//!     [--pending N] [--pending-per-address N] [--limit-buckets N]
 //! ```
+//!
+//! The limits' names and defaults are those of [`Limits`]; `--trusted-proxy` names a proxy whose
+//! `X-Forwarded-For` is believed (none by default).
 //!
 //! It serves plain HTTP on `--listen`, for a TLS-terminating proxy in front of it at `--origin`
 //! (in-binary TLS comes with the packaging slice, C5). At first start, and with `--new-tenant`,
@@ -16,11 +21,14 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use chisel_control_plane::clock::Clock;
-use chisel_control_plane::limits::Limits;
+use chisel_control_plane::limits::{Kind, Limits};
 use chisel_control_plane::{Config, Service};
 
 const USAGE: &str = "usage: chisel-control-plane --origin URL --domain DOMAIN --database FILE \
-[--listen ADDR] [--frontend DIR] [--new-tenant]";
+[--listen ADDR] [--frontend DIR] [--new-tenant] [--limit NAME=BURST/PER_MINUTE]... \
+[--trusted-proxy ADDR[/PREFIX]]... [--max-body BYTES] [--pending N] [--pending-per-address N] \
+[--limit-buckets N]
+limits: sign-in, tenant-sign-in, codes, tenant-codes, events, tenant-events, tenant-api";
 
 struct Args {
     config: Config,
@@ -32,6 +40,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
     let (mut origin, mut domain, mut database, mut frontend) = (None, None, None, None);
     let mut listen: SocketAddr = "127.0.0.1:8443".parse().expect("a socket address");
     let mut new_tenant = false;
+    let mut limits = Limits::default();
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or(format!("{arg} needs a value"));
         match arg.as_str() {
@@ -41,6 +50,23 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
             "--frontend" => frontend = Some(PathBuf::from(value()?)),
             "--listen" => listen = value()?.parse().map_err(|e| format!("--listen: {e}"))?,
             "--new-tenant" => new_tenant = true,
+            "--limit" => {
+                let text = value()?;
+                let (name, rate) = text
+                    .split_once('=')
+                    .ok_or(format!("--limit {text:?}: want NAME=BURST/PER_MINUTE"))?;
+                let kind = Kind::parse(name).ok_or(format!("--limit: no limit {name:?}"))?;
+                *limits.rate_mut(kind) = rate.parse().map_err(|e| format!("--limit: {e}"))?;
+            }
+            "--trusted-proxy" => limits.trusted_proxies.push(
+                value()?
+                    .parse()
+                    .map_err(|e| format!("--trusted-proxy: {e}"))?,
+            ),
+            "--max-body" => limits.max_body = count(&arg, &value()?)?,
+            "--pending" => limits.pending = count(&arg, &value()?)?,
+            "--pending-per-address" => limits.pending_per_address = count(&arg, &value()?)?,
+            "--limit-buckets" => limits.buckets = count(&arg, &value()?)?,
             "-h" | "--help" => return Err(USAGE.into()),
             other => return Err(format!("unknown argument {other:?}\n{USAGE}")),
         }
@@ -51,13 +77,19 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
         database: Some(database.ok_or("--database is required")?),
         frontend,
         clock: Clock::system(),
-        limits: Limits::default(),
+        limits,
     };
     Ok(Args {
         config,
         listen,
         new_tenant,
     })
+}
+
+/// A count given to `flag`.
+fn count(flag: &str, text: &str) -> Result<usize, String> {
+    text.parse()
+        .map_err(|_| format!("{flag} {text:?}: want a whole number"))
 }
 
 /// Where the set-up URL of `database` is written.
