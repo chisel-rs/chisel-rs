@@ -657,12 +657,123 @@ jobs:
           NEEDS: ${{ toJSON(needs) }}
         run: python3 scripts/ci-gate verdict
 
+  # Rust line coverage (crs-cctq), uploaded to GitHub for the rulesets' "Restrict code coverage"
+  # rule, which compares a pull request's upload with the default branch's (main). The rule does
+  # not wait for an upload, so this part's gate is required (through `Rust required`). Pull
+  # requests are path-filtered; every push to main or dev runs, so main always has a baseline.
+  # The merge queue skips it (the pull request already uploaded), and so does the nightly timer.
+  coverage-changes:
+    name: Path filter
+    if: github.event_name != 'merge_group' && github.event_name != 'schedule'
+    runs-on: ubuntu-24.04
+    outputs:
+      run: ${{ steps.filter.outputs.run }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - id: filter
+        env:
+          EVENT: ${{ github.event_name }}
+          PATHS: '["crates/**", "vendor/**", "fixtures/**", "Cargo.toml", "Cargo.lock", ".github/workflows/rust.yml", "scripts/coverage-summary"]'
+        run: python3 scripts/ci-gate changes >> "$GITHUB_OUTPUT"
+
+  coverage:
+    name: Rust coverage
+    needs: coverage-changes
+    if: needs.coverage-changes.outputs.run == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      code-quality: write
+    env:
+      # Out of the number: integration tests, fuzz targets and the vendored russh (a path
+      # dependency, never instrumented by --workspace, excluded here too in case it shows up).
+      IGNORE: '(^|/)(tests|fuzz|vendor)/'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # GitHub's coverage maps lines on the pull request's head, not its merge commit.
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+      - run: rustup toolchain install stable --profile minimal --no-self-update --component llvm-tools-preview && rustup default stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: coverage
+      - uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
+        with:
+          tool: cargo-llvm-cov@0.9.4
+      # As in `rust`: Go for the interop tests, and Pebble for the --tls-domain test.
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: stable
+          check-latest: true
+          cache: false
+      - name: Install Pebble
+        run: |
+          export GOBIN="$RUNNER_TEMP/pebble-bin"
+          go install github.com/letsencrypt/pebble/v2/cmd/pebble@v2.10.3
+          echo "PEBBLE_BIN=$GOBIN/pebble" >> "$GITHUB_ENV"
+          cd "$(mktemp -d)" && go mod init pebblecerts >/dev/null 2>&1
+          go get github.com/letsencrypt/pebble/v2@v2.10.3 >/dev/null 2>&1
+          echo "PEBBLE_CERTS=$(go list -m -f '{{.Dir}}' github.com/letsencrypt/pebble/v2)/test/certs" >> "$GITHUB_ENV"
+      # --no-fail-fast and no report here: cargo llvm-cov skips its report when a test fails, and
+      # a flaky test (crs-3m9r) must not stop the upload. A failing test is the `rust` job's to
+      # report, so this step's failure only warns. The vpn and ext runs add to the same profile.
+      - name: Run the tests, instrumented
+        continue-on-error: true
+        run: |
+          cargo llvm-cov clean --workspace
+          status=0
+          cargo llvm-cov --no-report --workspace --no-fail-fast || status=1
+          cargo llvm-cov --no-report --no-fail-fast -p chisel-rs-client --features vpn || status=1
+          cargo llvm-cov --no-report --no-fail-fast -p chisel-rs --features ext || status=1
+          exit "$status"
+      - name: Report (Cobertura, lcov, HTML)
+        run: |
+          mkdir -p target/coverage
+          cargo llvm-cov report --cobertura --output-path target/coverage/cobertura.xml --ignore-filename-regex "$IGNORE"
+          cargo llvm-cov report --lcov --output-path target/coverage/lcov.info --ignore-filename-regex "$IGNORE"
+          cargo llvm-cov report --html --output-dir target/coverage --ignore-filename-regex "$IGNORE"
+      - name: Per-crate summary
+        run: python3 scripts/coverage-summary target/coverage/lcov.info >> "$GITHUB_STEP_SUMMARY"
+      # The line coverage the ruleset reads (Cobertura only). A fork's token cannot write it.
+      - name: Upload line coverage to GitHub
+        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+        uses: actions/upload-code-coverage@2b21a77928be8d5168c2b9581a67f2adbebacc52 # v1.4.4
+        with:
+          file: target/coverage/cobertura.xml
+          language: Rust
+          label: code-coverage/cargo-llvm-cov
+      - name: Upload the reports
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: rust-coverage
+          path: target/coverage/
+          if-no-files-found: ignore
+
+  coverage-gate:
+    name: Coverage gate
+    needs: [coverage-changes, coverage]
+    if: always()
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: python3 scripts/ci-gate verdict
+
   # The one check a ruleset needs from this workflow (docs/orchestration.md, "Branch
   # protection"). Named so only on a pull request or merge group: a push run of the same commit
   # skips jobs, and its pass must not stand in for theirs.
   required:
     name: ${{ (github.event_name == 'pull_request' || github.event_name == 'merge_group') && 'Rust required' || 'Rust (push)' }}
-    needs: [gate, ci-gate, semver-gate, crates-gate, fuzz-gate, control-plane-gate]
+    needs: [gate, ci-gate, semver-gate, crates-gate, fuzz-gate, coverage-gate, control-plane-gate]
     if: always()
     runs-on: ubuntu-24.04
     steps:
