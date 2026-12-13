@@ -558,6 +558,39 @@ mod tests {
         );
     }
 
+    /// Slice L4 with 0019 §6.4: a session is refused L3 when the server's own addresses of the
+    /// family of any of its addresses cannot be read, IPv4 as well as IPv6.
+    #[tokio::test]
+    async fn a_session_with_an_address_of_an_unreadable_family_gets_no_l3() {
+        let (device, _end) = packet_device(4);
+        let hub = Hub::start(
+            device,
+            reader(LocalRead {
+                v4: None,
+                v6: Some(vec![p("fd00::1/128")]),
+            }),
+        );
+        assert_eq!(hub.unreadable_family(&[address()]), None);
+        assert_eq!(
+            hub.unreadable_family(&[address4(), address()]),
+            Some("IPv4")
+        );
+        assert_eq!(hub.unreadable_family(&[address4()]), Some("IPv4"));
+        let (device, _end) = packet_device(4);
+        let hub = Hub::start(
+            device,
+            reader(LocalRead {
+                v4: Some(Vec::new()),
+                v6: None,
+            }),
+        );
+        assert_eq!(hub.unreadable_family(&[address4()]), None);
+        assert_eq!(
+            hub.unreadable_family(&[address4(), address()]),
+            Some("IPv6")
+        );
+    }
+
     /// A later read that fails for a family keeps that family's last addresses.
     #[test]
     fn a_failed_read_keeps_the_last_addresses_of_its_family() {
