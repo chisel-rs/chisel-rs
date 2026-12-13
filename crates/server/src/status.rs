@@ -3,7 +3,7 @@
 
 use std::net::SocketAddr;
 
-use tokio::sync::watch;
+use chisel_core::latest::{Follower, Latest};
 
 /// What a server is doing, from [`Server::status`](crate::Server::status).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -28,49 +28,28 @@ pub enum Status {
 /// [`Server::status_changes`](crate::Server::status_changes).
 #[derive(Debug)]
 pub struct StatusChanges {
-    rx: watch::Receiver<Status>,
+    status: Follower<Status>,
 }
 
 impl StatusChanges {
     /// The next status: the one at subscription first, then each change. A reader that
     /// falls behind skips to the latest. `None` once the server is dropped.
     pub async fn next(&mut self) -> Option<Status> {
-        self.rx.changed().await.ok()?;
-        Some(self.rx.borrow_and_update().clone())
+        self.status.next().await
     }
 }
 
 /// Where a server publishes its status.
-#[derive(Debug)]
-pub(crate) struct Publisher(watch::Sender<Status>);
+pub(crate) type Publisher = Latest<Status>;
 
-impl Default for Publisher {
-    fn default() -> Self {
-        Publisher(watch::Sender::new(Status::Idle))
-    }
+/// A server's status before it starts.
+pub(crate) fn idle() -> Publisher {
+    Latest::new(Status::Idle)
 }
 
-impl Publisher {
-    /// The status now.
-    pub fn now(&self) -> Status {
-        self.0.borrow().clone()
-    }
-
-    /// Changes from now on, starting with the status now.
-    pub fn subscribe(&self) -> StatusChanges {
-        let mut rx = self.0.subscribe();
-        rx.mark_changed();
-        StatusChanges { rx }
-    }
-
-    /// Publish `status`, unless it is the status already.
-    pub fn set(&self, status: Status) {
-        self.0.send_if_modified(|now| {
-            let changed = *now != status;
-            if changed {
-                *now = status;
-            }
-            changed
-        });
+/// Changes from now on, starting with the status now.
+pub(crate) fn changes(publisher: &Publisher) -> StatusChanges {
+    StatusChanges {
+        status: publisher.follow(),
     }
 }

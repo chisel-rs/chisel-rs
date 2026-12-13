@@ -948,7 +948,7 @@ impl Server {
             config,
             lifecycle: Lifecycle::default(),
             running: Mutex::new(None),
-            status: Arc::default(),
+            status: Arc::new(crate::status::idle()),
             sessions: Arc::default(),
         })
     }
@@ -1327,7 +1327,7 @@ impl Server {
 
     /// The server's status changes: the status now first, then each change.
     pub fn status_changes(&self) -> StatusChanges {
-        self.status.subscribe()
+        crate::status::changes(&self.status)
     }
 
     /// The configured sessions, by number, with their counters read now (decision 0010 §4).

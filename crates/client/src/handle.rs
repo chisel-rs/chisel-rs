@@ -715,7 +715,7 @@ impl Client {
                 live,
                 ssh_wait,
                 log,
-                status: Publisher::default(),
+                status: crate::status::idle(),
             }),
             lifecycle: Lifecycle::default(),
             running: Mutex::new(None),
@@ -878,7 +878,7 @@ impl Client {
 
     /// The client's status changes: the status now first, then each change.
     pub fn status_changes(&self) -> StatusChanges {
-        self.prepared.status.subscribe()
+        crate::status::changes(&self.prepared.status)
     }
 
     /// The extensions agreed with the server for the current connection (decision 0005 §7):
