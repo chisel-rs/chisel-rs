@@ -26,7 +26,7 @@ use crate::limits::{Address, Group, Kind, Subject};
 use crate::login;
 use crate::pending::{BROWSER_TTL, Challenge, Purpose};
 use crate::roles::{Permission, Role};
-use crate::service::Inner;
+use crate::service::{Charge, Inner};
 
 /// A CLI session lasts this long (0023 §4 item 1).
 const CLI_LIFETIME: u64 = 12 * 3600;
@@ -278,11 +278,10 @@ impl Credential {
         inner: &Inner,
         group: Group,
     ) -> Result<(TenantScope, Session), ApiError> {
-        let address = Subject::Address(group);
-        inner.take(Kind::Credentials, address.clone())?;
+        let miss = inner.charge(vec![(Kind::Credentials, Subject::Address(group))])?;
         let credential = credential.ok_or_else(ApiError::sign_in_required)?;
         let (scope, session) = credential.session(inner)?;
-        inner.give_back(Kind::Credentials, address);
+        miss.refund();
         inner.take(Kind::TenantApi, Subject::Tenant(scope.tenant()))?;
         Ok((scope, session))
     }
@@ -609,8 +608,7 @@ pub(crate) async fn browser_complete(
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     // A pending cookie that finds nothing counts against the address, like any credential.
-    let address = Subject::Address(client.group);
-    inner.take(Kind::Credentials, address.clone())?;
+    let miss = inner.charge(vec![(Kind::Credentials, Subject::Address(client.group))])?;
     let secret = guards::cookie(&headers, PENDING_COOKIE).ok_or_else(ApiError::sign_in_required)?;
     let now = inner.now();
     let mut pending = inner.pending();
@@ -618,7 +616,7 @@ pub(crate) async fn browser_complete(
         .by_secret(secret, now)
         .filter(|r| r.purpose == Purpose::SignIn)
         .ok_or_else(ApiError::sign_in_required)?;
-    inner.give_back(Kind::Credentials, address);
+    miss.refund();
     let Some(token) = request.token.clone() else {
         return Ok((StatusCode::ACCEPTED, Json(json!({"pending": true}))).into_response());
     };
@@ -640,22 +638,14 @@ fn may_approve(auth: &Authed, purpose: Purpose) -> bool {
     }
 }
 
-/// The limits on looking a code up, by address and by tenant, taken before the lookup: codes
-/// are 40 bits that live ten minutes, so guessing must stay slow (threat model T-CP-20).
-fn take_code_lookup(inner: &Inner, auth: &Authed) -> Result<(), ApiError> {
-    let address = Subject::Address(auth.client.group);
-    inner.take(Kind::Codes, address.clone())?;
-    if let Err(refusal) = inner.take(Kind::TenantCodes, Subject::Tenant(auth.scope.tenant())) {
-        inner.give_back(Kind::Codes, address);
-        return Err(refusal);
-    }
-    Ok(())
-}
-
-/// Gives back a lookup that found its code: only misses count.
-fn give_back_code_lookup(inner: &Inner, auth: &Authed) {
-    inner.give_back(Kind::Codes, Subject::Address(auth.client.group));
-    inner.give_back(Kind::TenantCodes, Subject::Tenant(auth.scope.tenant()));
+/// The limits on looking a code up, by address and by tenant, taken before the lookup and
+/// refunded when it finds its code: codes are 40 bits that live ten minutes, so guessing must
+/// stay slow (threat model T-CP-20).
+fn charge_code_lookup<'a>(inner: &'a Inner, auth: &Authed) -> Result<Charge<'a>, ApiError> {
+    inner.charge(vec![
+        (Kind::Codes, Subject::Address(auth.client.group)),
+        (Kind::TenantCodes, Subject::Tenant(auth.scope.tenant())),
+    ])
 }
 
 /// What the CLI shows before its operator approves: which browser asked.
@@ -665,7 +655,7 @@ pub(crate) async fn browser_request(
     Path(code): Path<String>,
 ) -> ApiResult {
     let now = inner.now();
-    take_code_lookup(&inner, &auth)?;
+    let miss = charge_code_lookup(&inner, &auth)?;
     let mut pending = inner.pending();
     let (_, request) = pending
         .by_code(&code, now)
@@ -673,7 +663,7 @@ pub(crate) async fn browser_request(
     if !may_approve(&auth, request.purpose) {
         return Err(ApiError::not_found());
     }
-    give_back_code_lookup(&inner, &auth);
+    miss.refund();
     let purpose = if request.purpose == Purpose::SignIn {
         "sign-in"
     } else {
@@ -704,7 +694,7 @@ pub(crate) async fn browser_approve(
         return Err(ApiError::forbidden("only the CLI approves a browser"));
     }
     let now = inner.now();
-    take_code_lookup(&inner, &auth)?;
+    let miss = charge_code_lookup(&inner, &auth)?;
     // Checking that the request is unapproved and claiming it happen under one lock, so two
     // approvals racing for one code cannot both make a session.
     let (key, purpose, source) = {
@@ -715,7 +705,7 @@ pub(crate) async fn browser_approve(
         if !may_approve(&auth, request.purpose) {
             return Err(ApiError::not_found());
         }
-        give_back_code_lookup(&inner, &auth);
+        miss.refund();
         if request.approving || request.token.is_some() {
             return Err(ApiError::new(
                 StatusCode::CONFLICT,

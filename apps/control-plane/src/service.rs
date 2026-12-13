@@ -122,9 +122,23 @@ impl Inner {
             .map_err(|Limited { retry_after }| ApiError::rate_limited(retry_after))
     }
 
-    /// Gives back a request that turned out not to count.
-    pub fn give_back(&self, kind: Kind, subject: Subject) {
-        locked(&self.limiter).give_back(kind, subject, self.now());
+    /// Takes one request from each bucket, before a lookup whose misses alone should count:
+    /// all of them or, at the first refusal, none. [`Charge::refund`] gives them back on a hit.
+    pub fn charge(&self, buckets: Vec<(Kind, Subject)>) -> Result<Charge<'_>, ApiError> {
+        let mut limiter = locked(&self.limiter);
+        let now = self.now();
+        for (taken, (kind, subject)) in buckets.iter().enumerate() {
+            if let Err(Limited { retry_after }) = limiter.take(*kind, subject.clone(), now) {
+                for (kind, subject) in &buckets[..taken] {
+                    limiter.give_back(*kind, subject.clone(), now);
+                }
+                return Err(ApiError::rate_limited(retry_after));
+            }
+        }
+        Ok(Charge {
+            inner: self,
+            buckets,
+        })
     }
 
     /// Runs `set_up` if `token` is the set-up token, and uses the token up only if it succeeds;
@@ -144,6 +158,24 @@ impl Inner {
             *setup = None;
         }
         Some(done)
+    }
+}
+
+/// Requests taken from buckets that count only misses.
+#[must_use = "a charge is kept for a miss and refunded for a hit"]
+pub(crate) struct Charge<'a> {
+    inner: &'a Inner,
+    buckets: Vec<(Kind, Subject)>,
+}
+
+impl Charge<'_> {
+    /// The lookup hit: it does not count.
+    pub fn refund(self) {
+        let mut limiter = locked(&self.inner.limiter);
+        let now = self.inner.now();
+        for (kind, subject) in self.buckets {
+            limiter.give_back(kind, subject, now);
+        }
     }
 }
 
