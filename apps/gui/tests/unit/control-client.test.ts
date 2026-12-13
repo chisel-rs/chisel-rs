@@ -29,7 +29,9 @@ const decoding: { name: string; input: string; request?: Json; error?: { id: num
 
 /** A request's command, as a caller gives it: no `v`, no `id`. */
 function commandOf(request: Request): Command {
-  const { v: _v, id: _id, ...command } = request;
+  const command: Json = { ...request };
+  delete command.v;
+  delete command.id;
   return command as Command;
 }
 
@@ -499,7 +501,7 @@ describe("the web transport", () => {
       close: (code, reason) => seen.push([code, reason]),
     });
     expect(made[0]!.url).toBe("wss://cp.example:8443/api/v1/control/events");
-    const ws = made[0]!.ws;
+    const ws = made[0]!.ws as WebSocket;
     ws.onopen!(new globalThis.Event("open"));
     ws.onmessage!(new MessageEvent("message", { data: '{"v":1}' }));
     ws.onclose!(new CloseEvent("close", { code: 1008, reason: "the session ended" }));
