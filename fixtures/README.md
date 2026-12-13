@@ -7,7 +7,8 @@ top-level `schema` string. Consumers should reject an unknown `schema`.
 
 Adding a case means editing the JSON and running `go test ./share/settings`
 (it must pass against Go first), then adding the Rust-side test. `keys.json`
-is the exception: it is generated (see below).
+is the exception: it is generated (see below). `control_api.json` is the other: it has no Go
+counterpart, and its reference is the Rust crate that defines the API (see below).
 
 ## remotes.json (`chisel-rs/remotes/v1`)
 
@@ -276,3 +277,28 @@ no trailing newline) and `hash` (`sha256:<hex>` of it, the next bundle's `prev`)
 `issued` and `not_after` are RFC 3339 in UTC with `Z`; `prev` is `null` in a node's first
 bundle. `untouched` holds an `sk` signature made without the user-presence flag, which a node
 refuses.
+
+## control_api.json (`chisel-rs/control-api/v1`)
+
+The GUI's control API (decision 0010 §4, crs-jnep.4), with no Go counterpart: its reference is
+`crates/app` (`chisel_app::api`). Rust (`crates/app/tests/fixtures.rs`) and the frontend
+(`apps/gui/tests/unit/control-api.test.ts`) both test against it.
+
+```json
+{ "schema": "chisel-rs/control-api/v1", "note": "...", "version": 1,
+  "requests": [ <case>, ... ], "responses": [ <case>, ... ], "events": [ <case>, ... ],
+  "decoding": [ <decoding>, ... ] }
+```
+
+A `<case>` has `name` and `json`, the message in its exact form: it parses into the Rust type
+and serializes back to the same JSON. Every command has a request and a reply (`ok.cmd`), and
+every event kind a case. `version` is the API version the messages are written in.
+
+A `<decoding>` has `name`, `input` (the raw request text) and either `request` (what it decodes
+to: fields the version does not know are dropped) or `error` (`id` and `code` of the refusal;
+the text is not compared).
+
+The frontend's copy is generated: after editing this file, or the Rust types, run
+`CHISEL_WRITE_GENERATED=1 cargo test -p chisel-rs-app --test typescript`, which rewrites
+`apps/gui/src/lib/api/control.generated.ts` (the types) and `fixtures.generated.ts` (these
+cases, typed, so `npm run check` refuses one that does not fit).
