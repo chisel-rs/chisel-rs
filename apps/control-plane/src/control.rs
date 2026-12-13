@@ -36,7 +36,7 @@ use tokio::sync::broadcast;
 use crate::api::{self, Credential};
 use crate::data::{self, TenantScope};
 use crate::guards;
-use crate::ids::{FleetId, SessionId};
+use crate::ids::{FleetId, SessionId, TenantId};
 use crate::roles::Permission;
 use crate::service::Inner;
 
@@ -164,7 +164,7 @@ pub(crate) async fn post(
 /// Answers one request, over POST (no `channel` for events) or on a socket, and says whether
 /// the caller is still signed in.
 fn serve(
-    inner: &Inner,
+    inner: &Arc<Inner>,
     credential: Option<&Credential>,
     body: &[u8],
     channel: Option<&mut Option<Watching>>,
@@ -329,7 +329,82 @@ pub(crate) async fn events(
 /// What a socket watches, once it has asked.
 struct Watching {
     fleets: HashSet<FleetId>,
-    events: broadcast::Receiver<Arc<Published>>,
+    events: Subscription,
+}
+
+/// A socket's place on its tenant's event channel. The channel is made by the first socket of
+/// the tenant that watches and dropped with the last.
+struct Subscription {
+    inner: Arc<Inner>,
+    tenant: TenantId,
+    events: Option<broadcast::Receiver<Arc<Published>>>,
+}
+
+impl Subscription {
+    fn new(inner: &Arc<Inner>, tenant: TenantId) -> Subscription {
+        let mut channels = inner.events.lock().unwrap_or_else(|p| p.into_inner());
+        let events = channels
+            .entry(tenant)
+            .or_insert_with(|| broadcast::channel(EVENT_BACKLOG).0)
+            .subscribe();
+        Subscription {
+            inner: inner.clone(),
+            tenant,
+            events: Some(events),
+        }
+    }
+
+    async fn recv(&mut self) -> Result<Arc<Published>, broadcast::error::RecvError> {
+        match &mut self.events {
+            Some(events) => events.recv().await,
+            None => Err(broadcast::error::RecvError::Closed),
+        }
+    }
+}
+
+impl Drop for Subscription {
+    fn drop(&mut self) {
+        let mut channels = self.inner.events.lock().unwrap_or_else(|p| p.into_inner());
+        self.events = None;
+        if channels
+            .get(&self.tenant)
+            .is_some_and(|c| c.receiver_count() == 0)
+        {
+            channels.remove(&self.tenant);
+        }
+    }
+}
+
+/// Sends a fleet's event on its tenant's channel, if any socket of that tenant watches.
+pub(crate) fn publish(inner: &Inner, published: Published) {
+    let watched = |inner: &Inner| {
+        !inner
+            .events
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_empty()
+    };
+    if !watched(inner) {
+        return;
+    }
+    let tenant = match inner.store.fleet_tenant(published.fleet) {
+        Ok(Some(tenant)) => tenant,
+        Ok(None) => return,
+        Err(e) => {
+            eprintln!("control plane: storage: {e}");
+            return;
+        }
+    };
+    let channel = inner
+        .events
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .get(&tenant)
+        .cloned();
+    if let Some(channel) = channel {
+        // A subscriber that left since is no error.
+        let _ = channel.send(Arc::new(published));
+    }
 }
 
 /// The next event of any fleet, or never when the socket watches nothing.
@@ -427,7 +502,7 @@ async fn send(socket: &mut WebSocket, response: &Response) -> Result<(), axum::E
 
 /// `watch`: from now on, this socket gets the events of these fleets of the caller's tenant.
 fn watch(
-    inner: &Inner,
+    inner: &Arc<Inner>,
     scope: TenantScope,
     fleets: &[String],
     watching: &mut Option<Watching>,
@@ -444,7 +519,7 @@ fn watch(
         .collect::<Result<HashSet<_>, _>>()?;
     *watching = Some(Watching {
         fleets,
-        events: inner.events.subscribe(),
+        events: Subscription::new(inner, scope.tenant()),
     });
     Ok(Reply::Watch)
 }

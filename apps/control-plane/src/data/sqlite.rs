@@ -437,6 +437,17 @@ impl Storage for Sqlite {
         append_audit(&self.conn(), record.tenant, &event, now)
     }
 
+    fn fleet_tenant(&self, fleet: FleetId) -> Result<Option<TenantId>> {
+        self.conn()
+            .query_row(
+                "SELECT tenant_id FROM fleets WHERE id = ?1",
+                params![fleet.to_string()],
+                |r| id_of(r.get(0)?, TenantId::parse),
+            )
+            .optional()
+            .map_err(storage)
+    }
+
     fn session_live(&self, token_hash: &str, now: u64) -> Result<bool> {
         self.conn()
             .query_row(

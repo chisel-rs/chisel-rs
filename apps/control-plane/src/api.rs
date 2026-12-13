@@ -502,6 +502,7 @@ pub(crate) async fn login(
 /// Signs this session out.
 pub(crate) async fn logout(State(inner): Shared, auth: Authed) -> Result<Response, ApiError> {
     inner.store.revoke_session(auth.scope, auth.session.id)?;
+    inner.sessions_ended();
     auth.audit(&inner, "sign-out", auth.session.id.to_string())?;
     Ok(with_cookies(
         json!({"ok": true}),
@@ -515,6 +516,7 @@ pub(crate) async fn logout_all(State(inner): Shared, auth: Authed) -> Result<Res
     inner
         .store
         .revoke_sessions_of(auth.scope, auth.session.operator.id)?;
+    inner.sessions_ended();
     auth.audit(&inner, "sign-out.all", auth.session.operator.id.to_string())?;
     Ok(with_cookies(
         json!({"ok": true}),
@@ -807,6 +809,7 @@ pub(crate) async fn remove_member(
     auth.require_fresh(Permission::ManageMembers, inner.now())?;
     let id = parse_id(&id, OperatorId::parse)?;
     inner.store.remove_member(auth.scope, id)?;
+    inner.sessions_ended();
     auth.audit(&inner, "member.remove", id.to_string())?;
     Ok(Json(json!({"ok": true})))
 }
@@ -838,6 +841,7 @@ pub(crate) async fn remove_ca(
     auth.require_fresh(Permission::ManageMembers, inner.now())?;
     let id = parse_id(&id, CaId::parse)?;
     inner.store.remove_ca(auth.scope, id)?;
+    inner.sessions_ended();
     auth.audit(&inner, "ca.remove", id.to_string())?;
     Ok(Json(json!({"ok": true})))
 }
@@ -866,6 +870,7 @@ pub(crate) async fn revoke_key_id(
         return Err(ApiError::bad_request("key_id: 1 to 256 bytes"));
     }
     inner.store.revoke_key_id(auth.scope, &r.key_id, now)?;
+    inner.sessions_ended();
     auth.audit(&inner, "key-id.revoke", r.key_id)?;
     Ok(Json(json!({"ok": true})))
 }

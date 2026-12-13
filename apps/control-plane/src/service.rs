@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use axum::Router;
 use axum::extract::{Request, State};
-use axum::http::{HeaderValue, Method, header};
+use axum::http::{HeaderValue, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -17,7 +17,7 @@ use crate::clock::Clock;
 use crate::control::{self, Published};
 use crate::data::{Sqlite, Storage};
 use crate::guards;
-use crate::ids::{SessionId, secret, sha256_hex};
+use crate::ids::{SessionId, TenantId, secret, sha256_hex};
 use crate::pending::Pending;
 
 /// How a service runs.
@@ -64,10 +64,11 @@ pub(crate) struct Inner {
     pub pending: Mutex<Pending>,
     /// The hash of the live set-up token, if one was issued and not yet used.
     pub setup: Mutex<Option<String>>,
-    /// The events of every fleet, for the sockets that watch them.
-    pub events: tokio::sync::broadcast::Sender<Arc<Published>>,
-    /// Moves on after every state change that succeeds, so open sockets check that their
-    /// session is still live (a sign-out, a member removed, a CA or key id revoked).
+    /// Each tenant's events, for its sockets that watch; a tenant's channel lives while one of
+    /// its sockets watches, so one tenant's burst never puts another's sockets behind.
+    pub events: Mutex<HashMap<TenantId, tokio::sync::broadcast::Sender<Arc<Published>>>>,
+    /// Moves on when sessions may have ended (a sign-out, a member removed, a CA removed or a
+    /// key id revoked), so open sockets check that theirs is still live.
     pub changes: tokio::sync::watch::Sender<u64>,
     /// The open event sockets of each session.
     pub sockets: Mutex<HashMap<SessionId, usize>>,
@@ -76,6 +77,12 @@ pub(crate) struct Inner {
 impl Inner {
     pub fn now(&self) -> u64 {
         self.config.clock.now()
+    }
+
+    /// Wakes the open sockets to check their sessions: called after a change that may have
+    /// ended some, and after nothing else, so no other request costs the sockets a query.
+    pub fn sessions_ended(&self) {
+        self.changes.send_modify(|n| *n = n.wrapping_add(1));
     }
 
     pub fn pending(&self) -> MutexGuard<'_, Pending> {
@@ -143,7 +150,7 @@ impl Service {
             store: Box::new(store),
             pending: Mutex::default(),
             setup: Mutex::default(),
-            events: tokio::sync::broadcast::channel(control::EVENT_BACKLOG).0,
+            events: Mutex::default(),
             changes: tokio::sync::watch::channel(0).0,
             sockets: Mutex::default(),
         };
@@ -170,8 +177,7 @@ impl Service {
     /// that fleet; an event of no fleet, or of no fleet's id, goes nowhere.
     pub fn publish(&self, event: chisel_app::api::EventKind) {
         if let Some(published) = Published::new(event) {
-            // No socket watching is no error.
-            let _ = self.inner.events.send(Arc::new(published));
+            control::publish(&self.inner, published);
         }
     }
 
@@ -224,18 +230,11 @@ async fn guard(State(inner): State<Arc<Inner>>, request: Request, next: Next) ->
         &inner.config.origin,
     );
     let api = request.uri().path().starts_with("/api/");
-    let changes = !matches!(
-        *request.method(),
-        Method::GET | Method::HEAD | Method::OPTIONS
-    );
     let mut response = match checked {
         Ok(()) => next.run(request).await,
         Err(guards::Refused::Host) => ApiError::bad_host().into_response(),
         Err(guards::Refused::Origin) => ApiError::bad_origin().into_response(),
     };
-    if changes && response.status().is_success() {
-        inner.changes.send_modify(|n| *n = n.wrapping_add(1));
-    }
     let headers = response.headers_mut();
     guards::add_security_headers(headers);
     if api {
