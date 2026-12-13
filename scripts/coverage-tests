@@ -1,0 +1,15 @@
+#!/usr/bin/env bash
+# Runs every Rust test run under cargo llvm-cov, without a report (crs-cctq, crs-2y5v): the
+# workspace, then each feature run the `rust` job makes, so feature-gated code is counted with
+# the tests that exercise it. Runs all of them even when one fails, and exits 1 if any did.
+# Used by rust.yml's coverage job and by `make coverage-rust`.
+set -u
+status=0
+run() { cargo llvm-cov --no-report --no-fail-fast "$@" || status=1; }
+cargo llvm-cov clean --workspace
+run --workspace
+run -p chisel-rs-client --features vpn
+run -p chisel-rs --features ext
+run -p chisel-rs --features vpn --test tun_fd
+run -p chisel-rs-core -p chisel-rs-server -p chisel-rs-client -p chisel-rs-ext-example --features chisel-rs-ext-example/ext
+exit "$status"

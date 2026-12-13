@@ -59,15 +59,27 @@ class CoverageJob(unittest.TestCase):
             self.assertIn(f'"{path}"', paths)
 
     def test_tests_run_without_failing_fast_and_the_report_is_a_separate_step(self):
-        run = step_with(self.body, "cargo llvm-cov --no-report")
-        self.assertIn("--workspace", run)
-        self.assertIn("--no-fail-fast", run)
+        run = step_with(self.body, "scripts/coverage-tests")
+        script = (ROOT / "scripts" / "coverage-tests").read_text()
+        self.assertIn("run --workspace", script)
+        self.assertIn("cargo llvm-cov --no-report --no-fail-fast", script)
         # A failed test is the `rust` job's to report; here it must not stop the report.
         self.assertIn("continue-on-error: true", run)
         report = step_with(self.body, "cargo llvm-cov report --lcov")
         self.assertLess(self.body.index(run), self.body.index(report))
         # cargo llvm-cov report does not create the output path's directory.
         self.assertLess(report.index("mkdir -p target/coverage"), report.index("cargo llvm-cov report"))
+
+    def test_every_feature_test_run_of_the_rust_job_runs_instrumented(self):
+        # A feature run compiles feature-gated code into the report; the tests that cover that
+        # code must run instrumented too, or the number counts it as unexercised (crs-2y5v).
+        run = (ROOT / "scripts" / "coverage-tests").read_text()
+        rust = job(self.text, "rust") or ""
+        feature_runs = re.findall(r"- run: cargo test (.*--features .*)", rust)
+        self.assertTrue(feature_runs, "the rust job has no feature test runs")
+        for args in feature_runs:
+            self.assertIn(f"\nrun {args.strip()}\n", run,
+                          f"the coverage job does not run `cargo test {args.strip()}`")
 
     def test_tests_and_fuzz_are_left_out_of_the_number(self):
         regex = re.search(r"IGNORE: '(.+)'", self.body)
