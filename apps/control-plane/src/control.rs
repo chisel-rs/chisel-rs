@@ -34,7 +34,7 @@ use chisel_app::api::{
 use tokio::sync::broadcast;
 
 use crate::api::{self, Credential};
-use crate::data::{self, Session, TenantScope};
+use crate::data::{self, TenantScope};
 use crate::guards;
 use crate::ids::{FleetId, SessionId};
 use crate::roles::Permission;
@@ -157,26 +157,38 @@ pub(crate) async fn post(
         );
         return answer_with(StatusCode::PAYLOAD_TOO_LARGE, Response::error(0, refusal));
     };
-    let request = match decode_request(&bytes) {
+    let credential = Credential::of(&headers);
+    answer(serve(&inner, credential.as_ref(), &bytes, None).0)
+}
+
+/// Answers one request, over POST (no `channel` for events) or on a socket, and says whether
+/// the caller is still signed in.
+fn serve(
+    inner: &Inner,
+    credential: Option<&Credential>,
+    body: &[u8],
+    channel: Option<&mut Option<Watching>>,
+) -> (Response, bool) {
+    let request: Request = match decode_request(body) {
         Ok(request) => request,
-        Err(refusal) => return answer(*refusal),
+        Err(refusal) => return (*refusal, true),
     };
-    let signed_in = Credential::of(&headers)
+    let signed_in = credential
         .ok_or_else(api::ApiError::sign_in_required)
-        .and_then(|credential| credential.session(&inner));
+        .and_then(|credential| credential.session(inner));
     let Ok((scope, session)) = signed_in else {
         let refusal = refuse(ErrorCode::SignInRequired, "sign in first");
-        return answer(Response::error(request.id, refusal));
+        return (Response::error(request.id, refusal), false);
     };
-    let id = request.id;
-    let outcome = match request.command {
-        Command::Watch { .. } => Err(refuse(
-            ErrorCode::NotAvailable,
-            format!("watch on the WebSocket at {EVENTS_PATH}"),
-        )),
-        command => dispatch(&inner, scope, &session, command),
+    let outcome = if !session.operator.role.allows(Permission::Read) {
+        Err(refuse(ErrorCode::Forbidden, "this role may not read"))
+    } else {
+        match (request.command, channel) {
+            (Command::Watch { fleets }, Some(watching)) => watch(inner, scope, &fleets, watching),
+            (command, _) => dispatch(inner, scope, command),
+        }
     };
-    answer(respond(id, outcome))
+    (respond(request.id, outcome), true)
 }
 
 fn respond(id: u64, outcome: Result<Reply, ApiError>) -> Response {
@@ -204,16 +216,8 @@ fn not_yet(inner: &Inner, scope: TenantScope, fleet: &str, what: &str) -> Result
     ))
 }
 
-/// Answers every command but `watch`, which belongs to a socket.
-fn dispatch(
-    inner: &Inner,
-    scope: TenantScope,
-    session: &Session,
-    command: Command,
-) -> Result<Reply, ApiError> {
-    if !session.operator.role.allows(Permission::Read) {
-        return Err(refuse(ErrorCode::Forbidden, "this role may not read"));
-    }
+/// Answers a command; `watch` only here, where there is no socket to send events on.
+fn dispatch(inner: &Inner, scope: TenantScope, command: Command) -> Result<Reply, ApiError> {
     const NODES: &str = "nodes and their reports come with slice C2";
     const RELEASES: &str = "releases come with slice C3";
     const HALTS: &str = "halt requests come with slice C3";
@@ -375,7 +379,8 @@ async fn run(inner: Arc<Inner>, mut socket: WebSocket, credential: Credential, _
                     // Closed, or a message over the bound.
                     Some(Ok(Message::Close(_)) | Err(_)) | None => return,
                 };
-                let (response, signed_in) = handle(&inner, &credential, text.as_bytes(), &mut watching);
+                let (response, signed_in) =
+                    serve(&inner, Some(&credential), text.as_bytes(), Some(&mut watching));
                 if send(&mut socket, &response).await.is_err() {
                     return;
                 }
@@ -395,12 +400,7 @@ async fn run(inner: Arc<Inner>, mut socket: WebSocket, credential: Credential, _
                 }
                 Err(broadcast::error::RecvError::Closed) => return,
             },
-            _ = changes.changed() => {
-                if !live(&inner) {
-                    return close(socket, close_code::POLICY, "the session ended").await;
-                }
-            }
-            _ = recheck.tick() => {
+            () = woken(&mut changes, &mut recheck) => {
                 if !live(&inner) {
                     return close(socket, close_code::POLICY, "the session ended").await;
                 }
@@ -409,44 +409,29 @@ async fn run(inner: Arc<Inner>, mut socket: WebSocket, credential: Credential, _
     }
 }
 
+/// When a socket should check its session: after a state change, or at the next recheck.
+async fn woken(
+    changes: &mut tokio::sync::watch::Receiver<u64>,
+    recheck: &mut tokio::time::Interval,
+) {
+    tokio::select! {
+        _ = changes.changed() => {}
+        _ = recheck.tick() => {}
+    }
+}
+
 async fn send(socket: &mut WebSocket, response: &Response) -> Result<(), axum::Error> {
     let json = serde_json::to_string(response).map_err(axum::Error::new)?;
     socket.send(Message::Text(json.into())).await
-}
-
-/// Answers one request on a socket, and whether its session is still live.
-fn handle(
-    inner: &Inner,
-    credential: &Credential,
-    body: &[u8],
-    watching: &mut Option<Watching>,
-) -> (Response, bool) {
-    let request: Request = match decode_request(body) {
-        Ok(request) => request,
-        Err(refusal) => return (*refusal, true),
-    };
-    let Ok((scope, session)) = credential.session(inner) else {
-        let refusal = refuse(ErrorCode::SignInRequired, "sign in first");
-        return (Response::error(request.id, refusal), false);
-    };
-    let outcome = match request.command {
-        Command::Watch { fleets } => watch(inner, scope, &session, &fleets, watching),
-        command => dispatch(inner, scope, &session, command),
-    };
-    (respond(request.id, outcome), true)
 }
 
 /// `watch`: from now on, this socket gets the events of these fleets of the caller's tenant.
 fn watch(
     inner: &Inner,
     scope: TenantScope,
-    session: &Session,
     fleets: &[String],
     watching: &mut Option<Watching>,
 ) -> Result<Reply, ApiError> {
-    if !session.operator.role.allows(Permission::Read) {
-        return Err(refuse(ErrorCode::Forbidden, "this role may not read"));
-    }
     if watching.is_some() {
         return Err(refuse(
             ErrorCode::Conflict,
