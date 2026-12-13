@@ -713,6 +713,8 @@ jobs:
           cargo llvm-cov --no-report --workspace --no-fail-fast || status=1
           cargo llvm-cov --no-report --no-fail-fast -p chisel-rs-client --features vpn || status=1
           cargo llvm-cov --no-report --no-fail-fast -p chisel-rs --features ext || status=1
+          cargo llvm-cov --no-report --no-fail-fast -p chisel-rs --features vpn --test tun_fd || status=1
+          cargo llvm-cov --no-report --no-fail-fast -p chisel-rs-core -p chisel-rs-server -p chisel-rs-client -p chisel-rs-ext-example --features chisel-rs-ext-example/ext || status=1
           exit "$status"
       - name: Report (lcov, HTML)
         run: |

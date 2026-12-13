@@ -103,6 +103,10 @@ COVERAGE_IGNORE := (^|/)(tests|fuzz|vendor)/
 coverage-rust:
 	cargo llvm-cov clean --workspace
 	cargo llvm-cov --no-report --workspace --no-fail-fast || true
+	cargo llvm-cov --no-report --no-fail-fast -p chisel-rs-client --features vpn || true
+	cargo llvm-cov --no-report --no-fail-fast -p chisel-rs --features ext || true
+	cargo llvm-cov --no-report --no-fail-fast -p chisel-rs --features vpn --test tun_fd || true
+	cargo llvm-cov --no-report --no-fail-fast -p chisel-rs-core -p chisel-rs-server -p chisel-rs-client -p chisel-rs-ext-example --features chisel-rs-ext-example/ext || true
 	mkdir -p target/coverage
 	cargo llvm-cov report --lcov --output-path target/coverage/lcov.info --ignore-filename-regex '$(COVERAGE_IGNORE)'
 	cargo llvm-cov report --html --output-dir target/coverage --ignore-filename-regex '$(COVERAGE_IGNORE)'
