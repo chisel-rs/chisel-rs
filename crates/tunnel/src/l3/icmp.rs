@@ -16,12 +16,16 @@ const HEADER: usize = 40;
 const PACKET_TOO_BIG: u8 = 2;
 const DESTINATION_UNREACHABLE: u8 = 3;
 const FRAGMENTATION_NEEDED: u8 = 4;
+/// The IPv4 header's "don't fragment" flag, in its flags and fragment offset word.
+const DONT_FRAGMENT: u8 = 0x40;
 /// The most an ICMPv4 error may be (RFC 1812 §4.3.2.3).
 const IPV4_ERROR_MAX: usize = 576;
 
 /// The error answering `packet`, which is over `mtu`, from its destination to its source: for
 /// IPv6 a "packet too big" quoting as much of it as 1280 bytes hold, for IPv4 a "fragmentation
-/// needed" (RFC 1191) within 576. `None` when there is to be no answer: `mtu` is under 1280,
+/// needed" (RFC 1191) within 576, only if it has DF set. `None` when there is to be no answer:
+/// an IPv4 packet without DF (decision 0019 never fragments an inner packet, so it is dropped,
+/// unanswered, as RFC 1191 asks of a router only for DF packets), `mtu` is under 1280,
 /// which the session's IPv6 cannot run with (RFC 8201 §4), or (RFC 4443 §2.4, RFC 1122
 /// §3.2.2) it is not a valid packet, it is itself an ICMP error, or its source or destination is
 /// not one host.
@@ -46,6 +50,9 @@ pub fn too_big(packet: &[u8], mtu: u32) -> Option<Vec<u8>> {
             Some(icmpv6_packet(dst, src, body))
         }
         (IpAddr::V4(src), IpAddr::V4(dst)) => {
+            if packet[6] & DONT_FRAGMENT == 0 {
+                return None;
+            }
             let one_host =
                 |a: Ipv4Addr| !a.is_unspecified() && !a.is_broadcast() && !a.is_multicast();
             if !one_host(src) || !one_host(dst) {
