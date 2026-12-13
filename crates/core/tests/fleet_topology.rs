@@ -601,3 +601,106 @@ async fn a_fleet_file_that_changes_is_read_again_and_a_bad_one_keeps_the_last() 
     );
     watcher.abort();
 }
+
+/// Review of PR 447: conflicts are bounded whatever the nodes report. Repeated prefixes are
+/// one network to the conflict check, and past `MAX_CONFLICTS` the list stops and says so.
+#[test]
+fn conflicts_are_bounded_across_nodes() {
+    let file = file();
+    let everything: Vec<Value> = (0..Topology::MAX_PER_NODE)
+        .map(|i| json!({"kind": "offer", "cidr": "0.0.0.0/0", "by": format!("x{i}")}))
+        .collect();
+    let reports = BTreeMap::from([
+        (
+            "gw-a".to_owned(),
+            described(&fp(0), json!({"networks": everything.clone()})),
+        ),
+        (
+            "lab-b".to_owned(),
+            described(&fp(1), json!({"networks": everything})),
+        ),
+    ]);
+    let topo = Topology::build(&file, &reports);
+    assert_eq!(
+        topo.conflicts.len(),
+        1,
+        "one prefix of each node is one conflict"
+    );
+    assert!(!topo.conflicts_truncated);
+
+    let distinct: Vec<Value> = (0..Topology::MAX_PER_NODE)
+        .map(|i| json!({"kind": "offer", "cidr": format!("10.{}.{}.0/24", i / 256, i % 256)}))
+        .collect();
+    let reports: BTreeMap<String, Report> = [("gw-a", 0), ("lab-b", 1), ("laptop", 2)]
+        .into_iter()
+        .map(|(name, n)| {
+            (
+                name.to_owned(),
+                described(&fp(n), json!({"networks": distinct.clone()})),
+            )
+        })
+        .collect();
+    let topo = Topology::build(&file, &reports);
+    assert_eq!(topo.conflicts.len(), Topology::MAX_CONFLICTS);
+    assert!(topo.conflicts_truncated);
+    let value = serde_json::to_value(&topo).unwrap();
+    assert_eq!(value["conflicts_truncated"], true);
+}
+
+/// Review of PR 447: the id a mismatched node gives is untrusted text like the rest of its
+/// report; a malformed one is never copied into the map.
+#[test]
+fn a_malformed_id_in_a_mismatch_is_not_copied() {
+    let file = file();
+    let evil = format!("SHA256:`evil`\n{}", "x".repeat(1 << 20));
+    let reports = BTreeMap::from([("gw-a".to_owned(), described(&evil, json!({})))]);
+    let topo = Topology::build(&file, &reports);
+    assert_eq!(
+        topo.nodes[0].state,
+        NodeState::Mismatch {
+            reported: String::new()
+        }
+    );
+    let hint = &topo.hints[0];
+    assert_eq!(hint.kind, "mismatch");
+    assert_eq!(hint.about, None);
+    assert!(hint.text.len() < 512, "{}", hint.text.len());
+    assert!(!hint.text.contains("evil"), "{}", hint.text);
+}
+
+/// Review of PR 447: a node name given twice is refused, not last-wins.
+#[test]
+fn a_node_named_twice_is_refused() {
+    let text = format!(
+        r#"{{"fleet":"home","nodes":{{"a":{{"url":"https://a","fingerprint":"{}"}},"a":{{"url":"https://b","fingerprint":"{}"}}}}}}"#,
+        fp(0),
+        fp(1)
+    );
+    let err = FleetFile::parse(text.as_bytes()).expect_err("a duplicate key");
+    assert!(err.contains("duplicate node name"), "{err}");
+}
+
+/// Review of PR 447: the watcher's baseline is the file `load` read, so an edit between `load`
+/// and `watch` is still reloaded (the same class as crs-ocy4).
+#[tokio::test]
+async fn an_edit_between_load_and_watch_is_reloaded() {
+    let scratch = Scratch::new("baseline");
+    let path = scratch.0.join("fleet.json");
+    std::fs::write(&path, home()).unwrap();
+    let fake = Arc::new(Fake {
+        answers: BTreeMap::new(),
+        asked: Mutex::new(Vec::new()),
+    });
+    let fleet = Fleet::load(&path, fake).expect("loads");
+    let one = format!(
+        r#"{{"fleet":"home","nodes":{{"gw-a":{{"url":"https://gw-a.example:443","fingerprint":"{}"}}}}}}"#,
+        fp(0)
+    );
+    std::fs::write(&path, one).unwrap();
+    let watcher = tokio::spawn(fleet.watch(|_| {}));
+    eventually("the edit made before watch", || {
+        fleet.file().nodes.len() == 1
+    })
+    .await;
+    watcher.abort();
+}
