@@ -3,8 +3,9 @@
 //! `chisel admin --json` prints them.
 //!
 //! Bounded: a request line is at most [`Bounds::MAX_LINE`] bytes (a longer one is refused and
-//! the connection closed, since nothing after it can be trusted to start a line), a request
-//! runs at most its timeout (`watch` excepted: it ends with its connection), at most
+//! the connection closed, since nothing after it can be trusted to start a line), a client
+//! waits at most its request's timeout (`watch` excepted: it ends with its connection), a push,
+//! rollback or adopt runs to its end and records what it did whatever becomes of its client, at most
 //! [`Bounds::MAX_OPS`] operations run at once and one push, a request past either is `busy`,
 //! and at most [`MAX_CONNECTIONS`] connections are served at once. Unknown fields are refused.
 //! The socket itself is the mapping socket's: mode 0600 in a directory the user owns, and only
@@ -18,6 +19,7 @@ use tokio::io::{
     AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt,
 };
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
+use tokio::task::JoinHandle;
 
 use chisel_core::fleet::push::PushOptions;
 
@@ -130,7 +132,9 @@ where
             Ok(None) | Err(_) => return,
         };
         let answered = match admit(&line, &bounds) {
-            Ok((request, _permits)) => answer(&mut read, &mut write, &ops, &bounds, request).await,
+            Ok((request, permits)) => {
+                answer(&mut read, &mut write, &ops, &bounds, request, permits).await
+            }
             Err(refusal) => write_line(&mut write, &refusal).await,
         };
         if !answered {
@@ -175,14 +179,31 @@ fn admit(line: &[u8], bounds: &Bounds) -> Result<(Request, Permits), Reply> {
     ))
 }
 
+/// A request running on its own task, holding its permits. One that changes nodes (a push, a
+/// rollback, an adopt) runs to its end and records what it did, whatever becomes of its client;
+/// any other is stopped when its client stops waiting for it.
+struct Running {
+    task: JoinHandle<Reply>,
+    keeps_going: bool,
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        if !self.keeps_going {
+            self.task.abort();
+        }
+    }
+}
+
 /// Runs `request`, writing its event lines as they come and then its reply. `false` once the
 /// peer is gone: a watch ends with its connection.
 async fn answer<R, W>(
     read: &mut R,
     write: &mut W,
-    ops: &Ops,
+    ops: &Arc<Ops>,
     bounds: &Bounds,
     request: Request,
+    permits: Permits,
 ) -> bool
 where
     R: AsyncBufRead + Unpin,
@@ -191,17 +212,23 @@ where
     let cmd = request.cmd();
     let limit = bounds.timeout_for(&request);
     let (tx, mut rx) = mpsc::channel::<Value>(256);
-    let run = async {
+    let mut running = Running {
+        keeps_going: request.changes_nodes(),
+        task: tokio::spawn({
+            let ops = ops.clone();
+            async move {
+                let _permits = permits;
+                ops.run(request, &tx).await
+            }
+        }),
+    };
+    let deadline = async {
         match limit {
-            Some(limit) => tokio::time::timeout(limit, ops.run(request, &tx))
-                .await
-                .unwrap_or_else(|_| {
-                    Reply::failed(Some(cmd), "timeout", &format!("no reply within {limit:?}"))
-                }),
-            None => ops.run(request, &tx).await,
+            Some(limit) => tokio::time::sleep(limit).await,
+            None => std::future::pending().await,
         }
     };
-    tokio::pin!(run);
+    tokio::pin!(deadline);
     // Only a watch, which has no end of its own, ends with its connection: any other request
     // is answered even to a peer that has shut down its side after sending it.
     let mut listening = limit.is_none();
@@ -213,7 +240,18 @@ where
                     return false;
                 }
             }
-            reply = &mut run => break reply,
+            joined = &mut running.task => {
+                break joined.unwrap_or_else(|e| {
+                    Reply::failed(Some(cmd), "internal", &format!("the operation failed: {e}"))
+                });
+            }
+            () = &mut deadline => {
+                let mut text = format!("no reply within {:?}", limit.unwrap_or_default());
+                if running.keeps_going {
+                    text.push_str(": it goes on, and records what it does");
+                }
+                break Reply::failed(Some(cmd), "timeout", &text);
+            }
             // The watch's peer hung up: stop it. A line sent ahead waits for its turn.
             filled = read.fill_buf(), if listening => match filled {
                 Ok([]) | Err(_) => return false,

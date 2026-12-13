@@ -80,6 +80,15 @@ pub enum Request {
 }
 
 impl Request {
+    /// Whether it changes what nodes run: a push, a rollback or an adopt (which changes the
+    /// drift record). Once started, one of these runs to its end.
+    pub fn changes_nodes(&self) -> bool {
+        matches!(
+            self,
+            Request::Push { .. } | Request::Rollback { .. } | Request::Adopt { .. }
+        )
+    }
+
     /// The request's `cmd`.
     pub fn cmd(&self) -> &'static str {
         match self {
