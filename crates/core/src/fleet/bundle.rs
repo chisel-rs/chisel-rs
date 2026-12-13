@@ -38,6 +38,8 @@ pub enum Error {
     Stale(String),
     /// Built on a different base than the node has applied.
     Conflict(String),
+    /// Not yet valid by the node's clock: issued in the future, or before its `not_before`.
+    NotYet(String),
     /// Too large, or too many signatures.
     Limit(String),
 }
@@ -50,6 +52,7 @@ impl Error {
             Error::NeedApprovals { .. } => "NeedApprovals",
             Error::Stale(_) => "Stale",
             Error::Conflict(_) => "Conflict",
+            Error::NotYet(_) => "NotYet",
             Error::Limit(_) => "Limit",
         }
     }
@@ -66,6 +69,7 @@ impl std::fmt::Display for Error {
             | Error::Denied(why)
             | Error::Stale(why)
             | Error::Conflict(why)
+            | Error::NotYet(why)
             | Error::Limit(why) => f.write_str(why),
         }
     }

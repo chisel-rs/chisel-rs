@@ -71,7 +71,7 @@ pub struct RolledBack {
 
 /// The release a node accepted last (decision 0021 §4), kept beside its generations: a newer
 /// release must be above it, and an unchanged node proves the leaf it names. A rollback leaves
-/// it, as it leaves `high`.
+/// it, as it leaves `high`; `generation` says whether its view is still the one in force.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Release {
     pub fleet: String,
@@ -79,8 +79,10 @@ pub struct Release {
     /// The release's Merkle root, and the node's leaf in it.
     pub root: String,
     pub leaf: String,
-    /// The hash of the node's view in it: the generation it put in force.
+    /// The hash of the node's view in it, and the generation that view was put in force as:
+    /// the record speaks for the node's config only while that generation is current.
     pub view: String,
+    pub generation: u64,
 }
 
 /// A verified bundle held for the local operator (`apply: "local-approval"`, 0015 §7).
@@ -580,6 +582,7 @@ impl Release {
             "root": self.root,
             "leaf": self.leaf,
             "view": self.view,
+            "generation": self.generation,
         })
     }
 
@@ -591,6 +594,7 @@ impl Release {
             root: text(&object, "root")?,
             leaf: text(&object, "leaf")?,
             view: text(&object, "view")?,
+            generation: number(&object, "generation")?,
         })
     }
 }

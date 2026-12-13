@@ -35,6 +35,28 @@ struct Prepared {
     release: Option<store::Release>,
 }
 
+impl Prepared {
+    /// What the audit records of this apply, and how its answer names it: a release by its
+    /// number, a bundle by its `seq`. The direct apply and the operator's accept share it.
+    fn named(&self) -> (Value, Value) {
+        let generation = &self.generation;
+        let (seq, hash) = (generation.seq, generation.hash.as_str());
+        let mut audited = audited(seq, hash, &generation.signers, &self.plan);
+        let named = match &self.release {
+            Some(record) => {
+                merge(&mut audited, release_fields(record));
+                audited.as_object_mut().map(|fields| fields.remove("seq"));
+                json!({"release": record.release, "hash": hash})
+            }
+            None => {
+                audited["form"] = "bundle".into();
+                json!({"seq": seq, "hash": hash})
+            }
+        };
+        (audited, named)
+    }
+}
+
 /// What a verified document asks of the node.
 enum Outcome {
     Apply(Box<Prepared>),
@@ -73,6 +95,12 @@ impl Hub {
         let store = self.store();
         let current = store.current().map_err(store_refusal)?;
         Ok((store.state().high, current.map(|g| g.hash)))
+    }
+
+    /// The number and hash of the generation in force: 0 and `None` before any.
+    fn in_force(&self) -> Result<(u64, Option<String>), Refusal> {
+        let current = self.store().current().map_err(store_refusal)?;
+        Ok(current.map_or((0, None), |g| (g.seq, Some(g.hash))))
     }
 
     /// `config.get` (0015 §4): the node's own pushable config, and the pushed one in force with
@@ -198,41 +226,48 @@ impl Hub {
             now: jiff::Timestamp::now(),
         };
         let verified = part.verify(&expect).map_err(refusal)?;
-        let record = |view: String| store::Release {
+        let record = |view: String, generation| store::Release {
             fleet: part.header.fleet.clone(),
             release: verified.release,
             root: verified.root.to_string(),
             leaf: verified.leaf.to_string(),
             view,
+            generation,
         };
         let current = |verdict, record| Outcome::Current {
             verdict,
             record,
             signers: verified.signers.clone(),
         };
-        let in_force = self.chain()?.1;
+        // The generation in force and its hash; the record speaks for the node only while
+        // they are the ones it names, not after a rollback or a crash before the swap.
+        let (running, in_force) = self.in_force()?;
         let view = match verified.change {
             Change::View(view) => view,
             Change::Current | Change::Unchanged => {
                 let Some(last) = accepted.clone() else {
                     return Err(Refusal::new(Code::Invalid, "the node accepted no release"));
                 };
-                if matches!(verified.change, Change::Current) {
-                    return Ok(current("current", last));
-                }
-                if in_force.as_deref() != Some(last.view.as_str()) {
+                if last.generation != running || in_force.as_deref() != Some(last.view.as_str()) {
                     let why = format!(
                         "the node does not run its view of release {}: send its whole part",
                         last.release
                     );
                     return Err(Refusal::new(Code::Conflict, why));
                 }
-                return Ok(current("unchanged", record(last.view)));
+                if matches!(verified.change, Change::Current) {
+                    return Ok(current("current", last));
+                }
+                return Ok(current("unchanged", record(last.view, running)));
             }
         };
         let hash = view.hash().map_err(refusal)?;
         if in_force.as_deref() == Some(hash.as_str()) {
-            return Ok(current("unchanged", record(hash)));
+            let same = accepted
+                .as_ref()
+                .is_some_and(|a| a.release == verified.release);
+            let verdict = if same { "current" } else { "unchanged" };
+            return Ok(current(verdict, record(hash, running)));
         }
         let plan = self.plan_whole(&view.config, grant, login)?;
         let seq = self.next_generation()?;
@@ -249,7 +284,7 @@ impl Hub {
         Ok(Outcome::Apply(Box::new(Prepared {
             generation,
             plan,
-            release: Some(record(hash)),
+            release: Some(record(hash, seq)),
         })))
     }
 
@@ -488,24 +523,26 @@ impl Hub {
             .grant_of(&pending.by)
             .map_err(|why| Refusal::new(Code::Denied, why))?;
         let _applying = self.begin()?;
-        let Prepared {
-            generation,
-            plan,
-            release,
-        } = match self.prepare(&pending.bundle, &grant, &pending.by)? {
+        let prepared = match self.prepare(&pending.bundle, &grant, &pending.by)? {
             Outcome::Apply(prepared) => *prepared,
             Outcome::Current {
-                verdict, record, ..
+                verdict,
+                record,
+                signers,
             } => {
                 self.store().set_release(&record).map_err(store_refusal)?;
                 self.store().forget_pending().map_err(store_refusal)?;
-                return Ok(json!({"release": record.release, "verdict": verdict}));
+                return Ok(current_fields(&record, signers, verdict));
             }
         };
-        let confirm_secs = confirm_secs(Some(pending.confirm_secs), plan.confirm)?;
-        self.commit_part(&generation, confirm_secs, release.as_ref())?;
+        let (mut audited, _) = prepared.named();
+        let confirm_secs = confirm_secs(Some(pending.confirm_secs), prepared.plan.confirm)?;
+        let generation = &prepared.generation;
+        self.commit_part(generation, confirm_secs, prepared.release.as_ref())?;
         self.store().forget_pending().map_err(store_refusal)?;
-        Ok(json!({"seq": generation.seq, "hash": generation.hash, "generation": generation.seq}))
+        audited["verdict"] = "applied".into();
+        audited["generation"] = generation.seq.into();
+        Ok(audited)
     }
 
     /// Audit every admin grant a reload takes away (0015 §7 `revoke`), until the task is
@@ -546,40 +583,48 @@ impl Context {
         let hub = &self.hub;
         let _applying = hub.begin()?;
         let login = &self.peer.principal.name;
-        let Prepared {
-            generation,
-            plan,
-            release,
-        } = match hub.prepare(document, &grant, login)? {
+        let local = hub.limits().apply == Apply::LocalApproval;
+        let prepared = match hub.prepare(document, &grant, login)? {
             Outcome::Apply(prepared) => *prepared,
+            // An unchanged release moves the node's release floor: under local approval the
+            // operator says so first, as for any other part.
+            Outcome::Current {
+                verdict: "unchanged",
+                record,
+                signers,
+            } if local => {
+                let pending = Pending {
+                    seq: record.generation,
+                    hash: record.view.clone(),
+                    by: login.clone(),
+                    bundle: document.to_owned(),
+                    confirm_secs: confirm_secs(request.confirm_secs, false)?,
+                };
+                hub.store().hold(&pending).map_err(store_refusal)?;
+                hub.emit("pending", json!({"seq": pending.seq, "hash": pending.hash}));
+                *detail = Some(current_fields(&record, signers, "pending"));
+                return Ok(
+                    json!({"pending": true, "release": record.release, "hash": record.view}),
+                );
+            }
             Outcome::Current {
                 verdict,
                 record,
                 signers,
             } => {
                 hub.store().set_release(&record).map_err(store_refusal)?;
-                let mut audited = release_fields(&record);
-                audited["signers"] = signers.into();
-                audited["verdict"] = verdict.into();
-                *detail = Some(audited);
+                *detail = Some(current_fields(&record, signers, verdict));
                 return Ok(json!({"release": record.release, "current": true}));
             }
         };
+        let (mut audited, named) = prepared.named();
+        let Prepared {
+            generation,
+            plan,
+            release,
+        } = prepared;
         let (seq, hash) = (generation.seq, generation.hash.as_str());
-        // The answer and the audit name a release by its number, a bundle by its `seq`.
-        let mut audited = audited(seq, hash, &generation.signers, &plan);
-        let named = match &release {
-            Some(record) => {
-                merge(&mut audited, release_fields(record));
-                audited.as_object_mut().map(|fields| fields.remove("seq"));
-                json!({"release": record.release, "hash": hash})
-            }
-            None => {
-                audited["form"] = "bundle".into();
-                json!({"seq": seq, "hash": hash})
-            }
-        };
-        if hub.limits().apply == Apply::LocalApproval {
+        if local {
             let pending = Pending {
                 seq,
                 hash: hash.to_owned(),
@@ -685,6 +730,15 @@ impl Context {
 /// the node's leaf in it.
 fn release_fields(record: &store::Release) -> Value {
     json!({"form": "release", "release": record.release, "root": record.root, "leaf": record.leaf})
+}
+
+/// What the audit records of a release part that applies nothing: its fields, who signed it and
+/// what became of it.
+fn current_fields(record: &store::Release, signers: Vec<String>, verdict: &str) -> Value {
+    let mut fields = release_fields(record);
+    fields["signers"] = signers.into();
+    fields["verdict"] = verdict.into();
+    fields
 }
 
 /// `fields`' entries put into the object `into`.

@@ -29,6 +29,9 @@ pub const MAX_PROOF: usize = 32;
 /// The bounds of a node's `max_bundle_bytes` (0021 §3).
 pub const MIN_PART_BYTES: usize = 4096;
 pub const MAX_PART_BYTES: usize = 64 << 20;
+/// How far ahead of the node's clock a header may say it was issued: clocks drift, and a header
+/// from further ahead is refused as `NotYet` rather than held until its time comes.
+pub const MAX_CLOCK_SKEW: SignedDuration = SignedDuration::from_mins(5);
 
 const HEADER_KIND: &str = "release";
 const PART_KIND: &str = "release-part";
@@ -532,19 +535,34 @@ impl Part {
                         header.release
                     )));
                 }
-                return Ok(verified(accepted.leaf, Change::Current));
+                // The node already took this release; whether its view is still in force is the
+                // store's to say. A whole part is checked in full below, so a node that rolled
+                // back, or died before the swap, can apply it again.
+                if self.own.is_none() {
+                    return Ok(verified(accepted.leaf, Change::Current));
+                }
             }
+        }
+        if expect
+            .now
+            .checked_add(MAX_CLOCK_SKEW)
+            .is_ok_and(|ahead| header.issued > ahead)
+        {
+            return Err(Error::NotYet(format!(
+                "issued at {}, ahead of the node's clock",
+                header.issued
+            )));
         }
         if expect.now >= header.not_after {
             return Err(Error::Stale(format!("expired at {}", header.not_after)));
         }
         let days = SignedDuration::from_hours(i64::from(expect.max_release_days) * 24);
         // Past the end of time is no bound at all.
-        if header
-            .issued
-            .checked_add(days)
-            .is_ok_and(|end| header.not_after > end)
-        {
+        let beyond = |from: Timestamp| {
+            from.checked_add(days)
+                .is_ok_and(|end| header.not_after > end)
+        };
+        if beyond(header.issued) || beyond(expect.now) {
             return Err(Error::Limit(format!(
                 "the release lives longer than the node's max_release_days of {}",
                 expect.max_release_days
@@ -574,7 +592,7 @@ impl Part {
             return Err(invalid("the view is for another fleet than its release"));
         }
         if expect.now < own.rollout.not_before {
-            return Err(Error::Conflict(format!(
+            return Err(Error::NotYet(format!(
                 "not before {}: send it again then",
                 own.rollout.not_before
             )));

@@ -831,6 +831,7 @@ fn refusal(error: bundle::Error) -> Refusal {
         bundle::Error::NeedApprovals { .. } => Code::NeedApprovals,
         bundle::Error::Stale(_) => Code::Stale,
         bundle::Error::Conflict(_) => Code::Conflict,
+        bundle::Error::NotYet(_) => Code::NotYet,
         bundle::Error::Limit(_) => Code::Limit,
         _ => Code::Invalid,
     };
