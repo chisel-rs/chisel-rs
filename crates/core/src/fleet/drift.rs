@@ -180,11 +180,8 @@ impl Observed {
     /// The hashes of a `config.get` answer: `applied` must be a sha256 hash or null, `hash` a
     /// sha256 hash.
     fn read(answer: &Value) -> Result<Observed, String> {
-        let applied = match answer.get("applied") {
-            None | Some(Value::Null) => None,
-            Some(Value::String(hash)) if Digest::parse(hash).is_some() => Digest::parse(hash),
-            Some(_) => return Err("a malformed config.get: applied is not a sha256 hash".into()),
-        };
+        let applied =
+            applied_hash(answer).map_err(|what| format!("a malformed config.get: {what}"))?;
         let local = answer
             .get("hash")
             .and_then(Value::as_str)
@@ -194,6 +191,18 @@ impl Observed {
             applied,
             local: Some(local),
         })
+    }
+}
+
+/// The bundle hash a `config.get` answer says is in force: a sha256 hash, or none when absent
+/// or null; anything else is malformed, and why.
+pub(super) fn applied_hash(answer: &Value) -> Result<Option<Digest>, &'static str> {
+    match answer.get("applied") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(hash)) => Digest::parse(hash)
+            .map(Some)
+            .ok_or("applied is not a sha256 hash"),
+        Some(_) => Err("applied is not a sha256 hash"),
     }
 }
 

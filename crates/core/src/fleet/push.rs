@@ -33,7 +33,7 @@ use tokio::time::Instant;
 
 use super::MAX_TEXT;
 use super::bundle::{Body, Bundle};
-use super::drift::{Drift, DriftFile, Observed, Pushed, judge, refusal};
+use super::drift::{Drift, DriftFile, Observed, Pushed, applied_hash, judge, refusal};
 use super::release::Digest;
 use super::topology::{Fleet, FleetFile, NodeEntry, Route};
 use crate::admin::{Code, Refusal};
@@ -570,7 +570,7 @@ struct Chain {
     /// One past the node's highest generation.
     next: u64,
     /// The hash of the bundle in force.
-    applied: Option<String>,
+    applied: Option<Digest>,
     /// The hash of the node's own pushable config, if it gave a well-formed one.
     local: Option<Digest>,
 }
@@ -579,7 +579,7 @@ impl Chain {
     /// The hashes the node gave, for the drift check.
     fn seen(&self) -> Observed {
         Observed {
-            applied: self.applied.as_deref().and_then(Digest::parse),
+            applied: self.applied,
             local: self.local,
         }
     }
@@ -611,10 +611,10 @@ struct Conversation {
 /// The bundle a push sends a node, signed once and resent on every retry.
 struct Sealed {
     document: String,
-    hash: String,
+    hash: Digest,
     seq: u64,
     /// The hash it was built on: the node must still have it in force.
-    prev: Option<String>,
+    prev: Option<Digest>,
     /// The hash of the node's own config when it was built.
     local: Option<Digest>,
 }
@@ -688,11 +688,7 @@ impl Conversation {
             .get("seq")
             .and_then(Value::as_u64)
             .ok_or_else(|| malformed("no seq"))?;
-        let applied = match answer.get("applied") {
-            None | Some(Value::Null) => None,
-            Some(Value::String(hash)) if Digest::parse(hash).is_some() => Some(hash.clone()),
-            Some(_) => return Err(malformed("applied is not a sha256 hash")),
-        };
+        let applied = applied_hash(&answer).map_err(malformed)?;
         let mut high = seq;
         if let Some(generations) = answer.get("generations") {
             let generations = generations
@@ -730,7 +726,7 @@ impl Conversation {
             fleet: self.fleet.clone(),
             target: self.route.entry().fingerprint.clone(),
             seq: chain.next,
-            prev: chain.applied.clone(),
+            prev: chain.applied.map(|hash| hash.to_string()),
             issued,
             not_after,
             config: self.desired.clone(),
@@ -760,7 +756,7 @@ impl Conversation {
         let pushed = sealed.and_then(|sealed| {
             Some(Pushed {
                 id: self.route.entry().fingerprint.clone(),
-                bundle: Some(Digest::parse(&sealed.hash)?),
+                bundle: Some(sealed.hash),
                 local: sealed.local?,
             })
         });
@@ -790,7 +786,7 @@ impl Conversation {
         };
         let bundle = match sealed {
             Some(bundle) => {
-                if *sent && chain.applied.as_deref() == Some(bundle.hash.as_str()) {
+                if *sent && chain.applied == Some(bundle.hash) {
                     // The apply went in and its answer was lost: a confirm may wait for it.
                     return Attempt::Done(self.confirm(bundle, false, deadline).await);
                 }
@@ -906,9 +902,7 @@ impl Conversation {
         windowed: bool,
     ) -> Outcome {
         match self.chain().await {
-            Ok(chain) if chain.applied.as_deref() != Some(bundle.hash.as_str()) => {
-                Outcome::RolledBack { text }
-            }
+            Ok(chain) if chain.applied != Some(bundle.hash) => Outcome::RolledBack { text },
             Ok(_) if nothing_waits => Outcome::Applied {
                 generation: bundle.seq,
                 confirmed: windowed,
@@ -925,12 +919,15 @@ impl Conversation {
 /// `prev`, built when the node's own config hashed to `local`.
 fn seal(bundle: &Bundle, local: Option<Digest>) -> Result<Sealed, Failure> {
     let error = |e: String| Failure::Error(format!("the bundle: {e}"));
+    let digest = |hash: &str| {
+        Digest::parse(hash).ok_or_else(|| error(format!("{hash:?} is not a sha256 hash")))
+    };
     let document = bundle.to_json().map_err(|e| error(e.to_string()))?;
     Ok(Sealed {
         document: String::from_utf8(document).map_err(|e| error(e.to_string()))?,
-        hash: bundle.hash().map_err(|e| error(e.to_string()))?,
+        hash: digest(&bundle.hash().map_err(|e| error(e.to_string()))?)?,
         seq: bundle.body.seq,
-        prev: bundle.body.prev.clone(),
+        prev: bundle.body.prev.as_deref().map(digest).transpose()?,
         local,
     })
 }
