@@ -647,7 +647,7 @@ impl Context {
         self.take_write()?;
         let hub = &self.hub;
         let _applying = hub.begin()?;
-        let (to, config, seq) = {
+        let (to, config) = {
             let store = hub.store();
             let to = store
                 .previous()
@@ -661,8 +661,9 @@ impl Context {
                     return Err(Refusal::new(Code::Invalid, why));
                 }
             };
-            (to, config, store.state().high + 1)
+            (to, config)
         };
+        let seq = hub.next_generation()?;
         let login = &self.peer.principal.name;
         let plan = hub.plan_whole(&config, &grant, login)?;
         let record = json!({"rollback": to, "seq": seq, "by": login, "config": plan.fleet});
