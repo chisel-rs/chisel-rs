@@ -19,6 +19,7 @@ use crate::mappings::{Mapping, MappingError, MappingLimits, MappingStats};
 use crate::proxy::Proxy;
 use crate::retry::Retry;
 use crate::server_url::{ServerUrl, parse_server_url};
+use crate::status::{Publisher, Status, StatusChanges};
 use crate::tls;
 
 /// A client's settings: Go's `client.Config`. `""` means unset, as an empty flag does.
@@ -547,6 +548,8 @@ struct Prepared {
     mappings: Arc<crate::mappings::Mappings>,
     /// `$CHISEL_SSH_WAIT`: how long a local connection waits for the tunnel.
     ssh_wait: Duration,
+    /// What the client is doing, for [`Client::status`].
+    status: Publisher,
 }
 
 /// The enabled extensions of `config`, checked and initialised as a server's are (0016 §8),
@@ -705,6 +708,7 @@ impl Client {
                 live,
                 ssh_wait,
                 log,
+                status: Publisher::default(),
             }),
             lifecycle: Lifecycle::default(),
             running: Mutex::new(None),
@@ -722,8 +726,10 @@ impl Client {
             Some(vpn) => match vpn.bind_proxies().await {
                 Ok(proxies) => proxies,
                 Err(e) => {
+                    let error = Error::Listen(e);
+                    publish_stopped(&self.prepared.status, Some(&error));
                     self.lifecycle.abandon();
-                    return Err(Error::Listen(e));
+                    return Err(error);
                 }
             },
             None => None,
@@ -775,6 +781,7 @@ impl Client {
                 .collect();
             let mut opts = p.last.options(connect::Options {
                 quic_link: Some(&p.quic_link),
+                status: Some(&p.status),
                 ..base
             });
             match chain.first_mut() {
@@ -801,6 +808,8 @@ impl Client {
                 },
                 None => run.await,
             };
+            let error = result.as_ref().err().map(|f| Error::from(f.clone()));
+            publish_stopped(&p.status, error.as_ref());
             finisher.finish(result);
         });
         *self.lock() = Some(Running {
@@ -852,6 +861,17 @@ impl Client {
             () = self.lifecycle.ended() => false,
             up = live.wait_for(Option::is_some) => up.is_ok(),
         }
+    }
+
+    /// What the client is doing now (decision 0010 §4): idle until [`Client::start`], then
+    /// connecting, connected, retrying, and at last stopped.
+    pub fn status(&self) -> Status {
+        self.prepared.status.now()
+    }
+
+    /// The client's status changes: the status now first, then each change.
+    pub fn status_changes(&self) -> StatusChanges {
+        self.prepared.status.subscribe()
     }
 
     /// The extensions agreed with the server for the current connection (decision 0005 §7):
@@ -1076,6 +1096,13 @@ impl Drop for Client {
             running.task.abort();
         }
     }
+}
+
+/// Publish that the client stopped, with `error` if it failed.
+fn publish_stopped(status: &Publisher, error: Option<&Error>) {
+    status.set(Status::Stopped {
+        error: error.map(Error::to_string),
+    });
 }
 
 /// A setting that is not empty (Go treats an empty flag value as unset).

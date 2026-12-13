@@ -37,6 +37,7 @@ use crate::quic::State as QuicState;
 use crate::retry::{Backoff, Retry, exhausted};
 use crate::reverse::{self, Exit, Target};
 use crate::server_url::ServerUrl;
+use crate::status::{Publisher, Status};
 use crate::vpn::Vpn;
 use chisel_core::duration::format_duration;
 use chisel_core::log::Logger;
@@ -409,6 +410,8 @@ pub struct Options<'a> {
     pub vpn: Option<&'a Arc<Vpn>>,
     /// The client's dynamic mappings (decision 0011); `None` on a jump hop.
     pub mappings: Option<&'a Arc<Mappings>>,
+    /// Where the client's status goes (decision 0010 §4); `None` on a jump hop.
+    pub status: Option<&'a Publisher>,
     /// The enabled extensions of the extension API (decision 0016); `None`: none.
     #[cfg(feature = "ext")]
     pub(crate) ext: Option<&'a Arc<chisel_core::ext::Host>>,
@@ -447,6 +450,7 @@ impl Default for Options<'_> {
             quic_link: None,
             vpn: None,
             mappings: None,
+            status: None,
         }
     }
 }
@@ -626,6 +630,7 @@ async fn retry_loop(
     let log = opts.log;
     let mut backoff = Backoff::new(retry.min_interval, retry.max_interval);
     loop {
+        publish(opts.status, Status::Connecting);
         // Waiting for the hop this one runs through is not an attempt (decision 0012 §5).
         let carrier = match &via {
             Some(v) => Some(v.carrier(log).await),
@@ -657,6 +662,13 @@ async fn retry_loop(
         }
         let delay = backoff.next_delay();
         info!(log, "Retrying in {}...", format_duration(delay));
+        publish(
+            opts.status,
+            Status::Retrying {
+                attempt: backoff.attempt(),
+                next: Instant::now() + delay,
+            },
+        );
         match &carrier {
             None => chisel_core::signal::sleep_or_hangup(delay).await,
             // A change of the hop it runs through ends the wait early.
@@ -667,6 +679,13 @@ async fn retry_loop(
                 }
             }
         }
+    }
+}
+
+/// Publish `status` where the client's status goes, if this hop has one.
+fn publish(to: Option<&Publisher>, status: Status) {
+    if let Some(to) = to {
+        to.set(status);
     }
 }
 
@@ -803,7 +822,8 @@ async fn run_session(
         *slot.lock().unwrap() = Some(negotiated);
         ClearOnDrop(slot)
     });
-    info!(log, "Connected (Latency {:?})", t0.elapsed());
+    let latency = t0.elapsed();
+    info!(log, "Connected (Latency {latency:?})");
     debug!(log, "tun: SSH connected");
     // Dynamic mappings come back before the connection is announced (decision 0011 §9).
     let poller = match opts.mappings {
@@ -830,6 +850,7 @@ async fn run_session(
         .tasks
         .extend(pinger.as_ref().map(|t| t.abort_handle()));
     live.send_replace(Some(session.clone()));
+    publish(opts.status, Status::Connected { latency });
     // `closed` resolves (as an error) when russh drops the handler, however the session ended.
     // A session inside a channel of a hop that went away never sees its transport end, so it
     // is closed when that hop is gone.

@@ -145,7 +145,7 @@ pub mod server {
 pub mod client {
     pub use chisel_client::{
         Client, Config, Error, Hop, Mapping, MappingError, MappingLimits, MappingState,
-        MappingStats, Negotiated, TlsConfig,
+        MappingStats, Negotiated, Status, StatusChanges, TlsConfig,
     };
     pub use chisel_core::extensions::{Extensions, IdentityData};
 
