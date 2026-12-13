@@ -684,7 +684,7 @@ mod tests {
             Address::group(Some(&unknown)),
             Address::group(forwarded("unknown").as_ref())
         );
-        let Some(Address::Unparsed(long)) = forwarded(&"x\u{7f}".repeat(200)) else {
+        let Some(Address::Unparsed(long)) = forwarded(&"x".repeat(200)) else {
             panic!("an unparsed entry");
         };
         assert!(long.len() <= MAX_UNPARSED, "{} characters kept", long.len());

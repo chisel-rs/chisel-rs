@@ -338,16 +338,17 @@ mod tests {
         let mut p = Pending::new(10, 3);
         let real = p.add_challenge(challenge(1, 0), 0);
         let slash_48: u64 = 0x2001_0db8_0001_0000;
+        // All within the real challenge's 60 seconds.
         for n in 0..100u64 {
-            let mut c = challenge(0, 1 + n);
+            let mut c = challenge(0, 1);
             c.source = Group::V6(slash_48 + n);
-            p.add_challenge(c, 1 + n);
+            p.add_challenge(c, 1);
         }
         assert!(
             p.challenges.len() <= 4,
             "one /48 holds {} challenges",
             p.challenges.len() - 1
         );
-        assert!(p.take_challenge(&real, 101).is_some());
+        assert!(p.take_challenge(&real, 1).is_some());
     }
 }
