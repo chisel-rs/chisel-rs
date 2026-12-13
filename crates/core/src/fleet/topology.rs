@@ -118,14 +118,6 @@ impl FleetFile {
         }
         Ok(())
     }
-
-    /// The node pinned to `id`, by name.
-    fn by_id(&self, id: &str) -> Option<&str> {
-        self.nodes
-            .iter()
-            .find(|(_, e)| e.fingerprint == id)
-            .map(|(n, _)| n.as_str())
-    }
 }
 
 /// The `nodes` map, refusing a name given twice (serde's own map keeps the last).
@@ -428,10 +420,15 @@ impl Topology {
                 }
             }
         }
+        let pinned: BTreeSet<&str> = file
+            .nodes
+            .values()
+            .map(|e| e.fingerprint.as_str())
+            .collect();
         let mut links = BTreeSet::new();
         let mut strangers = BTreeSet::new();
         for (from, name, (to, kind, state)) in reported_links {
-            if file.by_id(&to).is_some() {
+            if pinned.contains(to.as_str()) {
                 if links.insert((from.clone(), to.clone(), kind.clone())) {
                     topo.links.push(Link {
                         from,
@@ -464,96 +461,89 @@ struct Reader {
 }
 
 impl Reader {
-    fn text(&mut self, value: &Value) -> Option<String> {
-        match value.as_str() {
-            Some(s) if !s.is_empty() && s.len() <= MAX_TEXT => Some(s.to_owned()),
-            _ => {
-                self.dropped += 1;
-                None
+    fn text(&mut self, value: Option<&Value>) -> Option<String> {
+        let text = value.and_then(text_of);
+        if value.is_some() && text.is_none() {
+            self.dropped += 1;
+        }
+        text
+    }
+
+    /// Each entry of the array under `key` that `read` takes, up to
+    /// [`Topology::MAX_PER_NODE`]; an entry it refuses, and every entry past the cap, is
+    /// dropped and counted without being read.
+    fn each<T>(
+        &mut self,
+        info: &Value,
+        key: &str,
+        read: impl Fn(&mut Self, &Value) -> Option<T>,
+    ) -> Vec<T> {
+        let all = list(info, key);
+        let mut out = Vec::new();
+        for (i, entry) in all.iter().enumerate() {
+            if out.len() == Topology::MAX_PER_NODE {
+                self.dropped += all.len() - i;
+                break;
+            }
+            match read(self, entry) {
+                Some(value) => out.push(value),
+                None => self.dropped += 1,
             }
         }
-    }
-
-    fn optional_text(&mut self, value: Option<&Value>) -> Option<String> {
-        value.and_then(|v| self.text(v))
-    }
-
-    fn texts(&mut self, info: &Value, key: &str) -> Vec<String> {
-        let list = list(info, key);
-        let mut out: Vec<String> = list.iter().filter_map(|v| self.text(v)).collect();
-        self.cap(&mut out);
         out
     }
 
-    fn cap<T>(&mut self, list: &mut Vec<T>) {
-        if list.len() > Topology::MAX_PER_NODE {
-            self.dropped += list.len() - Topology::MAX_PER_NODE;
-            list.truncate(Topology::MAX_PER_NODE);
-        }
-    }
-
     fn node(&mut self, node: &mut Node, info: &Value) {
-        node.label = self.optional_text(info.get("name"));
-        node.version = self.optional_text(info.get("version"));
-        node.extensions = self.texts(info, "extensions");
-        node.listen = self.texts(info, "listen");
-        node.clients = self.texts(info, "clients");
+        node.label = self.text(info.get("name"));
+        node.version = self.text(info.get("version"));
+        node.extensions = self.each(info, "extensions", |_, v| text_of(v));
+        node.listen = self.each(info, "listen", |_, v| text_of(v));
+        node.clients = self.each(info, "clients", |_, v| text_of(v));
     }
 
     fn networks(&mut self, owner: &str, info: &Value) -> Vec<Network> {
-        let list = list(info, "networks");
-        let mut out = Vec::new();
-        for entry in list {
+        self.each(info, "networks", |read, entry| {
             let kind = entry
                 .get("kind")
                 .and_then(Value::as_str)
-                .filter(|k| is_kind(k));
-            let cidr = entry
-                .get("cidr")
-                .and_then(Value::as_str)
-                .and_then(|c| Prefix::parse(c).ok());
-            let (Some(kind), Some(cidr)) = (kind, cidr) else {
-                self.dropped += 1;
-                continue;
-            };
-            let by = self.optional_text(entry.get("by"));
-            out.push(Network {
+                .filter(|k| is_kind(k))?;
+            let cidr = entry.get("cidr").and_then(Value::as_str)?;
+            let cidr = Prefix::parse(cidr).ok()?;
+            Some(Network {
                 owner: owner.to_owned(),
                 kind: kind.to_owned(),
                 cidr,
                 clients: entry.get("clients").and_then(Value::as_u64),
-                by,
-            });
-        }
-        self.cap(&mut out);
-        out
+                by: read.text(entry.get("by")),
+            })
+        })
     }
 
     fn links(&mut self, info: &Value) -> Vec<(String, String, Option<String>)> {
-        let list = list(info, "links");
-        let mut out = Vec::new();
-        for entry in list {
+        self.each(info, "links", |_, entry| {
             let to = entry
                 .get("to")
                 .and_then(Value::as_str)
-                .filter(|t| is_node_id(t));
+                .filter(|t| is_node_id(t))?;
             let kind = entry
                 .get("kind")
                 .and_then(Value::as_str)
-                .filter(|k| is_kind(k));
-            let (Some(to), Some(kind)) = (to, kind) else {
-                self.dropped += 1;
-                continue;
-            };
+                .filter(|k| is_kind(k))?;
             let state = entry
                 .get("state")
                 .and_then(Value::as_str)
                 .filter(|s| is_kind(s));
-            out.push((to.to_owned(), kind.to_owned(), state.map(str::to_owned)));
-        }
-        self.cap(&mut out);
-        out
+            Some((to.to_owned(), kind.to_owned(), state.map(str::to_owned)))
+        })
     }
+}
+
+/// A string from a report: not empty, at most [`MAX_TEXT`] bytes.
+fn text_of(value: &Value) -> Option<String> {
+    value
+        .as_str()
+        .filter(|s| !s.is_empty() && s.len() <= MAX_TEXT)
+        .map(str::to_owned)
 }
 
 /// The array under `key`, or none.
