@@ -15,18 +15,15 @@ fn ip(text: &str) -> IpAddr {
     text.parse().unwrap()
 }
 
-/// Limits of three requests at once, refilled at six a minute (one every ten seconds).
+/// Limits of three requests at once from one address, refilled at six a minute (one every ten
+/// seconds); the tenants' limits are [`loose`]'s.
 fn tight() -> Limits {
     let rate = Rate::new(3, 6);
     Limits {
         sign_in: rate,
-        tenant_sign_in: rate,
         codes: rate,
-        tenant_codes: rate,
         events: rate,
-        tenant_events: rate,
-        tenant_api: rate,
-        ..Limits::default()
+        ..loose()
     }
 }
 
