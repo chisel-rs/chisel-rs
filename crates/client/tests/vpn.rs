@@ -2219,19 +2219,20 @@ struct L3 {
 
 async fn l3_session() -> L3 {
     let vpn = serde_json::json!({"allow": L3_ALLOW, "l3": true});
-    l3_session_with(vpn, None).await
+    l3_session_with(vpn, &[]).await
 }
 
 /// [`l3_session`] for an identity whose `vpn` entry is `vpn`, on a server whose own addresses
-/// are `local` (`None`: the host's).
-async fn l3_session_with(vpn: serde_json::Value, local: Option<&[&str]>) -> L3 {
+/// are `local`. Always given, never the host's: a host without Linux's `/proc` tables (macOS,
+/// Windows) has no own set to read, and the server refuses L3 there (fail closed).
+async fn l3_session_with(vpn: serde_json::Value, local: &[&str]) -> L3 {
     let key = test_keys::ed25519();
     let (device_at_server, at_server) = packet_device(64);
     let (server, server_lines, identities) = configured_server(&key, vpn, |config| {
         config.vpn = true;
         config.vpn_l3 = true;
         config.vpn_device = Some(device_at_server);
-        config.vpn_local_addresses = local.map(|l| l.iter().map(|a| a.to_string()).collect());
+        config.vpn_local_addresses = Some(local.iter().map(|a| a.to_string()).collect());
         config.quic = true;
     })
     .await;
@@ -2470,7 +2471,7 @@ async fn once_through(l3: &mut L3, packet: Vec<u8>) {
 async fn l3_never_reaches_the_servers_own_addresses_unless_allow_names_one() {
     let vpn = serde_json::json!({"allow": ["::/0"], "l3": true});
     let own = "2001:db8::53";
-    let mut l3 = l3_session_with(vpn, Some(&["2001:db8::53/128", "192.0.2.1/32"])).await;
+    let mut l3 = l3_session_with(vpn, &["2001:db8::53/128", "192.0.2.1/32"]).await;
     let me = l3.address.clone();
     let good = udp6((&me, 1000), ("2001:db8::1", 53), 10);
     for dst in [own, "::1", "ff02::1", "fe80::1"] {
@@ -2506,7 +2507,7 @@ async fn l3_lets_the_network_start_a_flow_only_by_an_inbound_entry() {
     // names one port, so the answer crosses by the inbound flow alone.
     let vpn = serde_json::json!({"allow": ["2001:db8::/32:53/udp"], "l3": true,
         "inbound": ["2001:db8:dead::/48:5353/udp"]});
-    let mut l3 = l3_session_with(vpn, Some(&[])).await;
+    let mut l3 = l3_session_with(vpn, &[]).await;
     let me = l3.address.clone();
     let caller = "2001:db8:dead::7";
     let wrong_port = udp6((caller, 40000), (&me, 5354), 10);
@@ -2532,7 +2533,7 @@ async fn l3_lets_the_network_start_a_flow_only_by_an_inbound_entry() {
 async fn a_wide_reach_rule_does_not_make_an_l3_client_reachable() {
     let vpn = serde_json::json!({"allow": L3_ALLOW, "l3": true,
         "reach": [{"from": "@any", "to": "*"}]});
-    let mut l3 = l3_session_with(vpn, Some(&[])).await;
+    let mut l3 = l3_session_with(vpn, &[]).await;
     let me = l3.address.clone();
     let out = udp6((&me, 1000), ("2001:db8::1", 53), 10);
     l3.at_client.to_tunnel.send(out.clone()).await.unwrap();
@@ -2556,7 +2557,7 @@ async fn a_wide_reach_rule_does_not_make_an_l3_client_reachable() {
 #[tokio::test]
 async fn l3_carries_a_listed_protocol_until_a_reload_withdraws_it() {
     let vpn = serde_json::json!({"allow": L3_ALLOW, "l3": true, "protocols": ["gre"]});
-    let mut l3 = l3_session_with(vpn, Some(&[])).await;
+    let mut l3 = l3_session_with(vpn, &[]).await;
     let me = l3.address.clone();
     let gre = ipv6_raw(47, &me, "2001:db8::1");
     l3.at_client.to_tunnel.send(gre.clone()).await.unwrap();
@@ -2581,7 +2582,7 @@ async fn l3_carries_a_listed_protocol_until_a_reload_withdraws_it() {
 #[tokio::test]
 async fn l3_drops_what_is_over_the_identitys_rate() {
     let vpn = serde_json::json!({"allow": L3_ALLOW, "l3": true, "rate": {"packets": 5}});
-    let mut l3 = l3_session_with(vpn, Some(&[])).await;
+    let mut l3 = l3_session_with(vpn, &[]).await;
     let me = l3.address.clone();
     let out = udp6((&me, 1000), ("2001:db8::1", 53), 10);
     for _ in 0..100 {
