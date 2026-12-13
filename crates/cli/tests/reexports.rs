@@ -65,7 +65,7 @@ pins!(chisel_rs_log_keeps_its_names: chisel_rs::log => Level, LogSink, Record);
 
 pins!(
     #[cfg(feature = "server")]
-    chisel_rs_server_keeps_its_names: chisel_rs::server => Config, DeviceEnd, Error, PacketDevice, Server, TlsConfig, User
+    chisel_rs_server_keeps_its_names: chisel_rs::server => Config, DeviceEnd, Error, PacketDevice, Server, SessionChanges, SessionStats, Status, StatusChanges, TlsConfig, User
 );
 
 pin_fns!(
@@ -75,7 +75,7 @@ pin_fns!(
 
 pins!(
     #[cfg(feature = "client")]
-    chisel_rs_client_keeps_its_names: chisel_rs::client => Client, Config, Error, Extensions, Hop, IdentityData, Mapping, MappingError, MappingLimits, MappingState, MappingStats, Negotiated, TlsConfig
+    chisel_rs_client_keeps_its_names: chisel_rs::client => Client, Config, Error, Extensions, Hop, IdentityData, Mapping, MappingError, MappingLimits, MappingState, MappingStats, Negotiated, Status, StatusChanges, TlsConfig
 );
 
 pins!(

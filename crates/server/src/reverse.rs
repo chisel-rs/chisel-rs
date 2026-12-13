@@ -9,7 +9,7 @@ use std::sync::Arc;
 use crate::log::{debug, info};
 use chisel_core::log::Logger;
 use chisel_tunnel::quic::{Duplex, Path, open_over};
-use chisel_tunnel::stats::{Unopened, pipe_remote};
+use chisel_tunnel::stats::{Traffic, Unopened, pipe_remote};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tokio::task::JoinSet;
@@ -43,7 +43,7 @@ async fn open(
 /// (`tunnel_in_proxy.go:174`). Runs until the task is aborted; a bind failure
 /// closes the session, as in Go (`server_handler.go:160-175`). `limits` are the server's
 /// `CHISEL_UDP_*` settings, for a UDP remote. `prefix` is the line prefix of the session's
-/// tunnel (`session#N: tun`).
+/// tunnel (`session#N: tun`). Its TCP connections count on the session's `traffic`.
 pub async fn bind_reverse(
     log: Logger,
     handle: server::Handle,
@@ -51,6 +51,7 @@ pub async fn bind_reverse(
     limits: Limits,
     prefix: String,
     quic: QuicPath,
+    traffic: Arc<Traffic>,
 ) {
     if remote.local_proto == "udp" {
         bind_reverse_udp(log, handle, remote, limits, quic).await;
@@ -91,6 +92,7 @@ pub async fn bind_reverse(
                 count += 1;
                 let name = format!("{name}: conn#{count}");
                 let log = log.clone();
+                let traffic = traffic.clone();
                 conns.spawn(async move {
                     let open = async {
                         open(&handle, &quic, &dest).await.map_err(|e| {
@@ -100,6 +102,7 @@ pub async fn bind_reverse(
                     pipe_remote(
                         conn,
                         open,
+                        Some(&traffic),
                         |line| debug!(log, "{name}: {line}"),
                         |line| info!(log, "{name}: {line}"),
                     )

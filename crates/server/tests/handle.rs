@@ -492,3 +492,52 @@ fn client_roots_rules() {
         "--tls-client-roots system: no identity in the identities file binds a certificate"
     );
 }
+
+/// Decision 0010 §4, slice G0, by symmetry with the client (0017): a server's status now and
+/// as a stream of changes: idle, listening on its address, stopped.
+#[tokio::test]
+async fn a_server_reports_its_status_now_and_as_it_changes() {
+    use chisel_server::Status;
+    let server = Server::new(config()).unwrap();
+    assert_eq!(server.status(), Status::Idle);
+    let mut changes = server.status_changes();
+    assert_eq!(
+        changes.next().await,
+        Some(Status::Idle),
+        "the status now first"
+    );
+    server.start("127.0.0.1", "0").await.unwrap();
+    let addr = server.local_addr().unwrap();
+    assert_eq!(server.status(), Status::Listening { addr });
+    assert_eq!(
+        timeout(Duration::from_secs(10), changes.next())
+            .await
+            .unwrap(),
+        Some(Status::Listening { addr })
+    );
+    server.close();
+    server.wait().await.unwrap();
+    assert_eq!(server.status(), Status::Stopped { error: None });
+}
+
+/// A server that cannot listen stops with the error `start` returns.
+#[tokio::test]
+async fn a_server_that_cannot_listen_stops_with_the_error() {
+    use chisel_server::Status;
+    let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = taken.local_addr().unwrap().port().to_string();
+    let server = Server::new(config()).unwrap();
+    let error = server
+        .start("127.0.0.1", &port)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert_eq!(server.status(), Status::Stopped { error: Some(error) });
+}
+
+/// A server with no client has no sessions.
+#[tokio::test]
+async fn a_new_server_has_no_sessions() {
+    let server = started().await;
+    assert!(server.sessions().is_empty());
+}

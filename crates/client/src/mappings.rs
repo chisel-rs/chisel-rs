@@ -16,7 +16,7 @@ use chisel_core::remote::{Remote, decode_remote};
 use russh::GlobalRequestReply;
 use russh::client::Handle;
 
-use chisel_tunnel::stats::{Unopened, pipe_remote};
+use chisel_tunnel::stats::{Traffic, Unopened, pipe_remote};
 use chisel_tunnel::udp_flows::serve_peers;
 use tokio::net::{TcpListener, UdpSocket};
 use tokio::task::JoinHandle;
@@ -60,6 +60,13 @@ pub struct MappingStats {
     pub state: MappingState,
     /// Where a reverse mapping's server listener is bound.
     pub bound: Option<String>,
+    /// TCP connections open now (decision 0010 §4). UDP flows are not counted yet.
+    pub connections: u64,
+    /// Bytes the mapping's connections sent into the tunnel: what a forward mapping's local
+    /// side sent, or what a reverse mapping's target answered.
+    pub bytes_sent: u64,
+    /// Bytes the mapping's connections received from the tunnel.
+    pub bytes_received: u64,
 }
 
 /// Whether a mapping is in place.
@@ -158,6 +165,8 @@ pub(crate) fn limits(agreed: &Extensions) -> Option<MappingLimits> {
 pub(crate) struct ReverseTarget {
     pub addr: String,
     pub udp: bool,
+    /// The mapping's counters.
+    pub traffic: Arc<Traffic>,
 }
 
 /// The client's mappings: the set it wants, in the order they were added, and the
@@ -172,6 +181,15 @@ pub(crate) struct Mappings {
     state: Arc<Mutex<State>>,
     /// How often a connection lists the server's mappings (§5).
     list_every: Duration,
+    /// The static remotes, in their order, with their counters (decision 0010 §4).
+    static_remotes: Vec<Static>,
+}
+
+/// A static remote of the config, as [`Mappings::list`] shows it.
+struct Static {
+    text: String,
+    remote: Remote,
+    traffic: Arc<Traffic>,
 }
 
 /// The periodic `mapping-list@D`'s interval (§5).
@@ -192,16 +210,38 @@ struct Desired {
     bound: Option<String>,
     /// A forward mapping's local listener, which outlives connections (§9).
     local: Option<Local>,
+    /// Its connections' counters, kept across a replace.
+    traffic: Arc<Traffic>,
 }
 
 impl Desired {
     fn stats(&self) -> MappingStats {
-        MappingStats {
-            id: Some(self.id.clone()),
-            remote: self.text.clone(),
-            state: self.state.clone(),
-            bound: self.bound.clone(),
-        }
+        stats(
+            Some(self.id.clone()),
+            &self.text,
+            self.state.clone(),
+            self.bound.clone(),
+            &self.traffic,
+        )
+    }
+}
+
+/// A mapping as the embedding API shows it, with its counters read now.
+fn stats(
+    id: Option<String>,
+    remote: &str,
+    state: MappingState,
+    bound: Option<String>,
+    traffic: &Traffic,
+) -> MappingStats {
+    MappingStats {
+        id,
+        remote: remote.to_owned(),
+        state,
+        bound,
+        connections: traffic.open(),
+        bytes_sent: traffic.sent(),
+        bytes_received: traffic.received(),
     }
 }
 
@@ -263,7 +303,15 @@ impl std::fmt::Debug for Mappings {
 }
 
 impl Mappings {
-    pub fn new(log: Logger, slot: Slot, wait: Duration, list_every: Duration) -> Mappings {
+    /// The mappings of a client whose config has the static remotes `static_remotes`, each as its
+    /// text and decoded.
+    pub fn new(
+        log: Logger,
+        slot: Slot,
+        wait: Duration,
+        list_every: Duration,
+        static_remotes: Vec<(String, Remote)>,
+    ) -> Mappings {
         Mappings {
             log,
             slot,
@@ -271,7 +319,30 @@ impl Mappings {
             ops: tokio::sync::Mutex::default(),
             state: Arc::default(),
             list_every,
+            static_remotes: static_remotes
+                .into_iter()
+                .map(|(text, remote)| Static {
+                    text,
+                    remote,
+                    traffic: Arc::default(),
+                })
+                .collect(),
         }
+    }
+
+    /// The counters of static remote `i`, in config order.
+    pub fn static_traffic(&self, i: usize) -> Option<Arc<Traffic>> {
+        self.static_remotes.get(i).map(|s| s.traffic.clone())
+    }
+
+    /// The counters of the first static reverse remote whose target is `target`: what the
+    /// server's `chisel` channel names.
+    pub fn reverse_static_traffic(&self, target: &str) -> Option<Arc<Traffic>> {
+        let s = self
+            .static_remotes
+            .iter()
+            .find(|s| s.remote.reverse && s.remote.remote() == target);
+        s.map(|s| s.traffic.clone())
     }
 
     /// Add every mapping again on a new connection, in order (§9). One the server refuses
@@ -371,8 +442,17 @@ impl Mappings {
         self.state().domain.clone()
     }
 
+    /// Every mapping: the static remotes, which the server holds while connected, then the
+    /// dynamic mappings in the order they were added.
     pub fn list(&self) -> Vec<MappingStats> {
-        self.state().desired.iter().map(Desired::stats).collect()
+        let static_remotes = self
+            .static_remotes
+            .iter()
+            .map(|s| stats(None, &s.text, MappingState::Active, None, &s.traffic));
+        let state = self.state();
+        static_remotes
+            .chain(state.desired.iter().map(Desired::stats))
+            .collect()
     }
 
     /// The local target of reverse mapping `id`, for a `mapping-conn@D` channel of type `typ`
@@ -391,6 +471,7 @@ impl Mappings {
             .map(|d| ReverseTarget {
                 addr: d.remote.remote(),
                 udp: d.remote.remote_proto == "udp",
+                traffic: d.traffic.clone(),
             })
     }
 
@@ -408,10 +489,11 @@ impl Mappings {
         if self.state().desired.iter().any(|d| d.id == m.id) {
             return Err(MappingError::Duplicate);
         }
+        let traffic = Arc::<Traffic>::default();
         // A forward mapping's local port is bound first, so a taken one asks nothing.
         let mut local = match remote.reverse {
             true => None,
-            false => Some(self.listen(&m.id, &remote).await?),
+            false => Some(self.listen(&m.id, &remote, &traffic).await?),
         };
         let reply = closing_on_error(add_request(link, &m, false).await, &mut local).await?;
         let desired = Desired {
@@ -421,6 +503,7 @@ impl Mappings {
             state: MappingState::Active,
             bound: reply.bound,
             local,
+            traffic,
         };
         let stats = desired.stats();
         info!(self.log, "Mapping {} added: {}", desired.id, desired.text);
@@ -433,7 +516,7 @@ impl Mappings {
     pub async fn replace(&self, link: &Link<'_>, m: Mapping) -> Result<MappingStats, MappingError> {
         let _op = self.ops.lock().await;
         let remote = checked(&m)?;
-        let (active, kept) = {
+        let (active, kept, traffic) = {
             let state = self.state();
             let old = state
                 .desired
@@ -443,11 +526,11 @@ impl Mappings {
             // The same local port cannot be bound twice: the listener carries over.
             let kept =
                 !remote.reverse && old.local.as_ref().is_some_and(|l| l.addr == remote.local());
-            (old.state == MappingState::Active, kept)
+            (old.state == MappingState::Active, kept, old.traffic.clone())
         };
         let mut local = match remote.reverse || kept {
             true => None,
-            false => Some(self.listen(&m.id, &remote).await?),
+            false => Some(self.listen(&m.id, &remote, &traffic).await?),
         };
         // A failed mapping is not on the server: it is added afresh.
         let reply = closing_on_error(add_request(link, &m, active).await, &mut local).await?;
@@ -518,7 +601,12 @@ impl Mappings {
     /// Bind a forward mapping's local port and serve it: each connection (or, for `/udp`,
     /// each peer) waits for the tunnel, then rides a `mapping-conn@D` channel named for
     /// mapping `id`.
-    async fn listen(&self, id: &str, remote: &Remote) -> Result<Local, MappingError> {
+    async fn listen(
+        &self,
+        id: &str,
+        remote: &Remote,
+        traffic: &Arc<Traffic>,
+    ) -> Result<Local, MappingError> {
         let addr = remote.local();
         let conns: Arc<Mutex<Conns>> = Arc::default();
         let forward = Forward {
@@ -528,6 +616,7 @@ impl Mappings {
             wait: self.wait,
             state: self.state.clone(),
             conns: conns.clone(),
+            traffic: traffic.clone(),
         };
         let bind_failed =
             |e: std::io::Error| MappingError::BindFailed(crate::connect::listen_error(&addr, &e));
@@ -612,6 +701,8 @@ struct Forward {
     wait: Duration,
     state: Arc<Mutex<State>>,
     conns: Arc<Mutex<Conns>>,
+    /// The mapping's counters.
+    traffic: Arc<Traffic>,
 }
 
 /// Accept on a forward mapping's listener. Each connection is registered before it is
@@ -632,6 +723,7 @@ async fn serve_forward(listener: TcpListener, f: Forward) {
         let name = format!("Mapping {}: conn#{n}", f.id);
         let (log, mut slot, wait) = (f.log.clone(), f.slot.clone(), f.wait);
         let (state, open, registry) = (f.state.clone(), open.clone(), f.conns.clone());
+        let traffic = f.traffic.clone();
         let task = tokio::spawn(async move {
             let opening = async {
                 let session = crate::connect::session_for(&mut slot, wait)
@@ -647,6 +739,7 @@ async fn serve_forward(listener: TcpListener, f: Forward) {
             pipe_remote(
                 conn,
                 opening,
+                Some(&traffic),
                 |line| debug!(log, "{name}: {line}"),
                 |line| info!(log, "{name}: {line}"),
             )

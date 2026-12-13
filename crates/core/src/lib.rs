@@ -50,6 +50,8 @@ pub mod keepalive;
 #[doc(hidden)]
 pub mod keys;
 #[doc(hidden)]
+pub mod latest;
+#[doc(hidden)]
 pub mod lifecycle;
 pub mod log;
 #[doc(hidden)]

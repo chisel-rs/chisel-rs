@@ -39,7 +39,7 @@ use crate::users::Users;
 use crate::vpn::{Egress, LivePolicy, serve_packets, serve_udp_flow};
 use chisel_tunnel::Prefixed;
 use chisel_tunnel::listen::can_listen;
-use chisel_tunnel::stats::{ConnCount, counted_pipe};
+use chisel_tunnel::stats::{ConnCount, Traffic, counted_pipe};
 use chisel_tunnel::udp::Limits;
 
 /// Accept connections on `listener` until `shutdown` resolves, then stop listening, close the
@@ -182,6 +182,8 @@ pub struct Options {
     /// The handle's logger; with `-v` it also logs every HTTP request, like Go's requestlog
     /// wrapper (`server/server.go:175-179`).
     pub log: Logger,
+    /// The configured sessions, as the embedding API lists them (decision 0010 §4).
+    pub sessions: Arc<crate::sessions::Registry>,
 }
 
 /// How a connection's TLS is terminated.
@@ -245,6 +247,7 @@ impl Default for Options {
             backend: None,
             throttle: None,
             log: crate::log::stderr(),
+            sessions: Arc::default(),
         }
     }
 }
@@ -510,6 +513,7 @@ where
             authenticated: authenticated.clone(),
             opened: opened.clone(),
             conns: Arc::default(),
+            traffic: Arc::default(),
             tasks: JoinSet::new(),
             mappings: None,
             admin: None,
@@ -587,6 +591,8 @@ struct Opened {
     addr: String,
     /// Reverse listeners were bound, so closing logs `Unbound proxies`.
     bound: bool,
+    /// The session in the server's list, which it leaves as this drops (decision 0010 §4).
+    _listed: Option<crate::sessions::Registered>,
 }
 
 impl Opened {
@@ -596,6 +602,7 @@ impl Opened {
             at: Instant::now(),
             user: user.map(|u| u.name.clone()),
             addr: addr.to_string(),
+            _listed: None,
         }
     }
 
@@ -687,6 +694,8 @@ struct ChiselHandler {
     opened: Arc<Mutex<Option<Opened>>>,
     /// Go's `connStats`: the numbering and open count of this session's tunnelled connections.
     conns: Arc<ConnCount>,
+    /// What this session's tunnelled connections carry, for the embedding API (0010 §4).
+    traffic: Arc<Traffic>,
     /// Everything this session spawned (reverse listeners, tunnelled
     /// connections). Dropping the handler drops the set, which aborts them all.
     tasks: JoinSet<()>,
@@ -768,7 +777,18 @@ impl ChiselHandler {
             )
         );
         let bound = cfg.remotes.iter().any(|r| r.reverse);
-        *self.opened.lock().unwrap() = Some(Opened::new(acl.as_ref(), &self.peer, bound));
+        let listed = self.options.sessions.register(crate::sessions::Entry {
+            id: id.into(),
+            user: acl.as_ref().map(|u| u.name.clone()),
+            addr: self.peer.clone(),
+            since: std::time::SystemTime::now(),
+            remotes: cfg.remotes.iter().map(Remote::encode).collect(),
+            traffic: self.traffic.clone(),
+        });
+        *self.opened.lock().unwrap() = Some(Opened {
+            _listed: Some(listed),
+            ..Opened::new(acl.as_ref(), &self.peer, bound)
+        });
         debug!(self.options.log, "session#{id}: tun: Created");
         for remote in cfg.remotes.into_iter().filter(|r| r.reverse) {
             self.spawn(bind_reverse(
@@ -778,6 +798,7 @@ impl ChiselHandler {
                 self.options.udp,
                 format!("session#{id}: tun"),
                 self.quic_path.subscribe(),
+                self.traffic.clone(),
             ));
         }
         if bound {
@@ -831,6 +852,7 @@ impl ChiselHandler {
                 handle,
                 domain,
                 dial_timeout: self.options.dial_timeout,
+                traffic: self.traffic.clone(),
             },
         ));
     }
@@ -1649,12 +1671,19 @@ impl ChiselHandler {
             flow.owner
         );
         reply.accept().await;
-        let conns = self.conns.clone();
+        let (conns, traffic) = (self.conns.clone(), self.traffic.clone());
         self.spawn(async move {
             let mut flow = flow;
             let mut channel = channel.into_stream();
             let report = |l: String| debug!(log, "session#{id}: vpn: {l}");
-            counted_pipe(&conns, &mut channel, &mut flow.stream, report).await;
+            counted_pipe(
+                &conns,
+                &mut channel,
+                &mut flow.stream,
+                Some(&traffic),
+                report,
+            )
+            .await;
         });
     }
 
@@ -1683,18 +1712,18 @@ impl ChiselHandler {
             }
         };
         reply.accept().await;
-        let conns = self.conns.clone();
+        let (conns, traffic) = (self.conns.clone(), self.traffic.clone());
         self.spawn(async move {
             let mut conn = conn;
             let report = |l: String| debug!(log, "session#{id}: {what}: {l}");
             match flow {
                 Some((proto, dst)) => {
                     let mut channel = live.admit(proto, dst, channel.into_stream());
-                    counted_pipe(&conns, &mut channel, &mut conn, report).await;
+                    counted_pipe(&conns, &mut channel, &mut conn, Some(&traffic), report).await;
                 }
                 None => {
                     let mut channel = channel.into_stream();
-                    counted_pipe(&conns, &mut channel, &mut conn, report).await;
+                    counted_pipe(&conns, &mut channel, &mut conn, Some(&traffic), report).await;
                 }
             }
         });
@@ -2465,7 +2494,7 @@ async fn serve_quic_stream(exit: QuicExit, incoming: chisel_tunnel::quic::Incomi
                         return;
                     };
                     let report = |l: String| debug!(options.log, "session#{id}: tun: {l}");
-                    counted_pipe(&exit.conns, &mut stream, &mut conn, report).await;
+                    counted_pipe(&exit.conns, &mut stream, &mut conn, None, report).await;
                 }
             }
         }

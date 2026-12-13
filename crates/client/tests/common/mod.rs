@@ -75,3 +75,50 @@ pub fn capture() -> (LogSink, Lines) {
 pub fn said(lines: &Lines, text: &str) -> bool {
     lines.lock().unwrap().iter().any(|l| l.contains(text))
 }
+
+/// What [`ping_pong`] sends: the 4 bytes a [`replier`] waits for.
+pub const PING: &[u8] = b"ping";
+/// What a [`replier`] answers: 6 bytes, so the two directions carry different counts.
+pub const PONG: &[u8] = b"pong!!";
+
+/// A TCP server on loopback that reads [`PING`], answers [`PONG`], then holds the connection
+/// until the peer closes it; its address.
+pub fn replier() -> String {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    std::thread::spawn(move || {
+        for mut conn in listener.incoming().flatten() {
+            std::thread::spawn(move || {
+                let mut ping = [0u8; PING.len()];
+                if conn.read_exact(&mut ping).is_ok() && conn.write_all(PONG).is_ok() {
+                    let _ = conn.read(&mut [0u8; 1]);
+                }
+            });
+        }
+    });
+    addr
+}
+
+/// Connect to `addr`, send [`PING`] and read [`PONG`]; the open connection. Blocking.
+pub fn ping_pong(addr: &str) -> std::net::TcpStream {
+    use std::io::{Read, Write};
+    let mut conn = std::net::TcpStream::connect(addr).unwrap();
+    conn.set_read_timeout(Some(LONG)).unwrap();
+    conn.write_all(PING).unwrap();
+    let mut pong = [0u8; PONG.len()];
+    conn.read_exact(&mut pong).unwrap();
+    assert_eq!(pong, PONG);
+    conn
+}
+
+/// Poll `done` until it holds, for up to [`LONG`]; panics with `what` if it never does.
+pub async fn eventually(what: &str, mut done: impl FnMut() -> bool) {
+    timeout(LONG, async {
+        while !done() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{what}"));
+}

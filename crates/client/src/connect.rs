@@ -15,7 +15,7 @@ use chisel_core::remote::{Remote, decode_remote};
 use chisel_core::users::parse_auth;
 use chisel_tunnel::ssh::prohibited;
 use chisel_tunnel::stats::{
-    ConnCount, Counted, Unopened, copy_one_way, pipe_remote, pipe_remote_with,
+    ConnCount, Counted, Traffic, Unopened, copy_one_way, pipe_remote, pipe_remote_with,
 };
 use chisel_tunnel::tcp::OpErrors;
 use chisel_tunnel::{ws_upgrade, ws_upgrade_tls_with};
@@ -37,6 +37,7 @@ use crate::quic::State as QuicState;
 use crate::retry::{Backoff, Retry, exhausted};
 use crate::reverse::{self, Exit, Target};
 use crate::server_url::ServerUrl;
+use crate::status::{Publisher, Status};
 use crate::vpn::Vpn;
 use chisel_core::duration::format_duration;
 use chisel_core::log::Logger;
@@ -282,7 +283,7 @@ impl client::Handler for Handler {
                 channel,
                 reply,
                 target.addr,
-                &CONNS,
+                Some(target.traffic),
                 self.exit.dial_timeout,
             ));
             return Ok(());
@@ -324,12 +325,16 @@ impl client::Handler for Handler {
             }
             Ok(Target::Tcp(_) | Target::Udp(_)) => {}
         }
+        let traffic = self
+            .mappings
+            .as_ref()
+            .and_then(|m| m.reverse_static_traffic(&target));
         tokio::spawn(reverse::serve(
             self.log.clone(),
             channel,
             reply,
             target,
-            &CONNS,
+            traffic,
             self.exit.dial_timeout,
         ));
         Ok(())
@@ -409,6 +414,8 @@ pub struct Options<'a> {
     pub vpn: Option<&'a Arc<Vpn>>,
     /// The client's dynamic mappings (decision 0011); `None` on a jump hop.
     pub mappings: Option<&'a Arc<Mappings>>,
+    /// Where the client's status goes (decision 0010 §4); `None` on a jump hop.
+    pub status: Option<&'a Publisher>,
     /// The enabled extensions of the extension API (decision 0016); `None`: none.
     #[cfg(feature = "ext")]
     pub(crate) ext: Option<&'a Arc<chisel_core::ext::Host>>,
@@ -447,6 +454,7 @@ impl Default for Options<'_> {
             quic_link: None,
             vpn: None,
             mappings: None,
+            status: None,
         }
     }
 }
@@ -492,7 +500,18 @@ pub async fn run(
         .quic_link
         .map_or_else(|| watch::channel(QuicState::Down).1, |l| l.subscribe());
     let mut listeners = JoinSet::new();
-    if let Err(e) = bind_remotes(log, &remotes, &slot, &quic, opts.ssh_wait, &mut listeners).await {
+    let traffic = |i: usize| opts.mappings.and_then(|m| m.static_traffic(i));
+    if let Err(e) = bind_remotes(
+        log,
+        &remotes,
+        &slot,
+        &quic,
+        opts.ssh_wait,
+        traffic,
+        &mut listeners,
+    )
+    .await
+    {
         listeners.shutdown().await;
         return Err(Failure::Listen(e));
     }
@@ -626,6 +645,7 @@ async fn retry_loop(
     let log = opts.log;
     let mut backoff = Backoff::new(retry.min_interval, retry.max_interval);
     loop {
+        publish(opts.status, Status::Connecting);
         // Waiting for the hop this one runs through is not an attempt (decision 0012 §5).
         let carrier = match &via {
             Some(v) => Some(v.carrier(log).await),
@@ -657,6 +677,13 @@ async fn retry_loop(
         }
         let delay = backoff.next_delay();
         info!(log, "Retrying in {}...", format_duration(delay));
+        publish(
+            opts.status,
+            Status::Retrying {
+                attempt: backoff.attempt(),
+                next: Instant::now() + delay,
+            },
+        );
         match &carrier {
             None => chisel_core::signal::sleep_or_hangup(delay).await,
             // A change of the hop it runs through ends the wait early.
@@ -667,6 +694,13 @@ async fn retry_loop(
                 }
             }
         }
+    }
+}
+
+/// Publish `status` where the client's status goes, if this hop has one.
+fn publish(to: Option<&Publisher>, status: Status) {
+    if let Some(to) = to {
+        to.set(status);
     }
 }
 
@@ -803,7 +837,8 @@ async fn run_session(
         *slot.lock().unwrap() = Some(negotiated);
         ClearOnDrop(slot)
     });
-    info!(log, "Connected (Latency {:?})", t0.elapsed());
+    let latency = t0.elapsed();
+    info!(log, "Connected (Latency {latency:?})");
     debug!(log, "tun: SSH connected");
     // Dynamic mappings come back before the connection is announced (decision 0011 §9).
     let poller = match opts.mappings {
@@ -830,6 +865,7 @@ async fn run_session(
         .tasks
         .extend(pinger.as_ref().map(|t| t.abort_handle()));
     live.send_replace(Some(session.clone()));
+    publish(opts.status, Status::Connected { latency });
     // `closed` resolves (as an error) when russh drops the handler, however the session ended.
     // A session inside a channel of a hop that went away never sees its transport end, so it
     // is closed when that hop is gone.
@@ -940,15 +976,17 @@ pub(crate) async fn session_for(slot: &mut Slot, wait: Duration) -> Option<Arc<H
 
 /// Bind every local listener of the non-reverse remotes and start serving them; they outlive
 /// individual SSH connections.
+/// `traffic` gives the counters of each remote, by its place in `remotes`.
 async fn bind_remotes(
     log: &Logger,
     remotes: &[Remote],
     slot: &Slot,
     quic: &QuicSlot,
     wait: Duration,
+    traffic: impl Fn(usize) -> Option<Arc<Traffic>>,
     listeners: &mut JoinSet<()>,
 ) -> Result<(), String> {
-    for remote in remotes.iter().filter(|r| !r.reverse) {
+    for (i, remote) in remotes.iter().enumerate().filter(|(_, r)| !r.reverse) {
         if remote.stdio {
             listeners.spawn(serve_stdio(
                 log.clone(),
@@ -1001,6 +1039,7 @@ async fn bind_remotes(
                 listener,
                 remote.to_string(),
                 remote.remote(),
+                traffic(i),
             ));
         }
     }
@@ -1608,6 +1647,7 @@ async fn open_socks(
 
 /// Accepts local connections and tunnels each through a `chisel` channel, dropping a
 /// connection that finds no tunnel within `wait`.
+#[allow(clippy::too_many_arguments)]
 async fn serve_remote(
     log: Logger,
     slot: Slot,
@@ -1616,12 +1656,15 @@ async fn serve_remote(
     listener: TcpListener,
     name: String,
     dest: String,
+    traffic: Option<Arc<Traffic>>,
 ) {
     let accept = || chisel_tunnel::tcp::accept(&listener);
-    serve_accepted(log, accept, slot, quic, wait, name, dest).await;
+    serve_accepted(log, accept, slot, quic, wait, name, dest, traffic).await;
 }
 
-/// [`serve_remote`]'s loop over any source of accepted connections.
+/// [`serve_remote`]'s loop over any source of accepted connections, each counted on
+/// `traffic` when there is one.
+#[allow(clippy::too_many_arguments)]
 async fn serve_accepted<A, F>(
     log: Logger,
     mut accept: A,
@@ -1630,6 +1673,7 @@ async fn serve_accepted<A, F>(
     wait: Duration,
     name: String,
     dest: String,
+    traffic: Option<Arc<Traffic>>,
 ) where
     A: FnMut() -> F,
     F: Future<Output = std::io::Result<TcpStream>>,
@@ -1650,11 +1694,13 @@ async fn serve_accepted<A, F>(
         count += 1;
         let name = format!("{name}: conn#{count}");
         let log = log.clone();
+        let traffic = traffic.clone();
         tokio::spawn(async move {
             let open = open_tunnel(&mut slot, &quic, wait, &dest);
             pipe_remote(
                 conn,
                 open,
+                traffic.as_deref(),
                 |line| debug!(log, "tun: proxy#{name}: {line}"),
                 |line| info!(log, "tun: proxy#{name}: {line}"),
             )
@@ -1769,6 +1815,7 @@ mod tests {
             Duration::ZERO,
             "p".into(),
             "d".into(),
+            None,
         );
         tokio::time::timeout(Duration::from_millis(200), served)
             .await

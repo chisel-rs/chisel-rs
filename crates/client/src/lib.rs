@@ -19,6 +19,7 @@ mod reload;
 mod retry;
 mod reverse;
 mod server_url;
+mod status;
 mod tls;
 pub mod vpn;
 
@@ -26,3 +27,4 @@ pub use chisel_core::extensions::{Extensions, IdentityData};
 pub use handle::{Client, Config, Error, Hop, TlsConfig};
 pub use mappings::{Mapping, MappingError, MappingLimits, MappingState, MappingStats};
 pub use negotiated::Negotiated;
+pub use status::{Status, StatusChanges};

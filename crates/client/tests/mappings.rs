@@ -12,6 +12,9 @@ use tokio::time::timeout;
 mod relay;
 use relay::Relay;
 
+#[allow(dead_code)]
+mod common;
+
 const LONG: Duration = Duration::from_secs(10);
 const DOMAIN: &str = "jlcodesource.github.io";
 
@@ -916,4 +919,48 @@ async fn a_source_cidr_deny_matches_the_identitys_pool_address() {
             added.unwrap_or_else(|e| panic!("{from}: {e}"));
         }
     }
+}
+
+/// Decision 0010 §4, slice G0: each dynamic mapping counts its open connections and the bytes
+/// it carried each way: into the tunnel (sent) and out of it (received).
+#[tokio::test]
+async fn dynamic_mappings_count_connections_and_bytes_each_way() {
+    use common::{PING, PONG, ping_pong, replier};
+    let s = setup(Some(policy())).await;
+    let target = replier();
+    let local = format!("127.0.0.1:{}", free_port());
+    let bind = format!("127.0.0.1:{}", free_port());
+    for (id, remote) in [
+        ("fwd", format!("{local}:{target}")),
+        ("rev", format!("R:{bind}:{target}")),
+    ] {
+        let added = s
+            .client
+            .add_mapping(Mapping::new(id, remote))
+            .await
+            .unwrap();
+        assert_eq!(
+            (added.connections, added.bytes_sent, added.bytes_received),
+            (0, 0, 0)
+        );
+    }
+    let counters = |id: &str| {
+        let m = s
+            .client
+            .mappings()
+            .into_iter()
+            .find(|m| m.id.as_deref() == Some(id));
+        m.map(|m| (m.connections, m.bytes_sent, m.bytes_received))
+    };
+    let (ping, pong) = (PING.len() as u64, PONG.len() as u64);
+    let conns = blocking(move || (ping_pong(&local), ping_pong(&bind))).await;
+    eventually("both connections open and counted", || {
+        counters("fwd") == Some((1, ping, pong)) && counters("rev") == Some((1, pong, ping))
+    })
+    .await;
+    drop(conns);
+    eventually("both closed, their bytes kept", || {
+        counters("fwd") == Some((0, ping, pong)) && counters("rev") == Some((0, pong, ping))
+    })
+    .await;
 }
