@@ -24,6 +24,7 @@ crate has one [cargo-fuzz](https://github.com/rust-fuzz/cargo-fuzz) (libFuzzer) 
 | `identities` | an `--identities` file | never panics, `mappings` and `vpn` entries included; each identity has a name without `:` and keys no other identity has; each VPN resolver is within its `allow`; the internal-address rule as for `vpn_allow` |
 | `mappings_wire` | a mapping request, reply or `mapping-conn` open (0011 §4) | never panics; survives serde; an id that validates is 1 to 64 safe bytes |
 | `control_response` | the control plane's answer to `chisel control login` (0023 §4, crs-jnep.25) | never panics; an answer over the 4 KiB cap is refused; a parsed answer has a status 200 to 599 and a body that is exactly what follows its blank line, as long as its single `Content-Length` says (chunked and unframed answers are refused) |
+| `fleet_release` | a fleet release part (0021 §4) | never panics; a part it reads survives its own canonical document unchanged; its leaf and proof walk to a root and verifying it never panics; a document over the cap or a proof over 32 steps is refused before it is read further |
 | `chain` | a `--chain @file` (0012 §1) | never panics; a chain it accepts has 1 to 16 hops (the reader is compiled in from `crates/cli/src/cmd/`) |
 
 Seeds come from `fixtures/`, the golden data generated from Go (`remotes.json`, `config.json`,

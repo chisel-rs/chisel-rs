@@ -22,7 +22,7 @@ pub use v03::{
 pub use libfuzzer_sys::fuzz_target;
 
 /// Every target, by its `fuzz_targets/<name>.rs` name.
-pub const TARGETS: [&str; 16] = [
+pub const TARGETS: [&str; 17] = [
     "remote",
     "config",
     "udp_frames",
@@ -39,6 +39,7 @@ pub const TARGETS: [&str; 16] = [
     "mappings_wire",
     "chain",
     "control_response",
+    "fleet_release",
 ];
 
 /// Runs `target` on `data`.
@@ -60,6 +61,7 @@ pub fn run(target: &str, data: &[u8]) {
         "mappings_wire" => mappings_wire(data),
         "chain" => chain(data),
         "control_response" => control_response(data),
+        "fleet_release" => fleet_release(data),
         other => panic!("unknown fuzz target {other}"),
     }
 }
@@ -215,6 +217,7 @@ const REMOTES: &str = include_str!("../../fixtures/remotes.json");
 const CONFIG: &str = include_str!("../../fixtures/config.json");
 const UDP: &str = include_str!("../../fixtures/udp.json");
 const USERS: &str = include_str!("../../fixtures/users.json");
+const RELEASE: &str = include_str!("../../fixtures/fleet_release.json");
 
 /// The seed corpus of `target`, from `fixtures/` (Go's golden data) where it has some.
 pub fn seeds(target: &str) -> Vec<Vec<u8>> {
@@ -278,6 +281,7 @@ pub fn seeds(target: &str) -> Vec<Vec<u8>> {
         .iter()
         .map(|s| s.as_bytes().to_vec())
         .collect(),
+        "fleet_release" => release_seeds(&json(RELEASE)),
         other => v03::seeds(other).unwrap_or_else(|| panic!("unknown fuzz target {other}")),
     }
 }
@@ -325,6 +329,64 @@ pub fn control_response(data: &[u8]) {
         head.ends_with(b"\r\n\r\n"),
         "the body does not follow a blank line"
     );
+}
+
+/// One part per node of each fixture release, with its view and bare, and one whose proof
+/// another node's view would need.
+fn release_seeds(fixture: &serde_json::Value) -> Vec<Vec<u8>> {
+    let mut seeds = Vec::new();
+    for tree in fixture["trees"].as_array().into_iter().flatten() {
+        for node in tree["nodes"].as_array().into_iter().flatten() {
+            let mut part = serde_json::json!({
+                "format": 2, "kind": "release-part", "header": tree["header"],
+                "proof": node["proof"], "view": node["view"], "salt": node["salt"],
+                "rollout": node["rollout"],
+            });
+            seeds.push(part.to_string().into_bytes());
+            for field in ["view", "salt", "rollout"] {
+                part.as_object_mut().map(|p| p.remove(field));
+            }
+            seeds.push(part.to_string().into_bytes());
+        }
+    }
+    seeds
+}
+
+/// A fleet release part (decision 0021 §4), from an admin session or, later, a store: reading it
+/// never panics; a part it reads survives its own document unchanged, and its proof walks to a
+/// root; verifying it, as the node of its own view would, never panics.
+pub fn fleet_release(data: &[u8]) {
+    use chisel_core::fleet::release::{self, Expect, MAX_PART_BYTES, Part};
+    let _ = release::form(data);
+    let Ok(part) = Part::parse(data, MAX_PART_BYTES) else {
+        return;
+    };
+    let document = part.to_json().expect("a part it read writes out");
+    assert_eq!(
+        Part::parse(&document, MAX_PART_BYTES).as_ref(),
+        Ok(&part),
+        "the part does not survive its document"
+    );
+    if let Some(own) = &part.own
+        && let Ok(leaf) = release::leaf(&own.salt, &own.view, &own.rollout)
+    {
+        let _ = release::root_of(&leaf, &part.proof);
+    }
+    let node = part
+        .own
+        .as_ref()
+        .map_or("SHA256:node", |o| o.view.target.as_str());
+    let signers = [String::from("SHA256:admin")];
+    let expect = Expect {
+        node,
+        domain: "chisel.test",
+        signers: &signers,
+        approvals: 1,
+        accepted: None,
+        max_release_days: u32::MAX,
+        now: part.header.issued,
+    };
+    let _ = part.verify(&expect);
 }
 
 #[cfg(test)]

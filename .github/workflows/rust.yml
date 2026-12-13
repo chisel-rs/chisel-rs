@@ -598,6 +598,7 @@ jobs:
           - mappings_wire
           - chain
           - control_response
+          - fleet_release
     env:
       FUZZ_SECONDS: '60'
       TARGET: ${{ matrix.target }}
