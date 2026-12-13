@@ -1,0 +1,9 @@
+{
+  "fleet": "acme",
+  "nodes": {
+    "lab": {
+      "fingerprint": "SHA256:FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF",
+      "url": "https://lab.example:8443"
+    }
+  }
+}

@@ -1,0 +1,9 @@
+{
+  "from": [
+    "group:emea/paris/edge"
+  ],
+  "kind": "reach",
+  "networks": [
+    "paris-lan"
+  ]
+}

@@ -1,0 +1,106 @@
+#!/usr/bin/env python3
+"""Write fixtures/fleet_model_views.json: what compiling the model in fixtures/fleet_model gives
+(decision 0021 §3), worked out here by hand and hashed with nothing but Python's hashlib, as an
+implementation independent of the Rust one that crates/core/tests/fleet_model.rs checks.
+
+usage: fleet-model-fixtures [--check] [--out FILE]
+
+The file is one line of canonical JSON, `{"model": <tree hash>, "views": {<node id>: <view>}}`,
+and the compiler's output must equal it byte for byte. --check exits 1 when the file differs
+from what the script would write. Never edit the fixture by hand: change the model or the
+expected views below and run the script.
+
+The tree hash, as the model's normal form defines it:
+  tree  = {<path>: <the file's JSON value>} over every model file, with the fleet file's inline
+          nodes moved to nodes/<name>.json, so a fleet file and the same nodes in a directory
+          are one model
+  hash  = "sha256:" + hex(SHA-256(canonical({"format": 1, "tree": tree})))
+"""
+
+import argparse
+import hashlib
+import json
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+MODEL = ROOT / "fixtures" / "fleet_model"
+OUT = ROOT / "fixtures" / "fleet_model_views.json"
+FLEET = "acme"
+
+
+def canonical(value):
+    """Canonical JSON (decision 0015 question 7) for the ASCII strings and integers used here."""
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
+
+
+def fp(letter):
+    return "SHA256:" + letter * 43
+
+
+def tree(model):
+    """The model's normal form: every file by its path, inline nodes in files of their own."""
+    files = {}
+    for path in sorted(model.rglob("*.json")):
+        files[path.relative_to(model).as_posix()] = json.loads(path.read_text())
+    head = files.pop("fleet.json")
+    for name, node in head.pop("nodes", {}).items():
+        files[f"nodes/{name}.json"] = node
+    files["fleet.json"] = head
+    return files
+
+
+def tree_hash(model):
+    return "sha256:" + hashlib.sha256(canonical({"format": 1, "tree": tree(model)})).hexdigest()
+
+
+def view(letter, config):
+    return {"config": config, "fleet": FLEET, "format": 2, "target": fp(letter)}
+
+
+EMEA_POLICY = {"deny": ["10.66.0.0/16"]}
+
+# By hand, from the model's relations:
+# - paris-edges links emea/paris/edge (edge-p1, edge-p2) to hub-paris with one remote;
+# - nyc-edges links amer/nyc/edge (edge-n1) to every node labelled hub with every remote;
+# - paris-lan lets emea/paris/edge reach paris-lan, which hub-paris owns;
+# - emea/paris/edge shares its members, so edge-p1 and edge-p2 each name the other;
+# - every node under emea inherits emea's policy; edge-n1 carries its own override.
+VIEWS = {
+    fp("A"): view("A", {
+        "identities": {
+            "edge-n1": {"remotes": [""]},
+            "edge-p1": {"remotes": ["^R:0.0.0.0:80$"], "vpn": {"allow": ["10.10.0.0/16"]}},
+            "edge-p2": {"remotes": ["^R:0.0.0.0:80$"], "vpn": {"allow": ["10.10.0.0/16"]}},
+        },
+        "policy": EMEA_POLICY,
+    }),
+    fp("B"): view("B", {"identities": {"edge-p2": {"remotes": []}}, "policy": EMEA_POLICY}),
+    fp("C"): view("C", {"identities": {"edge-p1": {"remotes": []}}, "policy": EMEA_POLICY}),
+    fp("D"): view("D", {"identities": {"edge-n1": {"remotes": [""]}}}),
+    fp("E"): view("E", {"policy": {"allow": ["10.20.0.0/16"]}}),
+    fp("F"): view("F", {}),
+}
+
+
+def render():
+    return canonical({"model": tree_hash(MODEL), "views": VIEWS}) + b"\n"
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--check", action="store_true")
+    parser.add_argument("--out", type=Path, default=OUT)
+    args = parser.parse_args()
+    data = render()
+    if args.check:
+        if not args.out.exists() or args.out.read_bytes() != data:
+            print(f"{args.out} is stale: run scripts/fleet-model-fixtures", file=sys.stderr)
+            return 1
+        return 0
+    args.out.write_bytes(data)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

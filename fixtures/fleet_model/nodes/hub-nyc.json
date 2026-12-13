@@ -1,0 +1,8 @@
+{
+  "fingerprint": "SHA256:DDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD",
+  "group": "amer/nyc/hub",
+  "labels": [
+    "hub"
+  ],
+  "url": "https://hub-nyc.example:443"
+}

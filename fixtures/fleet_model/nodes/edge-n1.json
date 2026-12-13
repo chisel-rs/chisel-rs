@@ -1,0 +1,15 @@
+{
+  "fingerprint": "SHA256:EEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEEE",
+  "group": "amer/nyc/edge",
+  "labels": [
+    "edge"
+  ],
+  "override": {
+    "policy": {
+      "allow": [
+        "10.20.0.0/16"
+      ]
+    }
+  },
+  "url": "https://edge-n1.example:443"
+}

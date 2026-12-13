@@ -1,0 +1,12 @@
+{
+  "from": [
+    "group:amer/nyc/edge"
+  ],
+  "kind": "link",
+  "remotes": [
+    ""
+  ],
+  "to": [
+    "label:hub"
+  ]
+}
