@@ -17,7 +17,7 @@ use serde_json::Value;
 use tokio::io::{
     AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt,
 };
-use tokio::sync::{Semaphore, mpsc};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 
 use chisel_core::fleet::push::PushOptions;
 
@@ -129,41 +129,50 @@ where
             }
             Ok(None) | Err(_) => return,
         };
-        let request = match serde_json::from_slice::<Request>(&line) {
-            Ok(request) => request,
-            Err(e) => {
-                let reply = Reply::failed(None, "bad-request", &e.to_string());
-                if !write_line(&mut write, &reply).await {
-                    return;
-                }
-                continue;
-            }
+        let answered = match admit(&line, &bounds) {
+            Ok((request, _permits)) => answer(&mut read, &mut write, &ops, &bounds, request).await,
+            Err(refusal) => write_line(&mut write, &refusal).await,
         };
-        let cmd = request.cmd();
-        let busy = |what: &str| Reply::failed(Some(cmd), "busy", what);
-        let Ok(_slot) = bounds.ops.clone().try_acquire_owned() else {
-            let text = format!("{} operations are running", bounds.max_ops);
-            if !write_line(&mut write, &busy(&text)).await {
-                return;
-            }
-            continue;
-        };
-        let _push = match request {
-            Request::Push { .. } => match bounds.push.clone().try_acquire_owned() {
-                Ok(push) => Some(push),
-                Err(_) => {
-                    if !write_line(&mut write, &busy("a push is running")).await {
-                        return;
-                    }
-                    continue;
-                }
-            },
-            _ => None,
-        };
-        if !answer(&mut read, &mut write, &ops, &bounds, request).await {
+        if !answered {
             return;
         }
     }
+}
+
+/// What a running request holds: its operation slot and, for a push, the push lock.
+struct Permits {
+    _slot: OwnedSemaphorePermit,
+    _push: Option<OwnedSemaphorePermit>,
+}
+
+/// The request on `line` and the permits it runs under, or the reply refusing it: a line that
+/// is not a request is `bad-request`, one past the operation limit or a second push `busy`.
+fn admit(line: &[u8], bounds: &Bounds) -> Result<(Request, Permits), Reply> {
+    let request = serde_json::from_slice::<Request>(line)
+        .map_err(|e| Reply::failed(None, "bad-request", &e.to_string()))?;
+    let busy = |what: &str| Reply::failed(Some(request.cmd()), "busy", what);
+    let slot = bounds
+        .ops
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| busy(&format!("{} operations are running", bounds.max_ops)))?;
+    let push = match request {
+        Request::Push { .. } => Some(
+            bounds
+                .push
+                .clone()
+                .try_acquire_owned()
+                .map_err(|_| busy("a push is running"))?,
+        ),
+        _ => None,
+    };
+    Ok((
+        request,
+        Permits {
+            _slot: slot,
+            _push: push,
+        },
+    ))
 }
 
 /// Runs `request`, writing its event lines as they come and then its reply. `false` once the
