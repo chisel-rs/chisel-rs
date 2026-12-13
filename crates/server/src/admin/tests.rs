@@ -1267,9 +1267,10 @@ fn view(config: &Value) -> chisel_core::fleet::release::View {
 fn release_parts(number: u64, config: &Value, signers: &[&TestKey]) -> (String, String) {
     use chisel_core::fleet::release::{self, Header, Own, Part, Rollout, View};
     let now = jiff::Timestamp::from_second(jiff::Timestamp::now().as_second()).unwrap();
+    // Fixed, as the leaf covers it: an unchanged node's leaf must not move with the clock.
     let rollout = Rollout {
         wave: 0,
-        not_before: now - jiff::SignedDuration::from_mins(1),
+        not_before: "2026-01-01T00:00:00Z".parse().unwrap(),
     };
     let neighbour = View {
         target: "SHA256:neighbour".into(),
