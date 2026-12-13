@@ -69,6 +69,17 @@ class CoverageJob(unittest.TestCase):
         # cargo llvm-cov report does not create the output path's directory.
         self.assertLess(report.index("mkdir -p target/coverage"), report.index("cargo llvm-cov report"))
 
+    def test_every_feature_test_run_of_the_rust_job_runs_instrumented(self):
+        # A feature run compiles feature-gated code into the report; the tests that cover that
+        # code must run instrumented too, or the number counts it as unexercised (crs-2y5v).
+        run = step_with(self.body, "cargo llvm-cov --no-report")
+        rust = job(self.text, "rust") or ""
+        feature_runs = re.findall(r"- run: cargo test (.*--features .*)", rust)
+        self.assertTrue(feature_runs, "the rust job has no feature test runs")
+        for args in feature_runs:
+            self.assertIn(f"cargo llvm-cov --no-report --no-fail-fast {args.strip()} ||", run,
+                          f"the coverage job does not run `cargo test {args.strip()}`")
+
     def test_tests_and_fuzz_are_left_out_of_the_number(self):
         regex = re.search(r"IGNORE: '(.+)'", self.body)
         self.assertIsNotNone(regex, "no IGNORE filename regex")
