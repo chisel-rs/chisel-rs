@@ -189,7 +189,7 @@ impl Host {
     /// on, then remove the table. Without `--allow-nat` there is nothing to do unless an earlier
     /// run left a state file (a missing directory is nothing to clean, and is created only with
     /// `--allow-nat`). What it skipped comes back to be logged: a name this helper could not have
-    /// written (not of `--nat-out`, nor a TUN of its prefix), or an interface that is gone. Any
+    /// written (not an interface name, nor a TUN of its prefix), or an interface that is gone. Any
     /// other failure leaves the table and its names in the file, and is an error.
     pub fn cleanup(&self, policy: &Policy, backend: &mut dyn Backend) -> io::Result<Vec<String>> {
         let nat = !policy.allow_nat.is_empty();
@@ -206,7 +206,8 @@ impl Host {
         let mut failed = None;
         for line in text.as_deref().unwrap_or_default().lines() {
             let name = match line.split_once(' ') {
-                Some(("out", n)) if policy.nat_out.iter().any(|o| o == n) => n,
+                // Whatever --nat-out says now: an earlier run may have had another, or NAT at all.
+                Some(("out", n)) if protocol::valid_iface(n).is_ok() => n,
                 Some(("tun", n)) if protocol::valid_name(n, &policy.name_prefix).is_ok() => n,
                 _ => {
                     notes.push(format!("ignored {line:?} in the state file"));
