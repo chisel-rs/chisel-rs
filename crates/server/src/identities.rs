@@ -17,7 +17,7 @@ use tokio::sync::watch;
 use crate::admin::{Pushable, identity_policy, pick};
 use crate::log::{debug, info};
 use crate::users::{Users, unanchored};
-use crate::watch::watch_file;
+use chisel_core::watch::watch_file;
 
 /// What the extension API adds to a load (decision 0016 §6); nothing without the `ext`
 /// feature, so `reload` reads the same either way.

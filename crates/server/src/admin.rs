@@ -25,7 +25,7 @@ use tokio::task::JoinSet;
 
 use crate::identities::{Identities, Principal};
 use crate::log::info;
-use crate::watch::watch_file;
+use chisel_core::watch::watch_file;
 
 mod apply;
 mod audit;

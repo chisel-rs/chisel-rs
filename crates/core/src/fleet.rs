@@ -6,3 +6,4 @@ pub mod limits;
 pub mod plan;
 pub mod release;
 pub mod store;
+pub mod topology;
