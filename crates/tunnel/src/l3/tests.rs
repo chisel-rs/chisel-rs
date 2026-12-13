@@ -828,3 +828,400 @@ fn icmp_errors_are_rate_limited() {
     let allowed = (0..1000).filter(|_| limit.allow(rested)).count();
     assert_eq!(allowed, ErrorLimit::BURST as usize, "no more than a burst");
 }
+
+// ---- slice L5: the node's policy per packet (§6.4 to §6.6) ----
+
+/// A node's own files, for the tests: what the peer may reach, the node's own addresses,
+/// and the ports (0 for an echo) the network may start flows to.
+#[derive(Default)]
+struct Rules {
+    allow: Vec<Prefix>,
+    own: Vec<IpAddr>,
+    inbound: Vec<u16>,
+    asked: usize,
+    /// What the next packet finds changed in the session's limits (a reload).
+    limits: Option<SessionLimits>,
+}
+
+impl Policy for Rules {
+    fn allow(&mut self, packet: &Parsed) -> Result<(), DropReason> {
+        self.asked += 1;
+        if self.own.contains(&packet.dst) {
+            return Err(DropReason::Internal);
+        }
+        match self.allow.iter().any(|p| p.contains(packet.dst)) {
+            true => Ok(()),
+            false => Err(DropReason::Denied),
+        }
+    }
+
+    fn inbound(&mut self, packet: &Parsed) -> bool {
+        self.asked += 1;
+        self.inbound.contains(&packet.dst_port)
+    }
+
+    fn limits(&mut self) -> Option<SessionLimits> {
+        self.limits.take()
+    }
+}
+
+const SERVER4: Ipv4Addr = Ipv4Addr::new(93, 184, 216, 1);
+
+fn rules() -> Rules {
+    Rules {
+        allow: vec![
+            "93.184.216.0/24".parse().unwrap(),
+            "2606:2800::/32".parse().unwrap(),
+        ],
+        own: vec![IpAddr::V4(SERVER4)],
+        ..Rules::default()
+    }
+}
+
+#[test]
+fn a_reply_is_the_packet_reversed() {
+    let out = parsed(&tcp4(CLIENT4, 40000, REMOTE4, 443));
+    let back = parsed(&tcp4(REMOTE4, 443, CLIENT4, 40000));
+    let r = out.reversed();
+    assert_eq!(
+        (r.src, r.dst, r.src_port, r.dst_port, r.proto),
+        (back.src, back.dst, back.src_port, back.dst_port, back.proto)
+    );
+    let request = parsed(&v4(ICMP, CLIENT4, REMOTE4, &icmp(8, 0, 77, b"")));
+    let reply = parsed(&v4(ICMP, REMOTE4, CLIENT4, &icmp(0, 0, 77, b"")));
+    let r = request.reversed();
+    assert_eq!((r.src_port, r.dst_port), (reply.src_port, reply.dst_port));
+    assert_eq!(r.icmp, request.icmp, "the type is kept");
+    assert_eq!(r.quoted, None);
+}
+
+/// Check 4: a destination the policy allows passes and opens its flow; one it does not is
+/// dropped with the policy's reason, counted, and opens nothing.
+#[test]
+fn the_policy_decides_each_destination_and_only_an_allowed_one_opens_a_flow() {
+    let (mut e, mut r, t) = (engine(), rules(), Instant::now());
+    let out = tcp4(CLIENT4, 40000, REMOTE4, 443);
+    assert!(e.admit_from_peer(&out, t, &mut r).is_ok());
+    assert!(
+        e.admit_to_peer(&tcp4(REMOTE4, 443, CLIENT4, 40000), t, &mut r)
+            .is_ok()
+    );
+    let elsewhere = Ipv4Addr::new(8, 8, 8, 8);
+    assert_eq!(
+        e.admit_from_peer(&udp4(CLIENT4, 5000, elsewhere, 53), t, &mut r),
+        Err(DropReason::Denied)
+    );
+    assert_eq!(
+        e.admit_to_peer(&udp4(elsewhere, 53, CLIENT4, 5000), t, &mut r),
+        Err(DropReason::Unsolicited)
+    );
+    assert_eq!(
+        e.admit_from_peer(&tcp4(CLIENT4, 40001, SERVER4, 22), t, &mut r),
+        Err(DropReason::Internal),
+        "an address of the node itself, inside allow"
+    );
+    assert_eq!(e.counters().dropped(DropReason::Denied), 1);
+    assert_eq!(e.counters().dropped(DropReason::Internal), 1);
+    assert_eq!(e.counters().from_peer, 1);
+    assert_eq!(e.counters().to_peer, 1);
+}
+
+/// Checks 1 to 3 come first: the policy is not asked about a packet they drop.
+#[test]
+fn the_policy_is_asked_only_about_a_packet_the_header_checks_pass() {
+    let (mut e, mut r, t) = (engine(), rules(), Instant::now());
+    let spoofed = tcp4(Ipv4Addr::new(10, 8, 0, 9), 1, REMOTE4, 443);
+    assert_eq!(
+        e.admit_from_peer(&spoofed, t, &mut r),
+        Err(DropReason::Spoofed)
+    );
+    let gre = v4(47, CLIENT4, REMOTE4, &[0; 8]);
+    assert_eq!(
+        e.admit_from_peer(&gre, t, &mut r),
+        Err(DropReason::Protocol)
+    );
+    assert_eq!(
+        e.admit_to_peer(&[0x45], t, &mut r),
+        Err(DropReason::Malformed)
+    );
+    assert_eq!(r.asked, 0);
+}
+
+/// A reload applies to the next packet, both ways: once `allow` no longer covers the remote
+/// end of a live flow, neither its packets nor its replies pass.
+#[test]
+fn a_narrowed_allow_stops_a_live_flow_both_ways() {
+    let (mut e, mut r, t) = (engine(), rules(), Instant::now());
+    let out = udp4(CLIENT4, 5000, REMOTE4, 53);
+    let back = udp4(REMOTE4, 53, CLIENT4, 5000);
+    assert!(e.admit_from_peer(&out, t, &mut r).is_ok());
+    assert!(e.admit_to_peer(&back, t, &mut r).is_ok());
+    r.allow.clear();
+    assert_eq!(e.admit_from_peer(&out, t, &mut r), Err(DropReason::Denied));
+    assert_eq!(e.admit_to_peer(&back, t, &mut r), Err(DropReason::Denied));
+    // An ICMP error about the flow is still the flow's own business.
+    let quoted = udp4(CLIENT4, 5000, REMOTE4, 53);
+    let unreachable = v4(ICMP, REMOTE4, CLIENT4, &icmp(3, 3, 0, &quoted));
+    assert!(e.admit_to_peer(&unreachable, t, &mut r).is_ok());
+}
+
+/// Check 5: the network starts a flow toward the peer only when `inbound` permits it; then the
+/// peer's replies pass though its `allow` does not cover the remote end, until `inbound` is
+/// withdrawn.
+#[test]
+fn an_inbound_rule_lets_the_network_start_a_flow_and_the_peer_answer_it() {
+    let (mut e, mut r, t) = (engine(), rules(), Instant::now());
+    let caller = Ipv4Addr::new(192, 0, 2, 7);
+    let syn = tcp4(caller, 51000, CLIENT4, 22);
+    let answer = tcp4(CLIENT4, 22, caller, 51000);
+    assert_eq!(
+        e.admit_to_peer(&syn, t, &mut r),
+        Err(DropReason::Unsolicited)
+    );
+    assert_eq!(
+        e.admit_from_peer(&answer, t, &mut r),
+        Err(DropReason::Denied)
+    );
+    r.inbound = vec![22];
+    assert!(e.admit_to_peer(&syn, t, &mut r).is_ok());
+    assert!(e.admit_from_peer(&answer, t, &mut r).is_ok());
+    // The peer's answer opened no flow of its own: a later packet to that address on
+    // another port is judged by `allow`.
+    let other = tcp4(CLIENT4, 22, caller, 51001);
+    assert_eq!(
+        e.admit_from_peer(&other, t, &mut r),
+        Err(DropReason::Denied)
+    );
+    // An ICMP error the peer sends about the network's flow passes too, but only to the
+    // flow's other end: quoting the flow does not carry an error anywhere else.
+    let unreachable = v4(ICMP, CLIENT4, caller, &icmp(3, 3, 0, &syn));
+    assert!(e.admit_from_peer(&unreachable, t, &mut r).is_ok());
+    let metadata = Ipv4Addr::new(169, 254, 169, 254);
+    let misdirected = v4(ICMP, CLIENT4, metadata, &icmp(3, 3, 0, &syn));
+    assert!(e.admit_from_peer(&misdirected, t, &mut r).is_err());
+    let at_the_node = v4(ICMP, CLIENT4, SERVER4, &icmp(3, 3, 0, &syn));
+    assert!(e.admit_from_peer(&at_the_node, t, &mut r).is_err());
+    r.inbound.clear();
+    assert_eq!(
+        e.admit_from_peer(&answer, t, &mut r),
+        Err(DropReason::Denied)
+    );
+    assert!(
+        e.admit_from_peer(&unreachable, t, &mut r).is_err(),
+        "an error about a flow the rule no longer permits"
+    );
+    assert_eq!(
+        e.admit_to_peer(&syn, t, &mut r),
+        Err(DropReason::Unsolicited)
+    );
+}
+
+/// An echo request from the network is a flow like any other: `inbound` lets it in, and the
+/// Check 5: an ICMP error about the peer's reply in a flow the network started (a router's
+/// "fragmentation needed" for the answer of an inbound SSH session) reaches the peer while the
+/// `inbound` rule holds, so path-MTU discovery works for it; an error about any other reply
+/// does not.
+#[test]
+fn an_error_about_the_peers_reply_in_an_inbound_flow_reaches_the_peer() {
+    let (mut e, mut r, t) = (engine(), rules(), Instant::now());
+    let caller = Ipv4Addr::new(192, 0, 2, 7);
+    let router = Ipv4Addr::new(198, 51, 100, 9);
+    r.inbound = vec![22];
+    let syn = tcp4(caller, 51000, CLIENT4, 22);
+    assert!(e.admit_to_peer(&syn, t, &mut r).is_ok());
+    let answer = tcp4(CLIENT4, 22, caller, 51000);
+    assert!(e.admit_from_peer(&answer, t, &mut r).is_ok());
+    let too_big = v4(ICMP, router, CLIENT4, &icmp(3, 4, 1400, &answer));
+    assert!(e.admit_to_peer(&too_big, t, &mut r).is_ok());
+    let stranger = tcp4(CLIENT4, 22, caller, 51001);
+    let about_a_stranger = v4(ICMP, router, CLIENT4, &icmp(3, 4, 1400, &stranger));
+    assert_eq!(
+        e.admit_to_peer(&about_a_stranger, t, &mut r),
+        Err(DropReason::Unsolicited)
+    );
+    r.inbound.clear();
+    assert_eq!(
+        e.admit_to_peer(&too_big, t, &mut r),
+        Err(DropReason::Unsolicited),
+        "an error about a flow the rule no longer permits"
+    );
+}
+
+/// peer's echo reply out.
+#[test]
+fn an_inbound_rule_lets_the_network_ping_the_peer() {
+    let (mut e, mut r, t) = (engine(), rules(), Instant::now());
+    let caller = Ipv4Addr::new(192, 0, 2, 7);
+    r.inbound = vec![0];
+    let request = v4(ICMP, caller, CLIENT4, &icmp(8, 0, 9, b"hi"));
+    let reply = v4(ICMP, CLIENT4, caller, &icmp(0, 0, 9, b"hi"));
+    assert!(e.admit_to_peer(&request, t, &mut r).is_ok());
+    assert!(e.admit_from_peer(&reply, t, &mut r).is_ok());
+    let wrong_id = v4(ICMP, CLIENT4, caller, &icmp(0, 0, 10, b"hi"));
+    assert_eq!(
+        e.admit_from_peer(&wrong_id, t, &mut r),
+        Err(DropReason::Denied)
+    );
+}
+
+/// The flows the network starts are bounded by the same cap as the peer's own.
+#[test]
+fn flows_the_network_starts_are_bounded_too() {
+    let (mut e, mut r, t) = (small(2), rules(), Instant::now());
+    r.inbound = vec![22];
+    let caller = Ipv4Addr::new(192, 0, 2, 7);
+    for port in 1..=50 {
+        assert!(
+            e.admit_to_peer(&tcp4(caller, port, CLIENT4, 22), t, &mut r)
+                .is_ok()
+        );
+    }
+    r.inbound.clear();
+    let answered = (1..=50)
+        .filter(|port| {
+            e.admit_from_peer(&tcp4(CLIENT4, 22, caller, *port), t, &mut r)
+                .is_ok()
+        })
+        .count();
+    assert_eq!(answered, 0, "inbound withdrawn");
+    r.inbound = vec![22];
+    let answered = (1..=50)
+        .filter(|port| {
+            e.admit_from_peer(&tcp4(CLIENT4, 22, caller, *port), t, &mut r)
+                .is_ok()
+        })
+        .count();
+    assert_eq!(answered, 2, "the two newest are kept");
+}
+
+/// §6.3: a reload of `vpn.protocols` applies to the next packet.
+#[test]
+fn the_sessions_protocols_change_with_a_reload() {
+    let (mut e, mut r, t) = (engine(), rules(), Instant::now());
+    let gre = v4(47, CLIENT4, REMOTE4, &[0; 8]);
+    assert_eq!(
+        e.admit_from_peer(&gre, t, &mut r),
+        Err(DropReason::Protocol)
+    );
+    e.set_protocols(Protocols::with_extra(&[47]));
+    assert!(e.admit_from_peer(&gre, t, &mut r).is_ok());
+    e.set_protocols(Protocols::default());
+    assert_eq!(
+        e.admit_from_peer(&gre, t, &mut r),
+        Err(DropReason::Protocol)
+    );
+}
+
+/// A reload of the limits applies to the very next packet: the engine asks the policy before
+/// it judges each one.
+#[test]
+fn a_reload_of_the_limits_applies_to_the_next_packet() {
+    let (mut e, mut r, t) = (engine(), rules(), Instant::now());
+    let gre = v4(47, CLIENT4, REMOTE4, &[0; 8]);
+    assert_eq!(
+        e.admit_from_peer(&gre, t, &mut r),
+        Err(DropReason::Protocol)
+    );
+    r.limits = Some(SessionLimits {
+        protocols: Protocols::with_extra(&[47]),
+        rate: Some(rate(Some(1), None)),
+    });
+    assert!(e.admit_from_peer(&gre, t, &mut r).is_ok());
+    assert_eq!(
+        e.admit_from_peer(&gre, t, &mut r),
+        Err(DropReason::RateLimited)
+    );
+    r.limits = Some(SessionLimits::default());
+    assert_eq!(
+        e.admit_from_peer(&gre, t, &mut r),
+        Err(DropReason::Protocol)
+    );
+}
+
+// ---- the rate (§6.6) ----
+
+fn rate(packets: Option<u64>, bytes: Option<u64>) -> Rate {
+    Rate { packets, bytes }
+}
+
+#[test]
+fn a_bucket_passes_a_seconds_burst_then_the_rate() {
+    let t = Instant::now();
+    let mut b = Bucket::new(rate(Some(10), None), t);
+    assert_eq!((0..20).filter(|_| b.take(100, t)).count(), 10);
+    assert!(!b.take(100, t + Duration::from_millis(50)));
+    assert!(
+        b.take(100, t + Duration::from_millis(100)),
+        "one more after a tenth"
+    );
+    let later = t + Duration::from_secs(60);
+    assert_eq!(
+        (0..20).filter(|_| b.take(100, later)).count(),
+        10,
+        "never more than a burst"
+    );
+}
+
+#[test]
+fn a_bucket_counts_bytes_and_a_refused_packet_takes_nothing() {
+    let t = Instant::now();
+    let mut b = Bucket::new(rate(None, Some(1000)), t);
+    assert!(b.take(600, t));
+    assert!(!b.take(600, t), "over the second's bytes");
+    assert!(b.take(400, t), "the refused packet took nothing");
+    assert!(!b.take(1, t));
+    let mut both = Bucket::new(rate(Some(2), Some(1_000_000)), t);
+    assert!(both.take(10, t) && both.take(10, t));
+    assert!(!both.take(10, t), "the packet rate binds first");
+}
+
+#[test]
+fn the_rate_applies_both_ways_and_a_reload_changes_it() {
+    let (mut e, mut r, t) = (engine(), rules(), Instant::now());
+    let out = udp4(CLIENT4, 5000, REMOTE4, 53);
+    let back = udp4(REMOTE4, 53, CLIENT4, 5000);
+    assert!(e.admit_from_peer(&out, t, &mut r).is_ok());
+    e.set_rate(Some(rate(Some(3), None)), t);
+    let passed = (0..10)
+        .filter(|_| e.admit_from_peer(&out, t, &mut r).is_ok())
+        .count();
+    assert_eq!(passed, 3);
+    assert_eq!(e.counters().dropped(DropReason::RateLimited), 7);
+    let passed = (0..10)
+        .filter(|_| e.admit_to_peer(&back, t, &mut r).is_ok())
+        .count();
+    assert_eq!(passed, 3, "each direction has its own bucket");
+    // The same rate again keeps the bucket: a reload is not a refill.
+    e.set_rate(Some(rate(Some(3), None)), t);
+    assert_eq!(
+        e.admit_from_peer(&out, t, &mut r),
+        Err(DropReason::RateLimited)
+    );
+    e.set_rate(None, t);
+    assert!((0..100).all(|_| e.admit_from_peer(&out, t, &mut r).is_ok()));
+}
+
+// ---- the drop log (§6.6) ----
+
+#[test]
+fn the_drop_log_speaks_at_most_once_an_interval_and_counts_the_rest() {
+    let mut log = DropLog::default();
+    let t = Instant::now();
+    let first = log
+        .notice(DropReason::Denied, t)
+        .expect("the first drop is said");
+    assert!(first.contains("not-allowed"), "{first}");
+    for i in 1..=5 {
+        let at = t + Duration::from_secs(i);
+        assert_eq!(log.notice(DropReason::Spoofed, at), None);
+    }
+    let next = log
+        .notice(DropReason::Internal, t + policy::DROP_LOG_INTERVAL)
+        .expect("an interval later");
+    assert!(next.contains("internal-address"), "{next}");
+    assert!(next.contains("5 more"), "{next}");
+    assert_eq!(
+        log.notice(DropReason::Denied, t + policy::DROP_LOG_INTERVAL),
+        None
+    );
+}

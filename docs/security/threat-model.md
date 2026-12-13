@@ -354,7 +354,7 @@ identity made. Off by default.
 A server that adds to its identities file at run time needs write access to it: with `--invites`,
 whoever can write the invites file can add identities, so it needs the identities file's care.
 
-### 4.15 The L3 packet mode (0019, accepted; slice L3 built)
+### 4.15 The L3 packet mode (0019, accepted; slices L3 and L5 built)
 
 A new trust boundary: **a peer hands the other side's kernel whole IP packets**, where stream mode only let
 it ask for a socket. Off unless the server, the identity and the client all opt in; QUIC only, so never on
@@ -373,17 +373,30 @@ the websocket path.
 | T-L3-9 | **S/E**: a compromised introducer names another node's address for a peer (0018) | the performer's own entry for the peer wins over the introducer's address (0019 §9) |
 | T-L3-10 | **T**: a translated offer rewrites wrongly (checksums, ICMP inner headers) | stateless 1:1 rewrite tested against kernel NETMAP; addresses inside payloads not rewritten, stated (0019 §5) |
 
-**Built so far (slice L3, IPv6 only, B-501).** Source check (T-L3-1), header validation and the protocol
-filter (T-L3-3), the flow table with its cap, which also keeps the server's network from starting
-connections to a client (T-L3-4; there is no `reach` or masquerade yet), bounded queues with tail drop
-(T-L3-6; one lane a session and one session an address, rate-limited ICMPv6 errors; no per-identity
-rate or per-session share of the TUN's ingress queue yet), and no plaintext lane with `--require-pq` held by the QUIC
-connection (T-L3-7). Not built: **T-L3-2 is open**: the server's own addresses are not yet treated as
-internal, so a destination the identity's `allow` covers may be the server's device or another local
-address, and the host's `INPUT` firewall on the device is what stands there until slice L5. There is no NAT,
-helper `nat` command, offer, introducer or translation yet (T-L3-5, 9, 10). The server's device is
+**Built so far (slices L3 and L5, IPv6 only, B-501, B-510).** Source check (T-L3-1); header validation
+and the protocol filter, with an identity's `vpn.protocols` reloaded live (T-L3-3); **the server's own
+addresses are internal (T-L3-2)**: the kernel's local and anycast routes, read at start and every 5 s,
+and every multicast and broadcast address, are reached only through an `allow` entry that names the
+address exactly, and then only as that entry says; it fails closed, so an address family whose routes
+cannot be read gets no L3 session; the stateful inbound rule (T-L3-4): the server's network
+reaches a client only as a reply to a flow the client started, or through an `inbound` entry in the
+client's own entry, empty by default (`reach` is a grant to the client and never opens it, however
+wide), and a reply passes only while the client's `allow` still covers its other end, so a reload
+applies to the next packet; the client's ICMP errors about a flow the network started go to that
+flow's remote end alone, while its `inbound` entry holds, and errors toward the client about its
+replies in such a flow (path-MTU discovery) pass on the same condition; bounded flow
+tables with LRU, one for the flows each side starts, bounded queues with tail drop, an optional
+per-identity `vpn.rate` in packets and bytes (each direction on its own), and a drop log of one line every 10 s (T-L3-6; no
+per-session share of the TUN's ingress queue yet); no plaintext lane, with `--require-pq` held by the
+QUIC connection (T-L3-7). The recommended `input` drop on the TUN stays defence in depth. There is no
+NAT, helper `nat` command, offer, introducer or translation yet (T-L3-5, 9, 10). The server's device is
 handed in by the operator (`--vpn-tun-fd`), so the server itself stays unprivileged; anything the
-kernel forwards from that device is the operator's routing and firewall.
+kernel forwards from that device is the operator's routing and firewall. Tests, in
+`crates/client/tests/vpn.rs`: `l3_never_reaches_the_servers_own_addresses_unless_allow_names_one`
+(T-L3-2), `l3_carries_a_listed_protocol_until_a_reload_withdraws_it` (T-L3-3),
+`l3_lets_the_network_start_a_flow_only_by_an_inbound_entry` and
+`a_wide_reach_rule_does_not_make_an_l3_client_reachable` (T-L3-4) and
+`l3_drops_what_is_over_the_identitys_rate` (T-L3-6), with the engine's unit tests in `crates/tunnel/src/l3`.
 
 ### 4.16 Admin through the held session (0020, as designed, proposed)
 

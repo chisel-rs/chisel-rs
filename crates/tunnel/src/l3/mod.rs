@@ -13,16 +13,19 @@
 //!
 //! and for a packet **toward** the peer from the kernel ([`Engine::to_peer`]): the same header and
 //! protocol checks, then the stateful rule: only a reply to a flow the peer started
-//! ([`FlowTable`]), or what a `reach` rule permits. Every drop is counted, by reason
+//! ([`FlowTable`]), or what an `inbound` rule permits. Every drop is counted, by reason
 //! ([`Counters`]); a malformed packet is never a protocol error and never closes the lane.
 
 pub mod flows;
 pub mod header;
 pub mod icmp;
+pub mod local;
+pub mod policy;
 
 pub use flows::{FlowTable, Limits};
 pub use header::{DropReason, Parsed, Protocols, Sources, parse};
 pub use icmp::{ErrorLimit, Narrowing, send_or_answer, too_big};
+pub use policy::{Bucket, DropLog, Policy, Rate, SessionLimits};
 
 /// The smallest MTU an L3 session runs with: IPv6's minimum (decision 0019 §2). A path whose
 /// datagrams cannot carry it gets no L3 session.
@@ -57,9 +60,18 @@ impl Counters {
 pub struct Engine {
     sources: Sources,
     protocols: Protocols,
+    /// The flows the peer started.
     flows: FlowTable,
+    /// The flows the network started toward the peer by an `inbound` rule (§6.5).
+    inbound: FlowTable,
+    /// The session's rate, from the peer and toward it (§6.6).
+    rate: Option<[Bucket; 2]>,
     counters: Counters,
 }
+
+/// The rate bucket of each direction.
+const FROM_PEER: usize = 0;
+const TO_PEER: usize = 1;
 
 impl Engine {
     /// An engine for a session whose peer may send from `sources` and carry `protocols`.
@@ -68,20 +80,53 @@ impl Engine {
             sources,
             protocols,
             flows: FlowTable::new(limits),
+            inbound: FlowTable::new(limits),
+            rate: None,
             counters: Counters::default(),
+        }
+    }
+
+    /// Checks 1 to 3, uncounted.
+    fn checks_from_peer(&self, packet: &[u8]) -> Result<Parsed, DropReason> {
+        let parsed = parse(packet)?;
+        if !self.sources.allows(parsed.src) {
+            return Err(DropReason::Spoofed);
+        }
+        self.protocols.check(&parsed)?;
+        Ok(parsed)
+    }
+
+    /// The header and protocol checks of a packet toward the peer, uncounted.
+    fn checks_to_peer(&self, packet: &[u8]) -> Result<Parsed, DropReason> {
+        let parsed = parse(packet)?;
+        self.protocols.check(&parsed)?;
+        Ok(parsed)
+    }
+
+    /// The protocols and rate the policy says changed since the last packet (a reload).
+    fn take_limits(&mut self, policy: &mut impl Policy, now: Instant) {
+        if let Some(limits) = policy.limits() {
+            self.protocols = limits.protocols;
+            self.set_rate(limits.rate, now);
+        }
+    }
+
+    /// Check 6: whether a packet of `len` bytes is within the rate of direction `way`.
+    fn within_rate(&mut self, way: usize, len: usize, now: Instant) -> Result<(), DropReason> {
+        match self
+            .rate
+            .as_mut()
+            .map(|buckets| buckets[way].take(len, now))
+        {
+            Some(false) => Err(DropReason::RateLimited),
+            _ => Ok(()),
         }
     }
 
     /// Checks 1 to 3 of §6 on a packet from the peer. A pass does not record the flow: the caller
     /// does that with [`Engine::record_outbound`] once the checks it owns (the `allow` list) pass too.
     pub fn from_peer(&mut self, packet: &[u8]) -> Result<Parsed, DropReason> {
-        let checked = parse(packet).and_then(|parsed| {
-            if !self.sources.allows(parsed.src) {
-                return Err(DropReason::Spoofed);
-            }
-            self.protocols.check(&parsed)?;
-            Ok(parsed)
-        });
+        let checked = self.checks_from_peer(packet);
         self.count(checked, |c| &mut c.from_peer)
     }
 
@@ -99,8 +144,7 @@ impl Engine {
         now: Instant,
         reach: impl FnOnce(&Parsed) -> bool,
     ) -> Result<Parsed, DropReason> {
-        let checked = parse(packet).and_then(|parsed| {
-            self.protocols.check(&parsed)?;
+        let checked = self.checks_to_peer(packet).and_then(|parsed| {
             if self.flows.inbound(&parsed, now) || reach(&parsed) {
                 Ok(parsed)
             } else {
@@ -131,6 +175,108 @@ impl Engine {
     /// The flows kept now.
     pub fn flows(&self) -> &FlowTable {
         &self.flows
+    }
+
+    /// The protocols the session carries from now on (a reload of `vpn.protocols`).
+    pub fn set_protocols(&mut self, protocols: Protocols) {
+        self.protocols = protocols;
+    }
+
+    /// The session's rate from now on (a reload of `vpn.rate`); `None`: no limit. The same
+    /// rate as before keeps its bucket.
+    pub fn set_rate(&mut self, rate: Option<Rate>, now: Instant) {
+        let kept = self.rate.as_ref().map(|b| b[FROM_PEER].rate());
+        if kept != rate {
+            self.rate = rate.map(|r| [Bucket::new(r, now), Bucket::new(r, now)]);
+        }
+    }
+
+    /// All of §6 on a packet from the peer: the rate, checks 1 to 3, then a reply to a flow
+    /// the network started by an `inbound` rule that still holds, or `policy.allow` (check 4),
+    /// which records the flow it opens.
+    pub fn admit_from_peer(
+        &mut self,
+        packet: &[u8],
+        now: Instant,
+        policy: &mut impl Policy,
+    ) -> Result<Parsed, DropReason> {
+        let judged = self.judge_from_peer(packet, now, policy);
+        self.count(judged, |c| &mut c.from_peer)
+    }
+
+    fn judge_from_peer(
+        &mut self,
+        packet: &[u8],
+        now: Instant,
+        policy: &mut impl Policy,
+    ) -> Result<Parsed, DropReason> {
+        self.take_limits(policy, now);
+        self.within_rate(FROM_PEER, packet.len(), now)?;
+        let parsed = self.checks_from_peer(packet)?;
+        if self.inbound.inbound(&parsed, now) {
+            let holds = match parsed.quoted {
+                // An error goes to the quoted flow's other end alone, while the grant holds.
+                Some(quoted) => {
+                    parsed.dst == quoted.src && policy.inbound(&Parsed::of_flow(quoted))
+                }
+                None => policy.inbound(&parsed.reversed()),
+            };
+            if holds {
+                return Ok(parsed);
+            }
+        }
+        policy.allow(&parsed)?;
+        self.flows.outbound(&parsed, now);
+        Ok(parsed)
+    }
+
+    /// All of §6 on a packet toward the peer from the kernel: the rate, the header and
+    /// protocol checks, then a reply to a flow the peer started that its `allow` still
+    /// covers (or an ICMP error about one), a new flow `policy.inbound` permits, which is
+    /// recorded so the peer's replies pass, or an ICMP error about the peer's reply in one.
+    pub fn admit_to_peer(
+        &mut self,
+        packet: &[u8],
+        now: Instant,
+        policy: &mut impl Policy,
+    ) -> Result<Parsed, DropReason> {
+        let judged = self.judge_to_peer(packet, now, policy);
+        self.count(judged, |c| &mut c.to_peer)
+    }
+
+    fn judge_to_peer(
+        &mut self,
+        packet: &[u8],
+        now: Instant,
+        policy: &mut impl Policy,
+    ) -> Result<Parsed, DropReason> {
+        self.take_limits(policy, now);
+        self.within_rate(TO_PEER, packet.len(), now)?;
+        let parsed = self.checks_to_peer(packet)?;
+        if self.flows.inbound(&parsed, now) {
+            if parsed.quoted.is_none() {
+                policy.allow(&parsed.reversed())?;
+            }
+            return Ok(parsed);
+        }
+        if let Some(quoted) = parsed.quoted {
+            // An error about the peer's reply in a flow the network started (a router's
+            // packet-too-big, say), while the flow's `inbound` rule holds.
+            let flow = quoted.reversed();
+            let ours = parsed.dst == quoted.src
+                && self.inbound.live(flow, false, now)
+                && policy.inbound(&Parsed::of_flow(flow));
+            return if ours {
+                Ok(parsed)
+            } else {
+                Err(DropReason::Unsolicited)
+            };
+        }
+        if policy.inbound(&parsed) {
+            self.inbound.outbound(&parsed, now);
+            return Ok(parsed);
+        }
+        Err(DropReason::Unsolicited)
     }
 }
 

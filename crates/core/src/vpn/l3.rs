@@ -67,6 +67,39 @@ impl fmt::Display for Preference {
     }
 }
 
+/// A per-session rate for the L3 mode (0019 §6.6, an identity's `vpn.rate`): packets and
+/// bytes a second, each optional; a burst of up to one second's worth passes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(try_from = "RawRate")]
+pub struct Rate {
+    /// Packets a second; `None`: no limit.
+    pub packets: Option<u64>,
+    /// Bytes a second; `None`: no limit.
+    pub bytes: Option<u64>,
+}
+
+/// A `vpn.rate` as written.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawRate {
+    #[serde(default)]
+    packets: Option<u64>,
+    #[serde(default)]
+    bytes: Option<u64>,
+}
+
+impl TryFrom<RawRate> for Rate {
+    type Error = String;
+
+    fn try_from(raw: RawRate) -> Result<Rate, String> {
+        match (raw.packets, raw.bytes) {
+            (None, None) => Err("a rate names packets, bytes or both".into()),
+            (Some(0), _) | (_, Some(0)) => Err("a rate is at least 1 a second".into()),
+            (packets, bytes) => Ok(Rate { packets, bytes }),
+        }
+    }
+}
+
 /// The log line of a fall back to stream mode (0019 §3).
 pub fn fallback_note(why: &str) -> String {
     format!("L3 VPN unavailable (QUIC: {why}): using the stream mode")

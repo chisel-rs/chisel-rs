@@ -85,26 +85,23 @@ impl FlowTable {
             (None, Some((ty, _))) if ty != IcmpTypes::of(packet.src.is_ipv6()).reply => {
                 return false;
             }
-            _ => (
-                Tuple {
-                    proto: packet.proto,
-                    src: packet.dst,
-                    src_port: packet.dst_port,
-                    dst: packet.src,
-                    dst_port: packet.src_port,
-                },
-                true,
-            ),
+            _ => (packet.tuple().reversed(), true),
         };
-        let Some(entry) = self.flows.get(&key) else {
+        self.live(key, refresh, now)
+    }
+
+    /// Whether `flow`, as the packet that opened it, is a live flow of the table; an expired
+    /// one is forgotten, and a live one refreshed when `refresh`.
+    pub fn live(&mut self, flow: Tuple, refresh: bool, now: Instant) -> bool {
+        let Some(entry) = self.flows.get(&flow) else {
             return false;
         };
-        if self.expired(key.proto, entry.last, now) {
-            self.remove(&key);
+        if self.expired(flow.proto, entry.last, now) {
+            self.remove(&flow);
             return false;
         }
         if refresh {
-            self.touch(key, now);
+            self.touch(flow, now);
         }
         true
     }
@@ -165,11 +162,5 @@ fn outbound_key(packet: &Parsed) -> Option<Tuple> {
     {
         return None;
     }
-    Some(Tuple {
-        proto: packet.proto,
-        src: packet.src,
-        src_port: packet.src_port,
-        dst: packet.dst,
-        dst_port: packet.dst_port,
-    })
+    Some(packet.tuple())
 }

@@ -61,11 +61,18 @@ pub enum DropReason {
     Protocol,
     /// Toward the peer: not a reply to a flow it started.
     Unsolicited,
+    /// A destination the internal-address rule keeps from the peer: loopback, link-local,
+    /// metadata, multicast, or an address of the node itself (§6.4).
+    Internal,
+    /// A destination the peer's `allow` list does not cover (§6.4).
+    Denied,
+    /// Over the session's packet or byte rate (§6.6).
+    RateLimited,
 }
 
 impl DropReason {
     /// Every reason, in a fixed order.
-    pub const ALL: [DropReason; 7] = [
+    pub const ALL: [DropReason; 10] = [
         DropReason::Malformed,
         DropReason::Options,
         DropReason::Fragment,
@@ -73,6 +80,9 @@ impl DropReason {
         DropReason::Spoofed,
         DropReason::Protocol,
         DropReason::Unsolicited,
+        DropReason::Internal,
+        DropReason::Denied,
+        DropReason::RateLimited,
     ];
 
     /// A short name for logs and counters.
@@ -85,6 +95,9 @@ impl DropReason {
             DropReason::Spoofed => "spoofed-source",
             DropReason::Protocol => "protocol",
             DropReason::Unsolicited => "unsolicited",
+            DropReason::Internal => "internal-address",
+            DropReason::Denied => "not-allowed",
+            DropReason::RateLimited => "rate-limit",
         }
     }
 
@@ -114,6 +127,46 @@ pub struct Parsed {
     pub l4_offset: usize,
 }
 
+impl Parsed {
+    /// The flow tuple of this packet.
+    pub fn tuple(&self) -> Tuple {
+        Tuple {
+            proto: self.proto,
+            src: self.src,
+            src_port: self.src_port,
+            dst: self.dst,
+            dst_port: self.dst_port,
+        }
+    }
+    /// What the policy reads of a packet of the flow `tuple`, such as the one an ICMP error
+    /// quotes.
+    pub fn of_flow(tuple: Tuple) -> Parsed {
+        Parsed {
+            src: tuple.src,
+            dst: tuple.dst,
+            proto: tuple.proto,
+            src_port: tuple.src_port,
+            dst_port: tuple.dst_port,
+            icmp: None,
+            quoted: None,
+            l4_offset: 0,
+        }
+    }
+
+    /// The packet a reply to this one would be, as far as the policy reads it: the addresses
+    /// and the ports swapped (an echo's identifier with them), the ICMP type kept.
+    pub fn reversed(&self) -> Parsed {
+        Parsed {
+            src: self.dst,
+            dst: self.src,
+            src_port: self.dst_port,
+            dst_port: self.src_port,
+            quoted: None,
+            ..self.clone()
+        }
+    }
+}
+
 /// A flow's 5-tuple as one packet shows it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Tuple {
@@ -122,6 +175,19 @@ pub struct Tuple {
     pub src_port: u16,
     pub dst: IpAddr,
     pub dst_port: u16,
+}
+
+impl Tuple {
+    /// The tuple of the packets that answer this one.
+    pub fn reversed(self) -> Tuple {
+        Tuple {
+            proto: self.proto,
+            src: self.dst,
+            src_port: self.dst_port,
+            dst: self.src,
+            dst_port: self.src_port,
+        }
+    }
 }
 
 /// Validates `packet`'s header (§6.1): bounded work, no checksum.

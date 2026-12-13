@@ -129,6 +129,19 @@ impl AllowEntry {
     fn is_limited(&self) -> bool {
         self.ports.is_some()
     }
+
+    /// Whether the entry covers `ip` and, for TCP and UDP (`flow`), the protocol and port;
+    /// traffic with no port only through an entry that limits neither.
+    fn covers(&self, ip: IpAddr, flow: Option<(Proto, u16)>) -> bool {
+        self.prefix.contains(ip)
+            && match flow {
+                None => !self.is_limited(),
+                Some((proto, port)) => {
+                    self.ports.as_ref().is_none_or(|p| p.allows(port, true))
+                        && self.proto.is_none_or(|p| p == proto)
+                }
+            }
+    }
 }
 
 impl AllowEntry {
@@ -280,6 +293,15 @@ pub struct VpnPolicy {
     /// The identity may use the L3 mode (0019 §8), when the server and the client opt in too;
     /// absent means stream mode only.
     pub l3: bool,
+    /// IP protocol numbers an L3 session carries beyond TCP, UDP, ICMP and ICMPv6 (0019 §6.3);
+    /// written as numbers or as `gre`, `esp`, `ah`, `sctp`.
+    pub protocols: Vec<u8>,
+    /// A packet and byte rate per L3 session (0019 §6.6); `None`: no limit.
+    pub rate: Option<l3::Rate>,
+    /// Who may start a flow toward this identity's L3 session from the network behind the
+    /// server (0019 §6.5 as built): entries of the `allow` grammar whose prefix is the
+    /// flow's source and whose ports and protocol are this identity's. Empty: nobody.
+    pub inbound: Vec<AllowEntry>,
 }
 
 /// An identity's `vpn` entry as written: `allow` may be absent when the entry offers or
@@ -300,6 +322,83 @@ struct RawPolicy {
     dns: Vec<IpAddr>,
     #[serde(default)]
     l3: bool,
+    #[serde(default, deserialize_with = "protocol_numbers")]
+    protocols: Vec<u8>,
+    #[serde(default)]
+    rate: Option<l3::Rate>,
+    #[serde(default)]
+    inbound: Vec<AllowEntry>,
+}
+
+/// The names `vpn.protocols` takes beside numbers, with their IP protocol numbers.
+const PROTOCOL_NAMES: &[(&str, u8)] = &[("gre", 47), ("esp", 50), ("ah", 51), ("sctp", 132)];
+
+/// `vpn.protocols` (0019 §6.3): a list of IP protocol numbers, or names from
+/// [`PROTOCOL_NAMES`].
+fn protocol_numbers<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
+    use serde::de::{Error, SeqAccess, Visitor};
+
+    struct One(u8);
+
+    impl<'de> Deserialize<'de> for One {
+        fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<One, D::Error> {
+            struct Number;
+
+            impl Visitor<'_> for Number {
+                type Value = One;
+
+                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                    f.write_str("a protocol number from 0 to 255, or gre, esp, ah or sctp")
+                }
+
+                fn visit_u64<E: Error>(self, n: u64) -> Result<One, E> {
+                    u8::try_from(n)
+                        .map(One)
+                        .map_err(|_| E::custom(format!("invalid protocol {n}: want 0 to 255")))
+                }
+
+                fn visit_i64<E: Error>(self, n: i64) -> Result<One, E> {
+                    u8::try_from(n)
+                        .map(One)
+                        .map_err(|_| E::custom(format!("invalid protocol {n}: want 0 to 255")))
+                }
+
+                fn visit_str<E: Error>(self, name: &str) -> Result<One, E> {
+                    PROTOCOL_NAMES
+                        .iter()
+                        .find(|(known, _)| *known == name)
+                        .map(|(_, n)| One(*n))
+                        .ok_or_else(|| {
+                            E::custom(format!(
+                                "unknown protocol {name:?}: want a number, or gre, esp, ah or sctp"
+                            ))
+                        })
+                }
+            }
+
+            d.deserialize_any(Number)
+        }
+    }
+
+    struct List;
+
+    impl<'de> Visitor<'de> for List {
+        type Value = Vec<u8>;
+
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("a list of protocols")
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Vec<u8>, A::Error> {
+            let mut numbers = Vec::new();
+            while let Some(One(n)) = seq.next_element()? {
+                numbers.push(n);
+            }
+            Ok(numbers)
+        }
+    }
+
+    d.deserialize_seq(List)
 }
 
 impl TryFrom<RawPolicy> for VpnPolicy {
@@ -324,6 +423,9 @@ impl TryFrom<RawPolicy> for VpnPolicy {
             address6: raw.address6,
             dns: raw.dns,
             l3: raw.l3,
+            protocols: raw.protocols,
+            rate: raw.rate,
+            inbound: raw.inbound,
         })
     }
 }
@@ -472,6 +574,28 @@ impl VpnPolicy {
             }
         }
         granted
+    }
+
+    /// Whether an `allow` entry names `ip` exactly, as a prefix of that one address (0019
+    /// §6.4): what reaches an address of the server itself in L3 mode.
+    pub fn names_exactly(&self, ip: IpAddr) -> bool {
+        self.allow.iter().any(|e| e.prefix == Prefix::host(ip))
+    }
+
+    /// This policy with only the `allow` entries that name `ip` exactly: how an address of
+    /// the server itself is decided in L3 mode (0019 §6.4), so a broad entry beside an exact
+    /// one does not open its other ports.
+    pub fn naming_only(&self, ip: IpAddr) -> VpnPolicy {
+        let mut narrowed = self.clone();
+        narrowed.allow.retain(|e| e.prefix == Prefix::host(ip));
+        narrowed
+    }
+
+    /// Whether a flow from `src` in the network behind the server may start toward this
+    /// identity's L3 session (0019 §6.5 as built): an `inbound` entry covers `src` and, for
+    /// TCP and UDP (`flow`), the port and protocol; only a whole-host entry covers the rest.
+    pub fn admits_inbound(&self, src: IpAddr, flow: Option<(Proto, u16)>) -> bool {
+        self.inbound.iter().any(|e| e.covers(src, flow))
     }
 
     /// [`decide`](Self::decide) for traffic with no port, a packet, an echo or a resolver,

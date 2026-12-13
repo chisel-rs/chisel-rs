@@ -7,7 +7,7 @@
 
 use std::future::Future;
 use std::io::{self, ErrorKind};
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -18,9 +18,11 @@ use chisel_core::mappings::Proto;
 use chisel_core::offers::{
     Limits as OfferLimits, Offer, OfferReply, OfferRequest, Registry as OfferRegistry,
 };
+use chisel_core::policy::Denial;
+use chisel_core::vpn::l3::Rate;
 use chisel_core::vpn::pool::Addresses;
 use chisel_core::vpn::{Prefix, SetupReply, SetupRequest, VpnPolicy, grant, granted_mtu, inspect};
-use chisel_tunnel::l3::{self, Parsed};
+use chisel_tunnel::l3::{self, DropReason, Parsed};
 use chisel_tunnel::packets;
 use chisel_tunnel::udp::Limits;
 use chisel_tunnel::udp_flows::serve_connected;
@@ -343,6 +345,8 @@ pub struct LivePolicy {
     name: String,
     changed: watch::Receiver<u64>,
     current: Option<VpnGrant>,
+    /// How many times `current` has been read: a change says a reload happened.
+    generation: u64,
     /// The offers a packet must not reach the server's own network through (0013 §8).
     offers: Option<Arc<Offers>>,
 }
@@ -357,6 +361,7 @@ impl LivePolicy {
             name: name.to_owned(),
             changed,
             current,
+            generation: 0,
             offers: None,
         }
     }
@@ -374,6 +379,7 @@ impl LivePolicy {
         if self.changed.has_changed().unwrap_or(false) {
             self.changed.mark_unchanged();
             self.current = self.ids.vpn_grant(&self.name);
+            self.generation += 1;
         }
     }
 
@@ -389,39 +395,89 @@ impl LivePolicy {
             return std::future::pending().await;
         }
         self.current = self.ids.vpn_grant(&self.name);
+        self.generation += 1;
     }
 
-    /// Whether an L3 packet's destination is one the identity may reach, on its port for TCP
-    /// and UDP (0019 §6 check 4).
-    pub(crate) fn admits_l3(&mut self, packet: &Parsed) -> bool {
-        let proto = match packet.proto {
-            l3::header::TCP => Some(Proto::Tcp),
-            l3::header::UDP => Some(Proto::Udp),
-            _ => None,
-        };
-        self.reaches(packet.dst, proto.map(|p| (p, packet.dst_port)))
+    /// Which reading of the policy is current: it changes with every reload read.
+    pub(crate) fn generation(&mut self) -> u64 {
+        self.refresh();
+        self.generation
+    }
+
+    /// The identity's `vpn.protocols` and `vpn.rate` (0019 §6.3, §6.6), as they stand.
+    pub(crate) fn l3_limits(&self) -> (Vec<u8>, Option<Rate>) {
+        self.current
+            .as_ref()
+            .map(|g| (g.policy.protocols.clone(), g.policy.rate))
+            .unwrap_or_default()
+    }
+
+    /// Check 4 of 0019 §6 on an L3 packet from the client: the identity's `allow`, on its
+    /// port for TCP and UDP, the internal-address rule, and every address of the server
+    /// itself (`own`, multicast and broadcast with them) internal unless `allow` names it
+    /// exactly; never into an offered or offerable prefix (0013 §8).
+    pub(crate) fn allow_l3(&mut self, packet: &Parsed, own: &[Prefix]) -> Result<(), DropReason> {
+        self.verdict(packet.dst, l3_flow(packet), Some(own))
+            .map_err(|refusal| match refusal {
+                Refusal::Own | Refusal::Policy(Denial::InternalAddress) => DropReason::Internal,
+                Refusal::Offered | Refusal::Policy(_) => DropReason::Denied,
+            })
+    }
+
+    /// Check 5 of 0019 §6: whether the network behind the server may start the flow an L3
+    /// packet toward the client opens: an `inbound` entry in the identity's own entry.
+    pub(crate) fn inbound_l3(&mut self, packet: &Parsed) -> bool {
+        self.refresh();
+        self.current
+            .as_ref()
+            .is_some_and(|g| g.policy.admits_inbound(packet.src, l3_flow(packet)))
     }
 
     /// Whether the identity may send a packet to `dst`, as the policy stands now: on a port
     /// for TCP and UDP, the host alone for the rest, and never into an offered or offerable
     /// prefix (0013 §8).
     fn reaches(&mut self, dst: IpAddr, flow: Option<(Proto, u16)>) -> bool {
-        if Offers::is_offered_in(self.offers.as_ref(), dst) {
-            return false;
-        }
+        self.verdict(dst, flow, None).is_ok()
+    }
+
+    /// The one evaluation behind both modes: the identity's verdict on `dst` as the policy
+    /// stands now, on a port for TCP and UDP (`flow`) and the host alone otherwise, and never
+    /// into an offered or offerable prefix (0013 §8). With `own` (the L3 mode, 0019 §6.4), an
+    /// address of the server itself is decided by the `allow` entries that name it exactly,
+    /// and refused when none does.
+    fn verdict(
+        &mut self,
+        dst: IpAddr,
+        flow: Option<(Proto, u16)>,
+        own: Option<&[Prefix]>,
+    ) -> Result<(), Refusal> {
         self.refresh();
         let Some(grant) = &self.current else {
-            return false;
+            return Err(Refusal::Policy(Denial::NoAllowRule));
         };
+        let own_only;
+        let policy = match own {
+            Some(own) if is_own(dst, own) => {
+                if !grant.policy.names_exactly(dst) {
+                    return Err(Refusal::Own);
+                }
+                own_only = grant.policy.naming_only(dst);
+                &own_only
+            }
+            _ => &grant.policy,
+        };
+        if Offers::is_offered_in(self.offers.as_ref(), dst) {
+            return Err(Refusal::Offered);
+        }
         let consumer = grant.consumer(&self.name);
         match flow {
             Some((proto, port)) => {
                 let dst = SocketAddr::new(dst, port);
-                grant.policy.decide(&consumer, &grant.global, dst, proto)
+                policy.decide(&consumer, &grant.global, dst, proto)
             }
-            None => grant.policy.decide_host(&consumer, &grant.global, dst),
+            None => policy.decide_host(&consumer, &grant.global, dst),
         }
-        .is_ok()
+        .map_err(Refusal::Policy)
     }
 
     /// Whether `packet` may go to the egress: ICMP (the packet channel's only protocol in
@@ -430,6 +486,34 @@ impl LivePolicy {
     fn admits(&mut self, packet: &[u8]) -> bool {
         inspect(packet).is_some_and(|info| info.icmp && self.reaches(info.dst, None))
     }
+}
+
+/// Why [`LivePolicy::verdict`] refused a destination.
+enum Refusal {
+    /// An address of the server itself that no `allow` entry names exactly (L3 mode).
+    Own,
+    /// Inside an offered or offerable prefix.
+    Offered,
+    /// The identity's entry or the global lists.
+    Policy(Denial),
+}
+
+/// The protocol and destination port of an L3 packet, for TCP and UDP; `None` for the rest,
+/// which only a whole-host rule covers.
+fn l3_flow(packet: &Parsed) -> Option<(Proto, u16)> {
+    match packet.proto {
+        l3::header::TCP => Some((Proto::Tcp, packet.dst_port)),
+        l3::header::UDP => Some((Proto::Udp, packet.dst_port)),
+        _ => None,
+    }
+}
+
+/// Whether the server's kernel would take a packet to `dst` for itself (0019 §6.4): one of
+/// its `own` addresses, or a multicast or broadcast address.
+fn is_own(dst: IpAddr, own: &[Prefix]) -> bool {
+    dst.is_multicast()
+        || dst == IpAddr::V4(Ipv4Addr::BROADCAST)
+        || own.iter().any(|p| p.contains(dst))
 }
 
 /// What a packet channel or UDP flow carried, for its closing log line.

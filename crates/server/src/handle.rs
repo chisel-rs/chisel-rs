@@ -103,6 +103,10 @@ pub struct Config {
     /// a TUN, or an embedder's own end of a [`packet_device`](crate::packet_device). Without
     /// one the server grants no session the mode. Needs `vpn_l3`.
     pub vpn_device: Option<crate::PacketDevice>,
+    /// The server's own addresses, which the L3 mode treats as internal (decision 0019
+    /// §6.4): prefixes such as `192.0.2.1/32`. `None`: the kernel's local routes, read again
+    /// every few seconds (Linux). An embedder or a test that knows better sets them.
+    pub vpn_local_addresses: Option<Vec<String>>,
     /// Path to the global policy file (0013 §10): `{"allow": [..], "deny": [..]}`, rules that
     /// apply to every identity's VPN flows and mappings on top of its own, read and reloaded
     /// with the identities file. An extension setting that needs `identities`. `""`: none.
@@ -214,6 +218,7 @@ impl std::fmt::Debug for Config {
             .field("vpn_dns", &self.vpn_dns)
             .field("vpn_l3", &self.vpn_l3)
             .field("vpn_device", &self.vpn_device)
+            .field("vpn_local_addresses", &self.vpn_local_addresses)
             .field("require_pq", &self.require_pq)
             .field("admin", &self.admin)
             .field("admin_name", &self.admin_name)
@@ -269,6 +274,7 @@ impl Default for Config {
             vpn_offer: false,
             vpn_l3: false,
             vpn_device: None,
+            vpn_local_addresses: None,
             vpn_policy: String::new(),
             vpn_offer_socks: String::new(),
             vpn_offer_http: String::new(),
@@ -679,6 +685,9 @@ fn extension_settings(config: &Config) -> Vec<&'static str> {
     if config.vpn_device.is_some() {
         set.push("vpn_device");
     }
+    if config.vpn_local_addresses.is_some() {
+        set.push("vpn_local_addresses");
+    }
     if !config.vpn_policy.is_empty() {
         set.push("vpn_policy");
     }
@@ -712,6 +721,11 @@ fn vpn_addressing(config: &Config, fingerprint: &str) -> Result<Option<VpnAddres
     if config.vpn_device.is_some() && !config.vpn_l3 {
         return Err(Error::Extension("vpn_device requires vpn_l3".into()));
     }
+    if config.vpn_local_addresses.is_some() && !config.vpn_l3 {
+        return Err(Error::Extension(
+            "vpn_local_addresses requires vpn_l3".into(),
+        ));
+    }
     if !config.vpn {
         return Ok(None);
     }
@@ -729,7 +743,19 @@ fn vpn_addressing(config: &Config, fingerprint: &str) -> Result<Option<VpnAddres
             })
         })
         .collect::<Result<_, _>>()?;
-    Ok(Some(VpnAddressing { pool, dns }))
+    let local = config
+        .vpn_local_addresses
+        .as_ref()
+        .map(|list| {
+            list.iter()
+                .map(|p| {
+                    p.parse()
+                        .map_err(|why| Error::Extension(format!("vpn_local_addresses: {why}")))
+                })
+                .collect::<Result<Vec<chisel_core::prefix::Prefix>, _>>()
+        })
+        .transpose()?;
+    Ok(Some(VpnAddressing { pool, dns, local }))
 }
 
 /// A VPN server's addressing (decision 0007 §3).
@@ -738,6 +764,8 @@ struct VpnAddressing {
     pool: Pool,
     /// `--vpn-dns`: resolvers for identities that name none.
     dns: Vec<IpAddr>,
+    /// The server's own addresses as configured; `None`: the kernel's.
+    local: Option<Vec<chisel_core::prefix::Prefix>>,
 }
 
 /// A chisel server (Go `server.Server`). Needs a tokio runtime from [`Server::start`] on.
@@ -1113,7 +1141,13 @@ impl Server {
             vpn_dns: self.vpn.as_ref().map(|v| v.dns.clone()).unwrap_or_default(),
             vpn_offers: offers.clone(),
             vpn_l3: self.config.vpn_l3,
-            vpn_l3_hub: self.config.vpn_device.clone().map(crate::l3::Hub::start),
+            vpn_l3_hub: self.config.vpn_device.clone().map(|device| {
+                let own = match self.vpn.as_ref().and_then(|v| v.local.clone()) {
+                    Some(own) => crate::l3::OwnSource::Fixed(own),
+                    None => crate::l3::OwnSource::Read(std::sync::Arc::new(crate::l3::read_local)),
+                };
+                crate::l3::Hub::start(device, own)
+            }),
             tls,
             backend: self.backend.clone(),
             extensions: self.extensions.clone(),
