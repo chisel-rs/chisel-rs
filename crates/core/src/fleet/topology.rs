@@ -33,7 +33,7 @@ pub struct FleetFile {
     /// The fleet's name, as bundles and releases carry it.
     pub fleet: String,
     /// The pinned nodes, by the admin's name for each; a name given twice is refused.
-    #[serde(deserialize_with = "unique_nodes")]
+    #[serde(deserialize_with = "super::unique_names")]
     pub nodes: BTreeMap<String, NodeEntry>,
 }
 
@@ -168,35 +168,6 @@ impl Route {
     fn target(&self) -> &(String, NodeEntry) {
         self.hops.last().expect("a route has its target")
     }
-}
-
-/// The `nodes` map, refusing a name given twice (serde's own map keeps the last).
-fn unique_nodes<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<BTreeMap<String, NodeEntry>, D::Error> {
-    struct Unique;
-    impl<'de> serde::de::Visitor<'de> for Unique {
-        type Value = BTreeMap<String, NodeEntry>;
-        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.write_str("a map of node names to nodes")
-        }
-        fn visit_map<A: serde::de::MapAccess<'de>>(
-            self,
-            mut map: A,
-        ) -> Result<Self::Value, A::Error> {
-            let mut nodes = BTreeMap::new();
-            while let Some((name, entry)) = map.next_entry::<String, NodeEntry>()? {
-                if nodes.contains_key(&name) {
-                    return Err(serde::de::Error::custom(format!(
-                        "duplicate node name {name:?}"
-                    )));
-                }
-                nodes.insert(name, entry);
-            }
-            Ok(nodes)
-        }
-    }
-    deserializer.deserialize_map(Unique)
 }
 
 const NAME_RULE: &str = "must be 1 to 64 letters, digits, '.', '_' or '-'";

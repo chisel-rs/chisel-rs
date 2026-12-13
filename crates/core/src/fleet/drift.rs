@@ -188,7 +188,7 @@ pub struct DriftFile {
 struct Document {
     /// 1.
     format: u32,
-    #[serde(deserialize_with = "unique_records")]
+    #[serde(deserialize_with = "super::unique_names")]
     nodes: BTreeMap<String, Pushed>,
 }
 
@@ -309,35 +309,6 @@ fn read(path: &Path) -> Result<BTreeMap<String, Pushed>, String> {
         }
     }
     Ok(document.nodes)
-}
-
-/// The `nodes` map, refusing a name given twice (serde's own map keeps the last).
-fn unique_records<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<BTreeMap<String, Pushed>, D::Error> {
-    struct Unique;
-    impl<'de> serde::de::Visitor<'de> for Unique {
-        type Value = BTreeMap<String, Pushed>;
-        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.write_str("a map of node names to records")
-        }
-        fn visit_map<A: serde::de::MapAccess<'de>>(
-            self,
-            mut map: A,
-        ) -> Result<Self::Value, A::Error> {
-            let mut nodes = BTreeMap::new();
-            while let Some((name, pushed)) = map.next_entry::<String, Pushed>()? {
-                if nodes.contains_key(&name) {
-                    return Err(serde::de::Error::custom(format!(
-                        "duplicate node name {name:?}"
-                    )));
-                }
-                nodes.insert(name, pushed);
-            }
-            Ok(nodes)
-        }
-    }
-    deserializer.deserialize_map(Unique)
 }
 
 /// A [`Digest`] as its one spelling, `sha256:<64 lowercase hex>`.
