@@ -93,7 +93,7 @@ impl FleetFile {
         Some(Route { hops })
     }
 
-    fn check(&self) -> Result<(), String> {
+    pub(crate) fn check(&self) -> Result<(), String> {
         if !is_name(&self.fleet) {
             return Err(format!("fleet name {:?} {NAME_RULE}", self.fleet));
         }
@@ -170,9 +170,9 @@ impl Route {
     }
 }
 
-const NAME_RULE: &str = "must be 1 to 64 letters, digits, '.', '_' or '-'";
+pub(crate) const NAME_RULE: &str = "must be 1 to 64 letters, digits, '.', '_' or '-'";
 
-pub(super) fn is_name(s: &str) -> bool {
+pub(crate) fn is_name(s: &str) -> bool {
     (1..=64).contains(&s.len())
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))

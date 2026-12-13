@@ -111,7 +111,7 @@ pub fn plan(
 }
 
 /// Refuse what no bundle may carry, naming it, before anything is compared.
-fn check_schema(desired: &Map<String, Value>) -> Result<(), String> {
+pub(crate) fn check_schema(desired: &Map<String, Value>) -> Result<(), String> {
     for (section, value) in desired {
         if LATER.contains(&section.as_str()) {
             return Err(format!("{section} is not pushable yet"));
