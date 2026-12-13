@@ -17,6 +17,9 @@ use std::time::Duration;
 use chisel_core::admin::{Code, Refusal};
 use chisel_core::fleet::bundle::{Applied, Bundle, Expect};
 use chisel_core::fleet::canonical;
+use chisel_core::fleet::drift::{Drift, DriftFile, NodeDrift};
+use chisel_core::fleet::limits::{Ceiling, Limits};
+use chisel_core::fleet::plan::Change;
 use chisel_core::fleet::push::{
     Admin, Call, CallFuture, Failure, KeySigner, Outcome, PushEvent, PushOptions, SignFuture,
     Signer, Waves,
@@ -96,6 +99,8 @@ struct Script {
     roll_back_on_lost_confirm: bool,
     /// Answer `apply` with a generation other than the bundle's `seq`.
     generation_off: bool,
+    /// Start with nothing pushed: no generation, no bundle in force.
+    fresh: bool,
 }
 
 /// What a node was in before an apply that waits for its confirm.
@@ -116,6 +121,8 @@ struct Node {
     config: Map<String, Value>,
     /// The state an unconfirmed apply rolls back to.
     unconfirmed: Option<Before>,
+    /// The hash of the node's own pushable config (`config.get`'s `hash`): its files.
+    local: String,
 }
 
 impl Node {
@@ -132,6 +139,11 @@ impl Node {
 /// The hash a node of the file has in force before the tests push: its generation 3.
 fn base(name: &str) -> String {
     canonical::digest(format!("{name}-3").as_bytes())
+}
+
+/// The hash of a node's own files at their `edit`th version.
+fn files(name: &str, edit: u32) -> String {
+    canonical::digest(format!("{name}-files-{edit}").as_bytes())
 }
 
 /// The fake fleet: every node by name, the signer the grants trust, and a log of every call.
@@ -152,17 +164,19 @@ impl Nodes {
                 .find(|(n, _)| n == name)
                 .map(|(_, s)| s.clone())
                 .unwrap_or_default();
+            // Every node has applied generation 3 already, unless it is fresh.
+            let fresh = script.fresh;
             nodes.insert(
                 name.clone(),
                 Node {
                     id: entry["fingerprint"].as_str().unwrap().to_owned(),
                     script,
-                    // Every node has applied generation 3 already.
-                    seq: 3,
-                    applied: Some(base(name)),
-                    generations: vec![1, 2, 3],
+                    seq: if fresh { 0 } else { 3 },
+                    applied: (!fresh).then(|| base(name)),
+                    generations: if fresh { vec![] } else { vec![1, 2, 3] },
                     config: Map::new(),
                     unconfirmed: None,
+                    local: files(name, 1),
                 },
             );
         }
@@ -208,7 +222,7 @@ impl Nodes {
             Call::ConfigGet => Ok(node.script.config_get.clone().unwrap_or_else(|| {
                 json!({
                     "seq": node.seq,
-                    "hash": "sha256:pushable",
+                    "hash": node.local,
                     "applied": node.applied,
                     "generations": node.generations,
                     "config": {},
@@ -1218,4 +1232,609 @@ async fn a_refusal_reaches_the_report_without_control_characters() {
         Outcome::Refused(r) => assert_eq!(r.text, "no?[31m red?"),
         other => panic!("{other:?}"),
     }
+}
+
+// Drift (decision 0015 §11, crs-rdqf.6.3): the bundle hash last pushed to each node, kept in a
+// file beside the fleet file, against what each node says it has.
+
+/// How long a drift test waits for one node's answer.
+const ASK: Duration = Duration::from_secs(5);
+
+/// [`setup`] with drift tracking on, from no drift file.
+fn tracked(test: &str, scripts: &[(&str, Script)]) -> (Fleet, Nodes, Arc<KeySigner>) {
+    let (fleet, nodes, signer) = setup(test, scripts);
+    let _ = std::fs::remove_file(DriftFile::beside(fleet.path()));
+    (fleet.track_drift(), nodes, signer)
+}
+
+/// Each node's drift by name.
+async fn view(fleet: &Fleet, nodes: &Nodes) -> BTreeMap<String, NodeDrift> {
+    fleet
+        .drift(Arc::new(nodes.clone()), ASK)
+        .await
+        .expect("drift is tracked")
+        .into_iter()
+        .map(|node| (node.name.clone(), node))
+        .collect()
+}
+
+async fn adopt(fleet: &Fleet, nodes: &Nodes, name: &str) {
+    fleet
+        .adopt(Arc::new(nodes.clone()), name, &Ceiling::default(), ASK)
+        .await
+        .expect("adopts");
+}
+
+/// Pushes `name`'s desired config with `options`, and gives its outcome.
+async fn push_one(
+    fleet: &Fleet,
+    nodes: &Nodes,
+    signer: &Arc<KeySigner>,
+    name: &str,
+    options: &PushOptions,
+) -> (Outcome, chisel_core::fleet::push::PushReport) {
+    let report = fleet
+        .push(
+            Arc::new(nodes.clone()),
+            signer.clone(),
+            &desired(&[name]),
+            options,
+            |_| {},
+        )
+        .await
+        .expect("pushes");
+    (report.results[0].outcome.clone(), report)
+}
+
+fn is_drift_conflict(outcome: &Outcome) -> bool {
+    matches!(outcome, Outcome::Refused(r) if r.code == Code::Conflict && r.text.contains("drift"))
+}
+
+fn drift_file(fleet: &Fleet) -> std::path::PathBuf {
+    DriftFile::beside(fleet.path())
+}
+
+#[tokio::test]
+async fn drift_tracking_is_off_by_default() {
+    let (fleet, nodes, signer) = setup("drift-off", &[]);
+    let _ = std::fs::remove_file(drift_file(&fleet));
+    assert!(fleet.drift(Arc::new(nodes.clone()), ASK).await.is_err());
+    assert!(
+        fleet
+            .adopt(Arc::new(nodes.clone()), "nas", &Ceiling::default(), ASK)
+            .await
+            .is_err()
+    );
+    let (outcome, _) = push_one(&fleet, &nodes, &signer, "nas", &options()).await;
+    assert!(
+        matches!(outcome, Outcome::Applied { .. }),
+        "the push engine is unchanged without it: {outcome:?}"
+    );
+    assert!(!drift_file(&fleet).exists(), "nothing is written");
+}
+
+#[tokio::test]
+async fn a_node_never_pushed_is_unknown_and_its_bundle_is_not_pushed_over() {
+    let (fleet, nodes, signer) = tracked("drift-unknown", &[]);
+    let view = view(&fleet, &nodes).await;
+    assert_eq!(view.len(), 5, "every pinned node");
+    for node in view.values() {
+        assert!(
+            matches!(node.drift, Drift::Unknown { .. }),
+            "{}: {:?}",
+            node.name,
+            node.drift
+        );
+        assert_eq!(node.applied.as_deref(), Some(base(&node.name).as_str()));
+    }
+    assert_eq!(view["gw-a"].id, fp(0));
+    let (outcome, _) = push_one(&fleet, &nodes, &signer, "nas", &options()).await;
+    assert!(is_drift_conflict(&outcome), "{outcome:?}");
+    assert_eq!(
+        nodes.calls_to("nas"),
+        ["config.get", "config.get"],
+        "the view's read and the push's: no apply"
+    );
+}
+
+#[tokio::test]
+async fn a_fresh_node_is_pushed_and_then_in_sync() {
+    let fresh = Script {
+        fresh: true,
+        ..Script::default()
+    };
+    let (fleet, nodes, signer) = tracked("drift-fresh", &[("nas", fresh)]);
+    let (outcome, _) = push_one(&fleet, &nodes, &signer, "nas", &options()).await;
+    assert!(
+        matches!(outcome, Outcome::Applied { generation: 1, .. }),
+        "nothing pushed to overwrite: {outcome:?}"
+    );
+    let view = view(&fleet, &nodes).await;
+    assert_eq!(view["nas"].drift, Drift::InSync);
+    let pushed = view["nas"].pushed.clone().expect("recorded");
+    assert_eq!(
+        pushed.bundle.map(|d| d.to_string()),
+        nodes.nodes.lock().unwrap()["nas"].applied
+    );
+    assert_eq!(pushed.local.to_string(), files("nas", 1));
+}
+
+#[tokio::test]
+async fn adopt_makes_the_nodes_config_the_next_base_and_the_node_in_sync() {
+    let (fleet, nodes, signer) = tracked("drift-adopt", &[]);
+    let adopted = fleet
+        .adopt(Arc::new(nodes.clone()), "gw-a", &Ceiling::default(), ASK)
+        .await
+        .expect("adopts");
+    assert_eq!(
+        adopted.pushed.bundle.map(|d| d.to_string()),
+        Some(base("gw-a"))
+    );
+    assert_eq!(adopted.pushed.local.to_string(), files("gw-a", 1));
+    assert_eq!(adopted.pushed.id, fp(0));
+    assert_eq!(
+        *adopted.config.unverified(),
+        nodes.config("gw-a"),
+        "the pushed config in force"
+    );
+    let before = view(&fleet, &nodes).await;
+    assert_eq!(before["gw-a"].drift, Drift::InSync);
+    assert!(
+        matches!(before["nas"].drift, Drift::Unknown { .. }),
+        "only gw-a"
+    );
+    let (outcome, _) = push_one(&fleet, &nodes, &signer, "gw-a", &options()).await;
+    assert!(
+        matches!(outcome, Outcome::Applied { generation: 4, .. }),
+        "{outcome:?}"
+    );
+    let after = view(&fleet, &nodes).await;
+    assert_eq!(after["gw-a"].drift, Drift::InSync, "the push is recorded");
+    assert_ne!(
+        after["gw-a"].pushed.as_ref().unwrap().bundle,
+        before["gw-a"].pushed.as_ref().unwrap().bundle
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(drift_file(&fleet))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600, "private to the admin");
+    }
+}
+
+#[tokio::test]
+async fn adopt_of_a_node_not_in_the_fleet_file_or_a_malformed_answer_records_nothing() {
+    let malformed = Script {
+        config_get: Some(json!({"seq": 3, "applied": "SHA256:nothex", "hash": files("nas", 1)})),
+        ..Script::default()
+    };
+    let (fleet, nodes, _) = tracked("drift-adopt-bad", &[("nas", malformed)]);
+    let ghost = fleet
+        .adopt(Arc::new(nodes.clone()), "ghost", &Ceiling::default(), ASK)
+        .await;
+    assert!(matches!(ghost, Err(Failure::Refused(ref r)) if r.code == Code::Invalid));
+    assert!(nodes.calls().is_empty(), "refused before any call");
+    let bad = fleet
+        .adopt(Arc::new(nodes.clone()), "nas", &Ceiling::default(), ASK)
+        .await;
+    assert!(matches!(bad, Err(Failure::Error(_))), "{bad:?}");
+    let pinned = Script {
+        config_get: Some(json!({"seq": 3, "applied": base("pi"), "hash": "md5:abc"})),
+        ..Script::default()
+    };
+    let (fleet2, nodes2, _) = tracked("drift-adopt-bad-local", &[("pi", pinned)]);
+    let bad = fleet2
+        .adopt(Arc::new(nodes2.clone()), "pi", &Ceiling::default(), ASK)
+        .await;
+    assert!(
+        matches!(bad, Err(Failure::Error(_))),
+        "a hash of another algorithm: {bad:?}"
+    );
+    assert!(!drift_file(&fleet).exists() && !drift_file(&fleet2).exists());
+}
+
+#[tokio::test]
+async fn a_local_change_shows_drifted_and_is_re_pushed_only_when_asked() {
+    let (fleet, nodes, signer) = tracked("drift-local", &[]);
+    adopt(&fleet, &nodes, "lab-b").await;
+    nodes.nodes.lock().unwrap().get_mut("lab-b").unwrap().local = files("lab-b", 2);
+    let view1 = view(&fleet, &nodes).await;
+    assert_eq!(
+        view1["lab-b"].drift,
+        Drift::Drifted {
+            bundle: false,
+            local: true
+        }
+    );
+    assert_eq!(
+        view1["lab-b"].local.as_deref(),
+        Some(files("lab-b", 2).as_str())
+    );
+    let (outcome, _) = push_one(&fleet, &nodes, &signer, "lab-b", &options()).await;
+    assert!(is_drift_conflict(&outcome), "never silently: {outcome:?}");
+    assert!(!nodes.calls_to("lab-b").contains(&"apply"));
+    let mut repush = options();
+    repush.repush.insert("lab-b".into());
+    let (outcome, _) = push_one(&fleet, &nodes, &signer, "lab-b", &repush).await;
+    assert!(matches!(outcome, Outcome::Applied { .. }), "{outcome:?}");
+    assert_eq!(view(&fleet, &nodes).await["lab-b"].drift, Drift::InSync);
+}
+
+#[tokio::test]
+async fn a_bundle_changed_behind_the_admin_shows_drifted_and_adopt_takes_it() {
+    let (fleet, nodes, signer) = tracked("drift-bundle", &[]);
+    adopt(&fleet, &nodes, "nas").await;
+    nodes.nodes.lock().unwrap().get_mut("nas").unwrap().applied =
+        Some(canonical::digest(b"another admin's bundle"));
+    assert_eq!(
+        view(&fleet, &nodes).await["nas"].drift,
+        Drift::Drifted {
+            bundle: true,
+            local: false
+        }
+    );
+    let (outcome, _) = push_one(&fleet, &nodes, &signer, "nas", &options()).await;
+    assert!(is_drift_conflict(&outcome), "{outcome:?}");
+    adopt(&fleet, &nodes, "nas").await;
+    assert_eq!(view(&fleet, &nodes).await["nas"].drift, Drift::InSync);
+}
+
+#[tokio::test]
+async fn a_corrupt_drift_file_is_unknown_never_in_sync_and_is_not_overwritten() {
+    let (fleet, nodes, signer) = tracked("drift-corrupt", &[]);
+    adopt(&fleet, &nodes, "gw-a").await;
+    let good = std::fs::read_to_string(drift_file(&fleet)).unwrap();
+    let bundle = base("gw-a");
+    let local = files("gw-a", 1);
+    let entry = |id: &str, bundle: &str, local: &str| {
+        format!(
+            r#"{{"format":1,"nodes":{{"gw-a":{{"id":"{id}","bundle":"{bundle}","local":"{local}"}}}}}}"#
+        )
+    };
+    assert_eq!(
+        serde_json::from_str::<Value>(&good).unwrap(),
+        serde_json::from_str::<Value>(&entry(&fp(0), &bundle, &local)).unwrap(),
+        "the file's form"
+    );
+    let corrupt = [
+        "not json".to_owned(),
+        format!(
+            "{} ",
+            entry(&fp(0), &bundle, &local).replace("\"format\":1", "\"format\":2")
+        ),
+        entry(&fp(0), &bundle, &local).replace("\"local\"", "\"extra\":1,\"local\""),
+        entry(&fp(0), &bundle.to_uppercase(), &local),
+        entry(&fp(0), &bundle.replace("sha256:", "sha512:"), &local),
+        entry(&fp(0), &bundle, &local[..20]),
+        entry(&fp(0), &bundle, &local).replace(
+            "\"nodes\":{",
+            &format!(
+                r#""nodes":{{"gw-a":{{"id":"{}","bundle":null,"local":"{local}"}},"#,
+                fp(0)
+            ),
+        ),
+        // Well-formed, but past the size bound.
+        format!(
+            "{}{}",
+            entry(&fp(0), &bundle, &local),
+            " ".repeat(DriftFile::MAX_BYTES as usize)
+        ),
+    ];
+    for (i, text) in corrupt.iter().enumerate() {
+        std::fs::write(drift_file(&fleet), text).unwrap();
+        let reload = fleet.reload_drift();
+        assert!(reload.is_err(), "case {i} is refused");
+        let node = &view(&fleet, &nodes).await["gw-a"];
+        assert!(
+            matches!(&node.drift, Drift::Unknown { reason } if reason.contains("drift file")),
+            "case {i}: {:?}",
+            node.drift
+        );
+        assert!(node.pushed.is_none(), "case {i}");
+    }
+    let (outcome, _) = push_one(&fleet, &nodes, &signer, "gw-a", &options()).await;
+    assert!(is_drift_conflict(&outcome), "{outcome:?}");
+    let mut repush = options();
+    repush.repush.insert("gw-a".into());
+    let (outcome, report) = push_one(&fleet, &nodes, &signer, "gw-a", &repush).await;
+    assert!(matches!(outcome, Outcome::Applied { .. }), "{outcome:?}");
+    assert!(
+        report
+            .unrecorded
+            .get("gw-a")
+            .is_some_and(|e| e.contains("drift file")),
+        "{:?}",
+        report.unrecorded
+    );
+    assert_eq!(
+        std::fs::read_to_string(drift_file(&fleet)).unwrap(),
+        *corrupt.last().unwrap(),
+        "an unreadable file is left for the admin, never replaced"
+    );
+}
+
+#[tokio::test]
+async fn a_record_for_another_key_is_unknown() {
+    let (fleet, nodes, _) = tracked("drift-key", &[]);
+    let text = format!(
+        r#"{{"format":1,"nodes":{{"gw-a":{{"id":"{}","bundle":"{}","local":"{}"}}}}}}"#,
+        fp(9),
+        base("gw-a"),
+        files("gw-a", 1)
+    );
+    std::fs::write(drift_file(&fleet), text).unwrap();
+    fleet.reload_drift().expect("a well-formed file");
+    let node = &view(&fleet, &nodes).await["gw-a"];
+    assert!(
+        matches!(&node.drift, Drift::Unknown { reason } if reason.contains("another key")),
+        "{:?}",
+        node.drift
+    );
+}
+
+#[tokio::test]
+async fn the_drift_file_reloads_live() {
+    let (fleet, nodes, _) = tracked("drift-live", &[]);
+    let watch = tokio::spawn(fleet.watch(|_| {}));
+    // Another admin tool, on the same files, adopts the node.
+    let other = Fleet::load(fleet.path(), Arc::new(NoDescribe))
+        .unwrap()
+        .track_drift();
+    adopt(&other, &nodes, "pi").await;
+    let mut in_sync = false;
+    for _ in 0..50 {
+        if view(&fleet, &nodes).await["pi"].drift == Drift::InSync {
+            in_sync = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    watch.abort();
+    assert!(in_sync, "the change on disk reached the view");
+}
+
+#[tokio::test]
+async fn an_unreachable_or_hostile_node_is_unknown_with_safe_text() {
+    let hostile = Script {
+        config_get: Some(json!({
+            "seq": 3,
+            "applied": "no\u{1b}[31m".repeat(100),
+            "hash": files("nas", 1)
+        })),
+        ..Script::default()
+    };
+    let gone = Script {
+        unreachable: usize::MAX,
+        ..Script::default()
+    };
+    let (fleet, nodes, _) = tracked("drift-hostile", &[("nas", hostile), ("pi", gone)]);
+    let view = view(&fleet, &nodes).await;
+    for name in ["nas", "pi"] {
+        match &view[name].drift {
+            Drift::Unknown { reason } => {
+                assert!(reason.chars().count() <= 256, "{name}: {reason}");
+                assert!(!reason.contains('\u{1b}'), "{name}: {reason}");
+            }
+            other => panic!("{name}: {other:?}"),
+        }
+        assert_eq!(
+            view[name].applied, None,
+            "{name}: a claim that is not a hash is not shown"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_local_edit_while_a_retry_waits_is_refused_never_overwritten() {
+    for repush in [false, true] {
+        let test = format!("drift-retry-{repush}");
+        let (fleet, nodes, signer) = tracked(&test, &[]);
+        adopt(&fleet, &nodes, "gw-a").await;
+        // The first apply never arrives; meanwhile the node's operator edits its files.
+        let edit: fn(&mut Node) = |node| node.local = canonical::digest(b"edited meanwhile");
+        let lossy = Lossy::new(&nodes, 1, 0, Some(edit));
+        let mut options = options();
+        if repush {
+            options.repush.insert("gw-a".into());
+        }
+        let report = fleet
+            .push(lossy, signer, &desired(&["gw-a"]), &options, |_| {})
+            .await
+            .unwrap();
+        let outcome = &report.results[0].outcome;
+        assert!(
+            is_drift_conflict(outcome),
+            "repush {repush}: an edit made after the push read the node is never overwritten: {outcome:?}"
+        );
+        assert!(
+            nodes.config("gw-a").is_empty(),
+            "repush {repush}: nothing applied"
+        );
+        assert_eq!(
+            view(&fleet, &nodes).await["gw-a"].drift,
+            Drift::Drifted {
+                bundle: false,
+                local: true
+            },
+            "repush {repush}: the record still holds what the admin saw"
+        );
+    }
+}
+
+#[tokio::test]
+async fn adopt_refuses_a_config_no_bundle_could_carry_or_past_the_ceiling() {
+    let with_fleet = |fleet: Value| Script {
+        config_get: Some(json!({
+            "seq": 3,
+            "applied": base("nas"),
+            "hash": files("nas", 1),
+            "config": {"identities": {"ops": {}}, "policy": null},
+            "fleet": fleet,
+        })),
+        ..Script::default()
+    };
+    let ceiling = Limits::parse(r#"{"ceiling": {"mappings_max": 5}}"#)
+        .unwrap()
+        .ceiling;
+    let cases = [
+        (
+            json!({"identities": {"ops": {"admin": {"role": "owner"}}}}),
+            "local only",
+        ),
+        (json!({"limits": {}}), "not pushable"),
+        (
+            json!({"identities": {"ops": {"mappings": {"max": 6}}}}),
+            "ceiling",
+        ),
+        (
+            json!({"identities": {"ops": {"mappings": {"max": 0}}}}),
+            "out of range",
+        ),
+    ];
+    for (i, (claimed, why)) in cases.into_iter().enumerate() {
+        let test = format!("drift-adopt-claim-{i}");
+        let (fleet, nodes, _) = tracked(&test, &[("nas", with_fleet(claimed.clone()))]);
+        let refused = fleet
+            .adopt(Arc::new(nodes.clone()), "nas", &ceiling, ASK)
+            .await;
+        assert!(
+            matches!(&refused, Err(Failure::Error(e)) if e.contains(why)),
+            "case {i} ({claimed}): {refused:?}"
+        );
+        assert!(!drift_file(&fleet).exists(), "case {i}: nothing recorded");
+    }
+    let within = json!({"identities": {"ops": {"mappings": {"max": 4}}}});
+    let (fleet, nodes, _) = tracked("drift-adopt-claim-ok", &[("nas", with_fleet(within))]);
+    let adopted = fleet
+        .adopt(Arc::new(nodes.clone()), "nas", &ceiling, ASK)
+        .await
+        .expect("within the ceiling");
+    let desired =
+        json!({"identities": {"ops": {"mappings": {"max": 5}}}, "policy": {"allow": ["x"]}});
+    assert_eq!(
+        adopted.config.diff(desired.as_object().unwrap()),
+        [
+            Change {
+                path: "identities.ops.mappings.max".into(),
+                from: json!(4),
+                to: json!(5),
+            },
+            Change {
+                path: "policy".into(),
+                from: Value::Null,
+                to: json!({"allow": ["x"]}),
+            },
+        ],
+        "the claimed config is shown as a diff against what the admin wants"
+    );
+}
+
+#[tokio::test]
+async fn drift_tracked_after_watch_starts_is_still_reloaded() {
+    let (fleet, nodes, _) = setup("drift-watch-order", &[]);
+    let _ = std::fs::remove_file(drift_file(&fleet));
+    let watch = tokio::spawn(fleet.watch(|_| {}));
+    let fleet = fleet.track_drift();
+    let other = Fleet::load(fleet.path(), Arc::new(NoDescribe))
+        .unwrap()
+        .track_drift();
+    adopt(&other, &nodes, "pi").await;
+    let mut in_sync = false;
+    for _ in 0..50 {
+        if view(&fleet, &nodes).await["pi"].drift == Drift::InSync {
+            in_sync = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    watch.abort();
+    assert!(
+        in_sync,
+        "a watch made before track_drift reloads the drift file too"
+    );
+}
+
+#[tokio::test]
+async fn a_held_push_records_nothing_and_leaves_the_record_as_it_was() {
+    let held = Script {
+        local_approval: true,
+        ..Script::default()
+    };
+    let (fleet, nodes, signer) = tracked("drift-held", &[("nas", held)]);
+    adopt(&fleet, &nodes, "nas").await;
+    let before = std::fs::read_to_string(drift_file(&fleet)).unwrap();
+    let (outcome, report) = push_one(&fleet, &nodes, &signer, "nas", &options()).await;
+    assert_eq!(outcome, Outcome::Pending);
+    assert!(report.unrecorded.is_empty(), "{:?}", report.unrecorded);
+    assert_eq!(std::fs::read_to_string(drift_file(&fleet)).unwrap(), before);
+    assert_eq!(view(&fleet, &nodes).await["nas"].drift, Drift::InSync);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_link_at_the_drift_path_is_replaced_never_written_through() {
+    use std::os::unix::fs::PermissionsExt;
+    let (fleet, nodes, _) = setup("drift-link", &[]);
+    let path = drift_file(&fleet);
+    let _ = std::fs::remove_file(&path);
+    let target = path.with_extension("elsewhere");
+    let planted = r#"{"format":1,"nodes":{}}"#;
+    std::fs::write(&target, planted).unwrap();
+    std::os::unix::fs::symlink(&target, &path).unwrap();
+    let fleet = fleet.track_drift();
+    adopt(&fleet, &nodes, "gw-a").await;
+    assert_eq!(
+        std::fs::read_to_string(&target).unwrap(),
+        planted,
+        "the link's target is untouched"
+    );
+    let meta = std::fs::symlink_metadata(&path).unwrap();
+    assert!(meta.file_type().is_file(), "the link is replaced by a file");
+    assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+    assert_eq!(view(&fleet, &nodes).await["gw-a"].drift, Drift::InSync);
+}
+
+#[tokio::test]
+async fn a_plan_shows_the_nodes_drift_while_drift_is_tracked() {
+    let (fleet, nodes, signer) = tracked("drift-plan", &[]);
+    let want = desired(&["nas"]).remove("nas").unwrap();
+    let plan = fleet
+        .plan(
+            Arc::new(nodes.clone()),
+            signer.clone(),
+            "nas",
+            &want,
+            &options(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(plan.drift, Some(Drift::Unknown { .. })),
+        "{:?}",
+        plan.drift
+    );
+    adopt(&fleet, &nodes, "nas").await;
+    let plan = fleet
+        .plan(
+            Arc::new(nodes.clone()),
+            signer.clone(),
+            "nas",
+            &want,
+            &options(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(plan.drift, Some(Drift::InSync));
+    let (untracked, nodes, signer) = setup("drift-plan-off", &[]);
+    let plan = untracked
+        .plan(Arc::new(nodes), signer, "nas", &want, &options())
+        .await
+        .unwrap();
+    assert_eq!(
+        plan.drift, None,
+        "nothing to show while drift is not tracked"
+    );
 }

@@ -14,15 +14,16 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::MAX_TEXT;
+use super::drift::DriftFile;
 use crate::control::safe_text;
 use crate::prefix::Prefix;
-use crate::watch::{FileStamp, file_stamp, watch_file_since};
+use crate::watch::{DEBOUNCE, FileStamp, file_stamp, watch_file_since};
 
 /// The admin's fleet file (0015 §3): the fleet's name and the pinned nodes, by name.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -32,7 +33,7 @@ pub struct FleetFile {
     /// The fleet's name, as bundles and releases carry it.
     pub fleet: String,
     /// The pinned nodes, by the admin's name for each; a name given twice is refused.
-    #[serde(deserialize_with = "unique_nodes")]
+    #[serde(deserialize_with = "super::unique_names")]
     pub nodes: BTreeMap<String, NodeEntry>,
 }
 
@@ -169,45 +170,16 @@ impl Route {
     }
 }
 
-/// The `nodes` map, refusing a name given twice (serde's own map keeps the last).
-fn unique_nodes<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<BTreeMap<String, NodeEntry>, D::Error> {
-    struct Unique;
-    impl<'de> serde::de::Visitor<'de> for Unique {
-        type Value = BTreeMap<String, NodeEntry>;
-        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.write_str("a map of node names to nodes")
-        }
-        fn visit_map<A: serde::de::MapAccess<'de>>(
-            self,
-            mut map: A,
-        ) -> Result<Self::Value, A::Error> {
-            let mut nodes = BTreeMap::new();
-            while let Some((name, entry)) = map.next_entry::<String, NodeEntry>()? {
-                if nodes.contains_key(&name) {
-                    return Err(serde::de::Error::custom(format!(
-                        "duplicate node name {name:?}"
-                    )));
-                }
-                nodes.insert(name, entry);
-            }
-            Ok(nodes)
-        }
-    }
-    deserializer.deserialize_map(Unique)
-}
-
 const NAME_RULE: &str = "must be 1 to 64 letters, digits, '.', '_' or '-'";
 
-fn is_name(s: &str) -> bool {
+pub(super) fn is_name(s: &str) -> bool {
     (1..=64).contains(&s.len())
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
 }
 
 /// `SHA256:` and 43 base64 characters: the unpadded form OpenSSH prints for 32 bytes.
-fn is_node_id(s: &str) -> bool {
+pub(super) fn is_node_id(s: &str) -> bool {
     s.strip_prefix("SHA256:").is_some_and(|b| {
         b.len() == 43
             && b.bytes()
@@ -653,8 +625,8 @@ pub trait Describe: Send + Sync {
     fn describe(&self, route: &Route) -> DescribeFuture;
 }
 
-/// The admin's view of a fleet (0015 §12): the fleet file, read again when it changes, and the
-/// describer that reaches its nodes.
+/// The admin's view of a fleet (0015 §12): the fleet file, read again when it changes, the
+/// describer that reaches its nodes, and, once tracked, the drift file beside it (0015 §11).
 #[derive(Clone)]
 pub struct Fleet {
     path: PathBuf,
@@ -662,6 +634,9 @@ pub struct Fleet {
     loaded: Option<FileStamp>,
     file: Arc<RwLock<Arc<FleetFile>>>,
     describer: Arc<dyn Describe>,
+    /// What the admin last pushed to each node: empty until [`Fleet::track_drift`]. Shared by
+    /// every clone, so a watch made before drift is tracked still reloads it.
+    drift: Arc<OnceLock<DriftFile>>,
 }
 
 impl Fleet {
@@ -675,7 +650,34 @@ impl Fleet {
             loaded,
             file: Arc::new(RwLock::new(Arc::new(file))),
             describer,
+            drift: Arc::default(),
         })
+    }
+
+    /// The fleet file's path.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Tracks drift (0015 §11): what the admin pushes to each node is recorded in the drift
+    /// file beside the fleet file ([`DriftFile::beside`]), and a push over a node's config that
+    /// the record does not match is refused unless the admin re-pushes it by name. Off unless
+    /// asked for; once on, it is on for every clone of this `Fleet`, and stays on.
+    pub fn track_drift(self) -> Fleet {
+        self.drift
+            .get_or_init(|| DriftFile::load(DriftFile::beside(&self.path)));
+        self
+    }
+
+    /// The drift file, once drift is tracked.
+    pub fn drift_file(&self) -> Option<&DriftFile> {
+        self.drift.get()
+    }
+
+    /// Reads the drift file again: one that does not load leaves every node's drift unknown.
+    /// Nothing to do while drift is not tracked.
+    pub fn reload_drift(&self) -> Result<(), String> {
+        self.drift_file().map_or(Ok(()), DriftFile::reload)
     }
 
     /// The fleet file in force.
@@ -690,16 +692,34 @@ impl Fleet {
         Ok(())
     }
 
-    /// Reloads the fleet file whenever it changes from what `load` read, telling `on_reload` how
-    /// it went, until the future is dropped.
+    /// Reloads the fleet file, and the drift file once drift is tracked (before or after this
+    /// call), whenever either changes from what was read, telling `on_reload` how it went, until
+    /// the future is dropped.
     pub fn watch(
         &self,
         on_reload: impl Fn(Result<(), String>) + Send + 'static,
     ) -> impl Future<Output = ()> + Send + 'static {
+        // Both watchers tell the one callback, one at a time.
+        let on_reload = Arc::new(std::sync::Mutex::new(on_reload));
+        let tell = move |reloaded| (on_reload.lock().unwrap_or_else(|e| e.into_inner()))(reloaded);
         let fleet = self.clone();
-        watch_file_since(self.path.clone(), self.loaded.clone(), move || {
-            on_reload(fleet.reload())
-        })
+        let told = tell.clone();
+        let file = watch_file_since(self.path.clone(), self.loaded.clone(), move || {
+            told(fleet.reload())
+        });
+        let slot = self.drift.clone();
+        let drift = async move {
+            let drift = loop {
+                if let Some(drift) = slot.get() {
+                    break drift.clone();
+                }
+                tokio::time::sleep(DEBOUNCE).await;
+            };
+            drift.watch(tell).await
+        };
+        async move {
+            tokio::join!(file, drift);
+        }
     }
 
     /// Asks every pinned node to describe itself, all at once, and builds the map. A node that
