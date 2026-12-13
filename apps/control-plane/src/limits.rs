@@ -92,7 +92,8 @@ pub enum Kind {
     Events,
     /// The same, by the session's tenant.
     TenantEvents,
-    /// Every signed-in request (REST, `POST /api/v1/control`, socket messages), by tenant.
+    /// Every signed-in REST request and `POST /api/v1/control`, by tenant (not yet the
+    /// messages on an open event socket).
     TenantApi,
 }
 
