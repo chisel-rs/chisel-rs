@@ -795,3 +795,45 @@ async fn a_request_past_its_timeout_is_answered_and_the_next_one_runs() {
     let reply = next(&mut lines).await.unwrap();
     assert_eq!(reply["status"], "ok", "{reply}");
 }
+
+#[tokio::test]
+async fn a_peer_that_half_closes_after_its_request_still_gets_the_reply() {
+    let s = setup(Fake::new(), true);
+    let (mut lines, mut write) = connect(&s.ops, &bounds());
+    send(&mut write, r#"{"cmd":"fleet.rollback","node":"a"}"#).await;
+    // As `nc -N` or a script piping one request does: nothing more to send.
+    write.shutdown().await.unwrap();
+    let reply = next(&mut lines)
+        .await
+        .expect("the reply, not a closed connection");
+    assert_eq!(reply["status"], "ok", "{reply}");
+    assert!(s.fake.calls().contains(&("a".to_owned(), "rollback")));
+}
+
+#[tokio::test]
+async fn a_watch_ends_when_its_peer_goes_away() {
+    let s = setup(Fake::new(), true);
+    let bounds = Arc::new(Bounds::new(1 << 16, 1, Duration::from_secs(60)));
+    let (mut lines, mut write) = connect(&s.ops, &bounds);
+    send(&mut write, r#"{"cmd":"fleet.watch","interval":"1h"}"#).await;
+    for _ in 0..3 {
+        next(&mut lines).await.unwrap();
+    }
+    drop((lines, write));
+    // Its slot comes back: the one operation the bounds allow can run again.
+    let started = std::time::Instant::now();
+    loop {
+        let (mut lines, mut write) = connect(&s.ops, &bounds);
+        send(&mut write, r#"{"cmd":"fleet.describe","node":"a"}"#).await;
+        let reply = next(&mut lines).await.unwrap();
+        if reply["status"] == "ok" {
+            break;
+        }
+        assert_eq!(reply["error"]["code"], "busy", "{reply}");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "the watch still holds its slot"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
