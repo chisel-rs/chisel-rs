@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+# Install Pebble, the local ACME server the --tls-domain test runs against (never the real
+# LetsEncrypt; crates/cli/tests/letsencrypt.rs), and export PEBBLE_BIN and PEBBLE_CERTS to the
+# job's $GITHUB_ENV. One pinned version for every job that runs that test (rust.yml's `rust` and
+# `coverage`).
+set -euo pipefail
+version=v2.10.3
+export GOBIN="$RUNNER_TEMP/pebble-bin"
+go install "github.com/letsencrypt/pebble/v2/cmd/pebble@$version"
+echo "PEBBLE_BIN=$GOBIN/pebble" >> "$GITHUB_ENV"
+cd "$(mktemp -d)" && go mod init pebblecerts >/dev/null 2>&1
+go get "github.com/letsencrypt/pebble/v2@$version" >/dev/null 2>&1
+echo "PEBBLE_CERTS=$(go list -m -f '{{.Dir}}' github.com/letsencrypt/pebble/v2)/test/certs" >> "$GITHUB_ENV"

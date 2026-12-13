@@ -49,7 +49,7 @@ jobs:
         env:
           EVENT: ${{ github.event_name }}
           BEFORE: ${{ github.event.before || github.event.merge_group.base_sha }}
-          PATHS: '["crates/**", "vendor/**", "fixtures/**", "Cargo.toml", "Cargo.lock", "Makefile", ".github/workflows/rust.yml"]'
+          PATHS: '["crates/**", "vendor/**", "fixtures/**", "Cargo.toml", "Cargo.lock", "Makefile", ".github/workflows/rust.yml", "scripts/install-pebble"]'
         run: python3 scripts/ci-gate changes >> "$GITHUB_OUTPUT"
 
   rust:
@@ -70,14 +70,7 @@ jobs:
           check-latest: true
           cache: false
       - name: Install Pebble
-        run: |
-          # Pinned: a reproducible ACME test server.
-          export GOBIN="$RUNNER_TEMP/pebble-bin"
-          go install github.com/letsencrypt/pebble/v2/cmd/pebble@v2.10.3
-          echo "PEBBLE_BIN=$GOBIN/pebble" >> "$GITHUB_ENV"
-          cd "$(mktemp -d)" && go mod init pebblecerts >/dev/null 2>&1
-          go get github.com/letsencrypt/pebble/v2@v2.10.3 >/dev/null 2>&1
-          echo "PEBBLE_CERTS=$(go list -m -f '{{.Dir}}' github.com/letsencrypt/pebble/v2)/test/certs" >> "$GITHUB_ENV"
+        run: scripts/install-pebble
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
@@ -676,7 +669,7 @@ jobs:
       - id: filter
         env:
           EVENT: ${{ github.event_name }}
-          PATHS: '["crates/**", "vendor/**", "fixtures/**", "Cargo.toml", "Cargo.lock", ".github/workflows/rust.yml", "scripts/coverage-summary"]'
+          PATHS: '["crates/**", "vendor/**", "fixtures/**", "Cargo.toml", "Cargo.lock", ".github/workflows/rust.yml", "scripts/coverage-summary", "scripts/install-pebble"]'
         run: python3 scripts/ci-gate changes >> "$GITHUB_OUTPUT"
 
   coverage:
@@ -712,13 +705,7 @@ jobs:
           check-latest: true
           cache: false
       - name: Install Pebble
-        run: |
-          export GOBIN="$RUNNER_TEMP/pebble-bin"
-          go install github.com/letsencrypt/pebble/v2/cmd/pebble@v2.10.3
-          echo "PEBBLE_BIN=$GOBIN/pebble" >> "$GITHUB_ENV"
-          cd "$(mktemp -d)" && go mod init pebblecerts >/dev/null 2>&1
-          go get github.com/letsencrypt/pebble/v2@v2.10.3 >/dev/null 2>&1
-          echo "PEBBLE_CERTS=$(go list -m -f '{{.Dir}}' github.com/letsencrypt/pebble/v2)/test/certs" >> "$GITHUB_ENV"
+        run: scripts/install-pebble
       # --no-fail-fast and no report here: cargo llvm-cov skips its report when a test fails, and
       # a flaky test (crs-3m9r) must not stop the upload. A failing test is the `rust` job's to
       # report, so this step's failure only warns. The vpn and ext runs add to the same profile.
