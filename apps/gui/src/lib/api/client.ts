@@ -143,6 +143,36 @@ function decodeResponse(message: Record<string, unknown>): Decoded {
   throw new TransportError("malformed", "the answer is neither a reply nor a refusal");
 }
 
+/** Handlers of one kind of news: each added one is called until it is removed. */
+class Listeners<T> {
+  #handlers = new Set<(value: T) => void>();
+  add(handler: (value: T) => void): () => void {
+    this.#handlers.add(handler);
+    return () => this.#handlers.delete(handler);
+  }
+  emit(value: T) {
+    for (const handler of this.#handlers) handler(value);
+  }
+}
+
+/** The watch callers waiting on the socket's answer. */
+class Waiters {
+  #waiting: Waiter[] = [];
+  wait(): Promise<ReplyTo<"watch">> {
+    return new Promise((resolve, reject) => this.#waiting.push({ resolve, reject }));
+  }
+  /** Settles everyone waiting, with the reply or the error; answers how many there were. */
+  settle(outcome: Error | null): number {
+    const waiting = this.#waiting;
+    this.#waiting = [];
+    for (const w of waiting) {
+      if (outcome === null) w.resolve({ cmd: "watch" });
+      else w.reject(outcome);
+    }
+    return waiting.length;
+  }
+}
+
 function sameFleets(a: readonly string[], b: readonly string[]): boolean {
   return a.length === b.length && a.every((fleet, i) => fleet === b[i]);
 }
@@ -155,9 +185,9 @@ export class ControlApi {
 
   #nextId = 1;
   #offered = new Set<string>();
-  #handlers = new Map<string, Set<(event: Event) => void>>();
-  #stateHandlers = new Set<(state: SocketState) => void>();
-  #problemHandlers = new Set<(problem: Error) => void>();
+  #events = new Map<string, Listeners<Event>>();
+  #states = new Listeners<SocketState>();
+  #problems = new Listeners<Error>();
   #state: SocketState = { state: "idle" };
 
   // The event socket.
@@ -170,7 +200,7 @@ export class ControlApi {
   #watched: string[] | null = null;
   #watchId = 0;
   #watchAnswered = false;
-  #waiters: Waiter[] = [];
+  #waiters = new Waiters();
 
   constructor(options: ControlApiOptions) {
     this.#commands = options.commands;
@@ -187,24 +217,20 @@ export class ControlApi {
 
   /** Calls `handler` with each event of `kind`; answers the function that stops it. */
   on<K extends EventKind>(kind: K, handler: (event: EventOf<K>) => void): () => void {
-    let handlers = this.#handlers.get(kind);
-    if (!handlers) this.#handlers.set(kind, (handlers = new Set()));
-    const h = handler as (event: Event) => void;
-    handlers.add(h);
-    return () => handlers.delete(h);
+    let listeners = this.#events.get(kind);
+    if (!listeners) this.#events.set(kind, (listeners = new Listeners()));
+    return listeners.add(handler as (event: Event) => void);
   }
 
   /** Calls `handler` with the socket's state now and at every change. */
   onState(handler: (state: SocketState) => void): () => void {
-    this.#stateHandlers.add(handler);
     handler(this.#state);
-    return () => this.#stateHandlers.delete(handler);
+    return this.#states.add(handler);
   }
 
   /** Calls `handler` with what went wrong that no caller waits on (a refused re-watch). */
   onProblem(handler: (problem: Error) => void): () => void {
-    this.#problemHandlers.add(handler);
-    return () => this.#problemHandlers.delete(handler);
+    return this.#problems.add(handler);
   }
 
   get state(): SocketState {
@@ -270,27 +296,20 @@ export class ControlApi {
     if (this.#state.state === "closed") return Promise.reject(new TransportError("closed", "the client was closed"));
     const same = this.#watched !== null && sameFleets(this.#watched, fleets);
     if (same && this.#watchAnswered) return Promise.resolve({ cmd: "watch" });
-    const answered = new Promise<ReplyTo<"watch">>((resolve, reject) => this.#waiters.push({ resolve, reject }));
     if (!same) {
       // A socket takes one watch (B-519), so other fleets need a socket of their own.
-      const superseded = this.#waiters.slice(0, -1);
-      this.#waiters = this.#waiters.slice(-1);
-      for (const w of superseded) w.reject(new TransportError("closed", "another watch replaced this one"));
+      this.#waiters.settle(new TransportError("closed", "another watch replaced this one"));
       this.#watched = [...fleets];
       this.#dropSocket();
       this.#failures = 0;
       this.#connect();
     }
-    return answered;
+    return this.#waiters.wait();
   }
 
   #setState(state: SocketState) {
     this.#state = state;
-    for (const handler of this.#stateHandlers) handler(state);
-  }
-
-  #problem(problem: Error) {
-    for (const handler of this.#problemHandlers) handler(problem);
+    this.#states.emit(state);
   }
 
   #dropSocket() {
@@ -305,9 +324,7 @@ export class ControlApi {
   #giveUp(state: SocketState, why: TransportError) {
     this.#dropSocket();
     this.#setState(state);
-    const waiters = this.#waiters;
-    this.#waiters = [];
-    for (const w of waiters) w.reject(why);
+    this.#waiters.settle(why);
   }
 
   #endSession() {
@@ -342,16 +359,8 @@ export class ControlApi {
   }
 
   #answerWatch(outcome: Error | null) {
-    const waiters = this.#waiters;
-    this.#waiters = [];
-    if (outcome === null) {
-      this.#watchAnswered = true;
-      for (const w of waiters) w.resolve({ cmd: "watch" });
-    } else if (waiters.length > 0) {
-      for (const w of waiters) w.reject(outcome);
-    } else {
-      this.#problem(outcome);
-    }
+    if (outcome === null) this.#watchAnswered = true;
+    if (this.#waiters.settle(outcome) === 0 && outcome !== null) this.#problems.emit(outcome);
   }
 
   #onMessage(text: string) {
@@ -362,7 +371,7 @@ export class ControlApi {
       if (typeof message.event === "string") return this.#deliver(message);
       decoded = decodeResponse(message);
     } catch (e) {
-      return this.#problem(e as Error);
+      return this.#problems.emit(e as Error);
     }
     if ("error" in decoded) {
       // A refusal with no readable id can only be of what this socket sent: its watch.
@@ -374,8 +383,7 @@ export class ControlApi {
 
   #deliver(message: Record<string, unknown>) {
     if (message.v !== API_VERSION) return;
-    const handlers = this.#handlers.get(message.event as string);
-    for (const handler of handlers ?? []) handler(message as Event);
+    this.#events.get(message.event as string)?.emit(message as Event);
   }
 
   #onClose(code: number, generation: number) {
