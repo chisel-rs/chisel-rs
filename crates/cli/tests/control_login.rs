@@ -385,8 +385,8 @@ fn chisel_in(dir: &Path, args: &[&str], stdin: &str) -> Output {
     while child.try_wait().unwrap().is_none() {
         if Instant::now() > deadline {
             let _ = child.kill();
-            // Only the subcommand: the arguments name key and certificate files.
-            panic!("chisel {} did not finish", args.first().unwrap_or(&""));
+            // No arguments in the message: they name key and certificate files.
+            panic!("chisel did not finish within 30 s");
         }
         std::thread::sleep(Duration::from_millis(20));
     }
