@@ -177,6 +177,7 @@ fn plan_push_drift_adopt_and_rollback_against_a_real_node() {
         "{}",
         out(&o)
     );
+    assert!(out(&o).contains("gw: now DRIFTED"), "{}", out(&o));
 
     // The rollback moved the bundle in force behind the drift record: drifted, refused.
     let o = w.admin(&["push", "--desired", path(&three)]);
@@ -191,7 +192,17 @@ fn plan_push_drift_adopt_and_rollback_against_a_real_node() {
         out(&o)
     );
     assert!(out(&o).contains("unverified"), "{}", out(&o));
+    assert!(out(&o).contains("not adopted"), "{}", out(&o));
+    let o = w.admin(&["push", "--desired", path(&three)]);
+    assert_eq!(
+        code(&o),
+        4,
+        "an adopt without --yes records nothing: {}",
+        out(&o)
+    );
 
+    let o = w.admin(&["adopt", "gw", "--desired", path(&three), "--yes"]);
+    assert_eq!(code(&o), 0, "{}{}", out(&o), err(&o));
     let o = w.admin(&["push", "--desired", path(&three)]);
     assert_eq!(code(&o), 0, "after adopt: {}{}", out(&o), err(&o));
 

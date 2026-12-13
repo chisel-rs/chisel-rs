@@ -537,16 +537,34 @@ async fn adopt_shows_the_claimed_config_as_a_diff_against_the_desired_one() {
                 "to": {"bob": {"mappings": {"max": 3}}}}]),
         "{result}"
     );
+    assert_eq!(result["recorded"], false, "unconfirmed: {result}");
     let (out, _) = shown(&reply, &[]);
     assert!(out.contains("unverified"), "{out}");
     assert!(out.contains("identities"), "{out}");
+    assert!(
+        out.contains("not adopted") && out.contains("--yes"),
+        "says nothing was recorded, and how to: {out}"
+    );
 
-    // And the next plan is in sync: what it has is the base now.
+    // Unconfirmed, nothing is recorded: the node is no base yet.
+    let plan = json!({"cmd": "fleet.plan", "desired": desired(&["a"])});
+    let (reply, _) = run(&s.ops, plan.clone()).await;
+    assert_eq!(
+        reply.result.unwrap()["nodes"][0]["drift"]["drift"],
+        "unknown"
+    );
+
+    // Confirmed, it is recorded, and the next plan is in sync: what it has is the base now.
     let (reply, _) = run(
         &s.ops,
-        json!({"cmd": "fleet.plan", "desired": desired(&["a"])}),
+        json!({"cmd": "fleet.adopt", "node": "a", "desired": want, "confirm": true}),
     )
     .await;
+    assert_eq!(reply.result.clone().unwrap()["recorded"], true, "{reply:?}");
+    let (out, _) = shown(&reply, &[]);
+    assert!(out.contains("adopted"), "{out}");
+    assert!(!out.contains("not adopted"), "{out}");
+    let (reply, _) = run(&s.ops, plan).await;
     assert_eq!(
         reply.result.unwrap()["nodes"][0]["drift"]["drift"],
         "in-sync"
@@ -578,7 +596,7 @@ async fn adopt_needs_drift_tracking() {
 
 #[tokio::test]
 async fn rollback_reports_the_generation_it_went_back_to() {
-    let s = setup(Fake::new(), false);
+    let s = setup(Fake::new(), true);
     run(
         &s.ops,
         json!({"cmd": "fleet.push", "desired": desired(&["a"])}),
@@ -595,6 +613,10 @@ async fn rollback_reports_the_generation_it_went_back_to() {
     assert!(
         out.contains("a: rolled back to generation 1, as generation 3"),
         "{out}"
+    );
+    assert!(
+        out.contains("a: now DRIFTED: adopt it or re-push it"),
+        "the drift record still holds the push it went back from: {out}"
     );
     let s2 = setup(Fake::new().with("a", |n| n.unreachable = true), false);
     let (reply, _) = run(&s2.ops, json!({"cmd": "fleet.rollback", "node": "a"})).await;
@@ -1003,4 +1025,42 @@ async fn a_client_that_stops_reading_is_dropped_and_its_watch_ends() {
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+}
+
+#[tokio::test]
+async fn an_adopt_over_the_socket_records_only_when_confirmed() {
+    let s = setup(Fake::new(), true);
+    let (mut lines, mut write) = connect(&s.ops, &bounds());
+    send(
+        &mut write,
+        r#"{"cmd":"fleet.adopt","node":"a","desired":{}}"#,
+    )
+    .await;
+    let reply = next(&mut lines).await.unwrap();
+    assert_eq!(reply["result"]["recorded"], false, "{reply}");
+    assert!(
+        s.ops
+            .fleet()
+            .drift_file()
+            .unwrap()
+            .get("a")
+            .unwrap()
+            .is_none()
+    );
+    send(
+        &mut write,
+        r#"{"cmd":"fleet.adopt","node":"a","desired":{},"confirm":true}"#,
+    )
+    .await;
+    let reply = next(&mut lines).await.unwrap();
+    assert_eq!(reply["result"]["recorded"], true, "{reply}");
+    assert!(
+        s.ops
+            .fleet()
+            .drift_file()
+            .unwrap()
+            .get("a")
+            .unwrap()
+            .is_some()
+    );
 }

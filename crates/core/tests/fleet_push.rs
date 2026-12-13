@@ -1370,6 +1370,26 @@ async fn a_fresh_node_is_pushed_and_then_in_sync() {
 }
 
 #[tokio::test]
+async fn claim_reads_what_adopt_would_record_and_records_nothing() {
+    let (fleet, nodes, _) = tracked("drift-claim", &[]);
+    let claimed = fleet
+        .claim(Arc::new(nodes.clone()), "gw-a", &Ceiling::default(), ASK)
+        .await
+        .expect("claims");
+    assert_eq!(
+        claimed.pushed.bundle.map(|d| d.to_string()),
+        Some(base("gw-a"))
+    );
+    assert_eq!(*claimed.config.unverified(), nodes.config("gw-a"));
+    let view = view(&fleet, &nodes).await;
+    assert!(
+        matches!(view["gw-a"].drift, Drift::Unknown { .. }),
+        "nothing recorded: {:?}",
+        view["gw-a"].drift
+    );
+}
+
+#[tokio::test]
 async fn adopt_makes_the_nodes_config_the_next_base_and_the_node_in_sync() {
     let (fleet, nodes, signer) = tracked("drift-adopt", &[]);
     let adopted = fleet
