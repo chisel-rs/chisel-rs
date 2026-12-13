@@ -3,58 +3,70 @@
 //! or refused.
 
 use std::collections::BTreeSet;
+use std::sync::LazyLock;
 
 use chisel_app::api::{
     self, ApiError, Command, ErrorCode, Event, EventKind, Reply, Request, Response, decode_request,
 };
-use serde::Serialize;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-fn golden() -> Value {
+/// The golden file, parsed once.
+static GOLDEN: LazyLock<Value> = LazyLock::new(|| {
     serde_json::from_str(include_str!("../../../fixtures/control_api.json"))
         .expect("fixtures/control_api.json parses")
-}
+});
 
-/// The `(name, json)` cases of one section.
-fn cases(section: &str) -> Vec<(String, Value)> {
-    golden()[section]
+/// One section's cases: `(name, json)`, or the whole case for `decoding`.
+fn section(section: &str) -> &'static [Value] {
+    GOLDEN[section]
         .as_array()
         .unwrap_or_else(|| panic!("no section {section:?}"))
+}
+
+fn cases(name: &str) -> impl Iterator<Item = (&'static str, &'static Value)> {
+    section(name)
         .iter()
-        .map(|case| {
-            (
-                case["name"].as_str().unwrap().to_owned(),
-                case["json"].clone(),
-            )
-        })
-        .collect()
+        .map(|case| (case["name"].as_str().unwrap(), &case["json"]))
+}
+
+/// The case `name` of a section.
+fn find(section: &str, name: &str) -> &'static Value {
+    cases(section)
+        .find(|&(n, _)| n == name)
+        .unwrap_or_else(|| panic!("no {section} case {name:?}"))
+        .1
 }
 
 /// Each case parses as `T` and serializes back to exactly its golden JSON.
 fn round_trips<T: DeserializeOwned + Serialize>(section: &str) {
     for (name, json) in cases(section) {
-        let parsed: T = serde_json::from_value(json.clone())
+        let parsed = T::deserialize(json)
             .unwrap_or_else(|e| panic!("{section} {name:?} does not parse: {e}"));
         assert_eq!(
             serde_json::to_value(&parsed).unwrap(),
-            json,
+            *json,
             "{section} {name:?}"
         );
     }
 }
 
 /// The names under `tag` across one section's cases (`ok.cmd` for a response).
-fn names(section: &str, tag: impl Fn(&Value) -> Option<&Value>) -> BTreeSet<String> {
+fn names(section: &str, tag: impl Fn(&Value) -> Option<&Value>) -> BTreeSet<&'static str> {
     cases(section)
-        .iter()
-        .filter_map(|(_, json)| tag(json)?.as_str().map(str::to_owned))
+        .filter_map(|(_, json)| tag(json)?.as_str())
         .collect()
+}
+
+/// A name list, as a set.
+fn set(names: &[&'static str]) -> BTreeSet<&'static str> {
+    names.iter().copied().collect()
 }
 
 #[test]
 fn the_file_is_this_versions() {
-    let golden = golden();
+    let golden = &*GOLDEN;
     assert_eq!(golden["schema"], "chisel-rs/control-api/v1");
     assert_eq!(golden["version"], api::VERSION);
     assert!(api::VERSIONS.contains(&api::VERSION));
@@ -77,20 +89,21 @@ fn every_event_round_trips() {
 
 #[test]
 fn every_command_has_a_request_and_a_reply() {
-    let all: BTreeSet<String> = Command::NAMES.iter().map(|&n| n.to_owned()).collect();
-    assert_eq!(names("requests", |j| j.get("cmd")), all);
-    assert_eq!(names("responses", |j| j.get("ok")?.get("cmd")), all);
+    assert_eq!(names("requests", |j| j.get("cmd")), set(Command::NAMES));
+    assert_eq!(
+        names("responses", |j| j.get("ok")?.get("cmd")),
+        set(Command::NAMES)
+    );
 }
 
 #[test]
 fn every_event_kind_has_a_case() {
-    let all: BTreeSet<String> = EventKind::NAMES.iter().map(|&n| n.to_owned()).collect();
-    assert_eq!(names("events", |j| j.get("event")), all);
+    assert_eq!(names("events", |j| j.get("event")), set(EventKind::NAMES));
 }
 
 #[test]
 fn requests_decode_or_are_refused_with_their_id() {
-    for case in golden()["decoding"].as_array().unwrap() {
+    for case in section("decoding") {
         let name = case["name"].as_str().unwrap();
         let input = case["input"].as_str().unwrap();
         match (decode_request(input.as_bytes()), case.get("request")) {
@@ -122,31 +135,19 @@ fn a_refused_version_names_the_versions_spoken() {
 #[test]
 fn responses_and_events_are_stamped_with_this_version() {
     let watch = Response::ok(5, Reply::Watch);
-    assert_eq!(serde_json::to_value(&watch).unwrap(), response("watch"));
+    assert_eq!(
+        serde_json::to_value(&watch).unwrap(),
+        *find("responses", "watch")
+    );
     let refusal = Response::error(7, ApiError::new(ErrorCode::NotFound, "not found"));
     assert_eq!(
         serde_json::to_value(&refusal).unwrap(),
-        response("a refusal")
+        *find("responses", "a refusal")
     );
-    let event: Event = serde_json::from_value(event_json("status")).unwrap();
+    let status = find("events", "status");
+    let event = Event::deserialize(status).unwrap();
     assert_eq!(
         serde_json::to_value(Event::new(event.event)).unwrap(),
-        event_json("status")
+        *status
     );
-}
-
-fn response(name: &str) -> Value {
-    find("responses", name)
-}
-
-fn event_json(name: &str) -> Value {
-    find("events", name)
-}
-
-fn find(section: &str, name: &str) -> Value {
-    cases(section)
-        .into_iter()
-        .find(|(n, _)| n == name)
-        .unwrap_or_else(|| panic!("no {section} case {name:?}"))
-        .1
 }
