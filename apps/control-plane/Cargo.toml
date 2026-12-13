@@ -22,7 +22,7 @@ name = "chisel-control-plane"
 path = "src/main.rs"
 
 [dependencies]
-axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "query", "tokio", "ws"] }
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 # One SQLite file, bundled so an install needs no system library (0023 §2.3, §8.3).
 # `fallible_uint`: times and counts are u64, refused if one ever exceeds i64.

@@ -12,6 +12,7 @@
 mod api;
 pub mod audit;
 pub mod clock;
+mod control;
 pub mod data;
 pub mod frontend;
 pub mod guards;

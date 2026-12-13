@@ -28,7 +28,10 @@ const EVENTS: &str = "/api/v1/control/events";
 const FIXTURE_FLEET: &str = "fl_7a3e";
 
 fn fixtures() -> Value {
-    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/control_api.json");
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../fixtures/control_api.json"
+    );
     serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
 }
 
@@ -80,7 +83,11 @@ async fn every_fixture_request_is_answered_over_post() {
         let cmd = json["cmd"].as_str().unwrap().to_string();
         let reply = control(&h, As::Cli(&token), json.to_string()).await;
         let answer = response(&reply);
-        assert_eq!(answer.id, json["id"].as_u64().unwrap(), "{cmd}: the id is echoed");
+        assert_eq!(
+            answer.id,
+            json["id"].as_u64().unwrap(),
+            "{cmd}: the id is echoed"
+        );
         assert_eq!(answer.v, 1, "{cmd}");
         match cmd.as_str() {
             "hello" => {
@@ -174,7 +181,11 @@ async fn fleet_commands_reach_only_the_callers_own_fleets() {
     let edge = fleet(&h, &a, "edge").await;
     h.setup("beta", "bob", &key(2)).await;
     let b = h.login("beta", "bob", &key(2)).await;
-    for fleet in [edge.as_str(), "not-an-id", "00000000000000000000000000000000"] {
+    for fleet in [
+        edge.as_str(),
+        "not-an-id",
+        "00000000000000000000000000000000",
+    ] {
         let body = json!({"v": 1, "id": 3, "cmd": "nodes.list", "fleet": fleet});
         let reply = control(&h, As::Cli(&b), body.to_string()).await;
         assert_eq!(reply.status, StatusCode::NOT_FOUND, "{fleet}");
@@ -195,7 +206,10 @@ async fn the_post_endpoint_has_the_rest_routes_guards() {
     let hello = r#"{"v":1,"id":1,"cmd":"hello"}"#;
 
     // Signed in as a CLI, with no Origin; as a browser, from the service's origin.
-    assert_eq!(control(&h, As::Cli(&cli), hello).await.status, StatusCode::OK);
+    assert_eq!(
+        control(&h, As::Cli(&cli), hello).await.status,
+        StatusCode::OK
+    );
     let reply = control(&h, As::Browser(&browser), hello).await;
     assert_eq!(reply.status, StatusCode::OK);
 
@@ -203,7 +217,10 @@ async fn the_post_endpoint_has_the_rest_routes_guards() {
     let reply = control(&h, As::Nobody, hello).await;
     assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
     let answer = response(&reply);
-    assert_eq!((answer.id, refusal(&answer).0), (1, ErrorCode::SignInRequired));
+    assert_eq!(
+        (answer.id, refusal(&answer).0),
+        (1, ErrorCode::SignInRequired)
+    );
 
     // Another Host (DNS rebinding).
     let request = axum::http::Request::builder()
@@ -215,7 +232,10 @@ async fn the_post_endpoint_has_the_rest_routes_guards() {
         .body(Body::from(hello))
         .unwrap();
     let reply = h.send(request).await;
-    assert_eq!((reply.status, reply.code()), (StatusCode::BAD_REQUEST, "bad-host"));
+    assert_eq!(
+        (reply.status, reply.code()),
+        (StatusCode::BAD_REQUEST, "bad-host")
+    );
 
     // The browser's cookie from another origin, or with no Origin (CSRF).
     for origin in [Some("https://evil.test"), None] {
@@ -276,7 +296,9 @@ async fn open_with(
     origin: Option<&str>,
     who: As<'_>,
 ) -> Result<Socket, StatusCode> {
-    let mut request = format!("ws://{addr}{EVENTS}").into_client_request().unwrap();
+    let mut request = format!("ws://{addr}{EVENTS}")
+        .into_client_request()
+        .unwrap();
     let headers = request.headers_mut();
     headers.insert(header::HOST, host.parse().unwrap());
     if let Some(origin) = origin {
@@ -393,7 +415,11 @@ async fn the_websocket_carries_requests_and_the_events_of_watched_fleets() {
     assert_eq!(next(&mut socket, Duration::from_millis(300)).await, None);
 
     // One watch per socket.
-    let again = ask(&mut socket, json!({"v": 1, "id": 6, "cmd": "watch", "fleets": []})).await;
+    let again = ask(
+        &mut socket,
+        json!({"v": 1, "id": 6, "cmd": "watch", "fleets": []}),
+    )
+    .await;
     assert_eq!(again["error"]["code"], "conflict", "{again}");
     // A refused version keeps its id here too.
     let old = ask(&mut socket, json!({"v": 2, "id": 7, "cmd": "hello"})).await;
@@ -443,7 +469,13 @@ async fn the_websocket_upgrade_checks_host_origin_and_sign_in() {
 
     // A CLI, with no Origin, and a browser from the service's origin.
     assert!(open_with(addr, HOST, None, As::Cli(&cli)).await.is_ok());
-    assert!(open(addr, As::Browser(&browser)).await.close(None).await.is_ok());
+    assert!(
+        open(addr, As::Browser(&browser))
+            .await
+            .close(None)
+            .await
+            .is_ok()
+    );
 }
 
 #[tokio::test]

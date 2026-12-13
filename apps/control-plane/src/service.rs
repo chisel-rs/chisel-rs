@@ -1,21 +1,23 @@
 //! The service: its configuration, its storage and its router.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use axum::Router;
 use axum::extract::{Request, State};
-use axum::http::{HeaderValue, header};
+use axum::http::{HeaderValue, Method, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 
 use crate::api::{self, ApiError};
 use crate::clock::Clock;
+use crate::control::{self, Published};
 use crate::data::{Sqlite, Storage};
 use crate::guards;
-use crate::ids::{secret, sha256_hex};
+use crate::ids::{SessionId, secret, sha256_hex};
 use crate::pending::Pending;
 
 /// How a service runs.
@@ -62,6 +64,13 @@ pub(crate) struct Inner {
     pub pending: Mutex<Pending>,
     /// The hash of the live set-up token, if one was issued and not yet used.
     pub setup: Mutex<Option<String>>,
+    /// The events of every fleet, for the sockets that watch them.
+    pub events: tokio::sync::broadcast::Sender<Arc<Published>>,
+    /// Moves on after every state change that succeeds, so open sockets check that their
+    /// session is still live (a sign-out, a member removed, a CA or key id revoked).
+    pub changes: tokio::sync::watch::Sender<u64>,
+    /// The open event sockets of each session.
+    pub sockets: Mutex<HashMap<SessionId, usize>>,
 }
 
 impl Inner {
@@ -134,6 +143,9 @@ impl Service {
             store: Box::new(store),
             pending: Mutex::default(),
             setup: Mutex::default(),
+            events: tokio::sync::broadcast::channel(control::EVENT_BACKLOG).0,
+            changes: tokio::sync::watch::channel(0).0,
+            sockets: Mutex::default(),
         };
         Ok(Service {
             inner: Arc::new(inner),
@@ -154,8 +166,14 @@ impl Service {
         token
     }
 
-    /// Delivers a fleet's event to the sockets watching that fleet.
-    pub fn publish(&self, _event: chisel_app::api::EventKind) {}
+    /// Delivers a fleet's event (`node.report`, `rollout` or `release`) to the sockets watching
+    /// that fleet; an event of no fleet, or of no fleet's id, goes nowhere.
+    pub fn publish(&self, event: chisel_app::api::EventKind) {
+        if let Some(published) = Published::new(event) {
+            // No socket watching is no error.
+            let _ = self.inner.events.send(Arc::new(published));
+        }
+    }
 
     /// The HTTP routes: the control API under `/api/v1`, and the frontend.
     pub fn router(&self) -> Router {
@@ -189,6 +207,8 @@ impl Service {
             .route("/api/v1/fleets", get(api::fleets).post(api::create_fleet))
             .route("/api/v1/fleets/{id}", get(api::fleet))
             .route("/api/v1/audit", get(api::audit))
+            .route("/api/v1/control", post(control::post))
+            .route("/api/v1/control/events", get(control::events))
             .fallback(api::fallback)
             .layer(middleware::from_fn_with_state(inner.clone(), guard))
             .with_state(inner)
@@ -204,11 +224,18 @@ async fn guard(State(inner): State<Arc<Inner>>, request: Request, next: Next) ->
         &inner.config.origin,
     );
     let api = request.uri().path().starts_with("/api/");
+    let changes = !matches!(
+        *request.method(),
+        Method::GET | Method::HEAD | Method::OPTIONS
+    );
     let mut response = match checked {
         Ok(()) => next.run(request).await,
         Err(guards::Refused::Host) => ApiError::bad_host().into_response(),
         Err(guards::Refused::Origin) => ApiError::bad_origin().into_response(),
     };
+    if changes && response.status().is_success() {
+        inner.changes.send_modify(|n| *n = n.wrapping_add(1));
+    }
     let headers = response.headers_mut();
     guards::add_security_headers(headers);
     if api {

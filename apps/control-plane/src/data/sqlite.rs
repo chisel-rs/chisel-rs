@@ -437,6 +437,20 @@ impl Storage for Sqlite {
         append_audit(&self.conn(), record.tenant, &event, now)
     }
 
+    fn session_live(&self, token_hash: &str, now: u64) -> Result<bool> {
+        self.conn()
+            .query_row(
+                "SELECT 1 FROM sessions \
+                 WHERE token_hash = ?1 AND revoked = 0 AND expires > ?2 \
+                 AND (idle IS NULL OR last_seen + idle > ?2)",
+                params![token_hash, now],
+                |_| Ok(()),
+            )
+            .optional()
+            .map(|found| found.is_some())
+            .map_err(storage)
+    }
+
     fn session(&self, token_hash: &str, now: u64) -> Result<Option<(TenantScope, Session)>> {
         let conn = self.conn();
         let found = conn

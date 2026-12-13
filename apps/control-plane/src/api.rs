@@ -66,7 +66,7 @@ impl ApiError {
         ApiError::new(StatusCode::NOT_FOUND, "not-found", "not found")
     }
 
-    fn sign_in_required() -> ApiError {
+    pub(crate) fn sign_in_required() -> ApiError {
         ApiError::new(
             StatusCode::UNAUTHORIZED,
             "sign-in-required",
@@ -95,6 +95,14 @@ impl ApiError {
             StatusCode::BAD_REQUEST,
             "bad-host",
             "this is not the service's host",
+        )
+    }
+
+    pub(crate) fn too_many_sockets(most: usize) -> ApiError {
+        ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too-many-sockets",
+            format!("a session holds at most {most} event sockets"),
         )
     }
 
@@ -198,29 +206,51 @@ pub(crate) struct Authed {
     client: Client,
 }
 
+/// How a request presents its session: the hash of its token, and its kind.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Credential {
+    pub token_hash: String,
+    pub kind: SessionKind,
+}
+
+impl Credential {
+    /// The credential a request carries: a CLI's bearer token, else a browser's cookie.
+    pub fn of(headers: &HeaderMap) -> Option<Credential> {
+        let (token, kind) = match guards::bearer(headers) {
+            Some(token) => (token, SessionKind::Cli),
+            None => (
+                guards::cookie(headers, SESSION_COOKIE)?,
+                SessionKind::Browser,
+            ),
+        };
+        Some(Credential {
+            token_hash: sha256_hex(token.as_bytes()),
+            kind,
+        })
+    }
+
+    /// Its live session, if it has one of its own kind; a use, which keeps a browser session
+    /// from going idle.
+    pub fn session(&self, inner: &Inner) -> Result<(TenantScope, Session), ApiError> {
+        match inner.store.session(&self.token_hash, inner.now())? {
+            Some((scope, session)) if session.kind == self.kind => Ok((scope, session)),
+            _ => Err(ApiError::sign_in_required()),
+        }
+    }
+}
+
 impl FromRequestParts<Arc<Inner>> for Authed {
     type Rejection = ApiError;
 
     async fn from_request_parts(parts: &mut Parts, inner: &Arc<Inner>) -> Result<Self, ApiError> {
         let client = Client::from_request_parts(parts, inner).await?;
-        let (token, kind) = match guards::bearer(&parts.headers) {
-            Some(token) => (token, SessionKind::Cli),
-            None => match guards::cookie(&parts.headers, SESSION_COOKIE) {
-                Some(token) => (token, SessionKind::Browser),
-                None => return Err(ApiError::sign_in_required()),
-            },
-        };
-        let found = inner
-            .store
-            .session(&sha256_hex(token.as_bytes()), inner.now())?;
-        match found {
-            Some((scope, session)) if session.kind == kind => Ok(Authed {
-                scope,
-                session,
-                client,
-            }),
-            _ => Err(ApiError::sign_in_required()),
-        }
+        let credential = Credential::of(&parts.headers).ok_or_else(ApiError::sign_in_required)?;
+        let (scope, session) = credential.session(inner)?;
+        Ok(Authed {
+            scope,
+            session,
+            client,
+        })
     }
 }
 
