@@ -19,6 +19,8 @@ use tokio::io::{
 };
 use tokio::sync::{Semaphore, mpsc};
 
+use chisel_core::fleet::push::PushOptions;
+
 use super::ops::{Ops, Reply, Request};
 
 /// The most connections served at once; more are closed unanswered.
@@ -62,10 +64,11 @@ impl Bounds {
         match request {
             Request::Watch { .. } => None,
             Request::Push { valid_for, .. } => {
+                // A `valid_for` that does not parse is refused by the push, at once.
                 let valid = valid_for
                     .as_deref()
                     .and_then(|v| chisel_core::duration::parse_duration(v).ok())
-                    .unwrap_or(Duration::from_secs(15 * 60));
+                    .unwrap_or(PushOptions::new("").valid_for);
                 Some(self.timeout.max(valid + MAX_CONFIRM))
             }
             _ => Some(self.timeout),
