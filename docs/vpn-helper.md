@@ -134,8 +134,11 @@ unprivileged side can ask for.
   the file goes through that directory's descriptor (`openat`, `renameat`, `unlinkat`). The file is
   written to a fresh file, created new (0600), then renamed over; it is read with `O_NOFOLLOW` and
   `O_NONBLOCK`, only if it is a regular file of at most 64 KiB, so a planted link, FIFO or huge file
-  is refused rather than followed, waited on or read whole. A name read back is used only if it is a
-  `--nat-out` interface or a TUN of the helper's prefix.
+  is refused rather than followed, waited on or read whole. The fresh file is synced before the
+  rename and the directory after, so a power loss leaves the old file or the new one, never an
+  empty one. A name read back is used only if it is an interface name on an `out` line (whatever
+  `--nat-out` says now: a run with NAT that crashed is undone by a start without it) or a TUN of
+  the helper's prefix on a `tun` line.
 - **When the helper goes first.** The server holds the TUN's descriptor, so a helper that crashes
   while the server runs would leave the device, its routes and its forwarding in place, unguarded
   once a restarted helper removed its table. So the server watches its connection to the helper,
