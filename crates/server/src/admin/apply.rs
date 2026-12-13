@@ -20,7 +20,7 @@ use serde_json::{Map, Value, json};
 
 use super::{Context, Hub, admit, audited, refusal};
 use crate::log::info;
-use crate::watch::watch_file;
+use chisel_core::watch::watch_file;
 
 /// The longest confirm window a request may ask for.
 const MAX_CONFIRM_SECS: u64 = 3600;

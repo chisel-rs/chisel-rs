@@ -1,9 +1,9 @@
 //! The server's user index: `--auth` plus `--authfile` (`server.go:60-77`, `users.go`).
 
 use crate::log::{debug, info};
-use crate::watch::watch_file;
 use chisel_core::log::Logger;
 use chisel_core::users::{User, parse_auth, parse_authfile};
+use chisel_core::watch::watch_file;
 use std::sync::RwLock;
 
 /// Who may connect. Empty means authentication is off and everybody may.
@@ -199,7 +199,7 @@ pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::watch::DEBOUNCE;
+    use chisel_core::watch::DEBOUNCE;
 
     /// `--auth` and `--authfile` as the server passes them.
     fn load(auth: Option<&str>, authfile: Option<&str>) -> Result<Users, String> {

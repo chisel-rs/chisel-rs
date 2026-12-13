@@ -33,7 +33,6 @@ mod status;
 mod throttle;
 mod users;
 mod vpn;
-mod watch;
 
 pub use chisel_tunnel::packet_device::{DeviceEnd, PacketDevice, packet_device};
 pub use handle::{Config, Error, Server, TlsConfig, User};

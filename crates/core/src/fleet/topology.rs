@@ -15,12 +15,12 @@ use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, RwLock};
-use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::prefix::Prefix;
+use crate::watch::watch_file;
 
 /// The admin's fleet file (0015 §3): the fleet's name and the pinned nodes, by name.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -166,7 +166,7 @@ pub enum Report {
 pub struct Topology {
     /// The fleet's name.
     pub fleet: String,
-    /// Every pinned node, in the file's order, reachable or not.
+    /// Every pinned node, in name order, reachable or not.
     pub nodes: Vec<Node>,
     /// The networks the nodes report, each with its owner.
     pub networks: Vec<Network>,
@@ -606,22 +606,7 @@ impl Fleet {
         on_reload: impl Fn(Result<(), String>) + Send + 'static,
     ) -> impl Future<Output = ()> + Send + 'static {
         let fleet = self.clone();
-        let mut seen = file_identity(&self.path);
-        async move {
-            let mut pending = false;
-            let mut tick = tokio::time::interval(Duration::from_millis(100));
-            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            loop {
-                tick.tick().await;
-                let now = file_identity(&fleet.path);
-                if now != seen {
-                    seen = now;
-                    pending = true;
-                } else if std::mem::take(&mut pending) {
-                    on_reload(fleet.reload());
-                }
-            }
-        }
+        watch_file(self.path.clone(), move || on_reload(fleet.reload()))
     }
 
     /// Asks every pinned node to describe itself, all at once, and builds the map. A node that
@@ -646,18 +631,4 @@ impl Fleet {
         }
         Topology::build(&file, &reports)
     }
-}
-
-/// What identifies the file's current content: its resolved path, inode, size and modification
-/// time. `None` when it cannot be read.
-type Identity = (PathBuf, u64, u64, Option<SystemTime>);
-
-fn file_identity(path: &Path) -> Option<Identity> {
-    let real = std::fs::canonicalize(path).ok()?;
-    let meta = std::fs::metadata(&real).ok()?;
-    #[cfg(unix)]
-    let inode = std::os::unix::fs::MetadataExt::ino(&meta);
-    #[cfg(not(unix))]
-    let inode = 0;
-    Some((real, inode, meta.len(), meta.modified().ok()))
 }

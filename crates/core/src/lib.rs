@@ -11,7 +11,8 @@
 pub mod admin;
 #[cfg(test)]
 mod build_version;
-/// Fleet admin (decision 0015): so far the signed config bundle, a library nothing serves yet.
+/// Fleet admin (decision 0015): bundles, releases, limits, plans, the generation store, and the
+/// admin's fleet file and topology model.
 #[doc(hidden)]
 pub mod fleet;
 #[doc(hidden)]
@@ -76,6 +77,8 @@ pub mod signal;
 pub mod tls;
 #[doc(hidden)]
 pub mod vpn;
+#[doc(hidden)]
+pub mod watch;
 
 /// Entry points for the `fuzz/` crate only (feature `fuzzing`); not an API.
 #[cfg(feature = "fuzzing")]

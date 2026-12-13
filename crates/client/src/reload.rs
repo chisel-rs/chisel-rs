@@ -3,26 +3,19 @@
 //! attempt, a reconnect included, uses what the files hold then; one that does not load is
 //! logged and the previous material stays.
 
-use std::path::PathBuf;
+use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::time::SystemTime;
 
 use chisel_core::log::Logger;
+use chisel_core::watch::{FileStamp, file_stamp};
 
 use crate::log::info;
 
-/// What identifies a file's content: its resolved path (a retargeted symlink changes it), inode,
-/// size and modification time. `None` when it cannot be read.
-type Stamp = Option<(PathBuf, u64, u64, Option<SystemTime>)>;
+/// A file's content stamp, `None` when it cannot be read.
+type Stamp = Option<FileStamp>;
 
 fn stamp(path: &str) -> Stamp {
-    let real = std::fs::canonicalize(path).ok()?;
-    let meta = std::fs::metadata(&real).ok()?;
-    #[cfg(unix)]
-    let inode = std::os::unix::fs::MetadataExt::ino(&meta);
-    #[cfg(not(unix))]
-    let inode = 0;
-    Some((real, inode, meta.len(), meta.modified().ok()))
+    file_stamp(Path::new(path))
 }
 
 type Loader<T> = Box<dyn Fn() -> Result<Arc<T>, String> + Send + Sync>;

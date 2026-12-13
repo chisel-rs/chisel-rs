@@ -10,7 +10,7 @@ use tokio_rustls::TlsAcceptor;
 
 use crate::handle::Trust;
 use crate::log::info;
-use crate::watch::watch_file;
+use chisel_core::watch::watch_file;
 
 /// The acceptor for `--tls-cert`/`--tls-key`, swapped whole by [`LiveTls::reload`].
 pub struct LiveTls {
