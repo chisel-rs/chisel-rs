@@ -698,7 +698,19 @@ fn connect(
     tokio::io::Lines<BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>>,
     tokio::io::WriteHalf<tokio::io::DuplexStream>,
 ) {
-    let (client, server) = tokio::io::duplex(1 << 16);
+    connect_with(ops, bounds, 1 << 16)
+}
+
+/// One socket connection to `ops` through a pipe that buffers `buffer` bytes each way.
+fn connect_with(
+    ops: &Arc<Ops>,
+    bounds: &Arc<Bounds>,
+    buffer: usize,
+) -> (
+    tokio::io::Lines<BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>>,
+    tokio::io::WriteHalf<tokio::io::DuplexStream>,
+) {
+    let (client, server) = tokio::io::duplex(buffer);
     tokio::spawn(session(server, ops.clone(), bounds.clone()));
     let (read, write) = tokio::io::split(client);
     (BufReader::new(read).lines(), write)
@@ -782,7 +794,7 @@ async fn operations_past_the_limit_are_busy_and_one_push_runs_at_a_time() {
     );
 
     let (l3, mut w3) = connect(&s.ops, &bounds);
-    send(&mut w3, r#"{"cmd":"fleet.rollback","node":"c"}"#).await;
+    send(&mut w3, r#"{"cmd":"fleet.plan","desired":{"c":{}}}"#).await;
     let (mut l4, mut w4) = connect(&s.ops, &bounds);
     tokio::time::sleep(Duration::from_millis(100)).await;
     send(&mut w4, r#"{"cmd":"fleet.describe","node":"a"}"#).await;
@@ -799,7 +811,7 @@ async fn a_request_past_its_timeout_is_answered_and_the_next_one_runs() {
     let s = setup(Fake::new().with("c", |n| n.hang = true), true);
     let bounds = Arc::new(Bounds::new(1 << 16, 4, Duration::from_millis(200)));
     let (mut lines, mut write) = connect(&s.ops, &bounds);
-    send(&mut write, r#"{"cmd":"fleet.rollback","node":"c"}"#).await;
+    send(&mut write, r#"{"cmd":"fleet.plan","desired":{"c":{}}}"#).await;
     let reply = next(&mut lines).await.unwrap();
     assert_eq!(reply["error"]["code"], "timeout", "{reply}");
     send(&mut write, r#"{"cmd":"fleet.rollback","node":"a"}"#).await;
@@ -894,4 +906,101 @@ async fn a_push_runs_to_its_end_and_records_every_node_after_its_client_goes_awa
     send(&mut write, r#"{"cmd":"fleet.push","desired":{"a":{}}}"#).await;
     let first = next(&mut lines).await.unwrap();
     assert_eq!(first["event"]["event"], "wave", "{first}");
+}
+
+#[tokio::test]
+async fn a_rollback_or_an_adopt_waits_for_no_push_it_is_busy() {
+    let s = setup(Fake::new().with("c", |n| n.hang = true), true);
+    let bounds = bounds();
+    let (mut l1, mut w1) = connect(&s.ops, &bounds);
+    send(&mut w1, r#"{"cmd":"fleet.push","desired":{"c":{}}}"#).await;
+    let wave = next(&mut l1).await.unwrap();
+    assert_eq!(
+        wave["event"]["event"], "wave",
+        "the push is running: {wave}"
+    );
+    for line in [
+        r#"{"cmd":"fleet.rollback","node":"a"}"#,
+        r#"{"cmd":"fleet.adopt","node":"a","desired":{}}"#,
+    ] {
+        let (mut lines, mut write) = connect(&s.ops, &bounds);
+        send(&mut write, line).await;
+        let reply = next(&mut lines).await.unwrap();
+        assert_eq!(reply["error"]["code"], "busy", "{line}: {reply}");
+    }
+    assert!(
+        !s.fake.calls().iter().any(|(n, _)| n == "a"),
+        "nothing reached a mid-push: {:?}",
+        s.fake.calls()
+    );
+}
+
+#[tokio::test]
+async fn watches_have_a_cap_of_their_own_and_leave_the_operations_free() {
+    let s = setup(Fake::new(), true);
+    let bounds = Arc::new(Bounds::new(1 << 16, 1, Duration::from_secs(60)).watches(2));
+    let mut watching = Vec::new();
+    for _ in 0..2 {
+        let (mut lines, mut write) = connect(&s.ops, &bounds);
+        send(&mut write, r#"{"cmd":"fleet.watch","interval":"1h"}"#).await;
+        let first = next(&mut lines).await.unwrap();
+        assert_eq!(first["event"]["event"], "node", "{first}");
+        watching.push((lines, write));
+    }
+    let (mut lines, mut write) = connect(&s.ops, &bounds);
+    send(&mut write, r#"{"cmd":"fleet.watch","interval":"1h"}"#).await;
+    let reply = next(&mut lines).await.unwrap();
+    assert_eq!(
+        reply["error"]["code"], "busy",
+        "two watches at most: {reply}"
+    );
+    send(&mut write, r#"{"cmd":"fleet.rollback","node":"a"}"#).await;
+    let reply = next(&mut lines).await.unwrap();
+    assert_eq!(
+        reply["status"], "ok",
+        "the one operation slot is not a watch's: {reply}"
+    );
+}
+
+#[tokio::test]
+async fn a_connection_that_sends_nothing_is_closed_when_idle() {
+    let s = setup(Fake::new(), true);
+    let bounds = Arc::new(
+        Bounds::new(1 << 16, 1, Duration::from_secs(60))
+            .idle(Duration::from_millis(200), Duration::from_secs(60)),
+    );
+    let (mut lines, _write) = connect(&s.ops, &bounds);
+    assert!(
+        next(&mut lines).await.is_none(),
+        "closed after its idle time"
+    );
+}
+
+#[tokio::test]
+async fn a_client_that_stops_reading_is_dropped_and_its_watch_ends() {
+    let s = setup(Fake::new(), true);
+    let bounds = Arc::new(
+        Bounds::new(1 << 16, 1, Duration::from_secs(60))
+            .watches(1)
+            .idle(Duration::from_secs(60), Duration::from_millis(200)),
+    );
+    // A pipe too small for the watch's first lines, and a client that never reads them.
+    let (_stalled, mut write) = connect_with(&s.ops, &bounds, 64);
+    send(&mut write, r#"{"cmd":"fleet.watch","interval":"1h"}"#).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let started = std::time::Instant::now();
+    loop {
+        let (mut lines, mut write) = connect(&s.ops, &bounds);
+        send(&mut write, r#"{"cmd":"fleet.watch","interval":"1h"}"#).await;
+        let first = next(&mut lines).await.unwrap();
+        if first["event"]["event"] == "node" {
+            break;
+        }
+        assert_eq!(first["error"]["code"], "busy", "{first}");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "the stalled client still holds the watch"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
