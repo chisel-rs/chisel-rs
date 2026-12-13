@@ -19,11 +19,10 @@ import re
 import unittest
 
 from script_module import load_script
-from workflow_jobs import ROOT, condition, filter_env, job, needs, workflow
+from workflow_jobs import ROOT, SKIP_QUEUE, condition, filter_env, job, needs, workflow
 from workflow_steps import steps
 
 SCRIPT = ROOT / "scripts" / "coverage-summary"
-SKIP_QUEUE = "github.event_name != 'merge_group'"
 
 
 def step_with(body, text):

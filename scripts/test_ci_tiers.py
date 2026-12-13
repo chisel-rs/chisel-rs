@@ -19,11 +19,9 @@ import re
 import unittest
 
 from script_module import load_script
-from workflow_jobs import (ROOT, STATUS_FUNCTIONS, condition, filter_env, job, jobs, needs, top,
-                           workflow)
+from workflow_jobs import (ROOT, SKIP_QUEUE, STATUS_FUNCTIONS, condition, filter_env, job, jobs,
+                           needs, top, workflow)
 from workflow_steps import steps
-
-SKIP_QUEUE = "github.event_name != 'merge_group'"
 
 # The jobs a merge group starts, per workflow: the fast gate, its path filters and the gates
 # that report the required checks.
