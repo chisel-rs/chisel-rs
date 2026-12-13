@@ -472,7 +472,11 @@ impl Tun {
             let fd = fd.clone();
             tokio::spawn(async move {
                 let mut buf = vec![0u8; 65536 + VNET_HDR_LEN];
-                while let Ok(n) = ready(&fd, Interest::READABLE, |raw| read(raw, &mut buf)).await {
+                // A read of 0 is the end: after `TunTasks::drop` the descriptor is
+                // `/dev/null`, which reads 0 at once, so reading on would spin unaborted.
+                while let Ok(n @ 1..) =
+                    ready(&fd, Interest::READABLE, |raw| read(raw, &mut buf)).await
+                {
                     let packets = if vnet {
                         // A frame that cannot be split is dropped, as a packet the engine
                         // cannot parse is.
