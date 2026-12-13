@@ -21,7 +21,7 @@ use chisel_core::fleet::push::{
     Admin, Call, CallFuture, Failure, KeySigner, Outcome, PushEvent, PushOptions, SignFuture,
     Signer, Waves,
 };
-use chisel_core::fleet::topology::{Describe, DescribeFuture, Fleet, NodeEntry};
+use chisel_core::fleet::topology::{Describe, DescribeFuture, Fleet, Route};
 use serde_json::{Map, Value, json};
 use sshsig::{key, print};
 
@@ -57,7 +57,7 @@ fn home() -> String {
 struct NoDescribe;
 
 impl Describe for NoDescribe {
-    fn describe(&self, _: &str, _: &NodeEntry) -> DescribeFuture {
+    fn describe(&self, _: &Route) -> DescribeFuture {
         Box::pin(async { Err("not asked here".to_owned()) })
     }
 }
@@ -305,7 +305,8 @@ impl Node {
 }
 
 impl Admin for Nodes {
-    fn call(&self, name: &str, _: &NodeEntry, call: Call) -> CallFuture {
+    fn call(&self, route: &Route, call: Call) -> CallFuture {
+        let name = route.name();
         let script = self.nodes.lock().unwrap()[name].script.clone();
         assert!(!script.panic, "the admin client of {name} panicked");
         if script.hang {
@@ -378,7 +379,8 @@ fn take(count: &Mutex<usize>) -> bool {
 }
 
 impl Admin for Lossy {
-    fn call(&self, name: &str, entry: &NodeEntry, call: Call) -> CallFuture {
+    fn call(&self, route: &Route, call: Call) -> CallFuture {
+        let name = route.name();
         let is_apply = matches!(call, Call::Apply { .. });
         if is_apply && take(&self.dropped) {
             if let Some(meanwhile) = self.meanwhile {
@@ -387,7 +389,7 @@ impl Admin for Lossy {
             return Box::pin(async { Err(Failure::Unreachable("connection refused".into())) });
         }
         let lose = is_apply && take(&self.lost);
-        let answer = self.nodes.call(name, entry, call);
+        let answer = self.nodes.call(route, call);
         Box::pin(async move {
             let answer = answer.await;
             if lose {
@@ -1038,11 +1040,11 @@ async fn a_lost_confirm_is_retried_within_its_window() {
     let (fleet, nodes, signer) = setup("confirm-retry", &[]);
     struct LoseFirstConfirm(Nodes, Mutex<usize>);
     impl Admin for LoseFirstConfirm {
-        fn call(&self, name: &str, entry: &NodeEntry, call: Call) -> CallFuture {
+        fn call(&self, route: &Route, call: Call) -> CallFuture {
             if matches!(call, Call::Confirm) && take(&self.1) {
                 return Box::pin(async { Err(Failure::Unreachable("connection reset".into())) });
             }
-            self.0.call(name, entry, call)
+            self.0.call(route, call)
         }
     }
     let mut options = options();
@@ -1193,4 +1195,27 @@ async fn an_applied_that_is_not_a_hash_and_a_wrong_generation_are_errors() {
         "{:?}",
         report.results[1].outcome
     );
+}
+
+#[tokio::test]
+async fn a_refusal_reaches_the_report_without_control_characters() {
+    let hostile = Script {
+        refuse_apply: refusal(Code::Invalid, "no\u{1b}[31m red\u{202e}"),
+        ..Script::default()
+    };
+    let (fleet, nodes, signer) = setup("escaped", &[("nas", hostile)]);
+    let report = fleet
+        .push(
+            Arc::new(nodes),
+            signer,
+            &desired(&["nas"]),
+            &options(),
+            |_| {},
+        )
+        .await
+        .unwrap();
+    match &report.results[0].outcome {
+        Outcome::Refused(r) => assert_eq!(r.text, "no?[31m red?"),
+        other => panic!("{other:?}"),
+    }
 }

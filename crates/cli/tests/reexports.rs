@@ -88,6 +88,16 @@ pins!(
     chisel_rs_client_vpn_tun_keeps_its_names: chisel_rs::client::vpn => Tun, TunError, TunHelper, TunTasks
 );
 
+pins!(
+    #[cfg(feature = "client")]
+    chisel_rs_client_fleet_keeps_its_names: chisel_rs::client::fleet => FleetAdmin
+);
+
+pin_fns!(
+    #[cfg(feature = "client")]
+    chisel_rs_client_fleet_keeps_its_functions: chisel_rs::client::fleet => read_answer
+);
+
 pin_fns!(
     #[cfg(feature = "client")]
     chisel_rs_client_vpn_keeps_its_functions: chisel_rs::client::vpn => packet_device
