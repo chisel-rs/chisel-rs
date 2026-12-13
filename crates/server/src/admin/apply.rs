@@ -558,29 +558,20 @@ impl Context {
                 signers,
             } => {
                 hub.store().set_release(&record).map_err(store_refusal)?;
-                *detail = Some(json!({
-                    "form": "release",
-                    "release": record.release,
-                    "root": record.root,
-                    "leaf": record.leaf,
-                    "signers": signers,
-                    "verdict": verdict,
-                }));
+                let mut audited = release_fields(&record);
+                audited["signers"] = signers.into();
+                audited["verdict"] = verdict.into();
+                *detail = Some(audited);
                 return Ok(json!({"release": record.release, "current": true}));
             }
         };
         let (seq, hash) = (generation.seq, generation.hash.as_str());
-        let mut audited = audited(seq, hash, &generation.signers, &plan);
         // The answer and the audit name a release by its number, a bundle by its `seq`.
+        let mut audited = audited(seq, hash, &generation.signers, &plan);
         let named = match &release {
             Some(record) => {
-                audited["form"] = "release".into();
-                audited["release"] = record.release.into();
-                audited["root"] = record.root.as_str().into();
-                audited["leaf"] = record.leaf.as_str().into();
-                if let Some(fields) = audited.as_object_mut() {
-                    fields.remove("seq");
-                }
+                merge(&mut audited, release_fields(record));
+                audited.as_object_mut().map(|fields| fields.remove("seq"));
                 json!({"release": record.release, "hash": hash})
             }
             None => {
@@ -687,6 +678,19 @@ impl Context {
             json!({"generation": seq, "to": to, "hash": generation.hash,
                    "confirm_secs": confirm_secs}),
         ))
+    }
+}
+
+/// What the audit records of a release part (decision 0021 §8): its form, number and root, and
+/// the node's leaf in it.
+fn release_fields(record: &store::Release) -> Value {
+    json!({"form": "release", "release": record.release, "root": record.root, "leaf": record.leaf})
+}
+
+/// `fields`' entries put into the object `into`.
+fn merge(into: &mut Value, fields: Value) {
+    if let (Some(into), Value::Object(fields)) = (into.as_object_mut(), fields) {
+        into.extend(fields);
     }
 }
 

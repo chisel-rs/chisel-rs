@@ -4,8 +4,8 @@
 //! checks the header signature both ways; and every check a node makes is refused with its code.
 //! Every private key here is made at run time.
 
-use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+#[path = "common/sshsig.rs"]
+mod sshsig;
 
 use chisel_core::fleet::bundle::{self, Bundle, Error, MAX_SIGNATURES};
 use chisel_core::fleet::release::{
@@ -14,8 +14,8 @@ use chisel_core::fleet::release::{
 use chisel_core::identities::fingerprint;
 use jiff::Timestamp;
 use russh::keys::PrivateKey;
-use russh::keys::ssh_key::private::Ed25519Keypair;
 use serde_json::{Map, Value, json};
+use sshsig::{Scratch, key, print, ssh_keygen, ssh_keygen_verify};
 
 const DOMAIN: &str = "chisel.test";
 const NODE: &str = "SHA256:node-b";
@@ -125,16 +125,6 @@ fn leaves_roots_and_proofs_match_the_fixture() {
 #[test]
 fn the_tree_of_no_leaves_is_none() {
     assert!(release::tree(&[]).is_none());
-}
-
-fn key() -> PrivateKey {
-    let mut seed = [0u8; 32];
-    getrandom::fill(&mut seed).expect("system randomness");
-    PrivateKey::from(Ed25519Keypair::from_seed(&seed))
-}
-
-fn print(key: &PrivateKey) -> String {
-    fingerprint(key.public_key())
 }
 
 /// A release of 128 for `home`, issued at 10:00 for a week, over three nodes: `NODE` and two
@@ -677,73 +667,6 @@ fn the_two_forms_never_read_as_each_other() {
     assert_eq!(release::form(&part), Some(release::Form::Release));
     assert_eq!(release::form(b"{}"), None);
     assert_eq!(release::form(b"\xff"), None);
-}
-
-/// A directory for one test's `ssh-keygen` files, removed on drop.
-struct Scratch(PathBuf);
-
-impl Scratch {
-    fn new(name: &str) -> Scratch {
-        let dir =
-            Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        Scratch(dir)
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
-
-/// Run `ssh-keygen` with `input` on stdin; its stdout, or its stderr as the error.
-fn ssh_keygen(dir: &Path, args: &[&str], input: &[u8]) -> Result<String, String> {
-    use std::io::Write;
-    let mut child = Command::new("ssh-keygen")
-        .args(args)
-        .current_dir(dir)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("OpenSSH's ssh-keygen is on PATH");
-    child.stdin.take().unwrap().write_all(input).unwrap();
-    let out = child.wait_with_output().unwrap();
-    if out.status.success() {
-        Ok(String::from_utf8(out.stdout).unwrap())
-    } else {
-        Err(String::from_utf8_lossy(&out.stderr).into_owned())
-    }
-}
-
-/// `ssh-keygen -Y verify` of `armored` over `message` for the key line `public`, in `ns`.
-fn ssh_keygen_verify(
-    dir: &Path,
-    public: &str,
-    ns: &str,
-    message: &[u8],
-    armored: &str,
-) -> Result<String, String> {
-    let key: Vec<&str> = public.split_whitespace().take(2).collect();
-    std::fs::write(dir.join("allowed"), format!("admin {}\n", key.join(" "))).unwrap();
-    std::fs::write(dir.join("message.sig"), armored).unwrap();
-    ssh_keygen(
-        dir,
-        &[
-            "-Y",
-            "verify",
-            "-f",
-            "allowed",
-            "-I",
-            "admin",
-            "-n",
-            ns,
-            "-s",
-            "message.sig",
-        ],
-        message,
-    )
 }
 
 /// `ssh-keygen -Y verify` takes the header signature in the release namespace, and refuses it
