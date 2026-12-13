@@ -344,6 +344,8 @@ pub struct NodePlan {
     pub bundle: Bundle,
     /// The node's own diff, refusals and effects.
     pub plan: Value,
+    /// The node's drift as the plan read it, while drift is tracked (0015 §11).
+    pub drift: Option<Drift>,
 }
 
 impl Fleet {
@@ -370,10 +372,21 @@ impl Fleet {
         let node = Conversation::new(admin, signer, &self.file(), name, desired, options)
             .ok_or_else(|| Failure::Refused(Refusal::new(Code::Invalid, stranger(name))))?;
         let chain = node.chain().await?;
+        let drift = self.drift_file().map(|file| {
+            judge(
+                &file.get(name),
+                &node.route.entry().fingerprint,
+                chain.seen(),
+            )
+        });
         let bundle = node.bundle(&chain, options.valid_for).await?;
         let document = seal(&bundle, chain.local)?.document;
         let plan = node.ask(Call::Plan { bundle: document }).await?;
-        Ok(NodePlan { bundle, plan })
+        Ok(NodePlan {
+            bundle,
+            plan,
+            drift,
+        })
     }
 
     /// Pushes `desired` to each of its nodes, in waves (0015 §11), telling `on` as it goes. A
@@ -562,6 +575,16 @@ struct Chain {
     local: Option<Digest>,
 }
 
+impl Chain {
+    /// The hashes the node gave, for the drift check.
+    fn seen(&self) -> Observed {
+        Observed {
+            applied: self.applied.as_deref().and_then(Digest::parse),
+            local: self.local,
+        }
+    }
+}
+
 /// How the push to one node ended, and what it put in force there.
 struct Ended {
     outcome: Outcome,
@@ -748,10 +771,7 @@ impl Conversation {
     /// drifted from the record, or nothing records what is in force there (0015 §11).
     fn drifted(&self, chain: &Chain) -> Option<Refusal> {
         let record = self.record.as_ref()?;
-        let seen = Observed {
-            applied: chain.applied.as_deref().and_then(Digest::parse),
-            local: chain.local,
-        };
+        let seen = chain.seen();
         let drift = judge(record, &self.route.entry().fingerprint, seen);
         refusal(&drift, seen.applied)
     }

@@ -29,10 +29,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use super::MAX_TEXT;
+use super::limits::Ceiling;
+use super::plan::{Change, Current, plan};
 use super::push::{Admin, Call, Failure, ask, stranger};
 use super::release::Digest;
 use super::topology::{Fleet, is_name, is_node_id};
-use crate::admin::{Code, Refusal};
+use crate::admin::{Code, Refusal, SCOPES};
 use crate::control::safe_text;
 use crate::fsperm::replace_private;
 use crate::watch::{FileStamp, file_stamp, watch_file_since};
@@ -90,9 +92,81 @@ pub struct NodeDrift {
 pub struct Adopted {
     /// What is now recorded for it.
     pub pushed: Pushed,
-    /// The pushed config the node has in force (`config.get`'s `fleet`): the base of the next
-    /// desired config.
-    pub config: Map<String, Value>,
+    /// The pushed config the node says it has in force (`config.get`'s `fleet`).
+    pub config: Claimed,
+}
+
+/// A config a node claims to have in force: untrusted input. Adopt checks that a bundle could
+/// carry it within the admin's ceiling, but nothing ties it to the bundle hash the node reports
+/// (`config.get` does not return the signed bundle), so a tool shows it as a [`diff`](Claimed::diff)
+/// against what the admin wants, never takes it as the next config unseen.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Claimed(Map<String, Value>);
+
+impl Claimed {
+    /// What `desired` changes from the claim, path by path (`identities.ops.mappings.max`), in
+    /// path order; a path one side leaves out is null there.
+    pub fn diff(&self, desired: &Map<String, Value>) -> Vec<Change> {
+        let mut changes = Vec::new();
+        diff_into(&mut changes, "", &self.0, desired);
+        changes
+    }
+
+    /// The claim as the node gave it, unverified: for a tool that shows it, not one that signs it.
+    pub fn unverified(&self) -> &Map<String, Value> {
+        &self.0
+    }
+}
+
+/// The changes from `from` to `to` under `prefix`, objects compared field by field.
+fn diff_into(
+    out: &mut Vec<Change>,
+    prefix: &str,
+    from: &Map<String, Value>,
+    to: &Map<String, Value>,
+) {
+    let keys: std::collections::BTreeSet<&String> = from.keys().chain(to.keys()).collect();
+    for key in keys {
+        let path = if prefix.is_empty() {
+            key.clone()
+        } else {
+            format!("{prefix}.{key}")
+        };
+        match (from.get(key), to.get(key)) {
+            (Some(Value::Object(a)), Some(Value::Object(b))) => diff_into(out, &path, a, b),
+            (a, b) if a != b => out.push(Change {
+                path,
+                from: a.cloned().unwrap_or(Value::Null),
+                to: b.cloned().unwrap_or(Value::Null),
+            }),
+            _ => {}
+        }
+    }
+}
+
+/// Why `config`, claimed by a node whose own config is `local`, is not one a bundle could carry
+/// within `ceiling`, if it is not: the planner's schema, grammar and ceiling checks, with every
+/// scope.
+fn unfit(local: &Value, config: &Map<String, Value>, ceiling: &Ceiling) -> Option<String> {
+    let fleet = Map::new();
+    let current = Current {
+        local,
+        fleet: &fleet,
+        listen: None,
+        login: "",
+    };
+    let scopes: Vec<String> = SCOPES.iter().map(|s| (*s).to_owned()).collect();
+    let planned = match plan(&current, config, &scopes, ceiling) {
+        Ok(planned) => planned,
+        Err(error) => return Some(error),
+    };
+    let refused: Vec<String> = planned
+        .refused
+        .iter()
+        .filter(|r| matches!(r.code, Code::Invalid | Code::Limit))
+        .map(|r| format!("{}: {}", r.path, r.reason))
+        .collect();
+    (!refused.is_empty()).then(|| refused.join("; "))
 }
 
 /// What one node's `config.get` says, read strictly.
@@ -411,11 +485,14 @@ impl Fleet {
 
     /// Adopts node `name`'s config (0015 §11): what it has in force now is recorded as what
     /// the admin last pushed, so the node is in sync and the next plan builds on it. Its
-    /// `config.get` is asked for at most `call_timeout`.
+    /// `config.get` is asked for at most `call_timeout`. The pushed config it claims must be one
+    /// a bundle could carry within `ceiling` (the admin's ceiling for the node), or nothing is
+    /// recorded; it comes back as a [`Claimed`].
     pub async fn adopt(
         &self,
         admin: Arc<dyn Admin>,
         name: &str,
+        ceiling: &Ceiling,
         call_timeout: Duration,
     ) -> Result<Adopted, Failure> {
         let drift = self.drift_file().ok_or_else(|| Failure::Error(off()))?;
@@ -434,13 +511,23 @@ impl Fleet {
                 ));
             }
         };
+        let local = answer.get("config").unwrap_or(&Value::Null);
+        if let Some(why) = unfit(local, &config, ceiling) {
+            return Err(Failure::Error(safe_text(
+                &format!("the node's pushed config is not one to adopt: {why}"),
+                MAX_TEXT,
+            )));
+        }
         let pushed = Pushed {
             id: route.entry().fingerprint.clone(),
             bundle: seen.applied,
             local: seen.local.expect("read gives a local hash"),
         };
         drift.record(name, pushed.clone()).map_err(Failure::Error)?;
-        Ok(Adopted { pushed, config })
+        Ok(Adopted {
+            pushed,
+            config: Claimed(config),
+        })
     }
 }
 
