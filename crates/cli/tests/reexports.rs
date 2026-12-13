@@ -75,7 +75,7 @@ pin_fns!(
 
 pins!(
     #[cfg(feature = "client")]
-    chisel_rs_client_keeps_its_names: chisel_rs::client => Client, Config, Error, Extensions, Hop, IdentityData, Mapping, MappingError, MappingLimits, MappingState, MappingStats, Negotiated, TlsConfig
+    chisel_rs_client_keeps_its_names: chisel_rs::client => Client, Config, Error, Extensions, Hop, IdentityData, Mapping, MappingError, MappingLimits, MappingState, MappingStats, Negotiated, Status, StatusChanges, TlsConfig
 );
 
 pins!(
