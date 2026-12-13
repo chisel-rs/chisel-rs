@@ -717,8 +717,36 @@ pub(crate) mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// crs-rqvn review: a run with NAT that crashed, then a start without `--allow-nat`: the
+    /// interface it switched on is switched back, not left forwarding with no guard and no note.
+    #[test]
+    fn a_start_without_nat_undoes_a_crashed_run_with_nat() {
+        let dir = state_dir("nat-then-none");
+        let state = dir.join("nat-state");
+        let fake = Fake::default();
+        let host = Arc::new(Host::new(Some(state.clone())));
+        let (helper, handle) = connect_to(allowing_nat(), host, fake.clone());
+        let _fd = helper.open_tun("chisel0", 1400).unwrap();
+        helper
+            .nat("chisel0", cidr("100.64.0.0/16"), "eth0")
+            .unwrap();
+        std::mem::forget(helper);
+        drop(handle);
+        assert!(fake.forwarding.lock().unwrap().contains("eth0"));
+        let mut after = fake.clone();
+        Host::new(Some(state.clone()))
+            .cleanup(&allowing_me(), &mut after)
+            .unwrap();
+        assert!(fake.forwarding.lock().unwrap().is_empty());
+        assert_eq!(*fake.rules.lock().unwrap(), Rules::default());
+        assert!(!state.exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     /// crs-rqvn review: a name read back from the state file is used only if this helper could
-    /// have written it: an outgoing interface of `--nat-out`, or a TUN of its prefix.
+    /// have written it: an interface name for `out` (whatever `--nat-out` says now: the
+    /// directory is the helper's own, and an earlier run may have had another), a TUN of its
+    /// prefix for `tun`.
     #[test]
     fn startup_cleanup_switches_back_only_names_the_policy_allows() {
         let dir = state_dir("names");
@@ -736,7 +764,14 @@ pub(crate) mod tests {
             .filter(|c| c.starts_with("forwarding"))
             .cloned()
             .collect();
-        assert_eq!(switched, ["forwarding eth0 off", "forwarding chisel3 off"]);
+        assert_eq!(
+            switched,
+            [
+                "forwarding wlan0 off",
+                "forwarding eth0 off",
+                "forwarding chisel3 off"
+            ]
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 
