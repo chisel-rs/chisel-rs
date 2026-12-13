@@ -4,7 +4,9 @@
 //! wrong node or unsigned is refused here as it would be there. Every private key is made at run
 //! time.
 
+// Only the run-time keys of the shared helpers are used here.
 #[path = "common/sshsig.rs"]
+#[allow(dead_code)]
 mod sshsig;
 
 use std::collections::BTreeMap;
@@ -176,9 +178,14 @@ impl Nodes {
             })),
             Call::Plan { bundle } => {
                 let bundle = node.verify(&bundle, &self.signer)?;
-                Ok(json!({"ok": true, "diff": [{"path": "vpn.allow", "to": bundle.body.config["vpn"]["allow"]}], "refused": [], "effects": []}))
+                Ok(
+                    json!({"ok": true, "diff": [{"path": "vpn.allow", "to": bundle.body.config["vpn"]["allow"]}], "refused": [], "effects": []}),
+                )
             }
-            Call::Apply { bundle, confirm_secs } => {
+            Call::Apply {
+                bundle,
+                confirm_secs,
+            } => {
                 if let Some(refusal) = node.script.refuse_apply.clone() {
                     return Err(Failure::Refused(refusal));
                 }
@@ -251,7 +258,7 @@ fn desired(names: &[&str]) -> BTreeMap<String, Map<String, Value>> {
     names
         .iter()
         .map(|n| {
-            let config = json!({"vpn": {"allow": [format!("10.99.0.0/24")]}, "for": n});
+            let config = json!({"vpn": {"allow": ["10.99.0.0/24"]}, "for": n});
             (n.to_string(), config.as_object().unwrap().clone())
         })
         .collect()
@@ -286,7 +293,11 @@ fn waves_read_counts_then_rest() {
         vec![2, 3],
         "without rest, the nodes left go last"
     );
-    assert_eq!(Waves::default().split(3), vec![3], "the default is one wave");
+    assert_eq!(
+        Waves::default().split(3),
+        vec![3],
+        "the default is one wave"
+    );
     for bad in ["", "0", "1,,2", "rest,1", "a", "-1", "1,rest,rest", " 1"] {
         assert!(Waves::parse(bad).is_err(), "{bad:?} is refused");
     }
@@ -332,10 +343,19 @@ async fn plan_signs_a_bundle_on_the_nodes_own_chain_and_changes_nothing() {
 async fn plan_of_a_node_not_in_the_fleet_file_is_refused_before_any_call() {
     let (fleet, nodes, signer) = setup("plan-unknown", &[]);
     let error = fleet
-        .plan(Arc::new(nodes.clone()), signer, "ghost", &Map::new(), &options())
+        .plan(
+            Arc::new(nodes.clone()),
+            signer,
+            "ghost",
+            &Map::new(),
+            &options(),
+        )
         .await
         .expect_err("refused");
-    assert!(matches!(error, Failure::Refused(ref r) if r.code == Code::Invalid), "{error:?}");
+    assert!(
+        matches!(error, Failure::Refused(ref r) if r.code == Code::Invalid),
+        "{error:?}"
+    );
     assert!(nodes.calls().is_empty());
 }
 
@@ -369,7 +389,13 @@ async fn push_applies_one_signed_bundle_per_node() {
 async fn push_of_a_node_not_in_the_fleet_file_is_refused_before_any_call() {
     let (fleet, nodes, signer) = setup("push-unknown", &[]);
     let error = fleet
-        .push(Arc::new(nodes.clone()), signer, &desired(&["nas", "ghost"]), &options(), |_| {})
+        .push(
+            Arc::new(nodes.clone()),
+            signer,
+            &desired(&["nas", "ghost"]),
+            &options(),
+            |_| {},
+        )
         .await
         .expect_err("refused");
     assert!(error.contains("ghost"), "{error}");
@@ -389,7 +415,13 @@ async fn a_confirm_window_is_confirmed_and_a_refused_confirm_is_a_roll_back() {
     };
     let (fleet, nodes, signer) = setup("confirm", &[("gw-a", confirmed), ("nas", lost)]);
     let report = fleet
-        .push(Arc::new(nodes.clone()), signer, &desired(&["gw-a", "nas"]), &options(), |_| {})
+        .push(
+            Arc::new(nodes.clone()),
+            signer,
+            &desired(&["gw-a", "nas"]),
+            &options(),
+            |_| {},
+        )
         .await
         .unwrap();
     assert_eq!(
@@ -414,7 +446,13 @@ async fn the_confirm_window_asked_for_is_sent_with_the_apply() {
     let mut options = options();
     options.confirm_secs = Some(30);
     let report = fleet
-        .push(Arc::new(nodes.clone()), signer, &desired(&["nas"]), &options, |_| {})
+        .push(
+            Arc::new(nodes.clone()),
+            signer,
+            &desired(&["nas"]),
+            &options,
+            |_| {},
+        )
         .await
         .unwrap();
     assert_eq!(
@@ -435,7 +473,13 @@ async fn a_held_apply_is_pending_and_not_a_failure() {
     };
     let (fleet, nodes, signer) = setup("pending", &[("nas", held)]);
     let report = fleet
-        .push(Arc::new(nodes.clone()), signer, &desired(&["nas"]), &options(), |_| {})
+        .push(
+            Arc::new(nodes.clone()),
+            signer,
+            &desired(&["nas"]),
+            &options(),
+            |_| {},
+        )
         .await
         .unwrap();
     assert_eq!(report.results[0].outcome, Outcome::Pending);
@@ -466,13 +510,22 @@ async fn waves_run_in_order_and_each_finishes_before_the_next_starts() {
             _ => None,
         })
         .collect();
-    assert_eq!(waves, [vec!["pi"], vec!["lab-b", "laptop"], vec!["gw-a", "nas"]]);
-    let waves_of: BTreeMap<&str, usize> =
-        report.results.iter().map(|r| (r.name.as_str(), r.wave)).collect();
+    assert_eq!(
+        waves,
+        [vec!["pi"], vec!["lab-b", "laptop"], vec!["gw-a", "nas"]]
+    );
+    let waves_of: BTreeMap<&str, usize> = report
+        .results
+        .iter()
+        .map(|r| (r.name.as_str(), r.wave))
+        .collect();
     let mut last_wave = 0;
     for (name, _) in nodes.calls() {
         let wave = waves_of[name.as_str()];
-        assert!(wave >= last_wave, "a call to {name} of wave {wave} after wave {last_wave}");
+        assert!(
+            wave >= last_wave,
+            "a call to {name} of wave {wave} after wave {last_wave}"
+        );
         last_wave = wave;
     }
     assert_eq!(
@@ -513,9 +566,17 @@ async fn a_failed_canary_stops_the_later_waves_with_stop_on_failure() {
     );
     for later in &report.results[1..] {
         assert_eq!(later.outcome, Outcome::Skipped, "{}", later.name);
-        assert!(nodes.calls_to(&later.name).is_empty(), "{} never asked", later.name);
+        assert!(
+            nodes.calls_to(&later.name).is_empty(),
+            "{} never asked",
+            later.name
+        );
     }
-    assert!(events.iter().any(|e| matches!(e, PushEvent::Stopped { wave: 0, .. })));
+    assert!(
+        events
+            .iter()
+            .any(|e| matches!(e, PushEvent::Stopped { wave: 0, .. }))
+    );
 }
 
 #[tokio::test]
@@ -528,7 +589,13 @@ async fn without_stop_on_failure_the_later_waves_go_on() {
     let mut options = options();
     options.waves = Waves::parse("1,rest").unwrap();
     let report = fleet
-        .push(Arc::new(nodes.clone()), signer, &desired(&["nas", "pi"]), &options, |_| {})
+        .push(
+            Arc::new(nodes.clone()),
+            signer,
+            &desired(&["nas", "pi"]),
+            &options,
+            |_| {},
+        )
         .await
         .unwrap();
     assert_eq!(report.stopped, None);
@@ -543,13 +610,25 @@ async fn an_unreachable_node_is_retried_until_it_answers() {
     };
     let (fleet, nodes, signer) = setup("retry", &[("nas", flaky)]);
     let report = fleet
-        .push(Arc::new(nodes.clone()), signer, &desired(&["nas"]), &options(), |_| {})
+        .push(
+            Arc::new(nodes.clone()),
+            signer,
+            &desired(&["nas"]),
+            &options(),
+            |_| {},
+        )
         .await
         .unwrap();
     assert!(matches!(report.results[0].outcome, Outcome::Applied { .. }));
     assert_eq!(
         nodes.calls_to("nas"),
-        ["config.get", "config.get", "config.get", "config.get", "apply"]
+        [
+            "config.get",
+            "config.get",
+            "config.get",
+            "config.get",
+            "apply"
+        ]
     );
 }
 
@@ -564,7 +643,13 @@ async fn an_unreachable_node_expires_with_its_bundle_and_is_never_applied() {
     options.valid_for = Duration::from_millis(150);
     let started = std::time::Instant::now();
     let report = fleet
-        .push(Arc::new(nodes.clone()), signer, &desired(&["nas"]), &options, |_| {})
+        .push(
+            Arc::new(nodes.clone()),
+            signer,
+            &desired(&["nas"]),
+            &options,
+            |_| {},
+        )
         .await
         .unwrap();
     assert!(
@@ -574,7 +659,10 @@ async fn an_unreachable_node_expires_with_its_bundle_and_is_never_applied() {
     );
     assert!(report.results[0].outcome.failed());
     assert!(started.elapsed() >= Duration::from_millis(150));
-    assert!(started.elapsed() < Duration::from_secs(5), "it stops at the deadline");
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "it stops at the deadline"
+    );
     assert!(!nodes.calls_to("nas").contains(&"apply"));
     assert!(nodes.calls_to("nas").len() > 1, "it was retried");
 }
@@ -625,7 +713,13 @@ async fn a_malformed_config_get_is_an_error_and_a_long_refusal_is_cut() {
     };
     let (fleet, nodes, signer) = setup("bounded", &[("gw-a", malformed), ("nas", wordy)]);
     let report = fleet
-        .push(Arc::new(nodes.clone()), signer, &desired(&["gw-a", "nas"]), &options(), |_| {})
+        .push(
+            Arc::new(nodes.clone()),
+            signer,
+            &desired(&["gw-a", "nas"]),
+            &options(),
+            |_| {},
+        )
         .await
         .unwrap();
     assert!(
