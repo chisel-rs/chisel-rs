@@ -377,6 +377,30 @@ async fn closes(socket: &mut Socket, wait: Duration) -> bool {
     }
 }
 
+/// The close code of an accepted socket the service closes at once: its very first frame must
+/// be the close, with nothing (no answer, no event) before it.
+async fn closed_at_once(socket: &mut Socket) -> u16 {
+    match tokio::time::timeout(Duration::from_secs(3), socket.next()).await {
+        Ok(Some(Ok(Message::Close(Some(frame))))) => frame.code.into(),
+        other => panic!("expected a close frame first, got {other:?}"),
+    }
+}
+
+/// The close code the service sends within `wait`, skipping any answers and events before it.
+async fn close_code(socket: &mut Socket, wait: Duration) -> Option<u16> {
+    let deadline = tokio::time::Instant::now() + wait;
+    loop {
+        match tokio::time::timeout_at(deadline, socket.next()).await {
+            Ok(Some(Ok(Message::Close(Some(frame))))) => return Some(frame.code.into()),
+            Ok(Some(Ok(Message::Close(None)) | Err(_)) | None) | Err(_) => return None,
+            Ok(Some(Ok(_))) => continue,
+        }
+    }
+}
+
+/// The application close code for a session over its socket limit (B-519).
+const CLOSE_TOO_MANY_SOCKETS: u16 = 4029;
+
 #[tokio::test]
 async fn the_websocket_carries_requests_and_the_events_of_watched_fleets() {
     let (h, token) = alpha().await;
@@ -472,9 +496,22 @@ async fn the_websocket_upgrade_checks_host_origin_and_sign_in() {
     // Another Host (DNS rebinding).
     let rebound = open_with(addr, "evil.test", Some(ORIGIN), As::Browser(&browser)).await;
     assert_eq!(rebound.err(), Some(StatusCode::BAD_REQUEST));
-    // Not signed in.
-    let nobody = open_with(addr, HOST, Some(ORIGIN), As::Nobody).await;
-    assert_eq!(nobody.err(), Some(StatusCode::UNAUTHORIZED));
+    // Not signed in, from another origin: still refused before the upgrade, for Origin.
+    let cross = open_with(addr, HOST, Some("https://evil.test"), As::Nobody).await;
+    assert_eq!(cross.err(), Some(StatusCode::FORBIDDEN));
+    // Not signed in, or with a session that is not live, from the service's origin: accepted,
+    // then closed with policy (1008), so a browser can tell it from a lost connection.
+    let mut nobody = open_with(addr, HOST, Some(ORIGIN), As::Nobody)
+        .await
+        .expect("accepted, then closed");
+    assert_eq!(closed_at_once(&mut nobody).await, 1008);
+    let mut stale = open_with(addr, HOST, Some(ORIGIN), As::Browser("not-a-session"))
+        .await
+        .expect("accepted, then closed");
+    assert_eq!(closed_at_once(&mut stale).await, 1008);
+    // A plain GET, not an upgrade, keeps its HTTP answer.
+    let plain = h.call(Method::GET, EVENTS, As::Nobody, None).await;
+    assert_eq!(plain.status, StatusCode::UNAUTHORIZED, "{}", plain.body);
 
     // A CLI, with no Origin, and a browser from the service's origin.
     assert!(open_with(addr, HOST, None, As::Cli(&cli)).await.is_ok());
@@ -490,28 +527,70 @@ async fn the_websocket_upgrade_checks_host_origin_and_sign_in() {
 #[tokio::test]
 async fn a_session_holds_at_most_four_websockets() {
     let (h, cli) = alpha().await;
+    let edge = fleet(&h, &cli, "edge").await;
     let other = h.login("alpha", "ann", &key(1)).await;
     let addr = serve(&h).await;
     let mut held = Vec::new();
     for _ in 0..4 {
-        held.push(open(addr, As::Cli(&cli)).await);
+        let mut socket = open(addr, As::Cli(&cli)).await;
+        let answer = ask(
+            &mut socket,
+            json!({"v": 1, "id": 1, "cmd": "watch", "fleets": [edge]}),
+        )
+        .await;
+        assert_eq!(answer["ok"]["cmd"], "watch", "{answer}");
+        held.push(socket);
     }
-    let fifth = open_with(addr, HOST, Some(ORIGIN), As::Cli(&cli)).await;
-    assert_eq!(fifth.err(), Some(StatusCode::TOO_MANY_REQUESTS));
+    // The fifth is accepted, then closed with the application code for the limit; the tenant's
+    // events published meanwhile never reach it, and it takes no place.
+    let release = fixtures()["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["json"]["event"] == "release")
+        .map(|e| with_fleet(&e["json"], &edge))
+        .unwrap();
+    for _ in 0..3 {
+        let mut fifth = open_with(addr, HOST, Some(ORIGIN), As::Cli(&cli))
+            .await
+            .expect("accepted, then closed");
+        let published: Event = serde_json::from_value(release.clone()).unwrap();
+        h.service.publish(published.event);
+        assert_eq!(closed_at_once(&mut fifth).await, CLOSE_TOO_MANY_SOCKETS);
+    }
     // Another session of the same operator has its own four.
-    let _theirs = open(addr, As::Cli(&other)).await;
+    let mut theirs = open(addr, As::Cli(&other)).await;
+    let hello = ask(&mut theirs, json!({"v": 1, "id": 1, "cmd": "hello"})).await;
+    assert_eq!(hello["ok"]["cmd"], "hello");
 
-    // Closing one frees its place.
+    // Closing one frees exactly one place.
     held.pop().unwrap().close(None).await.unwrap();
     let mut reopened = None;
     for _ in 0..50 {
-        if let Ok(socket) = open_with(addr, HOST, Some(ORIGIN), As::Cli(&cli)).await {
+        let mut socket = open(addr, As::Cli(&cli)).await;
+        let probe = json!({"v": 1, "id": 2, "cmd": "hello"});
+        socket
+            .send(Message::Text(probe.to_string().into()))
+            .await
+            .unwrap();
+        if next_or_close(&mut socket).await.is_some() {
             reopened = Some(socket);
             break;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert!(reopened.is_some(), "a closed socket frees its place");
+    let mut sixth = open(addr, As::Cli(&cli)).await;
+    assert_eq!(closed_at_once(&mut sixth).await, CLOSE_TOO_MANY_SOCKETS);
+}
+
+/// The next text message, or `None` if the service closes the socket first.
+async fn next_or_close(socket: &mut Socket) -> Option<Value> {
+    match tokio::time::timeout(Duration::from_secs(3), socket.next()).await {
+        Ok(Some(Ok(Message::Text(text)))) => Some(serde_json::from_str(&text).unwrap()),
+        Ok(Some(Ok(Message::Close(_)) | Err(_)) | None) => None,
+        other => panic!("expected an answer or a close, got {other:?}"),
+    }
 }
 
 #[tokio::test]
@@ -525,7 +604,10 @@ async fn signing_out_closes_the_sessions_websockets() {
         .call(Method::POST, "/api/v1/logout", As::Cli(&cli), None)
         .await;
     assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
-    assert!(closes(&mut ours, Duration::from_secs(3)).await);
+    assert_eq!(
+        close_code(&mut ours, Duration::from_secs(3)).await,
+        Some(1008)
+    );
     // Another session's socket stays open.
     let hello = ask(&mut theirs, json!({"v": 1, "id": 1, "cmd": "hello"})).await;
     assert_eq!(hello["ok"]["cmd"], "hello");
@@ -538,7 +620,10 @@ async fn an_expired_session_loses_its_websocket() {
     let mut socket = open(addr, As::Cli(&cli)).await;
     // A CLI session lasts 12 hours.
     h.clock.advance(12 * 3600 + 1);
-    assert!(closes(&mut socket, Duration::from_secs(8)).await);
+    assert_eq!(
+        close_code(&mut socket, Duration::from_secs(8)).await,
+        Some(1008)
+    );
 }
 
 #[tokio::test]
@@ -547,7 +632,11 @@ async fn a_message_over_the_size_bound_closes_the_websocket() {
     let addr = serve(&h).await;
     let mut socket = open(addr, As::Cli(&cli)).await;
     let _ = socket.send(Message::Text(oversized().into())).await;
-    assert!(closes(&mut socket, Duration::from_secs(3)).await);
+    // Message too big (1009), not a bare drop a browser reads as a lost connection.
+    assert_eq!(
+        close_code(&mut socket, Duration::from_secs(3)).await,
+        Some(1009)
+    );
 }
 
 #[tokio::test]

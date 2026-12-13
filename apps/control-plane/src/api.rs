@@ -98,14 +98,6 @@ impl ApiError {
         )
     }
 
-    pub(crate) fn too_many_sockets(most: usize) -> ApiError {
-        ApiError::new(
-            StatusCode::TOO_MANY_REQUESTS,
-            "too-many-sockets",
-            format!("a session holds at most {most} event sockets"),
-        )
-    }
-
     pub(crate) fn bad_origin() -> ApiError {
         ApiError::new(
             StatusCode::FORBIDDEN,

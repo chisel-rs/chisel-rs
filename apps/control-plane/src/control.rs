@@ -49,6 +49,12 @@ pub(crate) const EVENT_BACKLOG: usize = 1024;
 /// How often an open socket checks that its session has not expired or gone idle. A revocation
 /// is noticed at once: every state change that succeeds wakes the sockets ([`Inner::changes`]).
 const RECHECK: Duration = Duration::from_secs(5);
+/// The application close code (4000-4999) for a socket over its session's [`MAX_SOCKETS`]: 4000
+/// plus HTTP's 429, so a browser, which sees no status for a refused upgrade, can tell it.
+const CLOSE_TOO_MANY_SOCKETS: u16 = 4029;
+/// How long a socket that the service closes waits for the peer's close before it drops the
+/// connection, so a message still in flight cannot reset it before the peer reads the close.
+const CLOSE_WAIT: Duration = Duration::from_secs(1);
 
 /// Where the events are.
 const EVENTS_PATH: &str = "/api/v1/control/events";
@@ -296,8 +302,12 @@ impl Drop for Slot {
     }
 }
 
-/// `GET /api/v1/control/events`: the upgrade, once `Origin`, the session and the socket bound
-/// allow it.
+/// `GET /api/v1/control/events`: the upgrade. `Host` (the service's middleware) and `Origin`
+/// are refused with an HTTP error before it, so a page on another origin never gets a socket.
+/// A browser sees no status for a refused upgrade, so the refusals after those are an accepted
+/// socket closed at once with a code it can read: a session that is not live with policy
+/// (1008), one over its socket bound with [`CLOSE_TOO_MANY_SOCKETS`] ([`Closing`]). Such a socket
+/// takes no place and is sent nothing but its close.
 pub(crate) async fn events(
     State(inner): State<Arc<Inner>>,
     headers: HeaderMap,
@@ -306,24 +316,28 @@ pub(crate) async fn events(
     if guards::check_origin(&headers, &inner.config.origin).is_err() {
         return api::ApiError::bad_origin().into_response();
     }
-    let Some(credential) = Credential::of(&headers) else {
-        return api::ApiError::sign_in_required().into_response();
-    };
-    let session = match credential.session(&inner) {
-        Ok((_, session)) => session,
-        Err(e) => return e.into_response(),
-    };
+    let signed_in = Credential::of(&headers)
+        .ok_or_else(api::ApiError::sign_in_required)
+        .and_then(|credential| Ok((credential.session(&inner)?.1, credential)));
     let upgrade = match upgrade {
-        Ok(upgrade) => upgrade,
-        Err(rejection) => return rejection.into_response(),
+        Ok(upgrade) => upgrade
+            .max_message_size(MAX_MESSAGE)
+            .max_frame_size(MAX_MESSAGE),
+        // Not an upgrade: a plain HTTP answer, the session's refusal first.
+        Err(rejection) => {
+            return match signed_in {
+                Err(e) => e.into_response(),
+                Ok(_) => rejection.into_response(),
+            };
+        }
+    };
+    let Ok((session, credential)) = signed_in else {
+        return upgrade.on_upgrade(|socket| close(socket, Closing::SignIn));
     };
     let Some(slot) = Slot::claim(&inner, session.id) else {
-        return api::ApiError::too_many_sockets(MAX_SOCKETS).into_response();
+        return upgrade.on_upgrade(|socket| close(socket, Closing::TooManySockets));
     };
-    upgrade
-        .max_message_size(MAX_MESSAGE)
-        .max_frame_size(MAX_MESSAGE)
-        .on_upgrade(move |socket| run(inner, socket, credential, slot))
+    upgrade.on_upgrade(move |socket| run(inner, socket, credential, slot))
 }
 
 /// What a socket watches, once it has asked.
@@ -405,13 +419,66 @@ async fn next_event(
     }
 }
 
-/// Closes a socket with a reason.
-async fn close(mut socket: WebSocket, code: u16, reason: &'static str) {
-    let frame = CloseFrame {
-        code,
-        reason: reason.into(),
-    };
-    let _ = socket.send(Message::Close(Some(frame))).await;
+/// Why the service closes a socket: every close code it sends, and the reason with it (B-519).
+#[derive(Clone, Copy, Debug)]
+enum Closing {
+    /// The upgrade came with no live session.
+    SignIn,
+    /// The session already holds [`MAX_SOCKETS`].
+    TooManySockets,
+    /// A message over [`MAX_MESSAGE`].
+    TooBig,
+    /// The session was signed out, revoked, expired or went idle.
+    SessionEnded,
+    /// The socket fell [`EVENT_BACKLOG`] events behind.
+    FellBehind,
+}
+
+impl Closing {
+    fn frame(self) -> CloseFrame {
+        let (code, reason) = match self {
+            Closing::SignIn => (close_code::POLICY, "sign in first".to_string()),
+            Closing::TooManySockets => (
+                CLOSE_TOO_MANY_SOCKETS,
+                format!("a session holds at most {MAX_SOCKETS} sockets"),
+            ),
+            Closing::TooBig => (
+                close_code::SIZE,
+                format!("a message is at most {MAX_MESSAGE} bytes"),
+            ),
+            Closing::SessionEnded => (close_code::POLICY, "the session ended".to_string()),
+            Closing::FellBehind => (
+                close_code::AGAIN,
+                "the socket fell behind; open it again".to_string(),
+            ),
+        };
+        CloseFrame {
+            code,
+            reason: reason.into(),
+        }
+    }
+}
+
+/// Closes a socket, saying why, and waits up to [`CLOSE_WAIT`] for the peer's close.
+async fn close(mut socket: WebSocket, why: Closing) {
+    if socket
+        .send(Message::Close(Some(why.frame())))
+        .await
+        .is_err()
+    {
+        return;
+    }
+    let _ = tokio::time::timeout(CLOSE_WAIT, async {
+        while let Some(Ok(_)) = socket.recv().await {}
+    })
+    .await;
+}
+
+/// Whether a socket's error is a message or frame over the bound.
+fn too_big(error: &axum::Error) -> bool {
+    std::error::Error::source(error)
+        .and_then(|e| e.downcast_ref::<tungstenite::Error>())
+        .is_some_and(|e| matches!(e, tungstenite::Error::Capacity(_)))
 }
 
 /// Serves one socket until it closes, its session ends, or it falls behind.
@@ -439,7 +506,9 @@ async fn run(inner: Arc<Inner>, mut socket: WebSocket, credential: Credential, _
                         continue;
                     }
                     Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
-                    // Closed, or a message over the bound.
+                    Some(Err(e)) if too_big(&e) => {
+                        return close(socket, Closing::TooBig).await;
+                    }
                     Some(Ok(Message::Close(_)) | Err(_)) | None => return,
                 };
                 let (response, signed_in) =
@@ -448,7 +517,7 @@ async fn run(inner: Arc<Inner>, mut socket: WebSocket, credential: Credential, _
                     return;
                 }
                 if !signed_in {
-                    return close(socket, close_code::POLICY, "the session ended").await;
+                    return close(socket, Closing::SessionEnded).await;
                 }
             }
             event = next_event(&mut watching) => match event {
@@ -459,13 +528,13 @@ async fn run(inner: Arc<Inner>, mut socket: WebSocket, credential: Credential, _
                     }
                 }
                 Err(broadcast::error::RecvError::Lagged(_)) => {
-                    return close(socket, close_code::AGAIN, "the socket fell behind; open it again").await;
+                    return close(socket, Closing::FellBehind).await;
                 }
                 Err(broadcast::error::RecvError::Closed) => return,
             },
             () = woken(&mut changes, &mut recheck) => {
                 if !live(&inner) {
-                    return close(socket, close_code::POLICY, "the session ended").await;
+                    return close(socket, Closing::SessionEnded).await;
                 }
             }
         }

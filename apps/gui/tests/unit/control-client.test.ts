@@ -9,7 +9,6 @@ import {
   ControlApi,
   MAX_MESSAGE,
   Refusal,
-  TransportError,
   type Command,
   type CommandTransport,
   type OpenSocket,
@@ -332,7 +331,7 @@ describe("the event socket", () => {
     ]);
   });
 
-  it("caps the back-off and resets it once a socket opens", async () => {
+  it("caps the back-off and resets it once a socket's watch is answered", async () => {
     const { api, last } = harness();
     watch(api, []);
     for (let i = 0; i < 10; i++) {
@@ -344,6 +343,7 @@ describe("the event socket", () => {
     expect(api.state).toMatchObject({ state: "retrying", in_ms: 30_000 });
     await vi.advanceTimersByTimeAsync(30_000);
     last().open();
+    last().answerLast();
     last().drop(1006);
     expect(api.state).toMatchObject({ state: "retrying", attempt: 1, in_ms: 500 });
   });
@@ -367,29 +367,44 @@ describe("the event socket", () => {
     expect(sockets).toHaveLength(1);
   });
 
-  it("tells a refused upgrade of an ended session from one over the socket limit", async () => {
-    // A browser sees neither the 401 nor the 429 of a refused upgrade: the socket closes
-    // without opening, so the client asks the endpoint whether the session is live.
-    const signedOut = harness((request) => ({ v: 1, id: request.id, error: { code: "sign-in-required", text: "sign in first" } }));
+  it("maps each close code the control plane sends, with no probe", async () => {
+    // The control plane accepts an upgrade it then refuses and closes it with a code (B-519):
+    // 1008 for a session that is not live, 4029 for a session over its socket limit.
+    const signedOut = harness();
     watch(signedOut.api, []);
-    signedOut.last().drop(1006);
+    signedOut.last().open();
+    signedOut.last().drop(1008, "sign in first");
     await settle();
     expect(signedOut.api.state).toEqual({ state: "session-ended" });
+    expect(signedOut.endpoint.sent).toEqual([]);
 
-    const hello = responses.find((r) => r.name === "hello")!.json;
-    const full = harness((request) => answering(hello, request.id));
+    const full = harness();
     watch(full.api, []);
-    full.last().drop(1006);
+    full.last().open();
+    full.last().drop(4029, "this session holds 4 sockets");
     await settle();
     expect(full.api.state).toEqual({ state: "retrying", attempt: 1, in_ms: 500, why: "too-many-sockets" });
+    expect(full.endpoint.sent).toEqual([]);
 
-    const down = harness(() => {
-      throw new TransportError("unreachable", "no route");
-    });
+    // A socket that never opened is a lost connection: the endpoint was not reached.
+    const down = harness();
     watch(down.api, []);
     down.last().drop(1006);
     await settle();
     expect(down.api.state).toEqual({ state: "retrying", attempt: 1, in_ms: 500, why: "lost" });
+    expect(down.endpoint.sent).toEqual([]);
+  });
+
+  it("backs off over a socket that opens only to be refused", async () => {
+    const { api, last } = harness();
+    watch(api, []);
+    last().open();
+    last().drop(4029);
+    expect(api.state).toMatchObject({ state: "retrying", attempt: 1, in_ms: 500 });
+    await vi.advanceTimersByTimeAsync(500);
+    last().open();
+    last().drop(4029);
+    expect(api.state).toMatchObject({ state: "retrying", attempt: 2, in_ms: 1000, why: "too-many-sockets" });
   });
 
   it("shows a message over the bound as its own state", async () => {
