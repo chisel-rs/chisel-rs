@@ -399,8 +399,9 @@ async fn close_code(socket: &mut Socket, wait: Duration) -> Option<u16> {
     }
 }
 
-/// The application close code for a session over its socket limit (B-519).
-const CLOSE_TOO_MANY_SOCKETS: u16 = 4029;
+/// The application close code for a session over its socket limit (B-519), or a socket that kept
+/// sending past its refusals (B-522).
+const CLOSE_TOO_MANY: u16 = 4029;
 
 #[tokio::test]
 async fn the_websocket_carries_requests_and_the_events_of_watched_fleets() {
@@ -557,7 +558,7 @@ async fn a_session_holds_at_most_four_websockets() {
             .expect("accepted, then closed");
         let published: Event = serde_json::from_value(release.clone()).unwrap();
         h.service.publish(published.event);
-        assert_eq!(closed_at_once(&mut fifth).await, CLOSE_TOO_MANY_SOCKETS);
+        assert_eq!(closed_at_once(&mut fifth).await, CLOSE_TOO_MANY);
     }
     // Another session of the same operator has its own four.
     let mut theirs = open(addr, As::Cli(&other)).await;
@@ -582,7 +583,7 @@ async fn a_session_holds_at_most_four_websockets() {
     }
     assert!(reopened.is_some(), "a closed socket frees its place");
     let mut sixth = open(addr, As::Cli(&cli)).await;
-    assert_eq!(closed_at_once(&mut sixth).await, CLOSE_TOO_MANY_SOCKETS);
+    assert_eq!(closed_at_once(&mut sixth).await, CLOSE_TOO_MANY);
 }
 
 /// The next text message, or `None` if the service closes the socket first.
@@ -742,10 +743,7 @@ fn assert_socket_limited(answer: &Value, id: u64, retry_after: u64) {
     assert_eq!(answer["error"]["code"], "rate-limited", "{answer}");
     assert_eq!(answer["error"]["retry_after"], retry_after, "{answer}");
     let typed: Response = serde_json::from_value(answer.clone()).expect("a typed response");
-    assert_eq!(
-        serde_json::to_value(refusal(&typed).0).unwrap(),
-        "rate-limited"
-    );
+    assert_eq!(refusal(&typed).0, ErrorCode::RateLimited);
 }
 
 #[tokio::test]
@@ -847,7 +845,7 @@ async fn a_socket_survives_refusals_then_closes_past_the_abuse_bound() {
     .await;
     assert_eq!(
         closed_at_once(&mut socket).await,
-        CLOSE_TOO_MANY_SOCKETS,
+        CLOSE_TOO_MANY,
         "the abuse bound closes with 4029"
     );
 }
