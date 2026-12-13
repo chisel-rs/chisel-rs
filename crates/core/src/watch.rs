@@ -38,7 +38,19 @@ pub fn watch_file(
     reload: impl Fn() + Send + 'static,
 ) -> impl Future<Output = ()> + Send + 'static {
     let path = path.into();
-    let mut seen = file_stamp(&path);
+    let seen = file_stamp(&path);
+    watch_file_since(path, seen, reload)
+}
+
+/// [`watch_file`] from a baseline taken earlier, such as when the file was read, so that a
+/// change made in between is reloaded too.
+pub fn watch_file_since(
+    path: impl Into<PathBuf>,
+    baseline: Option<FileStamp>,
+    reload: impl Fn() + Send + 'static,
+) -> impl Future<Output = ()> + Send + 'static {
+    let path = path.into();
+    let mut seen = baseline;
     async move {
         let mut pending = false;
         let mut tick = tokio::time::interval(DEBOUNCE);

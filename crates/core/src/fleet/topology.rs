@@ -20,7 +20,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::prefix::Prefix;
-use crate::watch::watch_file;
+use crate::watch::{FileStamp, file_stamp, watch_file_since};
 
 /// The admin's fleet file (0015 §3): the fleet's name and the pinned nodes, by name.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -29,7 +29,8 @@ use crate::watch::watch_file;
 pub struct FleetFile {
     /// The fleet's name, as bundles and releases carry it.
     pub fleet: String,
-    /// The pinned nodes, by the admin's name for each.
+    /// The pinned nodes, by the admin's name for each; a name given twice is refused.
+    #[serde(deserialize_with = "unique_nodes")]
     pub nodes: BTreeMap<String, NodeEntry>,
 }
 
@@ -127,6 +128,35 @@ impl FleetFile {
     }
 }
 
+/// The `nodes` map, refusing a name given twice (serde's own map keeps the last).
+fn unique_nodes<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<BTreeMap<String, NodeEntry>, D::Error> {
+    struct Unique;
+    impl<'de> serde::de::Visitor<'de> for Unique {
+        type Value = BTreeMap<String, NodeEntry>;
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("a map of node names to nodes")
+        }
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut nodes = BTreeMap::new();
+            while let Some((name, entry)) = map.next_entry::<String, NodeEntry>()? {
+                if nodes.contains_key(&name) {
+                    return Err(serde::de::Error::custom(format!(
+                        "duplicate node name {name:?}"
+                    )));
+                }
+                nodes.insert(name, entry);
+            }
+            Ok(nodes)
+        }
+    }
+    deserializer.deserialize_map(Unique)
+}
+
 const NAME_RULE: &str = "must be 1 to 64 letters, digits, '.', '_' or '-'";
 
 fn is_name(s: &str) -> bool {
@@ -174,8 +204,10 @@ pub struct Topology {
     pub links: Vec<Link>,
     /// What the admin may want to act on; never dialled, never trusted.
     pub hints: Vec<Hint>,
-    /// Networks of two nodes that share addresses.
+    /// Networks of two nodes that share addresses, at most [`Topology::MAX_CONFLICTS`].
     pub conflicts: Vec<Conflict>,
+    /// Whether there were more conflicts than [`Topology::MAX_CONFLICTS`].
+    pub conflicts_truncated: bool,
 }
 
 /// A pinned node on the map.
@@ -222,7 +254,7 @@ pub enum NodeState {
     },
     /// It answered as another node id; its report is ignored.
     Mismatch {
-        /// The id it gave.
+        /// The id it gave; empty when that was missing or not a node id.
         reported: String,
     },
     /// It has not been asked.
@@ -306,6 +338,9 @@ impl Topology {
     /// The most networks, links or clients taken from one node's report; the rest are dropped.
     pub const MAX_PER_NODE: usize = 4096;
 
+    /// The most conflicts on the map; past it, `conflicts_truncated` is set.
+    pub const MAX_CONFLICTS: usize = 4096;
+
     /// The map of `file` given what was learned of each node, by name. A pure function: a node
     /// the file does not pin is never on it, and a report from a name the file does not have is
     /// ignored.
@@ -349,15 +384,20 @@ impl Topology {
                 Some(Report::Described(info)) => {
                     let id = info.get("node").and_then(Value::as_str).unwrap_or_default();
                     if id != node.id {
+                        let reported = is_node_id(id).then(|| id.to_owned());
+                        let gave = match &reported {
+                            Some(id) => format!("node `{id}`"),
+                            None => "a malformed node id".to_owned(),
+                        };
                         node.state = NodeState::Mismatch {
-                            reported: id.to_owned(),
+                            reported: reported.clone().unwrap_or_default(),
                         };
                         topo.hints.push(Hint {
                             node: node.id.clone(),
                             kind: "mismatch".into(),
-                            about: Some(id.to_owned()),
+                            about: reported,
                             text: format!(
-                                "`{}` answered as node `{id}`, not its pinned `{}`; its report is ignored",
+                                "`{}` answered as {gave}, not its pinned `{}`; its report is ignored",
                                 node.name, node.id
                             ),
                         });
@@ -411,7 +451,7 @@ impl Topology {
                 });
             }
         }
-        topo.conflicts = conflicts(&topo.networks);
+        (topo.conflicts, topo.conflicts_truncated) = conflicts(&topo.networks);
         topo
     }
 }
@@ -530,13 +570,22 @@ fn is_kind(s: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
-/// Every pair of networks of different owners that share addresses, in report order.
-fn conflicts(networks: &[Network]) -> Vec<Conflict> {
+/// Every pair of prefixes of different owners that share addresses, in report order, each
+/// owner's repeated prefix once, up to [`Topology::MAX_CONFLICTS`]; and whether there were more.
+fn conflicts(networks: &[Network]) -> (Vec<Conflict>, bool) {
+    let mut seen = BTreeSet::new();
+    let unique: Vec<&Network> = networks
+        .iter()
+        .filter(|n| seen.insert((n.owner.as_str(), n.cidr)))
+        .collect();
     let mut out = Vec::new();
-    for (i, a) in networks.iter().enumerate() {
-        for b in &networks[i + 1..] {
+    for (i, a) in unique.iter().enumerate() {
+        for b in &unique[i + 1..] {
             if a.owner == b.owner || !a.cidr.overlaps(&b.cidr) {
                 continue;
+            }
+            if out.len() == Topology::MAX_CONFLICTS {
+                return (out, true);
             }
             let kind = if a.cidr == b.cidr { "same" } else { "overlap" };
             out.push(Conflict {
@@ -552,7 +601,7 @@ fn conflicts(networks: &[Network]) -> Vec<Conflict> {
             });
         }
     }
-    out
+    (out, false)
 }
 
 /// What a [`Describe`] answers: the node's `describe` JSON, or why it could not be asked.
@@ -571,6 +620,8 @@ pub trait Describe: Send + Sync {
 #[derive(Clone)]
 pub struct Fleet {
     path: PathBuf,
+    /// The file's stamp when `load` read it: the watcher's baseline.
+    loaded: Option<FileStamp>,
     file: Arc<RwLock<Arc<FleetFile>>>,
     describer: Arc<dyn Describe>,
 }
@@ -579,9 +630,11 @@ impl Fleet {
     /// Reads the fleet file at `path`.
     pub fn load(path: impl AsRef<Path>, describer: Arc<dyn Describe>) -> Result<Fleet, String> {
         let path = path.as_ref().to_path_buf();
+        let loaded = file_stamp(&path);
         let file = FleetFile::load(&path)?;
         Ok(Fleet {
             path,
+            loaded,
             file: Arc::new(RwLock::new(Arc::new(file))),
             describer,
         })
@@ -599,14 +652,16 @@ impl Fleet {
         Ok(())
     }
 
-    /// Reloads the fleet file whenever it changes, telling `on_reload` how it went, until the
-    /// future is dropped.
+    /// Reloads the fleet file whenever it changes from what `load` read, telling `on_reload` how
+    /// it went, until the future is dropped.
     pub fn watch(
         &self,
         on_reload: impl Fn(Result<(), String>) + Send + 'static,
     ) -> impl Future<Output = ()> + Send + 'static {
         let fleet = self.clone();
-        watch_file(self.path.clone(), move || on_reload(fleet.reload()))
+        watch_file_since(self.path.clone(), self.loaded.clone(), move || {
+            on_reload(fleet.reload())
+        })
     }
 
     /// Asks every pinned node to describe itself, all at once, and builds the map. A node that
