@@ -350,7 +350,7 @@ async fn read_bounded<R: tokio::io::AsyncRead + Unpin>(
     }
 }
 
-/// Reads the node's answer to request `id`: at most `max` bytes and [`MAX_DEPTH`] levels deep,
+/// Reads the node's answer to request `id`: at most `max` bytes and 32 levels deep (`MAX_DEPTH`),
 /// both checked before it is parsed; it must echo `id` and say `ok` or `error`. The `ok` value
 /// comes back as it is (the caller reads it strictly); a refusal's text is made safe to show.
 pub fn read_answer(id: u64, body: &[u8], max: usize) -> Result<Value, Failure> {
