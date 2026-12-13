@@ -781,12 +781,24 @@ mod tests {
         assert_eq!(mtu_warning("tun7", 1280, 1400), None);
     }
 
+    /// A device `tun7` of `mtu` over one end of a datagram socket pair, standing in for a TUN
+    /// (with the offload header when `vnet`), and the other end, where the kernel would be.
+    fn fake_tun(mtu: usize, vnet: bool) -> (UnixDatagram, Tun) {
+        let (kernel, ours) = UnixDatagram::pair().unwrap();
+        let ours = OwnedFd::from(ours);
+        let tun = if vnet {
+            Tun::from_vnet_fd("tun7", mtu, ours)
+        } else {
+            Tun::from_fd("tun7", mtu, ours)
+        };
+        (kernel, tun.unwrap())
+    }
+
     /// The pump, on a datagram socket pair standing in for the TUN fd: packets read from
     /// the device reach the VPN, and packets from the VPN are written to it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn packets_are_pumped_both_ways() {
-        let (kernel, ours) = UnixDatagram::pair().unwrap();
-        let tun = Tun::from_fd("tun7", 1400, OwnedFd::from(ours)).unwrap();
+        let (kernel, tun) = fake_tun(1400, false);
         let (device, end) = packet_device(8);
         let _tasks = tun.pump(end).unwrap();
         // From the "kernel" into the VPN.
@@ -834,8 +846,7 @@ mod tests {
     /// large packet, one packet each, as the plain device would have carried them.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_offloaded_tun_reads_a_large_packet_as_its_segments() {
-        let (kernel, ours) = UnixDatagram::pair().unwrap();
-        let tun = Tun::from_vnet_fd("tun7", 1400, OwnedFd::from(ours)).unwrap();
+        let (kernel, tun) = fake_tun(1400, true);
         assert!(tun.offloaded());
         let (device, end) = packet_device(8);
         let _tasks = tun.pump(end).unwrap();
@@ -861,8 +872,7 @@ mod tests {
             GSO_TCPV4, VNET_HDR_LEN, VnetHdr,
             tests::{ACK, data, tcp4},
         };
-        let (kernel, ours) = UnixDatagram::pair().unwrap();
-        let tun = Tun::from_vnet_fd("tun7", 1400, OwnedFd::from(ours)).unwrap();
+        let (kernel, tun) = fake_tun(1400, true);
         let (device, end) = packet_device(8);
         for i in 0..4u32 {
             device
@@ -887,8 +897,7 @@ mod tests {
     /// takes as a plain packet.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_offloaded_tun_writes_other_packets_behind_an_empty_header() {
-        let (kernel, ours) = UnixDatagram::pair().unwrap();
-        let tun = Tun::from_vnet_fd("tun7", 1400, OwnedFd::from(ours)).unwrap();
+        let (kernel, tun) = fake_tun(1400, true);
         let (device, end) = packet_device(8);
         let _tasks = tun.pump(end).unwrap();
         device.incoming().send(packet(3, 100)).await.unwrap();
@@ -953,8 +962,7 @@ mod tests {
     /// crs-obsp: the packet device says the TUN's MTU, so the stack's TCP follows the link.
     #[tokio::test]
     async fn the_device_carries_the_tuns_mtu() {
-        let (_kernel, ours) = UnixDatagram::pair().unwrap();
-        let tun = Tun::from_fd("tun7", 9000, OwnedFd::from(ours)).unwrap();
+        let (_kernel, tun) = fake_tun(9000, false);
         let (device, _tasks) = tun.into_device(8).unwrap();
         assert_eq!(device.mtu(), 9000);
     }
@@ -973,8 +981,7 @@ mod tests {
     /// runs one thread, so an abort cannot take effect before the first `await`).
     #[tokio::test]
     async fn dropping_the_tasks_releases_the_descriptor_at_once() {
-        let (kernel, ours) = UnixDatagram::pair().unwrap();
-        let tun = Tun::from_fd("tun7", 1400, OwnedFd::from(ours)).unwrap();
+        let (kernel, tun) = fake_tun(1400, false);
         let (_device, end) = packet_device(8);
         let tasks = tun.pump(end).unwrap();
         assert!(kernel.send(&packet(1, 60)).is_ok(), "the peer is there");
