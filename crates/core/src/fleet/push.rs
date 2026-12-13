@@ -337,7 +337,7 @@ impl Fleet {
             .ok_or_else(|| Failure::Refused(Refusal::new(Code::Invalid, stranger(name))))?;
         let chain = node.chain().await?;
         let bundle = node.bundle(&chain, options.valid_for).await?;
-        let (document, _) = sealed(&bundle)?;
+        let document = seal(&bundle)?.document;
         let plan = node.ask(Call::Plan { bundle: document }).await?;
         Ok(NodePlan { bundle, plan })
     }
@@ -372,45 +372,16 @@ impl Fleet {
                 nodes: wave.iter().map(|n| n.to_string()).collect(),
             });
             let mut outcomes = BTreeMap::new();
-            if report.stopped.is_some() {
-                for name in &wave {
-                    outcomes.insert(name.to_string(), Outcome::Skipped);
-                }
-            } else {
-                // Deepest first: a node is done, confirm included, before the node that reaches
-                // it is touched (0015 §11, reach-through-self).
-                let mut levels: BTreeMap<Reverse<usize>, Vec<&String>> = BTreeMap::new();
-                for name in &wave {
-                    levels
-                        .entry(Reverse(file.hops(name)))
-                        .or_default()
-                        .push(name);
-                }
-                for level in levels.into_values() {
-                    let mut running = tokio::task::JoinSet::new();
-                    let mut names = HashMap::new();
-                    for name in level {
-                        let node = Conversation::new(
-                            admin.clone(),
-                            signer.clone(),
-                            &file,
-                            name,
-                            &desired[name],
-                            options,
-                        )
-                        .expect("every name was checked against the file");
-                        names.insert(running.spawn(node.push()).id(), name.clone());
-                    }
-                    while let Some(done) = running.join_next_with_id().await {
-                        let (name, outcome) = match done {
-                            Ok((id, outcome)) => (names[&id].clone(), outcome),
-                            Err(e) => (
-                                names[&e.id()].clone(),
-                                Outcome::Error {
-                                    text: format!("the push to this node panicked: {e}"),
-                                },
-                            ),
-                        };
+            if report.stopped.is_none() {
+                let run = Run {
+                    file: &file,
+                    admin: &admin,
+                    signer: &signer,
+                    desired,
+                    options,
+                };
+                for level in by_depth(&file, &wave) {
+                    run.level(level, |name, outcome| {
                         on(&PushEvent::Node(result(
                             &file.nodes[&name],
                             &name,
@@ -418,20 +389,22 @@ impl Fleet {
                             &outcome,
                         )));
                         outcomes.insert(name, outcome);
-                    }
+                    })
+                    .await;
                 }
             }
             let failed = outcomes.values().filter(|o| o.failed()).count();
             for name in &wave {
-                let outcome = outcomes.remove(*name).unwrap_or(Outcome::Skipped);
-                if outcome == Outcome::Skipped {
+                let outcome = outcomes.remove(*name).unwrap_or_else(|| {
+                    let skipped = Outcome::Skipped;
                     on(&PushEvent::Node(result(
                         &file.nodes[*name],
                         name,
                         index,
-                        &outcome,
+                        &skipped,
                     )));
-                }
+                    skipped
+                });
                 report
                     .results
                     .push(result(&file.nodes[*name], name, index, &outcome));
@@ -445,6 +418,60 @@ impl Fleet {
             }
         }
         Ok(report)
+    }
+}
+
+/// A wave's nodes by `via` depth, deepest first: a node is done, confirm included, before the
+/// node that reaches it is touched (0015 §11, reach-through-self).
+fn by_depth<'a>(file: &FleetFile, wave: &[&'a String]) -> Vec<Vec<&'a String>> {
+    let mut levels: BTreeMap<Reverse<usize>, Vec<&String>> = BTreeMap::new();
+    for name in wave {
+        levels
+            .entry(Reverse(file.hops(name)))
+            .or_default()
+            .push(name);
+    }
+    levels.into_values().collect()
+}
+
+/// What every node of a push shares.
+struct Run<'a> {
+    file: &'a FleetFile,
+    admin: &'a Arc<dyn Admin>,
+    signer: &'a Arc<dyn Signer>,
+    desired: &'a BTreeMap<String, Map<String, Value>>,
+    options: &'a PushOptions,
+}
+
+impl Run<'_> {
+    /// Pushes to `level`'s nodes at once, telling `done` of each as it ends; a node whose task
+    /// panicked ends in an error, and the others still finish.
+    async fn level(&self, level: Vec<&String>, mut done: impl FnMut(String, Outcome)) {
+        let mut running = tokio::task::JoinSet::new();
+        let mut names = HashMap::new();
+        for name in level {
+            let node = Conversation::new(
+                self.admin.clone(),
+                self.signer.clone(),
+                self.file,
+                name,
+                &self.desired[name],
+                self.options,
+            )
+            .expect("every name was checked against the file");
+            names.insert(running.spawn(node.push()).id(), name.clone());
+        }
+        while let Some(ended) = running.join_next_with_id().await {
+            match ended {
+                Ok((id, outcome)) => done(names[&id].clone(), outcome),
+                Err(e) => done(
+                    names[&e.id()].clone(),
+                    Outcome::Error {
+                        text: format!("the push to this node panicked: {e}"),
+                    },
+                ),
+            }
+        }
     }
 }
 
@@ -632,28 +659,27 @@ impl Conversation {
             Ok(chain) => chain,
             Err(failure) => return failed(failure),
         };
-        if let Some(bundle) = sealed.as_ref() {
-            if *sent && chain.applied.as_deref() == Some(bundle.hash.as_str()) {
-                // The apply went in and its answer was lost: a confirm may wait for it.
-                return Attempt::Done(self.confirm(bundle, false, deadline).await);
+        let bundle = match sealed {
+            Some(bundle) => {
+                if *sent && chain.applied.as_deref() == Some(bundle.hash.as_str()) {
+                    // The apply went in and its answer was lost: a confirm may wait for it.
+                    return Attempt::Done(self.confirm(bundle, false, deadline).await);
+                }
+                if chain.applied != bundle.prev {
+                    return Attempt::Done(Outcome::Refused(Refusal::new(
+                        Code::Conflict,
+                        "the node moved since the push read it: plan again",
+                    )));
+                }
+                &*bundle
             }
-            if chain.applied != bundle.prev {
-                return Attempt::Done(Outcome::Refused(Refusal::new(
-                    Code::Conflict,
-                    "the node moved since the push read it: plan again",
-                )));
+            None => {
+                let left = deadline.saturating_duration_since(Instant::now());
+                match self.bundle(&chain, left).await.and_then(|b| seal(&b)) {
+                    Ok(bundle) => &*sealed.insert(bundle),
+                    Err(failure) => return failed(failure),
+                }
             }
-        }
-        if sealed.is_none() {
-            let left = deadline.saturating_duration_since(Instant::now());
-            let signed = self.bundle(&chain, left).await;
-            match signed.and_then(|bundle| seal(&bundle)) {
-                Ok(bundle) => *sealed = Some(bundle),
-                Err(failure) => return failed(failure),
-            }
-        }
-        let Some(bundle) = sealed.as_ref() else {
-            unreachable!("sealed above");
         };
         let apply = Call::Apply {
             bundle: bundle.document.clone(),
@@ -750,12 +776,14 @@ impl Conversation {
     }
 }
 
-/// The signed `bundle`, ready to send: its document, hash, `seq` and `prev`.
+/// The signed `bundle`, ready to send: its document, hash (the next bundle's `prev`), `seq` and
+/// `prev`.
 fn seal(bundle: &Bundle) -> Result<Sealed, Failure> {
-    let (document, hash) = sealed(bundle)?;
+    let error = |e: String| Failure::Error(format!("the bundle: {e}"));
+    let document = bundle.to_json().map_err(|e| error(e.to_string()))?;
     Ok(Sealed {
-        document,
-        hash,
+        document: String::from_utf8(document).map_err(|e| error(e.to_string()))?,
+        hash: bundle.hash().map_err(|e| error(e.to_string()))?,
         seq: bundle.body.seq,
         prev: bundle.body.prev.clone(),
     })
@@ -767,15 +795,6 @@ fn describe(failure: &Failure) -> String {
         Failure::Refused(r) => format!("refused ({}): {}", r.code.as_str(), r.text),
         Failure::Error(e) => e.clone(),
     }
-}
-
-/// The signed bundle's document, and its hash (the next bundle's `prev`).
-fn sealed(bundle: &Bundle) -> Result<(String, String), Failure> {
-    let error = |e: String| Failure::Error(format!("the bundle: {e}"));
-    let document = bundle.to_json().map_err(|e| error(e.to_string()))?;
-    let document = String::from_utf8(document).map_err(|e| error(e.to_string()))?;
-    let hash = bundle.hash().map_err(|e| error(e.to_string()))?;
-    Ok((document, hash))
 }
 
 fn stranger(name: &str) -> String {
