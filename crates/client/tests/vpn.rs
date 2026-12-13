@@ -2121,6 +2121,9 @@ async fn l3_pair(
         config.vpn = true;
         config.vpn_l3 = server_l3;
         config.vpn_device = server_l3.then_some(device_at_server);
+        // The server's own addresses, injected: a host without Linux's `/proc` tables has
+        // none to read and is refused L3 (fail closed).
+        config.vpn_local_addresses = server_l3.then(Vec::new);
         config.quic = quic;
     })
     .await;
@@ -2415,6 +2418,7 @@ async fn l3_needs_a_packet_device_at_both_ends() {
     let (server, _, _file) = configured_server(&key, vpn.clone(), |config| {
         config.vpn = true;
         config.vpn_l3 = true;
+        config.vpn_local_addresses = Some(Vec::new());
         config.quic = true;
     })
     .await;
