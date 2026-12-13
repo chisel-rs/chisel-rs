@@ -242,9 +242,9 @@ impl Hub {
         self.own.read().unwrap().all.clone()
     }
 
-    /// Whether the server's own addresses of a family (`v6`, else IPv4) could not be read, so
-    /// a session of that family must not be granted L3 (0019 §6.4: fail closed).
-    pub(crate) fn own_unreadable(&self, v6: bool) -> bool {
+    /// Whether the server's own addresses of a family (`v6`, else IPv4) could not be read; the
+    /// grant asks [`Hub::unreadable_family`].
+    fn own_unreadable(&self, v6: bool) -> bool {
         self.own.read().unwrap().state.unknown(v6)
     }
 

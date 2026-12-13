@@ -1310,8 +1310,9 @@ impl ChiselHandler {
 
     /// Grant the L3 mode to the session asking for it (decision 0019 §2, §4, §8), when the
     /// server has its flag and its device, the client's QUIC connection is attached and can
-    /// carry IPv6's minimum MTU, and the identity has an address and a route of its family:
-    /// `reply` then keeps the families it has an address for, with the lane's MTU.
+    /// carry IPv6's minimum MTU, the identity has an address and a route of its family, and the
+    /// server's own addresses of each such family are known (§6.4, fail closed): `reply` then
+    /// keeps the families it has an address for, with the lane's MTU.
     async fn grant_l3(&self, reply: &mut vpn::SetupReply) -> bool {
         /// How long a QUIC attach, and then path-MTU discovery, are waited for.
         const WAIT: Duration = Duration::from_secs(1);
