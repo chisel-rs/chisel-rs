@@ -19,7 +19,7 @@
 //! (decision 0017): a node of the fleet is a server or a client alike.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -33,6 +33,7 @@ use tokio::time::Instant;
 
 use super::MAX_TEXT;
 use super::bundle::{Body, Bundle};
+use super::drift::{DriftFile, Observed, Pushed, judge, refusal};
 use super::release::Digest;
 use super::topology::{Fleet, FleetFile, NodeEntry, Route};
 use crate::admin::{Code, Refusal};
@@ -209,6 +210,10 @@ pub struct PushOptions {
     /// How long one call may go unanswered before it counts as unreachable. Default: 30
     /// seconds.
     pub call_timeout: Duration,
+    /// The nodes, by name, to push to even if they drifted (0015 §11): the admin's explicit
+    /// re-push over what changed on them. Only matters while drift is tracked
+    /// ([`Fleet::track_drift`]). Default: none.
+    pub repush: BTreeSet<String>,
 }
 
 impl PushOptions {
@@ -222,6 +227,7 @@ impl PushOptions {
             retry_first: Duration::from_secs(1),
             retry_max: Duration::from_secs(60),
             call_timeout: Duration::from_secs(30),
+            repush: BTreeSet::new(),
         }
     }
 
@@ -311,6 +317,8 @@ pub enum PushEvent {
     Node(NodeResult),
     /// Wave `wave` failed and the later waves are skipped.
     Stopped { wave: usize, reason: String },
+    /// A push to node `name` went in, and could not be recorded in the drift file.
+    Unrecorded { name: String, reason: String },
 }
 
 /// What a push did.
@@ -323,6 +331,9 @@ pub struct PushReport {
     pub results: Vec<NodeResult>,
     /// The wave that stopped the push, if one did.
     pub stopped: Option<usize>,
+    /// The nodes whose push went in and could not be recorded in the drift file, and why: their
+    /// drift shows as such until the admin adopts them.
+    pub unrecorded: BTreeMap<String, String>,
 }
 
 /// One node's plan: the bundle the admin signed, and the node's answer (0015 §5).
@@ -360,7 +371,7 @@ impl Fleet {
             .ok_or_else(|| Failure::Refused(Refusal::new(Code::Invalid, stranger(name))))?;
         let chain = node.chain().await?;
         let bundle = node.bundle(&chain, options.valid_for).await?;
-        let document = seal(&bundle)?.document;
+        let document = seal(&bundle, chain.local)?.document;
         let plan = node.ask(Call::Plan { bundle: document }).await?;
         Ok(NodePlan { bundle, plan })
     }
@@ -386,6 +397,7 @@ impl Fleet {
             order: order.clone(),
             results: Vec::new(),
             stopped: None,
+            unrecorded: BTreeMap::new(),
         };
         let mut queue = order.iter();
         for (index, size) in options.waves.split(order.len()).into_iter().enumerate() {
@@ -402,15 +414,24 @@ impl Fleet {
                     signer: &signer,
                     desired,
                     options,
+                    drift: self.drift_file(),
                 };
                 for level in by_depth(&file, &wave) {
-                    run.level(level, |name, outcome| {
+                    run.level(level, |name, ended| {
+                        let Ended { outcome, pushed } = ended;
                         on(&PushEvent::Node(result(
                             &file.nodes[&name],
                             &name,
                             index,
                             &outcome,
                         )));
+                        if let Some(reason) = self.record(&name, &outcome, pushed) {
+                            on(&PushEvent::Unrecorded {
+                                name: name.clone(),
+                                reason: reason.clone(),
+                            });
+                            report.unrecorded.insert(name.clone(), reason);
+                        }
                         outcomes.insert(name, outcome);
                     })
                     .await;
@@ -444,6 +465,21 @@ impl Fleet {
     }
 }
 
+impl Fleet {
+    /// Records in the drift file, while drift is tracked, what an applied push put in force;
+    /// why it could not, if it could not.
+    fn record(&self, name: &str, outcome: &Outcome, pushed: Option<Pushed>) -> Option<String> {
+        let drift = self.drift_file()?;
+        if !matches!(outcome, Outcome::Applied { .. }) {
+            return None;
+        }
+        let Some(pushed) = pushed else {
+            return Some("the node gave no hash of its own config".into());
+        };
+        drift.record(name, pushed).err()
+    }
+}
+
 /// A wave's nodes by `via` depth, deepest first: a node is done, confirm included, before the
 /// node that reaches it is touched (0015 §11, reach-through-self).
 fn by_depth<'a>(file: &FleetFile, wave: &[&'a String]) -> Vec<Vec<&'a String>> {
@@ -464,16 +500,18 @@ struct Run<'a> {
     signer: &'a Arc<dyn Signer>,
     desired: &'a BTreeMap<String, Map<String, Value>>,
     options: &'a PushOptions,
+    /// The drift file, while drift is tracked.
+    drift: Option<&'a DriftFile>,
 }
 
 impl Run<'_> {
     /// Pushes to `level`'s nodes at once, telling `done` of each as it ends; a node whose task
     /// panicked ends in an error, and the others still finish.
-    async fn level(&self, level: Vec<&String>, mut done: impl FnMut(String, Outcome)) {
+    async fn level(&self, level: Vec<&String>, mut done: impl FnMut(String, Ended)) {
         let mut running = tokio::task::JoinSet::new();
         let mut names = HashMap::new();
         for name in level {
-            let node = Conversation::new(
+            let mut node = Conversation::new(
                 self.admin.clone(),
                 self.signer.clone(),
                 self.file,
@@ -482,6 +520,9 @@ impl Run<'_> {
                 self.options,
             )
             .expect("every name was checked against the file");
+            if !self.options.repush.contains(name) {
+                node.record = self.drift.map(|drift| drift.get(name));
+            }
             names.insert(running.spawn(node.push()).id(), name.clone());
         }
         while let Some(ended) = running.join_next_with_id().await {
@@ -489,8 +530,11 @@ impl Run<'_> {
                 Ok((id, outcome)) => done(names[&id].clone(), outcome),
                 Err(e) => done(
                     names[&e.id()].clone(),
-                    Outcome::Error {
-                        text: format!("the push to this node panicked: {e}"),
+                    Ended {
+                        outcome: Outcome::Error {
+                            text: format!("the push to this node panicked: {e}"),
+                        },
+                        pushed: None,
                     },
                 ),
             }
@@ -513,6 +557,15 @@ struct Chain {
     next: u64,
     /// The hash of the bundle in force.
     applied: Option<String>,
+    /// The hash of the node's own pushable config, if it gave a well-formed one.
+    local: Option<Digest>,
+}
+
+/// How the push to one node ended, and what it put in force there.
+struct Ended {
+    outcome: Outcome,
+    /// What the drift file records for an applied push.
+    pushed: Option<Pushed>,
 }
 
 /// The admin's conversation with one node.
@@ -523,6 +576,9 @@ struct Conversation {
     fleet: String,
     desired: Map<String, Value>,
     options: PushOptions,
+    /// While drift is tracked and the node is not re-pushed: its record, or why there is none.
+    /// The push goes ahead only over what it records.
+    record: Option<Result<Option<Pushed>, String>>,
 }
 
 /// The bundle a push sends a node, signed once and resent on every retry.
@@ -532,6 +588,8 @@ struct Sealed {
     seq: u64,
     /// The hash it was built on: the node must still have it in force.
     prev: Option<String>,
+    /// The hash of the node's own config when it was built.
+    local: Option<Digest>,
 }
 
 /// One attempt's end: an outcome, or unreachable and worth retrying.
@@ -585,16 +643,13 @@ impl Conversation {
             fleet: file.fleet.clone(),
             desired: desired.clone(),
             options: options.clone(),
+            record: None,
         })
     }
 
     /// One call, bounded in time and in the text it brings back.
     async fn ask(&self, call: Call) -> Result<Value, Failure> {
-        let limit = self.options.call_timeout;
-        match tokio::time::timeout(limit, self.admin.call(&self.route, call)).await {
-            Ok(answer) => answer.map_err(Failure::safe),
-            Err(_) => Err(Failure::Unreachable(format!("no answer within {limit:?}"))),
-        }
+        ask(&*self.admin, &self.route, call, self.options.call_timeout).await
     }
 
     /// `config.get`, read strictly.
@@ -625,7 +680,15 @@ impl Conversation {
         let next = high
             .checked_add(1)
             .ok_or_else(|| malformed("seq at its maximum"))?;
-        Ok(Chain { next, applied })
+        let local = answer
+            .get("hash")
+            .and_then(Value::as_str)
+            .and_then(Digest::parse);
+        Ok(Chain {
+            next,
+            applied,
+            local,
+        })
     }
 
     /// The node's bundle of `desired` on `chain`, valid for `valid_for`, signed.
@@ -652,20 +715,40 @@ impl Conversation {
     }
 
     /// Pushes to the node, retrying while it is unreachable, until the bundle would expire.
-    async fn push(self) -> Outcome {
+    async fn push(self) -> Ended {
         let deadline = Instant::now() + self.options.valid_for;
         let mut backoff = Backoff::new(&self.options, deadline);
         let mut sealed = None;
         let mut sent = false;
-        loop {
+        let outcome = loop {
             let error = match self.attempt(deadline, &mut sealed, &mut sent).await {
-                Attempt::Done(outcome) => return outcome,
+                Attempt::Done(outcome) => break outcome,
                 Attempt::Retry(error) => error,
             };
             if !backoff.pause().await {
-                return Outcome::Expired { last: error };
+                break Outcome::Expired { last: error };
             }
-        }
+        };
+        let pushed = sealed.and_then(|sealed| {
+            Some(Pushed {
+                id: self.route.entry().fingerprint.clone(),
+                bundle: Some(Digest::parse(&sealed.hash)?),
+                local: sealed.local?,
+            })
+        });
+        Ended { outcome, pushed }
+    }
+
+    /// Why the push must not go over what the node has now, while drift is tracked: it
+    /// drifted from the record, or nothing records what is in force there (0015 §11).
+    fn drifted(&self, chain: &Chain) -> Option<Refusal> {
+        let record = self.record.as_ref()?;
+        let seen = Observed {
+            applied: chain.applied.as_deref().and_then(Digest::parse),
+            local: chain.local,
+        };
+        let drift = judge(record, &self.route.entry().fingerprint, seen);
+        refusal(&drift, seen.applied)
     }
 
     /// One try: read the chain, sign the bundle on the first, apply it, confirm it if asked.
@@ -695,8 +778,15 @@ impl Conversation {
                 &*bundle
             }
             None => {
+                if let Some(refusal) = self.drifted(&chain) {
+                    return Attempt::Done(Outcome::Refused(refusal));
+                }
                 let left = deadline.saturating_duration_since(Instant::now());
-                match self.bundle(&chain, left).await.and_then(|b| seal(&b)) {
+                match self
+                    .bundle(&chain, left)
+                    .await
+                    .and_then(|b| seal(&b, chain.local))
+                {
                     Ok(bundle) => &*sealed.insert(bundle),
                     Err(failure) => return failed(failure),
                 }
@@ -798,8 +888,8 @@ impl Conversation {
 }
 
 /// The signed `bundle`, ready to send: its document, hash (the next bundle's `prev`), `seq` and
-/// `prev`.
-fn seal(bundle: &Bundle) -> Result<Sealed, Failure> {
+/// `prev`, built when the node's own config hashed to `local`.
+fn seal(bundle: &Bundle, local: Option<Digest>) -> Result<Sealed, Failure> {
     let error = |e: String| Failure::Error(format!("the bundle: {e}"));
     let document = bundle.to_json().map_err(|e| error(e.to_string()))?;
     Ok(Sealed {
@@ -807,10 +897,25 @@ fn seal(bundle: &Bundle) -> Result<Sealed, Failure> {
         hash: bundle.hash().map_err(|e| error(e.to_string()))?,
         seq: bundle.body.seq,
         prev: bundle.body.prev.clone(),
+        local,
     })
 }
 
-fn stranger(name: &str) -> String {
+/// Sends `call` to the node at the end of `route`, bounded in time (`limit`) and in the text it
+/// brings back.
+pub(super) async fn ask(
+    admin: &dyn Admin,
+    route: &Route,
+    call: Call,
+    limit: Duration,
+) -> Result<Value, Failure> {
+    match tokio::time::timeout(limit, admin.call(route, call)).await {
+        Ok(answer) => answer.map_err(Failure::safe),
+        Err(_) => Err(Failure::Unreachable(format!("no answer within {limit:?}"))),
+    }
+}
+
+pub(super) fn stranger(name: &str) -> String {
     format!("{name:?} is not a node of the fleet file")
 }
 
