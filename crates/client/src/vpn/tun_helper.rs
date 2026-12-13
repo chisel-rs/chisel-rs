@@ -70,8 +70,7 @@ impl TunHelper {
         std::thread::Builder::new()
             .name("tun-helper-watch".into())
             .spawn(move || {
-                let mut buf = [0u8; 64];
-                while matches!(watch.read(&mut buf), Ok(n) if n > 0) {}
+                until_closed(&mut watch);
                 let _ = gone.send(());
             })?;
         Ok(async move {
@@ -115,6 +114,19 @@ impl TunHelper {
                 Some(why) => format!("the TUN helper refused {line:?}: {why}"),
                 None => format!("the TUN helper answered {other:?}"),
             })),
+        }
+    }
+}
+
+/// Read `stream` until it ends or fails; an interrupted read is read again.
+fn until_closed(stream: &mut impl Read) {
+    let mut buf = [0u8; 64];
+    loop {
+        match stream.read(&mut buf) {
+            Ok(0) => return,
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => return,
         }
     }
 }
