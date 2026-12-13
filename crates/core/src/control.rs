@@ -13,6 +13,7 @@ pub mod request;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
+use crate::go_regex::in_category;
 use russh::keys::ssh_key::{Certificate, HashAlg, LineEnding, PrivateKey, PublicKey};
 use serde::{Deserialize, Serialize};
 
@@ -31,8 +32,9 @@ pub const NOTE_SKEW: u64 = 30;
 pub const SHOWN_MAX: usize = 200;
 
 /// Text from the service (an error, a challenge field, a browser's address or user agent), made
-/// safe to put on the operator's terminal: control characters and the Unicode format characters
-/// that reorder or hide text (bidi overrides and isolates, zero-width marks, the BOM) become `?`,
+/// safe to put on the operator's terminal: control characters (C0, C1, DEL), every invisible
+/// format character (general category Cf: bidi overrides and isolates, zero-width marks, the
+/// BOM, the soft hyphen, tag characters...) and the line and paragraph separators become `?`,
 /// and anything past `max` characters becomes `…`, so a hostile service cannot draw or hide a
 /// line.
 pub fn safe_text(text: &str, max: usize) -> String {
@@ -48,13 +50,10 @@ pub fn safe_text(text: &str, max: usize) -> String {
     shown
 }
 
-/// A character that drives the terminal or reorders or hides the text around it.
+/// A character that drives the terminal or reorders or hides the text around it: general
+/// category Cc, Cf, Zl or Zp, from the Unicode tables the Go regexp port is generated from.
 fn hides_or_moves_text(c: char) -> bool {
-    c.is_control()
-        || matches!(
-            c,
-            '\u{061c}' | '\u{200b}'..='\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}'
-        )
+    c.is_control() || ["Cf", "Zl", "Zp"].iter().any(|cat| in_category(cat, c))
 }
 
 /// The service's origin as the operator typed it: `https://host[:port]`, lower case, without
@@ -520,6 +519,63 @@ mod tests {
             safe_text(&"x".repeat(SHOWN_MAX), SHOWN_MAX),
             "x".repeat(SHOWN_MAX)
         );
+    }
+
+    #[test]
+    fn every_invisible_format_or_separator_character_is_hidden() {
+        // General category Cf from each block that has it, and Zl, Zp: a node or a service could
+        // hide text behind any of them (tag characters spell words no one sees).
+        for hidden in [
+            '\u{ad}',
+            '\u{600}',
+            '\u{605}',
+            '\u{6dd}',
+            '\u{70f}',
+            '\u{890}',
+            '\u{8e2}',
+            '\u{180e}',
+            '\u{200b}',
+            '\u{200c}',
+            '\u{200d}',
+            '\u{2060}',
+            '\u{2064}',
+            '\u{206f}',
+            '\u{fff9}',
+            '\u{fffa}',
+            '\u{fffb}',
+            '\u{110bd}',
+            '\u{13430}',
+            '\u{1bca3}',
+            '\u{1d173}',
+            '\u{e0001}',
+            '\u{e0020}',
+            '\u{e0041}',
+            '\u{e007f}',
+            '\u{2028}',
+            '\u{2029}',
+        ] {
+            assert_eq!(
+                safe_text(&format!("a{hidden}b"), SHOWN_MAX),
+                "a?b",
+                "{hidden:?}"
+            );
+        }
+        // Visible text next to those blocks stays as it is.
+        for shown in [
+            '\u{ac}',
+            '\u{ae}',
+            '\u{180d}',
+            '\u{2027}',
+            '\u{202f}',
+            '\u{fffc}',
+            '\u{e0080}',
+        ] {
+            assert_eq!(
+                safe_text(&format!("a{shown}b"), SHOWN_MAX),
+                format!("a{shown}b"),
+                "{shown:?}"
+            );
+        }
     }
 
     /// A refused challenge's message names what the service sent: never raw, so escapes cannot

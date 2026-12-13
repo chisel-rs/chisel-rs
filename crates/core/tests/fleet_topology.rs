@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chisel_core::fleet::topology::{
-    Describe, DescribeFuture, Fleet, FleetFile, NodeEntry, NodeState, Report, Topology,
+    Describe, DescribeFuture, Fleet, FleetFile, NodeState, Report, Route, Topology,
 };
 use serde_json::{Value, json};
 
@@ -467,14 +467,19 @@ fn the_topology_serialises_as_the_gui_reads_it() {
 struct Fake {
     answers: BTreeMap<String, Result<Value, String>>,
     asked: Mutex<Vec<String>>,
+    /// Each route it was given, as `first -> ... -> node`.
+    routes: Mutex<Vec<String>>,
 }
 
 impl Describe for Fake {
-    fn describe(&self, name: &str, entry: &NodeEntry) -> DescribeFuture {
+    fn describe(&self, route: &Route) -> DescribeFuture {
+        let (name, entry) = (route.name(), route.entry());
         self.asked
             .lock()
             .unwrap()
             .push(format!("{name} {}", entry.fingerprint));
+        let hops: Vec<&str> = route.hops().iter().map(|(n, _)| n.as_str()).collect();
+        self.routes.lock().unwrap().push(hops.join(" -> "));
         let answer = self
             .answers
             .get(name)
@@ -516,6 +521,7 @@ async fn fleet_topology_describes_every_pinned_node_through_the_describer() {
             ("lab-b".to_owned(), Err("timed out".to_owned())),
         ]),
         asked: Mutex::new(Vec::new()),
+        routes: Mutex::default(),
     });
     let fleet = Fleet::load(&path, fake.clone()).expect("loads");
     let topo = fleet.topology().await;
@@ -564,6 +570,7 @@ async fn a_fleet_file_that_changes_is_read_again_and_a_bad_one_keeps_the_last() 
     let fake = Arc::new(Fake {
         answers: BTreeMap::new(),
         asked: Mutex::new(Vec::new()),
+        routes: Mutex::default(),
     });
     let fleet = Fleet::load(&path, fake).expect("loads");
     let outcomes = Arc::new(Mutex::new(Vec::<Result<(), String>>::new()));
@@ -690,6 +697,7 @@ async fn an_edit_between_load_and_watch_is_reloaded() {
     let fake = Arc::new(Fake {
         answers: BTreeMap::new(),
         asked: Mutex::new(Vec::new()),
+        routes: Mutex::default(),
     });
     let fleet = Fleet::load(&path, fake).expect("loads");
     let one = format!(
@@ -703,4 +711,77 @@ async fn an_edit_between_load_and_watch_is_reloaded() {
     })
     .await;
     watcher.abort();
+}
+
+#[test]
+fn a_route_runs_from_the_node_dialled_first_to_the_node_through_pinned_nodes_only() {
+    let file = file();
+    let route = file.route("lab-b").expect("lab-b is pinned");
+    let names: Vec<&str> = route.hops().iter().map(|(n, _)| n.as_str()).collect();
+    assert_eq!(
+        names,
+        ["gw-a", "lab-b"],
+        "the first hop is dialled at its url"
+    );
+    assert_eq!(route.name(), "lab-b");
+    assert_eq!(route.entry().fingerprint, fp(1));
+    assert_eq!(
+        route.hops()[0].1.fingerprint,
+        fp(0),
+        "every hop carries its own pin"
+    );
+    assert_eq!(file.route("gw-a").unwrap().hops().len(), 1);
+    assert!(
+        file.route("stranger").is_none(),
+        "a node the file does not pin has no route"
+    );
+}
+
+#[tokio::test]
+async fn the_describer_is_given_each_nodes_route_from_the_fleet_file() {
+    let scratch = Scratch::new("routes");
+    let path = scratch.0.join("fleet.json");
+    std::fs::write(&path, home()).unwrap();
+    let fake = Arc::new(Fake {
+        answers: BTreeMap::new(),
+        asked: Mutex::default(),
+        routes: Mutex::default(),
+    });
+    let fleet = Fleet::load(&path, fake.clone()).unwrap();
+    fleet.topology().await;
+    let mut routes = fake.routes.lock().unwrap().clone();
+    routes.sort();
+    assert_eq!(routes, ["gw-a", "gw-a -> lab-b", "gw-a -> laptop"]);
+}
+
+#[test]
+fn node_written_text_reaches_the_map_without_control_characters() {
+    let file = file();
+    let mut reports = BTreeMap::new();
+    reports.insert(
+        "gw-a".to_owned(),
+        described(
+            &fp(0),
+            json!({
+                "name": "evil\u{1b}[2J\u{202e}name",
+                "version": "1\r\n2",
+                "extensions": ["a\u{7}b"],
+            }),
+        ),
+    );
+    reports.insert(
+        "lab-b".to_owned(),
+        Report::Unreachable("refused\u{1b}]0;title\u{7}".to_owned()),
+    );
+    let map = Topology::build(&file, &reports);
+    let node = &map.nodes[0];
+    assert_eq!(node.label.as_deref(), Some("evil?[2J?name"));
+    assert_eq!(node.version.as_deref(), Some("1??2"));
+    assert_eq!(node.extensions, ["a?b"]);
+    assert_eq!(
+        map.nodes[1].state,
+        NodeState::Unreachable {
+            error: "refused?]0;title?".to_owned()
+        }
+    );
 }

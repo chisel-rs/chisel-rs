@@ -19,6 +19,7 @@
 
 mod fold;
 mod unicode;
+pub(crate) use unicode::in_category;
 #[rustfmt::skip]
 mod unicode_tables;
 

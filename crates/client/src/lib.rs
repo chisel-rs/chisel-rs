@@ -8,6 +8,7 @@
 mod connect;
 #[cfg(feature = "ext")]
 mod ext;
+pub mod fleet;
 mod handle;
 mod identity;
 mod log;

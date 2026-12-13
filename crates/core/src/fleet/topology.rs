@@ -19,6 +19,8 @@ use std::sync::{Arc, RwLock};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::MAX_TEXT;
+use crate::control::safe_text;
 use crate::prefix::Prefix;
 use crate::watch::{FileStamp, file_stamp, watch_file_since};
 
@@ -67,19 +69,27 @@ impl FleetFile {
         FleetFile::parse(&bytes)
     }
 
-    /// How many `via` hops reach node `name`: 0 for a node dialled at its own url. The walk stops
-    /// at one hop per node, which only a cycle reaches.
+    /// How many `via` hops reach node `name`: 0 for a node dialled at its own url, or one the
+    /// file does not pin.
     pub fn hops(&self, name: &str) -> usize {
-        let mut at = name;
-        let mut hops = 0;
-        while let Some(via) = self.nodes.get(at).and_then(|e| e.via.as_deref()) {
-            if hops == self.nodes.len() {
-                break;
+        self.route(name).map_or(0, |route| route.hops.len() - 1)
+    }
+
+    /// The route to node `name`, taken from this file only: the nodes its `via` chain names,
+    /// from the one dialled at its own url to `name` itself, each with its own pin. `None` for
+    /// a node the file does not pin, so a route the file does not pin cannot be followed (and
+    /// for a cycle, which a loaded file never has).
+    pub fn route(&self, name: &str) -> Option<Route> {
+        let mut hops = vec![(name.to_owned(), self.nodes.get(name)?.clone())];
+        while let Some(via) = hops.last().and_then(|(_, e)| e.via.clone()) {
+            if hops.len() > self.nodes.len() {
+                return None;
             }
-            hops += 1;
-            at = via;
+            let entry = self.nodes.get(&via)?.clone();
+            hops.push((via, entry));
         }
-        hops
+        hops.reverse();
+        Some(Route { hops })
     }
 
     fn check(&self) -> Result<(), String> {
@@ -120,12 +130,42 @@ impl FleetFile {
             }
         }
         for name in self.nodes.keys() {
-            // A route without a cycle has at most one hop fewer than there are nodes.
-            if self.hops(name) == self.nodes.len() {
+            // Every via names a node of the file by now, so only a cycle has no route.
+            if self.route(name).is_none() {
                 return Err(format!("node {name}: its via route is a cycle"));
             }
         }
         Ok(())
+    }
+}
+
+/// How the admin reaches one pinned node, as the fleet file says: only [`FleetFile::route`]
+/// makes one, so every hop on it is a node the file pins.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Route {
+    /// From the node dialled at its url to the target, by name, each with its entry.
+    hops: Vec<(String, NodeEntry)>,
+}
+
+impl Route {
+    /// The target's name.
+    pub fn name(&self) -> &str {
+        &self.target().0
+    }
+
+    /// The target's entry: its url and pin.
+    pub fn entry(&self) -> &NodeEntry {
+        &self.target().1
+    }
+
+    /// Every node on the way, the first dialled at its own url, each next one through the one
+    /// before it, the target last.
+    pub fn hops(&self) -> &[(String, NodeEntry)] {
+        &self.hops
+    }
+
+    fn target(&self) -> &(String, NodeEntry) {
+        self.hops.last().expect("a route has its target")
     }
 }
 
@@ -332,9 +372,6 @@ pub struct End {
     pub cidr: Prefix,
 }
 
-/// The longest string taken from a report.
-const MAX_TEXT: usize = 256;
-
 impl Topology {
     /// The most networks, links or clients taken from one node's report; the rest are dropped.
     pub const MAX_PER_NODE: usize = 4096;
@@ -379,7 +416,7 @@ impl Topology {
                 None => {}
                 Some(Report::Unreachable(error)) => {
                     node.state = NodeState::Unreachable {
-                        error: error.clone(),
+                        error: safe_text(error, MAX_TEXT),
                     };
                 }
                 Some(Report::Described(info)) => {
@@ -547,12 +584,13 @@ impl Reader {
     }
 }
 
-/// A string from a report: not empty, at most [`MAX_TEXT`] bytes.
+/// A string from a report: not empty, at most [`MAX_TEXT`] bytes, with the characters that
+/// drive a terminal or reorder text shown as `?`.
 fn text_of(value: &Value) -> Option<String> {
     value
         .as_str()
         .filter(|s| !s.is_empty() && s.len() <= MAX_TEXT)
-        .map(str::to_owned)
+        .map(|s| safe_text(s, MAX_TEXT))
 }
 
 /// The array under `key`, or none.
@@ -606,12 +644,13 @@ fn conflicts(networks: &[Network]) -> (Vec<Conflict>, bool) {
 /// What a [`Describe`] answers: the node's `describe` JSON, or why it could not be asked.
 pub type DescribeFuture = Pin<Box<dyn Future<Output = Result<Value, String>> + Send>>;
 
-/// Asks a pinned node to describe itself: the seam the admin's client fills (0015 §4), over
-/// whichever route reaches the node (its URL, `via` a hop, or the session it holds). It must
-/// check the node's host key against `entry.fingerprint`.
+/// Asks a pinned node to describe itself: the seam the admin's client fills (0015 §4,
+/// crs-rdqf.6.2), over the route the fleet file gives (its URL, `via` a hop, or the session it
+/// holds). It must check each hop's host key against its pin before it sends anything, and
+/// bound what it reads before it parses it.
 pub trait Describe: Send + Sync {
-    /// Ask node `name`, pinned by `entry`.
-    fn describe(&self, name: &str, entry: &NodeEntry) -> DescribeFuture;
+    /// Ask the node at the end of `route`.
+    fn describe(&self, route: &Route) -> DescribeFuture;
 }
 
 /// The admin's view of a fleet (0015 §12): the fleet file, read again when it changes, and the
@@ -668,8 +707,11 @@ impl Fleet {
     pub async fn topology(&self) -> Topology {
         let file = self.file();
         let mut asks = tokio::task::JoinSet::new();
-        for (name, entry) in &file.nodes {
-            let ask = self.describer.describe(name, entry);
+        for name in file.nodes.keys() {
+            let Some(route) = file.route(name) else {
+                continue;
+            };
+            let ask = self.describer.describe(&route);
             let name = name.clone();
             asks.spawn(async move { (name, ask.await) });
         }

@@ -158,6 +158,13 @@ pub mod client {
     };
     pub use chisel_core::extensions::{Extensions, IdentityData};
 
+    /// The fleet admin's client of its nodes (decision 0015 §4, crs-rdqf.6.2), a chisel-rs
+    /// extension: `describe`, `config.get`, `plan`, `apply` and `confirm` over a node's
+    /// `admin@D` channel, pinned by the fleet file and bounded.
+    pub mod fleet {
+        pub use chisel_client::fleet::{FleetAdmin, read_answer};
+    }
+
     /// VPN mode (decision 0007), a chisel-rs extension: a client's packet device, the
     /// routes it asks for and what the server grants.
     pub mod vpn {

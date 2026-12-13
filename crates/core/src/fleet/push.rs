@@ -31,10 +31,12 @@ use serde::Serialize;
 use serde_json::{Map, Value};
 use tokio::time::Instant;
 
+use super::MAX_TEXT;
 use super::bundle::{Body, Bundle};
 use super::release::Digest;
-use super::topology::{Fleet, FleetFile, NodeEntry};
+use super::topology::{Fleet, FleetFile, NodeEntry, Route};
 use crate::admin::{Code, Refusal};
+use crate::control::safe_text;
 
 /// One request to a node's `admin@D` channel (0015 §4).
 #[derive(Debug, Clone)]
@@ -70,15 +72,39 @@ pub enum Failure {
     Error(String),
 }
 
+impl Failure {
+    /// The failure with its text cut to [`MAX_TEXT`] characters and the characters that drive a
+    /// terminal or reorder text shown as `?`: node-written text reaches a terminal or a UI.
+    pub fn safe(self) -> Failure {
+        let safe = |text: String| safe_text(&text, MAX_TEXT);
+        match self {
+            Failure::Unreachable(e) => Failure::Unreachable(safe(e)),
+            Failure::Refused(r) => Failure::Refused(Refusal::new(r.code, safe(r.text))),
+            Failure::Error(e) => Failure::Error(safe(e)),
+        }
+    }
+}
+
+/// One line: `unreachable: …`, `refused (code): …`, or the error.
+impl std::fmt::Display for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Failure::Unreachable(e) => write!(f, "unreachable: {e}"),
+            Failure::Refused(r) => write!(f, "refused ({}): {}", r.code.as_str(), r.text),
+            Failure::Error(e) => f.write_str(e),
+        }
+    }
+}
+
 /// What an [`Admin`] call answers: the node's `ok` value, or why there is none.
 pub type CallFuture = Pin<Box<dyn Future<Output = Result<Value, Failure>> + Send>>;
 
 /// Sends one request to a pinned node: the seam the admin's client fills (crs-rdqf.6.2), over
-/// whichever route reaches the node. It must check the node's host key against
-/// `entry.fingerprint` and bound what it reads before it parses it.
+/// the route the fleet file gives. It must check each hop's host key against its pin before it
+/// sends anything, and bound what it reads before it parses it.
 pub trait Admin: Send + Sync {
-    /// Send `call` to node `name`, pinned by `entry`.
-    fn call(&self, name: &str, entry: &NodeEntry, call: Call) -> CallFuture;
+    /// Send `call` to the node at the end of `route`.
+    fn call(&self, route: &Route, call: Call) -> CallFuture;
 }
 
 /// What a [`Signer`] answers: the bundle with one more signature.
@@ -309,9 +335,6 @@ pub struct NodePlan {
     pub plan: Value,
 }
 
-/// The longest text from a node kept: a refusal's reason, an error.
-const MAX_TEXT: usize = 256;
-
 impl Fleet {
     /// The order a push goes in: a node reached `via` another before the node it is reached
     /// through (deepest first), then by name.
@@ -496,8 +519,7 @@ struct Chain {
 struct Conversation {
     admin: Arc<dyn Admin>,
     signer: Arc<dyn Signer>,
-    name: String,
-    entry: NodeEntry,
+    route: Route,
     fleet: String,
     desired: Map<String, Value>,
     options: PushOptions,
@@ -559,8 +581,7 @@ impl Conversation {
         Some(Conversation {
             admin,
             signer,
-            name: name.to_owned(),
-            entry: file.nodes.get(name)?.clone(),
+            route: file.route(name)?,
             fleet: file.fleet.clone(),
             desired: desired.clone(),
             options: options.clone(),
@@ -570,8 +591,8 @@ impl Conversation {
     /// One call, bounded in time and in the text it brings back.
     async fn ask(&self, call: Call) -> Result<Value, Failure> {
         let limit = self.options.call_timeout;
-        match tokio::time::timeout(limit, self.admin.call(&self.name, &self.entry, call)).await {
-            Ok(answer) => answer.map_err(bounded),
+        match tokio::time::timeout(limit, self.admin.call(&self.route, call)).await {
+            Ok(answer) => answer.map_err(Failure::safe),
             Err(_) => Err(Failure::Unreachable(format!("no answer within {limit:?}"))),
         }
     }
@@ -616,7 +637,7 @@ impl Conversation {
             .ok_or_else(|| Failure::Error(format!("a validity of {valid_for:?} is too long")))?;
         let body = Body {
             fleet: self.fleet.clone(),
-            target: self.entry.fingerprint.clone(),
+            target: self.route.entry().fingerprint.clone(),
             seq: chain.next,
             prev: chain.applied.clone(),
             issued,
@@ -770,7 +791,7 @@ impl Conversation {
             },
             Ok(_) => Outcome::Unknown { text },
             Err(failure) => Outcome::Unknown {
-                text: format!("{text}; and then {}", describe(&failure)),
+                text: format!("{text}; and then {}", failure),
             },
         }
     }
@@ -789,14 +810,6 @@ fn seal(bundle: &Bundle) -> Result<Sealed, Failure> {
     })
 }
 
-fn describe(failure: &Failure) -> String {
-    match failure {
-        Failure::Unreachable(e) => format!("unreachable: {e}"),
-        Failure::Refused(r) => format!("refused ({}): {}", r.code.as_str(), r.text),
-        Failure::Error(e) => e.clone(),
-    }
-}
-
 fn stranger(name: &str) -> String {
     format!("{name:?} is not a node of the fleet file")
 }
@@ -808,24 +821,4 @@ fn failed(failure: Failure) -> Attempt {
         Failure::Refused(refusal) => Attempt::Done(Outcome::Refused(refusal)),
         Failure::Error(text) => Attempt::Done(Outcome::Error { text }),
     }
-}
-
-/// `failure` with its node-written text cut to [`MAX_TEXT`].
-fn bounded(failure: Failure) -> Failure {
-    match failure {
-        Failure::Unreachable(e) => Failure::Unreachable(cut(e)),
-        Failure::Refused(r) => Failure::Refused(Refusal::new(r.code, cut(r.text))),
-        Failure::Error(e) => Failure::Error(cut(e)),
-    }
-}
-
-fn cut(text: String) -> String {
-    if text.len() <= MAX_TEXT {
-        return text;
-    }
-    let mut end = MAX_TEXT;
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}…", &text[..end])
 }

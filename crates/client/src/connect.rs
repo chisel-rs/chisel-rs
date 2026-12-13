@@ -581,7 +581,7 @@ async fn chain_loops(
 /// What a jump hop sends in `config`: `stdio:<next hop>`, the existing syntax for "one
 /// connection to that destination, nothing listening". Its server then checks the jump against
 /// the user's ACL at `config` time and logs it in its `Open` line; the client never serves it.
-fn jump_remotes(next: &ServerUrl) -> Vec<Remote> {
+pub(crate) fn jump_remotes(next: &ServerUrl) -> Vec<Remote> {
     decode_remote(&format!("stdio:{}", next.host_port))
         .into_iter()
         .collect()
@@ -1107,11 +1107,29 @@ pub(crate) async fn once(
 }
 
 /// The TCP connection to the server, directly or through `--proxy`, its errors worded as Go's.
-async fn dial_tcp(server: &ServerUrl, opts: Options<'_>) -> Result<OpErrors<TcpStream>, String> {
+pub(crate) async fn dial_tcp(
+    server: &ServerUrl,
+    opts: Options<'_>,
+) -> Result<OpErrors<TcpStream>, String> {
     let tcp = Proxy::dial(opts.proxy, &server.host_port)
         .await
         .map_err(|e| e.to_string())?;
     OpErrors::over(tcp).map_err(|e| e.to_string())
+}
+
+/// A session that serves nothing for the server (no `R:` remotes), over the stream `dial`
+/// yields: the fleet admin's session to a node or to a hop on its way (crs-rdqf.6.2). The
+/// host key is checked against `opts.fingerprint` in the handshake, before authentication.
+pub(crate) async fn bare_session<S>(
+    server: &ServerUrl,
+    opts: Options<'_>,
+    dial: impl Future<Output = Result<S, String>>,
+) -> Result<Session, SessionError>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let (session, _ended) = session_over(server, opts, Serves::of(&[]), dial).await?;
+    Ok(session)
 }
 
 /// The live session of the hop a later hop runs through, while that later hop uses it.
@@ -1166,6 +1184,19 @@ async fn connect_session<S>(
     serves: Serves,
     dial: impl Future<Output = Result<S, String>>,
 ) -> Result<(Handle<Handler>, Ended), String>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    Ok(session_over(server, opts, serves, dial).await?)
+}
+
+/// [`connect_session`], saying whether a failure was the host key's.
+async fn session_over<S>(
+    server: &ServerUrl,
+    opts: Options<'_>,
+    serves: Serves,
+    dial: impl Future<Output = Result<S, String>>,
+) -> Result<(Handle<Handler>, Ended), SessionError>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -1280,13 +1311,36 @@ impl Serves {
     }
 }
 
+/// Why a session could not be made, telling a refused host key apart from everything else.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SessionError {
+    /// The server's host key is not the pinned one: nothing was sent.
+    HostKey(String),
+    /// Anything else: the dial, the upgrade, the handshake or the sign-in.
+    Other(String),
+}
+
+impl From<String> for SessionError {
+    fn from(text: String) -> SessionError {
+        SessionError::Other(text)
+    }
+}
+
+impl From<SessionError> for String {
+    fn from(error: SessionError) -> String {
+        match error {
+            SessionError::HostKey(text) | SessionError::Other(text) => text,
+        }
+    }
+}
+
 /// SSH handshake and [`authenticate`], over an upgraded WebSocket.
 async fn ssh_session<S>(
     ws: S,
     opts: Options<'_>,
     serves: Serves,
     tls_group: Option<String>,
-) -> Result<(Handle<Handler>, Ended), String>
+) -> Result<(Handle<Handler>, Ended), SessionError>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -1312,15 +1366,12 @@ where
     };
     let mut session = client::connect_stream(Arc::new(ssh_config(opts.require_pq)), ws, handler)
         .await
-        .map_err(|e| {
-            log_handshake_failed(
-                log,
-                rejection
-                    .lock()
-                    .unwrap()
-                    .take()
-                    .unwrap_or_else(|| refusal_text(&e, opts.require_pq)),
-            )
+        .map_err(|e| match rejection.lock().unwrap().take() {
+            // Only the host-key check sets it: the key is not the one `--fingerprint` pins.
+            Some(refused) => SessionError::HostKey(log_handshake_failed(log, refused)),
+            None => {
+                SessionError::Other(log_handshake_failed(log, refusal_text(&e, opts.require_pq)))
+            }
         })?;
     authenticate(&mut session, opts).await?;
     let negotiated = Negotiated {
@@ -1411,7 +1462,7 @@ fn credentials_text(key: &str, certificate_sha256: Option<&str>) -> String {
 
 /// The chisel `config` handshake, with the extension offer when `extensions` is set; the
 /// server's refusal text becomes the error. Returns what was agreed (empty: plain chisel).
-async fn send_config(
+pub(crate) async fn send_config(
     session: &Handle<Handler>,
     remotes: &[Remote],
     offered: Option<(&Negotiation, &Offer)>,
