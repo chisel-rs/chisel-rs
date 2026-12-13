@@ -581,7 +581,7 @@ async fn chain_loops(
 /// What a jump hop sends in `config`: `stdio:<next hop>`, the existing syntax for "one
 /// connection to that destination, nothing listening". Its server then checks the jump against
 /// the user's ACL at `config` time and logs it in its `Open` line; the client never serves it.
-fn jump_remotes(next: &ServerUrl) -> Vec<Remote> {
+pub(crate) fn jump_remotes(next: &ServerUrl) -> Vec<Remote> {
     decode_remote(&format!("stdio:{}", next.host_port))
         .into_iter()
         .collect()
@@ -1107,11 +1107,29 @@ pub(crate) async fn once(
 }
 
 /// The TCP connection to the server, directly or through `--proxy`, its errors worded as Go's.
-async fn dial_tcp(server: &ServerUrl, opts: Options<'_>) -> Result<OpErrors<TcpStream>, String> {
+pub(crate) async fn dial_tcp(
+    server: &ServerUrl,
+    opts: Options<'_>,
+) -> Result<OpErrors<TcpStream>, String> {
     let tcp = Proxy::dial(opts.proxy, &server.host_port)
         .await
         .map_err(|e| e.to_string())?;
     OpErrors::over(tcp).map_err(|e| e.to_string())
+}
+
+/// A session that serves nothing for the server (no `R:` remotes), over the stream `dial`
+/// yields: the fleet admin's session to a node or to a hop on its way (crs-rdqf.6.2). The
+/// host key is checked against `opts.fingerprint` in the handshake, before authentication.
+pub(crate) async fn bare_session<S>(
+    server: &ServerUrl,
+    opts: Options<'_>,
+    dial: impl Future<Output = Result<S, String>>,
+) -> Result<Session, String>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    let (session, _ended) = connect_session(server, opts, Serves::of(&[]), dial).await?;
+    Ok(session)
 }
 
 /// The live session of the hop a later hop runs through, while that later hop uses it.
@@ -1411,7 +1429,7 @@ fn credentials_text(key: &str, certificate_sha256: Option<&str>) -> String {
 
 /// The chisel `config` handshake, with the extension offer when `extensions` is set; the
 /// server's refusal text becomes the error. Returns what was agreed (empty: plain chisel).
-async fn send_config(
+pub(crate) async fn send_config(
     session: &Handle<Handler>,
     remotes: &[Remote],
     offered: Option<(&Negotiation, &Offer)>,
