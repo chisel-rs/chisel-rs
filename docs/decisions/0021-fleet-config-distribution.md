@@ -175,11 +175,14 @@ per node that is not individually signed.
 - **What a node checks**, before any step of 0015 §8:
   1. the header's signatures: each signer must be in **its own grant's** `signers`, and the count of distinct
      valid signers must meet its `approvals` and its local floor, exactly as for a bundle (0015 §5);
-  2. `fleet`, and `release` greater than the last release it accepted (equal is a no-op; lower is `Stale`);
-  3. `not_after`, against its own clock, and no later than `issued` plus its local `max_release_days`;
+  2. `fleet`, and `release` greater than the last release it accepted (lower is `Stale`; equal is a no-op
+     while the node still runs that release's view, and its whole part applies again when it does not);
+  3. `issued` no later than its own clock plus a skew of five minutes (`NotYet`); `not_after` after its own
+     clock, and no later than `issued` plus its local `max_release_days`, nor than its own clock plus the
+     same, so a release issued far ahead is not replayable for longer than that;
   4. the proof: its leaf, computed from what it was handed, hashes up to `root`;
   5. the view's `target` is its own id;
-  6. its rollout entry's `not_before` has passed.
+  6. its rollout entry's `not_before` has passed (`NotYet`).
 
   Then 0015 §8 runs unchanged from "authorise the diff": scopes, the strict loader, ceilings on the merged
   result, the atomic swap, the confirm window, the audit.
@@ -701,3 +704,11 @@ proposed.
    merging). Recommended: decide in D1, with JSON as the default, one object per file, one field per line.
 7. **New: live co-editing of one draft** by two operators. Recommended: not in the first version; drafts are
    per operator and merge. §12 says how it could be added without changing where the model is kept.
+
+## Decision log
+
+- **2026-12-13, the security review of D2 (crs-rdqf.12):** §4 step 3 bounds `issued` by the node's clock plus
+  five minutes of skew and `not_after` by the node's clock plus `max_release_days`, beside `issued` plus the
+  same; a header from further ahead, or a part before its `not_before`, is refused with its own code,
+  `NotYet`. Step 2's equal release is a no-op only while its view is in force: after a confirm window closes,
+  a rollback or a crash before the swap, the whole part applies again.
