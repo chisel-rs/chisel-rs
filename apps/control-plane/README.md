@@ -26,6 +26,7 @@ cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test
 | step-up for members, roles, CAs and revocations | `POST /api/v1/stepup` |
 | the per-tenant hash-chained audit | `src/audit.rs`, `GET /api/v1/audit` |
 | the frontend (a placeholder until G1) | `src/frontend.rs` |
+| the GUI's control API (chisel-rs-app, decision 0010 §4): one request per `POST`, and a WebSocket for requests and the events of watched fleets (crs-jnep.31) | `src/control.rs`, `POST /api/v1/control`, `GET /api/v1/control/events` |
 
 Tenant isolation is tested against a hostile second tenant, in the data layer
 (`src/data/sqlite.rs`) and over the API (`tests/hostile_tenant.rs`).
@@ -59,3 +60,21 @@ its own origin, and any other implementation of it must do the same. The steps, 
    token as `Authorization: Bearer <token>`.
 4. A browser shows a code: `GET /api/v1/browser/requests/<code>` shows who asked, and
    `POST /api/v1/browser/approve` `{"code"}` signs it in (or refreshes its step-up).
+
+## The control API, for a GUI
+
+The GUI's frontend speaks one typed, versioned API to every endpoint (decision 0010 §4): the
+types are `chisel_app::api` in `crates/app`, which this workspace takes by path rather than
+mirroring, and `fixtures/control_api.json` holds every message (the tests send them over the
+real transport).
+
+- `POST /api/v1/control`, `Content-Type: application/json`: one request `{"v","id","cmd",…}`,
+  one response `{"v","id","ok"|"error"}`, with the HTTP status of its outcome.
+- `GET /api/v1/control/events`: a WebSocket. Send requests as text messages and read their
+  responses; after `{"cmd":"watch","fleets":[…]}` it also sends the events of those fleets.
+
+Both need a signed-in session and keep the routes' guards (the upgrade checks `Origin` itself).
+A message is at most 64 KiB, a session holds at most four sockets, and a socket closes when its
+session ends. `hello` says what is served: today `hello`, `watch` and `fleets.list`. The
+engine's commands are `not-available`, and so are the node, release and rollout commands until
+slices C2 to C4 bring their data.
