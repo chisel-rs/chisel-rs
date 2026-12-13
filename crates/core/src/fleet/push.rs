@@ -71,6 +71,30 @@ pub enum Failure {
     Error(String),
 }
 
+impl Failure {
+    /// The failure with its text cut to [`MAX_TEXT`] characters and the characters that drive a
+    /// terminal or reorder text shown as `?`: node-written text reaches a terminal or a UI.
+    pub fn safe(self) -> Failure {
+        let safe = |text: String| safe_text(&text, MAX_TEXT);
+        match self {
+            Failure::Unreachable(e) => Failure::Unreachable(safe(e)),
+            Failure::Refused(r) => Failure::Refused(Refusal::new(r.code, safe(r.text))),
+            Failure::Error(e) => Failure::Error(safe(e)),
+        }
+    }
+}
+
+/// One line: `unreachable: …`, `refused (code): …`, or the error.
+impl std::fmt::Display for Failure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Failure::Unreachable(e) => write!(f, "unreachable: {e}"),
+            Failure::Refused(r) => write!(f, "refused ({}): {}", r.code.as_str(), r.text),
+            Failure::Error(e) => f.write_str(e),
+        }
+    }
+}
+
 /// What an [`Admin`] call answers: the node's `ok` value, or why there is none.
 pub type CallFuture = Pin<Box<dyn Future<Output = Result<Value, Failure>> + Send>>;
 
@@ -570,7 +594,7 @@ impl Conversation {
     async fn ask(&self, call: Call) -> Result<Value, Failure> {
         let limit = self.options.call_timeout;
         match tokio::time::timeout(limit, self.admin.call(&self.route, call)).await {
-            Ok(answer) => answer.map_err(bounded),
+            Ok(answer) => answer.map_err(Failure::safe),
             Err(_) => Err(Failure::Unreachable(format!("no answer within {limit:?}"))),
         }
     }
@@ -769,7 +793,7 @@ impl Conversation {
             },
             Ok(_) => Outcome::Unknown { text },
             Err(failure) => Outcome::Unknown {
-                text: format!("{text}; and then {}", describe(&failure)),
+                text: format!("{text}; and then {}", failure),
             },
         }
     }
@@ -788,14 +812,6 @@ fn seal(bundle: &Bundle) -> Result<Sealed, Failure> {
     })
 }
 
-fn describe(failure: &Failure) -> String {
-    match failure {
-        Failure::Unreachable(e) => format!("unreachable: {e}"),
-        Failure::Refused(r) => format!("refused ({}): {}", r.code.as_str(), r.text),
-        Failure::Error(e) => e.clone(),
-    }
-}
-
 fn stranger(name: &str) -> String {
     format!("{name:?} is not a node of the fleet file")
 }
@@ -807,19 +823,4 @@ fn failed(failure: Failure) -> Attempt {
         Failure::Refused(refusal) => Attempt::Done(Outcome::Refused(refusal)),
         Failure::Error(text) => Attempt::Done(Outcome::Error { text }),
     }
-}
-
-/// `failure` with its node-written text cut to [`MAX_TEXT`] and made safe to show.
-fn bounded(failure: Failure) -> Failure {
-    match failure {
-        Failure::Unreachable(e) => Failure::Unreachable(cut(e)),
-        Failure::Refused(r) => Failure::Refused(Refusal::new(r.code, cut(r.text))),
-        Failure::Error(e) => Failure::Error(cut(e)),
-    }
-}
-
-/// `text` at most [`MAX_TEXT`] characters, with the characters that drive a terminal or
-/// reorder text shown as `?`: node-written text reaches a terminal or a UI.
-fn cut(text: String) -> String {
-    safe_text(&text, MAX_TEXT)
 }

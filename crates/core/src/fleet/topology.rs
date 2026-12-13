@@ -68,24 +68,16 @@ impl FleetFile {
         FleetFile::parse(&bytes)
     }
 
-    /// How many `via` hops reach node `name`: 0 for a node dialled at its own url. The walk stops
-    /// at one hop per node, which only a cycle reaches.
+    /// How many `via` hops reach node `name`: 0 for a node dialled at its own url, or one the
+    /// file does not pin.
     pub fn hops(&self, name: &str) -> usize {
-        let mut at = name;
-        let mut hops = 0;
-        while let Some(via) = self.nodes.get(at).and_then(|e| e.via.as_deref()) {
-            if hops == self.nodes.len() {
-                break;
-            }
-            hops += 1;
-            at = via;
-        }
-        hops
+        self.route(name).map_or(0, |route| route.hops.len() - 1)
     }
 
     /// The route to node `name`, taken from this file only: the nodes its `via` chain names,
     /// from the one dialled at its own url to `name` itself, each with its own pin. `None` for
-    /// a node the file does not pin, so a route the file does not pin cannot be followed.
+    /// a node the file does not pin, so a route the file does not pin cannot be followed (and
+    /// for a cycle, which a loaded file never has).
     pub fn route(&self, name: &str) -> Option<Route> {
         let mut hops = vec![(name.to_owned(), self.nodes.get(name)?.clone())];
         while let Some(via) = hops.last().and_then(|(_, e)| e.via.clone()) {
@@ -137,8 +129,8 @@ impl FleetFile {
             }
         }
         for name in self.nodes.keys() {
-            // A route without a cycle has at most one hop fewer than there are nodes.
-            if self.hops(name) == self.nodes.len() {
+            // Every via names a node of the file by now, so only a cycle has no route.
+            if self.route(name).is_none() {
                 return Err(format!("node {name}: its via route is a cycle"));
             }
         }

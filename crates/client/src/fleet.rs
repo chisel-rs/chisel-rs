@@ -20,7 +20,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use chisel_core::admin::{self, MAX_FRAME, Refusal, Request, read_frame, write_frame};
-use chisel_core::control::safe_text;
 use chisel_core::extensions::{Negotiation, Offer, validate_domain};
 use chisel_core::fleet::push::{Admin, Call, CallFuture, Failure};
 use chisel_core::fleet::topology::{Describe, DescribeFuture, Route};
@@ -35,9 +34,6 @@ use crate::server_url::{ServerUrl, parse_server_url};
 
 /// The deepest JSON an answer may nest; a deeper one is refused before it is parsed.
 const MAX_DEPTH: usize = 32;
-
-/// The most characters of node-written text passed on.
-const MAX_TEXT: usize = 256;
 
 /// How long one call may take, dial to answer, unless [`FleetAdmin::timeout`] says otherwise.
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -229,7 +225,7 @@ impl FleetAdmin {
 impl Describe for FleetAdmin {
     fn describe(&self, route: &Route) -> DescribeFuture {
         let ask = self.clone().ask(route.clone(), request("describe"));
-        Box::pin(async move { ask.await.map_err(|failure| text(&failure)) })
+        Box::pin(async move { ask.await.map_err(|failure| failure.to_string()) })
     }
 }
 
@@ -367,10 +363,7 @@ pub fn read_answer(id: u64, body: &[u8], max: usize) -> Result<Value, Failure> {
         .ok_or_else(|| malformed("neither ok nor error"))?;
     let refusal: Refusal =
         serde_json::from_value(refusal).map_err(|_| malformed("an error that is not a refusal"))?;
-    Err(Failure::Refused(Refusal::new(
-        refusal.code,
-        safe_text(&refusal.text, MAX_TEXT),
-    )))
+    Err(Failure::Refused(refusal).safe())
 }
 
 /// Whether the JSON text `body` nests at most `max` arrays and objects deep; brackets inside
@@ -402,24 +395,11 @@ fn within_depth(body: &[u8], max: usize) -> bool {
     true
 }
 
-/// `failure` with the node's name in front and its text made safe to show.
+/// `failure` with the node's name in front of an error, and its text made safe to show.
 fn shown(name: &str, failure: Failure) -> Failure {
-    let safe = |text: String| safe_text(&text, MAX_TEXT);
     match failure {
-        Failure::Unreachable(e) => Failure::Unreachable(safe(e)),
-        Failure::Refused(r) => Failure::Refused(Refusal::new(r.code, safe(r.text))),
-        Failure::Error(e) if e.starts_with(name) => Failure::Error(safe(e)),
-        Failure::Error(e) => Failure::Error(safe(format!("{name}: {e}"))),
+        Failure::Error(e) if !e.starts_with(name) => Failure::Error(format!("{name}: {e}")),
         other => other,
     }
-}
-
-/// `failure` as one line, for [`Describe`].
-fn text(failure: &Failure) -> String {
-    match failure {
-        Failure::Unreachable(e) => format!("unreachable: {e}"),
-        Failure::Refused(r) => format!("refused ({}): {}", r.code.as_str(), r.text),
-        Failure::Error(e) => e.clone(),
-        other => format!("{other:?}"),
-    }
+    .safe()
 }
