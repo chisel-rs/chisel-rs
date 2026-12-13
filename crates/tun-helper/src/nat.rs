@@ -10,15 +10,14 @@
 //! the table ([`Host::cleanup`]).
 
 use std::collections::BTreeSet;
-use std::fs::OpenOptions;
-use std::io::{self, Read, Write};
-use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
-use std::path::{Path, PathBuf};
+use std::io;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Mutex, MutexGuard, OnceLock};
 
 use crate::protocol::{self, Cidr};
 use crate::server::{Backend, Policy};
+use crate::statedir::StateDir;
 
 /// The nftables table (family `ip`) that holds every rule the helper adds.
 pub const TABLE: &str = "chisel_tun_helper";
@@ -119,6 +118,8 @@ pub struct Host {
     /// Where the switched-on interfaces are noted, one a line: `out NAME` for an outgoing
     /// interface, `tun NAME` for a TUN.
     state: Option<PathBuf>,
+    /// The state file's directory, once opened and checked.
+    dir: OnceLock<StateDir>,
     next: AtomicU64,
     inner: Mutex<Inner>,
 }
@@ -159,62 +160,6 @@ fn gone(e: &io::Error) -> bool {
     matches!(e.raw_os_error(), Some(libc::ENOENT | libc::ENODEV))
 }
 
-/// Refuse a state file whose directory others can write: they could swap the file under the
-/// helper.
-fn private_dir(path: &Path) -> io::Result<()> {
-    let dir = match path.parent() {
-        Some(d) if !d.as_os_str().is_empty() => d,
-        _ => Path::new("."),
-    };
-    if std::fs::metadata(dir)?.permissions().mode() & 0o022 != 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!(
-                "{} is writable by others: the state file could be swapped under the helper",
-                dir.display()
-            ),
-        ));
-    }
-    Ok(())
-}
-
-/// Remove `path` if it is there (a link itself, never what it points at).
-fn remove_if_there(path: &Path) -> io::Result<()> {
-    match std::fs::remove_file(path) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-        other => other,
-    }
-}
-
-/// Replace `path` with `text`, never through a link: a fresh file, created new, then renamed over.
-fn write_state(path: &Path, text: &str) -> io::Result<()> {
-    let fresh = path.with_extension("new");
-    remove_if_there(&fresh)?;
-    OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(&fresh)?
-        .write_all(text.as_bytes())?;
-    std::fs::rename(fresh, path)
-}
-
-/// `path`'s text, never through a link; `None` when there is no file.
-fn read_state(path: &Path) -> io::Result<Option<String>> {
-    let opened = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(path);
-    let mut file = match opened {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        other => other?,
-    };
-    let mut text = String::new();
-    file.read_to_string(&mut text)?;
-    Ok(Some(text))
-}
-
 impl Host {
     /// A host whose switched-on interfaces are noted in `state` (none: not noted, for tests).
     pub fn new(state: Option<PathBuf>) -> Host {
@@ -228,46 +173,66 @@ impl Host {
         self.inner.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// The state file's directory, opened and checked once (created when `create`); `None` when
+    /// there is no state file, or its directory is not there and not to be created.
+    fn state_dir(&self, create: bool) -> io::Result<Option<&StateDir>> {
+        if let Some(dir) = self.dir.get() {
+            return Ok(Some(dir));
+        }
+        let Some(path) = &self.state else {
+            return Ok(None);
+        };
+        Ok(StateDir::open(path, create)?.map(|dir| self.dir.get_or_init(|| dir)))
+    }
+
     /// At startup: switch back the forwarding a run that ended without cleaning up had switched
-    /// on, then remove the table. What it skipped comes back to be logged: a name this helper
-    /// could not have written (not of `--nat-out`, nor a TUN of its prefix), or an interface
-    /// that is gone. Any other failure leaves the table and its names in the file, and is an
-    /// error.
+    /// on, then remove the table. Without `--allow-nat` there is nothing to do unless an earlier
+    /// run left a state file (a missing directory is nothing to clean, and is created only with
+    /// `--allow-nat`). What it skipped comes back to be logged: a name this helper could not have
+    /// written (not of `--nat-out`, nor a TUN of its prefix), or an interface that is gone. Any
+    /// other failure leaves the table and its names in the file, and is an error.
     pub fn cleanup(&self, policy: &Policy, backend: &mut dyn Backend) -> io::Result<Vec<String>> {
+        let nat = !policy.allow_nat.is_empty();
         let mut notes = Vec::new();
-        if let Some(path) = &self.state {
-            private_dir(path)?;
-            let text = read_state(path)?.unwrap_or_default();
-            let mut left = String::new();
-            let mut failed = None;
-            for line in text.lines() {
-                let name = match line.split_once(' ') {
-                    Some(("out", n)) if policy.nat_out.iter().any(|o| o == n) => n,
-                    Some(("tun", n)) if protocol::valid_name(n, &policy.name_prefix).is_ok() => n,
-                    _ => {
-                        notes.push(format!("ignored {line:?} in the state file"));
-                        continue;
-                    }
-                };
-                match backend.set_forwarding(name, false) {
-                    Ok(()) => {}
-                    Err(e) if gone(&e) => {
-                        notes.push(format!("{name} is gone: its forwarding went with it"));
-                    }
-                    Err(e) => {
-                        left.push_str(&format!("{line}\n"));
-                        failed.get_or_insert(io::Error::new(e.kind(), format!("{name}: {e}")));
-                    }
+        let dir = self.state_dir(nat)?;
+        let text = match dir {
+            Some(dir) => dir.read()?,
+            None => None,
+        };
+        if text.is_none() && !nat {
+            return Ok(notes);
+        }
+        let mut left = String::new();
+        let mut failed = None;
+        for line in text.as_deref().unwrap_or_default().lines() {
+            let name = match line.split_once(' ') {
+                Some(("out", n)) if policy.nat_out.iter().any(|o| o == n) => n,
+                Some(("tun", n)) if protocol::valid_name(n, &policy.name_prefix).is_ok() => n,
+                _ => {
+                    notes.push(format!("ignored {line:?} in the state file"));
+                    continue;
+                }
+            };
+            match backend.set_forwarding(name, false) {
+                Ok(()) => {}
+                Err(e) if gone(&e) => {
+                    notes.push(format!("{name} is gone: its forwarding went with it"));
+                }
+                Err(e) => {
+                    left.push_str(&format!("{line}\n"));
+                    failed.get_or_insert(io::Error::new(e.kind(), format!("{name}: {e}")));
                 }
             }
-            if let Some(e) = failed {
-                write_state(path, &left)?;
-                return Err(e);
+        }
+        if let Some(e) = failed {
+            if let Some(dir) = dir {
+                dir.write(&left)?;
             }
+            return Err(e);
         }
         backend.apply_nat(&Rules::default())?;
-        if let Some(path) = &self.state {
-            remove_if_there(path)?;
+        if let Some(dir) = dir {
+            dir.remove()?;
         }
         Ok(notes)
     }
@@ -275,13 +240,13 @@ impl Host {
     /// Note the switched-on interfaces and TUNs before they are switched, so a crash cannot
     /// lose them.
     fn note(&self, inner: &Inner) -> io::Result<()> {
-        let Some(path) = &self.state else {
+        let Some(dir) = self.state_dir(true)? else {
             return Ok(());
         };
         let text = inner.state();
         match text.is_empty() {
-            true => remove_if_there(path),
-            false => write_state(path, &text),
+            true => dir.remove(),
+            false => dir.write(&text),
         }
     }
 

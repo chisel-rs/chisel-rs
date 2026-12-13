@@ -12,6 +12,7 @@
 //! - [`nat`]: forwarding and masquerade, off unless `--allow-nat`.
 //! - [`client`]: the unprivileged side: ask for a TUN, receive its descriptor.
 //! - [`fdpass`]: `SCM_RIGHTS` over a Unix socket.
+//! - [`statedir`]: the NAT state file, through its checked directory's descriptor.
 
 #![cfg(target_os = "linux")]
 #![deny(unsafe_code)]
@@ -25,3 +26,5 @@ pub mod nat;
 pub mod protocol;
 #[allow(unsafe_code)]
 pub mod server;
+#[allow(unsafe_code)]
+pub mod statedir;
