@@ -1,7 +1,6 @@
 //! What waits in memory for a moment: sign-in challenges (60 s) and browser requests waiting
 //! for a CLI's approval (10 min). Neither outlives a restart, which only means asking again.
 
-use std::cmp::Reverse;
 use std::collections::HashMap;
 
 use crate::data::TenantScope;
@@ -23,6 +22,8 @@ pub struct Challenge {
     pub issued: u64,
     /// The addresses it was asked from.
     pub source: Group,
+    /// Its place in the order of arrival, set by the waiting room.
+    pub order: u64,
 }
 
 /// What a browser request is for.
@@ -46,6 +47,8 @@ pub struct BrowserRequest {
     pub address: String,
     /// The addresses it was asked from.
     pub source: Group,
+    /// Its place in the order of arrival.
+    pub order: u64,
     pub user_agent: String,
     pub created: u64,
     pub purpose: Purpose,
@@ -64,12 +67,20 @@ pub struct Pending {
     capacity: usize,
     /// The most of each kind one source holds at once.
     per_source: usize,
+    /// The next arrival's order.
+    arrivals: u64,
 }
 
 /// What waits: when it was made and where it was asked from.
 trait Waiting {
     fn born(&self) -> u64;
     fn source(&self) -> Group;
+    fn order(&self) -> u64;
+
+    /// The source the room counts it under (IPv6 by /48).
+    fn room(&self) -> Group {
+        self.source().room()
+    }
 }
 
 impl Waiting for Challenge {
@@ -79,6 +90,10 @@ impl Waiting for Challenge {
 
     fn source(&self) -> Group {
         self.source
+    }
+
+    fn order(&self) -> u64 {
+        self.order
     }
 }
 
@@ -90,6 +105,10 @@ impl Waiting for BrowserRequest {
     fn source(&self) -> Group {
         self.source
     }
+
+    fn order(&self) -> u64 {
+        self.order
+    }
 }
 
 /// Drops what has expired.
@@ -97,19 +116,19 @@ fn expire<V: Waiting>(map: &mut HashMap<String, V>, ttl: u64, now: u64) {
     map.retain(|_, v| v.born() + ttl >= now);
 }
 
-/// The key of the oldest entry `pick` takes.
+/// The key of the first-come entry `pick` takes.
 fn oldest<V: Waiting>(map: &HashMap<String, V>, pick: impl Fn(&V) -> bool) -> Option<String> {
     map.iter()
         .filter(|(_, v)| pick(v))
-        .min_by_key(|(_, v)| v.born())
+        .min_by_key(|(_, v)| v.order())
         .map(|(k, _)| k.clone())
 }
 
 /// Makes room in `map` for one more entry from `source`: drops what has expired; then, while
-/// `source` holds `per_source`, its own oldest; then, while `map` is full, the oldest entry of the
-/// source that holds the most (of those, the one waiting longest). A flood from a few addresses
-/// pushes out only its own entries, and a lone real sign-in goes only once every other source is
-/// down to one entry too.
+/// `source` holds `per_source`, its own oldest; then, while `map` is full, an entry of the source
+/// that holds the most: its oldest, or, between sources holding as many, the newest of all. A
+/// source is an IPv4 address or an IPv6 /48. A flood pushes out its own entries, and a real
+/// sign-in that came before a spray of one entry per address outlasts it.
 fn make_room<V: Waiting>(
     map: &mut HashMap<String, V>,
     source: Group,
@@ -118,27 +137,30 @@ fn make_room<V: Waiting>(
     (capacity, per_source): (usize, usize),
 ) {
     expire(map, ttl, now);
-    while map.values().filter(|v| v.source() == source).count() >= per_source {
-        let Some(key) = oldest(map, |v| v.source() == source) else {
+    let source = source.room();
+    while map.values().filter(|v| v.room() == source).count() >= per_source {
+        let Some(key) = oldest(map, |v| v.room() == source) else {
             break;
         };
         map.remove(&key);
     }
     while map.len() >= capacity {
+        // Each source's count and its newest arrival.
         let mut held: HashMap<Group, (usize, u64)> = HashMap::new();
         for v in map.values() {
-            let (count, first) = held.entry(v.source()).or_insert((0, u64::MAX));
+            let (count, newest) = held.entry(v.room()).or_insert((0, 0));
             *count += 1;
-            *first = (*first).min(v.born());
+            *newest = (*newest).max(v.order());
         }
-        let Some(top) = held
-            .into_iter()
-            .max_by_key(|(_, (count, first))| (*count, Reverse(*first)))
-            .map(|(group, _)| group)
-        else {
+        let Some((top, (count, newest))) = held.into_iter().max_by_key(|(_, held)| *held) else {
             break;
         };
-        let Some(key) = oldest(map, |v| v.source() == top) else {
+        let key = if count > 1 {
+            oldest(map, |v| v.room() == top)
+        } else {
+            oldest(map, |v| v.order() == newest)
+        };
+        let Some(key) = key else {
             break;
         };
         map.remove(&key);
@@ -155,6 +177,7 @@ impl Pending {
             browsers: HashMap::new(),
             capacity,
             per_source,
+            arrivals: 0,
         }
     }
 
@@ -162,8 +185,15 @@ impl Pending {
         (self.capacity, self.per_source)
     }
 
+    /// The next arrival's order.
+    fn arrive(&mut self) -> u64 {
+        self.arrivals += 1;
+        self.arrivals
+    }
+
     /// Keeps a challenge under a fresh id.
-    pub fn add_challenge(&mut self, challenge: Challenge, now: u64) -> String {
+    pub fn add_challenge(&mut self, mut challenge: Challenge, now: u64) -> String {
+        challenge.order = self.arrive();
         let bounds = self.bounds();
         make_room(
             &mut self.challenges,
@@ -210,6 +240,7 @@ impl Pending {
             code: code.clone(),
             address,
             source,
+            order: self.arrive(),
             user_agent,
             created: now,
             purpose,
@@ -228,10 +259,18 @@ impl Pending {
             .find(|(_, b)| b.code.eq_ignore_ascii_case(code))
     }
 
-    /// The live request whose secret is `secret`.
+    /// The live request whose secret is `secret`: one lookup, never a scan, since a waiting
+    /// browser asks again every few seconds.
     pub fn by_secret(&mut self, secret: &str, now: u64) -> Option<&mut BrowserRequest> {
-        expire(&mut self.browsers, BROWSER_TTL, now);
-        self.browsers.get_mut(&sha256_hex(secret.as_bytes()))
+        let key = sha256_hex(secret.as_bytes());
+        if self
+            .browsers
+            .get(&key)
+            .is_some_and(|b| b.created + BROWSER_TTL < now)
+        {
+            self.browsers.remove(&key);
+        }
+        self.browsers.get_mut(&key)
     }
 
     /// The request whose secret hashes to `key`, live or not.
@@ -267,6 +306,7 @@ mod tests {
             text: String::new(),
             issued,
             source: Group::V4(source),
+            order: 0,
         }
     }
 

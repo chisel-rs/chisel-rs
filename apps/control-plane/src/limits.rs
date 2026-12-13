@@ -168,14 +168,29 @@ impl FromStr for Cidr {
             Some((a, p)) => (a, Some(p)),
             None => (text, None),
         };
-        let network = canonical(address.parse().map_err(|_| bad())?);
-        let width = if network.is_ipv4() { 32 } else { 128 };
-        let prefix = match prefix {
+        let parsed: IpAddr = address.parse().map_err(|_| bad())?;
+        let width = if parsed.is_ipv4() { 32 } else { 128 };
+        let mut prefix = match prefix {
             Some(p) => p.parse::<u8>().map_err(|_| bad())?,
             None => width,
         };
         if prefix > width {
             return Err(bad());
+        }
+        let network = canonical(parsed);
+        if network.is_ipv4() && parsed.is_ipv6() {
+            // A mapped IPv4 network: its prefix counts the 96 bits of the mapping.
+            prefix = prefix.checked_sub(96).ok_or_else(|| {
+                format!("{text:?}: a mapped IPv4 network needs a prefix of at least 96")
+            })?;
+        }
+        // Trusting a network that wide trusts hops that clients control, and with them every
+        // address a client writes into X-Forwarded-For.
+        let narrowest = if network.is_ipv4() { 8 } else { 32 };
+        if prefix < narrowest {
+            return Err(format!(
+                "{text:?}: a trusted proxy network is at most /{narrowest} wide; list the proxies you run"
+            ));
         }
         Ok(Cidr { network, prefix })
     }
@@ -220,7 +235,12 @@ impl Address {
     pub fn group(address: Option<&Address>) -> Group {
         match address {
             Some(Address::Ip(ip)) => Group::of(Some(*ip)),
-            _ => Group::Unknown,
+            Some(Address::Unparsed(text)) => {
+                let mut hasher = std::hash::DefaultHasher::new();
+                std::hash::Hash::hash(text, &mut hasher);
+                Group::Named(std::hash::Hasher::finish(&hasher))
+            }
+            None => Group::Unknown,
         }
     }
 }
@@ -244,19 +264,53 @@ pub fn client_address(
         .flat_map(|v| v.split(','))
         .map(str::trim)
         .collect::<Vec<_>>();
-    let mut client = peer;
-    for entry in forwarded.into_iter().rev() {
-        // An entry that is no address is where the trusted chain ends: whoever wrote it, the
-        // last hop we trust saw `client`.
-        let Ok(address) = entry.parse::<IpAddr>().map(canonical) else {
+    let mut client = Address::Ip(peer);
+    for entry in forwarded.into_iter().rev().filter(|e| !e.is_empty()) {
+        let Some(address) = forwarded_ip(entry) else {
+            // A trusted hop wrote an entry that is no address: it is the client's own key, so
+            // clients behind a proxy that writes such entries never share the proxy's bucket.
+            client = Address::Unparsed(
+                entry
+                    .chars()
+                    .filter(char::is_ascii_graphic)
+                    .take(MAX_UNPARSED)
+                    .collect(),
+            );
             break;
         };
-        client = address;
+        client = Address::Ip(address);
         if !is_trusted(address) {
             break;
         }
     }
-    Some(Address::Ip(client))
+    Some(client)
+}
+
+/// The IP address of a forwarded entry: `ADDR`, `V4:PORT`, `[V6]` or `[V6]:PORT`, with any IPv6
+/// zone (`%eth0`) dropped.
+fn forwarded_ip(entry: &str) -> Option<IpAddr> {
+    let is_port = |p: &str| p.parse::<u16>().is_ok();
+    let host = if let Some(rest) = entry.strip_prefix('[') {
+        let (inside, after) = rest.split_once(']')?;
+        if !after.is_empty() && !after.strip_prefix(':').is_some_and(is_port) {
+            return None;
+        }
+        inside
+    } else if let Some((host, port)) = entry
+        .split_once(':')
+        .filter(|_| entry.matches(':').count() == 1)
+    {
+        if !is_port(port) {
+            return None;
+        }
+        host
+    } else {
+        entry
+    };
+    let host = host
+        .split_once('%')
+        .map_or(host, |(address, _zone)| address);
+    host.parse().ok().map(canonical)
 }
 
 /// The addresses one bucket covers: an IPv4 address, or an IPv6 /64.
@@ -264,14 +318,20 @@ pub fn client_address(
 pub enum Group {
     V4(u32),
     V6(u64),
+    /// A forwarded entry that is no address, by a hash of its text.
+    Named(u64),
     /// No peer (only in tests driving the router directly).
     Unknown,
 }
 
 impl Group {
-    /// The group the waiting room counts by.
+    /// The group the waiting room counts by: IPv6 by its /48, the block one site is usually
+    /// given, so one subscriber's 65 536 /64s are one source there.
     pub fn room(self) -> Group {
-        self
+        match self {
+            Group::V6(top) => Group::V6(top & !0xffff),
+            other => other,
+        }
     }
 
     pub fn of(address: Option<IpAddr>) -> Group {
@@ -329,7 +389,7 @@ impl Default for Limits {
             tenant_codes: Rate::new(30, 15),
             events: Rate::new(20, 30),
             tenant_events: Rate::new(100, 120),
-            tenant_api: Rate::new(600, 600),
+            tenant_api: Rate::new(1200, 1800),
             credentials: Rate::new(30, 30),
             buckets: 65_536,
             pending: 10_000,

@@ -229,7 +229,10 @@ impl Service {
         let events = middleware::from_fn_with_state((inner.clone(), Kind::Events), by_address);
         Router::new()
             .route("/api/v1", get(api::info))
-            .route("/api/v1/setup", post(api::setup))
+            .route(
+                "/api/v1/setup",
+                post(api::setup).route_layer(sign_in.clone()),
+            )
             .route(
                 "/api/v1/login/challenge",
                 post(api::challenge).route_layer(sign_in.clone()),

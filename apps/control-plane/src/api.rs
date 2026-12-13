@@ -194,6 +194,11 @@ fn source(address: &str, user_agent: &str) -> String {
 }
 
 impl Client {
+    /// The addresses its limits count against.
+    pub fn group(&self) -> Group {
+        self.group
+    }
+
     fn source(&self) -> String {
         source(&self.address, &self.user_agent)
     }
@@ -204,7 +209,9 @@ impl FromRequestParts<Arc<Inner>> for Client {
 
     async fn from_request_parts(parts: &mut Parts, inner: &Arc<Inner>) -> Result<Self, ApiError> {
         let client = inner.client_of(parts);
-        let address = client.as_ref().map_or_else(String::new, ToString::to_string);
+        let address = client
+            .as_ref()
+            .map_or_else(String::new, ToString::to_string);
         let user_agent = parts
             .headers
             .get(header::USER_AGENT)
@@ -262,10 +269,20 @@ impl Credential {
         }
     }
 
-    /// Its live session, as a request of its tenant's: refused once the tenant is over its
-    /// rate.
-    pub fn counted_session(&self, inner: &Inner) -> Result<(TenantScope, Session), ApiError> {
-        let (scope, session) = self.session(inner)?;
+    /// The live session of a request's credential (or of none, which finds none), as a request
+    /// from `group` and of the session's tenant. A credential that finds no session counts against
+    /// its address, before the lookup, so a spray of made-up tokens costs no query once refused;
+    /// one that finds its session gives that back, then counts against its tenant's rate.
+    pub fn signed_in(
+        credential: Option<&Credential>,
+        inner: &Inner,
+        group: Group,
+    ) -> Result<(TenantScope, Session), ApiError> {
+        let address = Subject::Address(group);
+        inner.take(Kind::Credentials, address.clone())?;
+        let credential = credential.ok_or_else(ApiError::sign_in_required)?;
+        let (scope, session) = credential.session(inner)?;
+        inner.give_back(Kind::Credentials, address);
         inner.take(Kind::TenantApi, Subject::Tenant(scope.tenant()))?;
         Ok((scope, session))
     }
@@ -276,8 +293,8 @@ impl FromRequestParts<Arc<Inner>> for Authed {
 
     async fn from_request_parts(parts: &mut Parts, inner: &Arc<Inner>) -> Result<Self, ApiError> {
         let client = Client::from_request_parts(parts, inner).await?;
-        let credential = Credential::of(&parts.headers).ok_or_else(ApiError::sign_in_required)?;
-        let (scope, session) = credential.counted_session(inner)?;
+        let credential = Credential::of(&parts.headers);
+        let (scope, session) = Credential::signed_in(credential.as_ref(), inner, client.group)?;
         Ok(Authed {
             scope,
             session,
@@ -459,6 +476,7 @@ pub(crate) async fn challenge(
         text: text.clone(),
         issued: now,
         source: client.group,
+        order: 0,
     };
     let id = inner.pending().add_challenge(challenge, now);
     Ok(Json(
@@ -587,17 +605,20 @@ pub(crate) async fn browser_start(State(inner): Shared, client: Client) -> Respo
 /// The browser comes back: once a CLI approved it, it gets its session cookie, once.
 pub(crate) async fn browser_complete(
     State(inner): Shared,
+    client: Client,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
+    // A pending cookie that finds nothing counts against the address, like any credential.
+    let address = Subject::Address(client.group);
+    inner.take(Kind::Credentials, address.clone())?;
     let secret = guards::cookie(&headers, PENDING_COOKIE).ok_or_else(ApiError::sign_in_required)?;
     let now = inner.now();
     let mut pending = inner.pending();
     let request = pending
         .by_secret(secret, now)
+        .filter(|r| r.purpose == Purpose::SignIn)
         .ok_or_else(ApiError::sign_in_required)?;
-    if request.purpose != Purpose::SignIn {
-        return Err(ApiError::sign_in_required());
-    }
+    inner.give_back(Kind::Credentials, address);
     let Some(token) = request.token.clone() else {
         return Ok((StatusCode::ACCEPTED, Json(json!({"pending": true}))).into_response());
     };

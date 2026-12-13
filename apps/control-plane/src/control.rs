@@ -147,6 +147,7 @@ fn is_json(headers: &HeaderMap) -> bool {
 /// `POST /api/v1/control`: one request, one response.
 pub(crate) async fn post(
     State(inner): State<Arc<Inner>>,
+    client: api::Client,
     headers: HeaderMap,
     body: Body,
 ) -> HttpResponse {
@@ -164,9 +165,8 @@ pub(crate) async fn post(
         );
         return answer_with(StatusCode::PAYLOAD_TOO_LARGE, Response::error(0, refusal));
     };
-    let signed_in = Credential::of(&headers)
-        .ok_or_else(api::ApiError::sign_in_required)
-        .and_then(|credential| credential.counted_session(&inner));
+    let signed_in =
+        Credential::signed_in(Credential::of(&headers).as_ref(), &inner, client.group());
     match signed_in {
         Err(refusal) if refusal.is_rate_limited() => refusal.into_response(),
         signed_in => answer(serve(&inner, signed_in.ok(), &bytes, None).0),
