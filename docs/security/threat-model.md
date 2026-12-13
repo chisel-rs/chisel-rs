@@ -446,6 +446,25 @@ One fleet model on the admin's machine is compiled into a minimal view per node 
 the mirror, the compiler. Section 4.16 is reserved for the record proposed beside this one (remote admin through
 a held session).
 
+**Built so far: the release on the node** (slice D2, crs-rdqf.12, [`fleet.md`](../fleet.md#releases)). `apply`
+takes a release part beside a single bundle, and the node makes every check of 0021 §4 itself, signatures first:
+the header's signers against its own grant (namespace `chisel-fleet-release@D`, so a bundle signature cannot be
+replayed as a release header or the other way round), the release number against the one it accepted last, the
+expiry and the node's `max_release_days`, the proof up to the signed root (compared in constant time), the view's
+`target` and fleet, and `not_before`. Every size is bounded before the work it would cost (the part by
+`max_bundle_bytes`, at most 64 MiB; a proof by 32 steps; signatures by 16), and the parser refuses duplicate keys,
+unknown fields and non-canonical times and digests, so two readers never see two documents under one signature
+(fuzzed as `fleet_release`). The record of the release accepted last (`release.json` in the private store) is
+written before the swap and put back if the commit fails, so a node never runs a release below its record; a
+damaged record fails closed, and whoever can write the store could lower it, which is the store's existing trust
+boundary (4.9). `accept: ["release"]` lets a node refuse single bundles. T-DIST-2, T-DIST-4, T-DIST-5 (but for
+`stale_after`), T-DIST-8's `accept` and T-DIST-11's node audit are built; sealing (T-DIST-3), stores and mirrors
+(T-DIST-6), signed-wave halts (T-DIST-7) and the release tooling follow in D3 to D6. Two choices to know: an
+equal release number with the same root is a no-op even if that release was later rolled back on the node (as a
+bundle's `seq` stays used), so the admin sends a newer release; and an equal number over another root is
+`conflict`, never a quiet no-op, so a signer who reuses a number is caught. A node that is only a client checks
+releases with the same core code once it serves admin (0017 §3.8).
+
 | Id | Threat | Mitigation |
 |---|---|---|
 | T-DIST-1 | **I**: a compromised node reveals the fleet's structure | a view names only the node's neighbours (the compiler's neighbour rule, tested as non-interference and no-stranger); a node holds no group tree, labels or count; sharing a member list is an explicit choice per group (0021 §3) |

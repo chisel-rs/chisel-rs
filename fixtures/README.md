@@ -227,6 +227,28 @@ empty struct). Sources are `host:port`, IPv6 bracketed. Payload lengths
 max. Rust checks the frames in `crates/tunnel/tests/udp_fixtures.rs` and the
 `chisel_tunnel::udp` codec (encode and decode) in `crates/tunnel/tests/udp_gob.rs`.
 
+## fleet_release.json (`chisel-rs/fleet-release/v1`)
+
+Source of truth: decision 0021 §4. Go chisel has no counterpart, so the independent reference is a
+second implementation: `scripts/fleet-release-fixtures` computes every value with Python's `hashlib`
+alone. It is deterministic (each salt is SHA-256 of a fixed label and the node id; every time is
+fixed), so it writes the same bytes each run, and `scripts/test_fleet_release_fixtures.py` fails when
+the file is stale. **Do not edit by hand**: change the cases in the script and run
+`scripts/fleet-release-fixtures`. Test: `crates/core/tests/fleet_release.rs`.
+
+```json
+{ "schema": "chisel-rs/fleet-release/v1", "note": "...", "domain": "chisel.test",
+  "trees": [ { "name", "root", "header", "signed_bytes",
+               "nodes": [ {"node", "view", "salt", "rollout", "view_hash", "leaf", "proof"} ] } ] }
+```
+
+Nodes are sorted by id. `view` is `{"config", "fleet", "format": 2, "target"}` and `rollout`
+`{"not_before", "wave"}`; `view_hash` is `sha256:<hex>` of the view's canonical JSON; `leaf` is
+SHA-256(0x00 ‖ salt ‖ SHA-256(view) ‖ rollout); `proof` lists `{"side", "hash"}` from the leaf up, with
+inner nodes SHA-256(0x01 ‖ left ‖ right) in RFC 6962's shape (split at the largest power of two below
+the count). `header` is unsigned; `signed_bytes` is its canonical JSON, what a signature covers. Signatures
+are not in the file: the tests make them at run time and check them with `ssh-keygen -Y verify`.
+
 ## fleet_bundle.json (`chisel-rs/fleet-bundle/v1`)
 
 Source of truth: decision 0015 §5, §10 and question 7. Go chisel has no counterpart, so the
