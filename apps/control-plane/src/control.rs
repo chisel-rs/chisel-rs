@@ -34,7 +34,7 @@ use chisel_app::api::{
 use tokio::sync::broadcast;
 
 use crate::api::{self, Credential};
-use crate::data::{self, TenantScope};
+use crate::data::{self, Session, TenantScope};
 use crate::guards;
 use crate::ids::{FleetId, SessionId, TenantId};
 use crate::limits::{Kind, Subject};
@@ -164,20 +164,20 @@ pub(crate) async fn post(
         );
         return answer_with(StatusCode::PAYLOAD_TOO_LARGE, Response::error(0, refusal));
     };
-    let credential = Credential::of(&headers);
-    if let Some(Err(refusal)) = credential.as_ref().map(|c| c.counted_session(&inner))
-        && refusal.is_rate_limited()
-    {
-        return refusal.into_response();
+    let signed_in = Credential::of(&headers)
+        .ok_or_else(api::ApiError::sign_in_required)
+        .and_then(|credential| credential.counted_session(&inner));
+    match signed_in {
+        Err(refusal) if refusal.is_rate_limited() => refusal.into_response(),
+        signed_in => answer(serve(&inner, signed_in.ok(), &bytes, None).0),
     }
-    answer(serve(&inner, credential.as_ref(), &bytes, None).0)
 }
 
-/// Answers one request, over POST (no `channel` for events) or on a socket, and says whether
-/// the caller is still signed in.
+/// Answers one request, over POST (no `channel` for events) or on a socket, for the caller's
+/// live session (`None` when it has none), and says whether the caller is still signed in.
 fn serve(
     inner: &Arc<Inner>,
-    credential: Option<&Credential>,
+    signed_in: Option<(TenantScope, Session)>,
     body: &[u8],
     channel: Option<&mut Option<Watching>>,
 ) -> (Response, bool) {
@@ -185,10 +185,7 @@ fn serve(
         Ok(request) => request,
         Err(refusal) => return (*refusal, true),
     };
-    let signed_in = credential
-        .ok_or_else(api::ApiError::sign_in_required)
-        .and_then(|credential| credential.session(inner));
-    let Ok((scope, session)) = signed_in else {
+    let Some((scope, session)) = signed_in else {
         let refusal = refuse(ErrorCode::SignInRequired, "sign in first");
         return (Response::error(request.id, refusal), false);
     };
@@ -525,7 +522,7 @@ async fn run(inner: Arc<Inner>, mut socket: WebSocket, credential: Credential, _
                     Some(Ok(Message::Close(_)) | Err(_)) | None => return,
                 };
                 let (response, signed_in) =
-                    serve(&inner, Some(&credential), text.as_bytes(), Some(&mut watching));
+                    serve(&inner, credential.session(&inner).ok(), text.as_bytes(), Some(&mut watching));
                 if send(&mut socket, &response).await.is_err() {
                     return;
                 }
