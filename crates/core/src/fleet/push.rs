@@ -31,6 +31,7 @@ use serde::Serialize;
 use serde_json::{Map, Value};
 use tokio::time::Instant;
 
+use super::MAX_TEXT;
 use super::bundle::{Body, Bundle};
 use super::release::Digest;
 use super::topology::{Fleet, FleetFile, NodeEntry, Route};
@@ -333,9 +334,6 @@ pub struct NodePlan {
     /// The node's own diff, refusals and effects.
     pub plan: Value,
 }
-
-/// The longest text from a node kept: a refusal's reason, an error.
-const MAX_TEXT: usize = 256;
 
 impl Fleet {
     /// The order a push goes in: a node reached `via` another before the node it is reached

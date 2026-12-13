@@ -19,6 +19,7 @@ use std::sync::{Arc, RwLock};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::MAX_TEXT;
 use crate::control::safe_text;
 use crate::prefix::Prefix;
 use crate::watch::{FileStamp, file_stamp, watch_file_since};
@@ -370,9 +371,6 @@ pub struct End {
     /// Its prefix.
     pub cidr: Prefix,
 }
-
-/// The longest string taken from a report.
-const MAX_TEXT: usize = 256;
 
 impl Topology {
     /// The most networks, links or clients taken from one node's report; the rest are dropped.
