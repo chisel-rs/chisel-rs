@@ -10,13 +10,16 @@
 mod sshsig;
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chisel_core::admin::{Code, Refusal};
 use chisel_core::fleet::bundle::{Applied, Bundle, Expect};
+use chisel_core::fleet::canonical;
 use chisel_core::fleet::push::{
-    Admin, Call, CallFuture, Failure, KeySigner, Outcome, PushEvent, PushOptions, Waves,
+    Admin, Call, CallFuture, Failure, KeySigner, Outcome, PushEvent, PushOptions, SignFuture,
+    Signer, Waves,
 };
 use chisel_core::fleet::topology::{Describe, DescribeFuture, Fleet, NodeEntry};
 use serde_json::{Map, Value, json};
@@ -83,6 +86,24 @@ struct Script {
     local_approval: bool,
     /// Answer `config.get` with this instead.
     config_get: Option<Value>,
+    /// Never answer.
+    hang: bool,
+    /// Panic when called.
+    panic: bool,
+    /// Lose every `confirm` on the way (it never arrives).
+    confirm_unreachable: bool,
+    /// Roll back when a confirm is lost (its window passes).
+    roll_back_on_lost_confirm: bool,
+    /// Answer `apply` with a generation other than the bundle's `seq`.
+    generation_off: bool,
+}
+
+/// What a node was in before an apply that waits for its confirm.
+#[derive(Clone)]
+struct Before {
+    seq: u64,
+    applied: Option<String>,
+    config: Map<String, Value>,
 }
 
 /// One fake node: what it applied, and its behaviour.
@@ -93,6 +114,24 @@ struct Node {
     applied: Option<String>,
     generations: Vec<u64>,
     config: Map<String, Value>,
+    /// The state an unconfirmed apply rolls back to.
+    unconfirmed: Option<Before>,
+}
+
+impl Node {
+    /// The window passed: back to what was in force before.
+    fn roll_back(&mut self) {
+        if let Some(before) = self.unconfirmed.take() {
+            self.seq = before.seq;
+            self.applied = before.applied;
+            self.config = before.config;
+        }
+    }
+}
+
+/// The hash a node of the file has in force before the tests push: its generation 3.
+fn base(name: &str) -> String {
+    canonical::digest(format!("{name}-3").as_bytes())
 }
 
 /// The fake fleet: every node by name, the signer the grants trust, and a log of every call.
@@ -120,9 +159,10 @@ impl Nodes {
                     script,
                     // Every node has applied generation 3 already.
                     seq: 3,
-                    applied: Some(format!("sha256:{name}-3")),
+                    applied: Some(base(name)),
                     generations: vec![1, 2, 3],
                     config: Map::new(),
+                    unconfirmed: None,
                 },
             );
         }
@@ -195,15 +235,32 @@ impl Nodes {
                 if node.script.local_approval {
                     return Ok(json!({"pending": true, "seq": seq, "hash": hash}));
                 }
+                let window = confirm_secs.unwrap_or(node.script.confirm_secs);
+                if window > 0 {
+                    node.unconfirmed = Some(Before {
+                        seq: node.seq,
+                        applied: node.applied.clone(),
+                        config: node.config.clone(),
+                    });
+                }
                 node.seq = seq;
                 node.applied = Some(hash.clone());
                 node.generations.push(seq);
                 node.config = bundle.body.config.clone();
-                let window = confirm_secs.unwrap_or(node.script.confirm_secs);
-                Ok(json!({"generation": seq, "hash": hash, "confirm_secs": window}))
+                let generation = seq + u64::from(node.script.generation_off);
+                Ok(json!({"generation": generation, "hash": hash, "confirm_secs": window}))
             }
             Call::Confirm => {
+                if node.script.confirm_unreachable {
+                    if node.script.roll_back_on_lost_confirm {
+                        node.roll_back();
+                    }
+                    return Err(Failure::Unreachable("connection reset".into()));
+                }
                 if node.script.refuse_confirm {
+                    node.roll_back();
+                }
+                if node.unconfirmed.take().is_none() {
                     return Err(Failure::Refused(Refusal::new(
                         Code::Stale,
                         "nothing waits for a confirm",
@@ -249,8 +306,17 @@ impl Node {
 
 impl Admin for Nodes {
     fn call(&self, name: &str, _: &NodeEntry, call: Call) -> CallFuture {
-        let answer = self.handle(name, call);
-        Box::pin(async move { answer })
+        let script = self.nodes.lock().unwrap()[name].script.clone();
+        assert!(!script.panic, "the admin client of {name} panicked");
+        if script.hang {
+            return Box::pin(std::future::pending());
+        }
+        // Yield first, as a real round trip would, so nodes pushed at once interleave.
+        let (nodes, name) = (self.clone(), name.to_owned());
+        Box::pin(async move {
+            tokio::task::yield_now().await;
+            nodes.handle(&name, call)
+        })
     }
 }
 
@@ -276,6 +342,70 @@ fn setup(test: &str, scripts: &[(&str, Script)]) -> (Fleet, Nodes, Arc<KeySigner
     let key = key();
     let nodes = Nodes::new(print(&key), scripts);
     (fleet(test), nodes, Arc::new(KeySigner::new(key)))
+}
+
+/// Loses applies on the way: the first `dropped` never arrive (and `meanwhile` runs on the node
+/// as each is lost), then the next `lost` arrive and lose their answer.
+struct Lossy {
+    nodes: Nodes,
+    dropped: Mutex<usize>,
+    lost: Mutex<usize>,
+    meanwhile: Option<fn(&mut Node)>,
+}
+
+impl Lossy {
+    fn new(
+        nodes: &Nodes,
+        dropped: usize,
+        lost: usize,
+        meanwhile: Option<fn(&mut Node)>,
+    ) -> Arc<Lossy> {
+        Arc::new(Lossy {
+            nodes: nodes.clone(),
+            dropped: Mutex::new(dropped),
+            lost: Mutex::new(lost),
+            meanwhile,
+        })
+    }
+}
+
+/// Takes one from `count`, if there is one left.
+fn take(count: &Mutex<usize>) -> bool {
+    let mut count = count.lock().unwrap();
+    let left = *count > 0;
+    *count = count.saturating_sub(1);
+    left
+}
+
+impl Admin for Lossy {
+    fn call(&self, name: &str, entry: &NodeEntry, call: Call) -> CallFuture {
+        let is_apply = matches!(call, Call::Apply { .. });
+        if is_apply && take(&self.dropped) {
+            if let Some(meanwhile) = self.meanwhile {
+                meanwhile(self.nodes.nodes.lock().unwrap().get_mut(name).unwrap());
+            }
+            return Box::pin(async { Err(Failure::Unreachable("connection refused".into())) });
+        }
+        let lose = is_apply && take(&self.lost);
+        let answer = self.nodes.call(name, entry, call);
+        Box::pin(async move {
+            let answer = answer.await;
+            if lose {
+                return Err(Failure::Unreachable("connection reset".into()));
+            }
+            answer
+        })
+    }
+}
+
+/// A [`KeySigner`] that counts what it signs.
+struct Counting(KeySigner, AtomicUsize);
+
+impl Signer for Counting {
+    fn sign(&self, bundle: Bundle, domain: &str) -> SignFuture {
+        self.1.fetch_add(1, Ordering::SeqCst);
+        self.0.sign(bundle, domain)
+    }
 }
 
 fn refusal(code: Code, text: &str) -> Option<Refusal> {
@@ -332,7 +462,7 @@ async fn plan_signs_a_bundle_on_the_nodes_own_chain_and_changes_nothing() {
     assert_eq!(body.target, fp(1), "for lab-b's own id");
     assert_eq!(body.fleet, "home");
     assert_eq!(body.seq, 4, "one past the node's highest generation");
-    assert_eq!(body.prev.as_deref(), Some("sha256:lab-b-3"));
+    assert_eq!(body.prev, Some(base("lab-b")));
     assert_eq!(body.config, want);
     assert_eq!(plan.bundle.signatures.len(), 1);
     assert_eq!(nodes.calls_to("lab-b"), ["config.get", "plan"]);
@@ -432,6 +562,11 @@ async fn a_confirm_window_is_confirmed_and_a_refused_confirm_is_a_roll_back() {
         }
     );
     assert_eq!(nodes.calls_to("gw-a"), ["config.get", "apply", "confirm"]);
+    assert_eq!(
+        nodes.calls_to("nas"),
+        ["config.get", "apply", "confirm", "config.get"],
+        "a refused confirm is checked against what is in force before it is called a roll-back"
+    );
     assert!(
         matches!(&report.results[1].outcome, Outcome::RolledBack { text } if text.contains("nothing waits")),
         "{:?}",
@@ -671,22 +806,7 @@ async fn an_unreachable_node_expires_with_its_bundle_and_is_never_applied() {
 async fn a_node_that_answered_the_apply_but_lost_it_is_not_applied_twice() {
     // The apply lands, then the answer is lost: the retry sees the bundle in force.
     let (fleet, nodes, signer) = setup("lost-answer", &[]);
-    struct LoseFirstApply(Nodes, Mutex<bool>);
-    impl Admin for LoseFirstApply {
-        fn call(&self, name: &str, entry: &NodeEntry, call: Call) -> CallFuture {
-            let is_apply = matches!(call, Call::Apply { .. });
-            let answer = self.0.call(name, entry, call);
-            let lose = is_apply && !std::mem::replace(&mut *self.1.lock().unwrap(), true);
-            Box::pin(async move {
-                let answer = answer.await;
-                if lose {
-                    return Err(Failure::Unreachable("connection reset".into()));
-                }
-                answer
-            })
-        }
-    }
-    let admin = Arc::new(LoseFirstApply(nodes.clone(), Mutex::new(false)));
+    let admin = Lossy::new(&nodes, 0, 1, None);
     let report = fleet
         .push(admin, signer, &desired(&["nas"]), &options(), |_| {})
         .await
@@ -698,7 +818,11 @@ async fn a_node_that_answered_the_apply_but_lost_it_is_not_applied_twice() {
             confirmed: false
         }
     );
-    assert_eq!(nodes.calls_to("nas"), ["config.get", "apply", "config.get"]);
+    assert_eq!(
+        nodes.calls_to("nas"),
+        ["config.get", "apply", "config.get", "confirm", "config.get"],
+        "the engine asks for a confirm in case one waits; the node has none, and the bundle is in force"
+    );
 }
 
 #[tokio::test]
@@ -731,4 +855,342 @@ async fn a_malformed_config_get_is_an_error_and_a_long_refusal_is_cut() {
         Outcome::Refused(r) => assert!(r.text.len() <= 260, "cut to {} bytes", r.text.len()),
         other => panic!("{other:?}"),
     }
+}
+
+/// Where `name`'s calls are in the log: its first and last index.
+fn span(calls: &[(String, &'static str)], name: &str) -> (usize, usize) {
+    let at: Vec<usize> = calls
+        .iter()
+        .enumerate()
+        .filter(|(_, (n, _))| n == name)
+        .map(|(i, _)| i)
+        .collect();
+    (at[0], *at.last().unwrap())
+}
+
+#[tokio::test]
+async fn within_a_wave_a_node_is_pushed_and_confirmed_before_the_node_it_is_reached_through() {
+    let windowed = Script {
+        confirm_secs: 60,
+        ..Script::default()
+    };
+    let scripts: Vec<(&str, Script)> = ["gw-a", "lab-b", "laptop", "nas", "pi"]
+        .into_iter()
+        .map(|n| (n, windowed.clone()))
+        .collect();
+    let (fleet, nodes, signer) = setup("via-in-a-wave", &scripts);
+    let report = fleet
+        .push(
+            Arc::new(nodes.clone()),
+            signer,
+            &desired(&["gw-a", "lab-b", "laptop", "nas", "pi"]),
+            &options(),
+            |_| {},
+        )
+        .await
+        .unwrap();
+    assert!(report.results.iter().all(|r| r.outcome
+        == Outcome::Applied {
+            generation: 4,
+            confirmed: true
+        }));
+    let calls = nodes.calls();
+    let (pi, lab, laptop, gw) = (
+        span(&calls, "pi"),
+        span(&calls, "lab-b"),
+        span(&calls, "laptop"),
+        span(&calls, "gw-a"),
+    );
+    assert!(
+        pi.1 < lab.0,
+        "pi (via lab-b) is done, confirm included, before lab-b starts: {calls:?}"
+    );
+    assert!(
+        lab.1 < gw.0 && laptop.1 < gw.0,
+        "lab-b and laptop (via gw-a) before gw-a: {calls:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_lost_apply_answer_with_a_confirm_window_is_confirmed() {
+    let windowed = Script {
+        confirm_secs: 60,
+        ..Script::default()
+    };
+    let (fleet, nodes, signer) = setup("lost-confirm", &[("nas", windowed)]);
+    let report = fleet
+        .push(
+            Lossy::new(&nodes, 0, 1, None),
+            signer,
+            &desired(&["nas"]),
+            &options(),
+            |_| {},
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        report.results[0].outcome,
+        Outcome::Applied {
+            generation: 4,
+            confirmed: true
+        }
+    );
+    assert_eq!(
+        nodes.calls_to("nas"),
+        ["config.get", "apply", "config.get", "confirm"]
+    );
+    assert!(
+        nodes.nodes.lock().unwrap()["nas"].unconfirmed.is_none(),
+        "nothing left to roll back"
+    );
+}
+
+#[tokio::test]
+async fn a_node_that_moved_since_the_first_read_is_a_conflict_and_not_overwritten() {
+    let (fleet, nodes, signer) = setup("moved", &[]);
+    // The first apply never arrives; meanwhile the node's operator changes its config.
+    let moved: fn(&mut Node) = |node| node.applied = Some(canonical::digest(b"local change"));
+    let report = fleet
+        .push(
+            Lossy::new(&nodes, 1, 0, Some(moved)),
+            signer,
+            &desired(&["nas"]),
+            &options(),
+            |_| {},
+        )
+        .await
+        .unwrap();
+    match &report.results[0].outcome {
+        Outcome::Refused(r) => assert_eq!(r.code, Code::Conflict, "{r:?}"),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(
+        nodes.calls_to("nas"),
+        ["config.get", "config.get"],
+        "never applied over it"
+    );
+}
+
+#[tokio::test]
+async fn a_retry_sends_the_bundle_signed_the_first_time() {
+    let (fleet, nodes, _) = setup("signed-once", &[]);
+    // The fake trusts the setup's signer; this test trusts the counting one instead.
+    let own = key();
+    let nodes = Nodes {
+        signer: print(&own),
+        ..nodes
+    };
+    let counting = Arc::new(Counting(KeySigner::new(own), AtomicUsize::new(0)));
+    let report = fleet
+        .push(
+            Lossy::new(&nodes, 2, 0, None),
+            counting.clone(),
+            &desired(&["nas"]),
+            &options(),
+            |_| {},
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(report.results[0].outcome, Outcome::Applied { .. }),
+        "{:?}",
+        report.results[0]
+    );
+    assert_eq!(
+        counting.1.load(Ordering::SeqCst),
+        1,
+        "signed once, sent three times"
+    );
+}
+
+#[tokio::test]
+async fn a_node_that_never_answers_times_out_and_does_not_hold_up_the_others() {
+    let silent = Script {
+        hang: true,
+        ..Script::default()
+    };
+    let (fleet, nodes, signer) = setup("hang", &[("nas", silent)]);
+    let mut options = options();
+    options.call_timeout = Duration::from_millis(30);
+    options.valid_for = Duration::from_millis(200);
+    let started = std::time::Instant::now();
+    let report = fleet
+        .push(
+            Arc::new(nodes.clone()),
+            signer,
+            &desired(&["gw-a", "nas"]),
+            &options,
+            |_| {},
+        )
+        .await
+        .unwrap();
+    assert!(matches!(report.results[0].outcome, Outcome::Applied { .. }));
+    assert!(
+        matches!(&report.results[1].outcome, Outcome::Expired { last } if last.contains("no answer")),
+        "{:?}",
+        report.results[1].outcome
+    );
+    assert!(started.elapsed() < Duration::from_secs(5));
+}
+
+#[tokio::test]
+async fn a_lost_confirm_is_retried_within_its_window() {
+    let (fleet, nodes, signer) = setup("confirm-retry", &[]);
+    struct LoseFirstConfirm(Nodes, Mutex<usize>);
+    impl Admin for LoseFirstConfirm {
+        fn call(&self, name: &str, entry: &NodeEntry, call: Call) -> CallFuture {
+            if matches!(call, Call::Confirm) && take(&self.1) {
+                return Box::pin(async { Err(Failure::Unreachable("connection reset".into())) });
+            }
+            self.0.call(name, entry, call)
+        }
+    }
+    let mut options = options();
+    options.confirm_secs = Some(60);
+    let admin = Arc::new(LoseFirstConfirm(nodes.clone(), Mutex::new(2)));
+    let report = fleet
+        .push(admin, signer, &desired(&["nas"]), &options, |_| {})
+        .await
+        .unwrap();
+    assert_eq!(
+        report.results[0].outcome,
+        Outcome::Applied {
+            generation: 4,
+            confirmed: true
+        }
+    );
+}
+
+#[tokio::test]
+async fn a_confirm_that_never_arrives_is_a_roll_back_only_once_the_node_shows_one() {
+    let rolls_back = Script {
+        confirm_secs: 60,
+        confirm_unreachable: true,
+        roll_back_on_lost_confirm: true,
+        ..Script::default()
+    };
+    let stays = Script {
+        confirm_secs: 60,
+        confirm_unreachable: true,
+        ..Script::default()
+    };
+    let (fleet, nodes, signer) = setup("confirm-lost", &[("gw-a", rolls_back), ("nas", stays)]);
+    let mut options = options();
+    options.valid_for = Duration::from_millis(200);
+    let report = fleet
+        .push(
+            Arc::new(nodes.clone()),
+            signer,
+            &desired(&["gw-a", "nas"]),
+            &options,
+            |_| {},
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(report.results[0].outcome, Outcome::RolledBack { .. }),
+        "{:?}",
+        report.results[0].outcome
+    );
+    assert!(
+        matches!(report.results[1].outcome, Outcome::Unknown { .. }),
+        "the node still shows the new generation, so nobody knows yet: {:?}",
+        report.results[1].outcome
+    );
+    assert!(report.results[1].outcome.failed());
+}
+
+#[tokio::test]
+async fn a_panicking_node_task_is_that_nodes_error_and_the_others_finish() {
+    let broken = Script {
+        panic: true,
+        ..Script::default()
+    };
+    let (fleet, nodes, signer) = setup("panic", &[("nas", broken)]);
+    let report = fleet
+        .push(
+            Arc::new(nodes.clone()),
+            signer,
+            &desired(&["gw-a", "nas"]),
+            &options(),
+            |_| {},
+        )
+        .await
+        .expect("the push reports");
+    assert!(matches!(report.results[0].outcome, Outcome::Applied { .. }));
+    assert!(
+        matches!(&report.results[1].outcome, Outcome::Error { text } if text.contains("panicked")),
+        "{:?}",
+        report.results[1].outcome
+    );
+}
+
+#[tokio::test]
+async fn options_out_of_range_are_refused_before_any_call() {
+    let (fleet, nodes, signer) = setup("options", &[]);
+    let bad: [fn(&mut PushOptions); 5] = [
+        |o| o.retry_first = Duration::ZERO,
+        |o| o.call_timeout = Duration::ZERO,
+        |o| o.valid_for = Duration::ZERO,
+        |o| o.valid_for = Duration::from_secs(25 * 3600),
+        |o| o.retry_max = Duration::from_millis(1),
+    ];
+    for (i, spoil) in bad.iter().enumerate() {
+        let mut options = options();
+        spoil(&mut options);
+        let pushed = fleet
+            .push(
+                Arc::new(nodes.clone()),
+                signer.clone(),
+                &desired(&["nas"]),
+                &options,
+                |_| {},
+            )
+            .await;
+        assert!(pushed.is_err(), "options {i} are refused");
+        let planned = fleet
+            .plan(
+                Arc::new(nodes.clone()),
+                signer.clone(),
+                "nas",
+                &Map::new(),
+                &options,
+            )
+            .await;
+        assert!(planned.is_err(), "options {i} are refused by plan too");
+    }
+    assert!(nodes.calls().is_empty());
+}
+
+#[tokio::test]
+async fn an_applied_that_is_not_a_hash_and_a_wrong_generation_are_errors() {
+    let not_a_hash = Script {
+        config_get: Some(json!({"seq": 3, "applied": "sha256:zz", "generations": [3]})),
+        ..Script::default()
+    };
+    let off = Script {
+        generation_off: true,
+        ..Script::default()
+    };
+    let (fleet, nodes, signer) = setup("strict", &[("gw-a", not_a_hash), ("nas", off)]);
+    let report = fleet
+        .push(
+            Arc::new(nodes.clone()),
+            signer,
+            &desired(&["gw-a", "nas"]),
+            &options(),
+            |_| {},
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(&report.results[0].outcome, Outcome::Error { text } if text.contains("applied")),
+        "{:?}",
+        report.results[0].outcome
+    );
+    assert!(
+        matches!(&report.results[1].outcome, Outcome::Error { text } if text.contains("generation")),
+        "{:?}",
+        report.results[1].outcome
+    );
 }
