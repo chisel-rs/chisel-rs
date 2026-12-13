@@ -55,6 +55,12 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
+/// The guard of `mutex`, even if a thread panicked holding it: every lock here guards a map or
+/// a token that a panic leaves whole.
+pub(crate) fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|p| p.into_inner())
+}
+
 /// What every request shares.
 pub(crate) struct Inner {
     pub config: Config,
@@ -86,7 +92,7 @@ impl Inner {
     }
 
     pub fn pending(&self) -> MutexGuard<'_, Pending> {
-        self.pending.lock().unwrap_or_else(|p| p.into_inner())
+        locked(&self.pending)
     }
 
     /// Runs `set_up` if `token` is the set-up token, and uses the token up only if it succeeds;
@@ -97,7 +103,7 @@ impl Inner {
         token: &str,
         set_up: impl FnOnce() -> Result<T, E>,
     ) -> Option<Result<T, E>> {
-        let mut setup = self.setup.lock().unwrap_or_else(|p| p.into_inner());
+        let mut setup = locked(&self.setup);
         if setup.as_deref() != Some(sha256_hex(token.as_bytes()).as_str()) {
             return None;
         }
@@ -168,8 +174,7 @@ impl Service {
     /// it names a new tenant and registers its first owner (0023 §3, bootstrap).
     pub fn issue_setup_token(&self) -> String {
         let token = secret();
-        *self.inner.setup.lock().unwrap_or_else(|p| p.into_inner()) =
-            Some(sha256_hex(token.as_bytes()));
+        *locked(&self.inner.setup) = Some(sha256_hex(token.as_bytes()));
         token
     }
 

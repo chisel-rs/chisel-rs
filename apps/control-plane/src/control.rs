@@ -38,7 +38,7 @@ use crate::data::{self, TenantScope};
 use crate::guards;
 use crate::ids::{FleetId, SessionId, TenantId};
 use crate::roles::Permission;
-use crate::service::Inner;
+use crate::service::{Inner, locked};
 
 /// The largest request, over POST or as one WebSocket message.
 pub(crate) const MAX_MESSAGE: usize = 64 * 1024;
@@ -271,7 +271,7 @@ struct Slot {
 impl Slot {
     /// A place for one more socket of `session`, or `None` when it holds [`MAX_SOCKETS`].
     fn claim(inner: &Arc<Inner>, session: SessionId) -> Option<Slot> {
-        let mut sockets = inner.sockets.lock().unwrap_or_else(|p| p.into_inner());
+        let mut sockets = locked(&inner.sockets);
         let count = sockets.entry(session).or_default();
         if *count >= MAX_SOCKETS {
             return None;
@@ -286,7 +286,7 @@ impl Slot {
 
 impl Drop for Slot {
     fn drop(&mut self) {
-        let mut sockets = self.inner.sockets.lock().unwrap_or_else(|p| p.into_inner());
+        let mut sockets = locked(&self.inner.sockets);
         if let Some(count) = sockets.get_mut(&self.session) {
             *count -= 1;
             if *count == 0 {
@@ -342,7 +342,7 @@ struct Subscription {
 
 impl Subscription {
     fn new(inner: &Arc<Inner>, tenant: TenantId) -> Subscription {
-        let mut channels = inner.events.lock().unwrap_or_else(|p| p.into_inner());
+        let mut channels = locked(&inner.events);
         let events = channels
             .entry(tenant)
             .or_insert_with(|| broadcast::channel(EVENT_BACKLOG).0)
@@ -364,7 +364,7 @@ impl Subscription {
 
 impl Drop for Subscription {
     fn drop(&mut self) {
-        let mut channels = self.inner.events.lock().unwrap_or_else(|p| p.into_inner());
+        let mut channels = locked(&self.inner.events);
         self.events = None;
         if channels
             .get(&self.tenant)
@@ -377,14 +377,7 @@ impl Drop for Subscription {
 
 /// Sends a fleet's event on its tenant's channel, if any socket of that tenant watches.
 pub(crate) fn publish(inner: &Inner, published: Published) {
-    let watched = |inner: &Inner| {
-        !inner
-            .events
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .is_empty()
-    };
-    if !watched(inner) {
+    if locked(&inner.events).is_empty() {
         return;
     }
     let tenant = match inner.store.fleet_tenant(published.fleet) {
@@ -395,12 +388,7 @@ pub(crate) fn publish(inner: &Inner, published: Published) {
             return;
         }
     };
-    let channel = inner
-        .events
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .get(&tenant)
-        .cloned();
+    let channel = locked(&inner.events).get(&tenant).cloned();
     if let Some(channel) = channel {
         // A subscriber that left since is no error.
         let _ = channel.send(Arc::new(published));
