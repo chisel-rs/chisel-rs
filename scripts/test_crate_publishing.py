@@ -36,8 +36,9 @@ LIBRARIES = ("core", "tunnel", "client", "server")
 DEV_ONLY = ("test-keys",)
 # Workspace binaries that are built and shipped by their own means, not published to crates.io
 # (crs-10g.5: the privileged TUN helper, installed by hand or by a package; crs-6thm: the in-tree
-# example of the extension API, a test fixture).
-UNPUBLISHED = ("tun-helper", "ext-example")
+# example of the extension API, a test fixture; crs-jnep.4: the GUI's app core, internal to the
+# shells and the control plane, decision 0010 §4).
+UNPUBLISHED = ("tun-helper", "ext-example", "app")
 RUSSH = ROOT / "vendor" / "russh"
 
 

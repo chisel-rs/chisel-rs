@@ -1,0 +1,390 @@
+{
+  "schema": "chisel-rs/control-api/v1",
+  "note": "The control API of decision 0010 §4 (crs-jnep.4): every request, response and event in its exact JSON form, and how a request is decoded or refused. Rust (crates/app/tests/fixtures.rs) and the frontend (apps/gui/tests/unit/control-api.test.ts) both test against this file.",
+  "version": 1,
+  "requests": [
+    { "name": "hello", "json": { "v": 1, "id": 1, "cmd": "hello" } },
+    { "name": "status", "json": { "v": 1, "id": 2, "cmd": "status.get" } },
+    { "name": "mappings", "json": { "v": 1, "id": 3, "cmd": "mappings.list" } },
+    { "name": "sessions", "json": { "v": 1, "id": 4, "cmd": "sessions.list" } },
+    { "name": "watch", "json": { "v": 1, "id": 5, "cmd": "watch", "fleets": ["fl_7a3e"] } },
+    { "name": "fleets", "json": { "v": 1, "id": 6, "cmd": "fleets.list" } },
+    { "name": "nodes", "json": { "v": 1, "id": 7, "cmd": "nodes.list", "fleet": "fl_7a3e" } },
+    { "name": "node", "json": { "v": 1, "id": 8, "cmd": "node.get", "fleet": "fl_7a3e", "node": "SHA256:hub1" } },
+    { "name": "releases", "json": { "v": 1, "id": 9, "cmd": "releases.list", "fleet": "fl_7a3e" } },
+    { "name": "release", "json": { "v": 1, "id": 10, "cmd": "release.get", "fleet": "fl_7a3e", "release": 128 } },
+    { "name": "rollout", "json": { "v": 1, "id": 11, "cmd": "rollout.get", "fleet": "fl_7a3e", "release": 128 } },
+    { "name": "pause", "json": { "v": 1, "id": 12, "cmd": "rollout.pause", "fleet": "fl_7a3e", "release": 128 } },
+    { "name": "resume", "json": { "v": 1, "id": 13, "cmd": "rollout.resume", "fleet": "fl_7a3e", "release": 128 } },
+    { "name": "halt", "json": { "v": 1, "id": 14, "cmd": "halt.request", "fleet": "fl_7a3e", "release": 128, "action": "revert" } }
+  ],
+  "responses": [
+    {
+      "name": "hello",
+      "json": {
+        "v": 1, "id": 1,
+        "ok": { "cmd": "hello", "versions": [1], "build": "0.5.0", "commands": ["hello", "fleets.list", "nodes.list"] }
+      }
+    },
+    {
+      "name": "status, a client retrying",
+      "json": {
+        "v": 1, "id": 2,
+        "ok": {
+          "cmd": "status.get",
+          "client": { "state": "retrying", "attempt": 3, "next_in_ms": 4000 },
+          "server": null
+        }
+      }
+    },
+    {
+      "name": "status, both roles",
+      "json": {
+        "v": 1, "id": 2,
+        "ok": {
+          "cmd": "status.get",
+          "client": { "state": "connected", "latency_ms": 42 },
+          "server": { "state": "listening", "addr": "0.0.0.0:8080" }
+        }
+      }
+    },
+    {
+      "name": "status, stopped",
+      "json": {
+        "v": 1, "id": 2,
+        "ok": {
+          "cmd": "status.get",
+          "client": { "state": "stopped", "error": "server fingerprint mismatch" },
+          "server": { "state": "stopped", "error": null }
+        }
+      }
+    },
+    {
+      "name": "status, idle and connecting",
+      "json": {
+        "v": 1, "id": 2,
+        "ok": { "cmd": "status.get", "client": { "state": "connecting" }, "server": { "state": "idle" } }
+      }
+    },
+    {
+      "name": "status, a fresh client",
+      "json": { "v": 1, "id": 2, "ok": { "cmd": "status.get", "client": { "state": "idle" }, "server": null } }
+    },
+    {
+      "name": "mappings",
+      "json": {
+        "v": 1, "id": 3,
+        "ok": {
+          "cmd": "mappings.list",
+          "mappings": [
+            {
+              "id": null, "remote": "3000:localhost:3000", "state": "active", "error": null, "bound": null,
+              "connections": 2, "bytes_sent": 10240, "bytes_received": 524288
+            },
+            {
+              "id": "web", "remote": "R:8080:localhost:80", "state": "failed", "error": "denied: port 8080 is not allowed",
+              "bound": null, "connections": 0, "bytes_sent": 0, "bytes_received": 0
+            },
+            {
+              "id": "ssh", "remote": "R:2222:localhost:22", "state": "active", "error": null, "bound": "0.0.0.0:2222",
+              "connections": 1, "bytes_sent": 4096, "bytes_received": 2048
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "sessions",
+      "json": {
+        "v": 1, "id": 4,
+        "ok": {
+          "cmd": "sessions.list",
+          "sessions": [
+            {
+              "id": 1, "user": "ops", "addr": "198.51.100.7:51234", "since": 1765584000,
+              "remotes": ["3000:localhost:3000", "R:2222:localhost:22"],
+              "connections": 3, "bytes_sent": 1048576, "bytes_received": 65536
+            },
+            {
+              "id": 2, "user": null, "addr": "[2001:db8::5]:40000", "since": 1765584060, "remotes": [],
+              "connections": 0, "bytes_sent": 0, "bytes_received": 0
+            }
+          ]
+        }
+      }
+    },
+    { "name": "watch", "json": { "v": 1, "id": 5, "ok": { "cmd": "watch" } } },
+    {
+      "name": "fleets",
+      "json": {
+        "v": 1, "id": 6,
+        "ok": { "cmd": "fleets.list", "fleets": [{ "id": "fl_7a3e", "name": "edge", "created": 1765497600 }] }
+      }
+    },
+    {
+      "name": "nodes",
+      "json": {
+        "v": 1, "id": 7,
+        "ok": {
+          "cmd": "nodes.list",
+          "nodes": [
+            {
+              "node": "SHA256:hub1", "name": "hub-1", "first_seen": 1765500000, "last_seen": 1765584000,
+              "report": {
+                "at": 1765584000, "release": 127, "leaf": "sha256:5f1c", "generation": 9, "drifted": false, "stale": false,
+                "last_apply": { "release": 127, "outcome": "confirmed", "code": null, "text": null, "at": 1765580000 }
+              }
+            },
+            { "node": "SHA256:spoke9", "name": "spoke-9", "first_seen": 1765583000, "last_seen": null, "report": null }
+          ]
+        }
+      }
+    },
+    {
+      "name": "node",
+      "json": {
+        "v": 1, "id": 8,
+        "ok": {
+          "cmd": "node.get",
+          "node": {
+            "node": "SHA256:hub1", "name": "hub-1", "first_seen": 1765500000, "last_seen": 1765584000,
+            "report": {
+              "at": 1765584000, "release": 128, "leaf": "sha256:9e0d", "generation": 10, "drifted": true, "stale": false,
+              "last_apply": { "release": 128, "outcome": "rolled-back", "code": "stale", "text": "no confirm within 60s", "at": 1765583900 }
+            }
+          },
+          "history": [
+            {
+              "at": 1765580000, "release": 127, "leaf": "sha256:5f1c", "generation": 9, "drifted": false, "stale": true,
+              "last_apply": { "release": 127, "outcome": "refused", "code": "need-approvals", "text": "1 of 2 approvals", "at": 1765579000 }
+            },
+            {
+              "at": 1765500000, "release": null, "leaf": null, "generation": 0, "drifted": false, "stale": false,
+              "last_apply": { "release": 126, "outcome": "applied", "code": null, "text": null, "at": 1765499990 }
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "releases",
+      "json": {
+        "v": 1, "id": 9,
+        "ok": {
+          "cmd": "releases.list",
+          "releases": [
+            {
+              "release": 128, "state": "published", "proposer": "alice", "note": "open 443 on the hubs",
+              "proposed": 1765580000, "nodes_changed": 12,
+              "approvals": [{ "group": "hubs", "needed": 2, "signers": ["SHA256:alicekey", "SHA256:bobkey"] }],
+              "halt": { "action": "revert", "requested_by": "carol", "at": 1765584100, "signed": false }
+            },
+            {
+              "release": 129, "state": "candidate", "proposer": "alice", "note": null,
+              "proposed": 1765584200, "nodes_changed": 3,
+              "approvals": [{ "group": "spokes", "needed": 1, "signers": [] }],
+              "halt": null
+            },
+            {
+              "release": 127, "state": "halted", "proposer": "bob", "note": null, "proposed": 1765400000, "nodes_changed": 40,
+              "approvals": [], "halt": { "action": "stop", "requested_by": null, "at": 1765401000, "signed": true }
+            },
+            {
+              "release": 126, "state": "paused", "proposer": "bob", "note": null, "proposed": 1765300000, "nodes_changed": 1,
+              "approvals": [], "halt": null
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "release",
+      "json": {
+        "v": 1, "id": 10,
+        "ok": {
+          "cmd": "release.get",
+          "release": {
+            "release": 129, "state": "candidate", "proposer": "alice", "note": null,
+            "proposed": 1765584200, "nodes_changed": 3,
+            "approvals": [{ "group": "spokes", "needed": 1, "signers": [] }],
+            "halt": null
+          },
+          "changes": [{ "group": "spokes", "nodes": 3 }],
+          "risk": {
+            "nodes_changed": 3, "max_changed": 50, "unreachable": 1, "stale": 0,
+            "access_widened": true, "lockout_risk": false
+          }
+        }
+      }
+    },
+    {
+      "name": "rollout",
+      "json": {
+        "v": 1, "id": 11,
+        "ok": {
+          "cmd": "rollout.get",
+          "rollout": {
+            "release": 128, "enforced_by": "nodes", "not_after": 1766188800, "paused": false,
+            "waves": [
+              {
+                "wave": 1, "not_before": 1765580000,
+                "counts": { "pending": 0, "fetched": 0, "applied": 0, "confirmed": 3, "refused": 1, "rolled_back": 0, "stale": 0, "unreachable": 0 }
+              },
+              {
+                "wave": 2, "not_before": null,
+                "counts": { "pending": 6, "fetched": 1, "applied": 1, "confirmed": 0, "refused": 0, "rolled_back": 1, "stale": 1, "unreachable": 1 }
+              }
+            ],
+            "exceptions": [
+              { "node": "SHA256:spoke3", "name": "spoke-3", "wave": 1, "state": "refused", "code": "need-approvals", "text": "1 of 2 approvals", "since": 1765581000 },
+              { "node": "SHA256:spoke9", "name": "spoke-9", "wave": 2, "state": "unreachable", "code": null, "text": null, "since": 1765583000 }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "name": "pause",
+      "json": {
+        "v": 1, "id": 12,
+        "ok": {
+          "cmd": "rollout.pause",
+          "rollout": { "release": 128, "enforced_by": "service", "not_after": null, "paused": true, "waves": [], "exceptions": [] }
+        }
+      }
+    },
+    {
+      "name": "resume",
+      "json": {
+        "v": 1, "id": 13,
+        "ok": {
+          "cmd": "rollout.resume",
+          "rollout": { "release": 128, "enforced_by": "service", "not_after": null, "paused": false, "waves": [], "exceptions": [] }
+        }
+      }
+    },
+    {
+      "name": "halt",
+      "json": {
+        "v": 1, "id": 14,
+        "ok": { "cmd": "halt.request", "halt": { "action": "revert", "requested_by": "carol", "at": 1765584100, "signed": false } }
+      }
+    },
+    {
+      "name": "a refusal",
+      "json": { "v": 1, "id": 7, "error": { "code": "not-found", "text": "not found" } }
+    },
+    {
+      "name": "a capability the endpoint lacks",
+      "json": { "v": 1, "id": 3, "error": { "code": "not-available", "text": "this endpoint runs no engine" } }
+    }
+  ],
+  "events": [
+    {
+      "name": "status",
+      "json": { "v": 1, "event": "status", "client": { "state": "connected", "latency_ms": 18 }, "server": null }
+    },
+    {
+      "name": "mappings",
+      "json": {
+        "v": 1, "event": "mappings",
+        "mappings": [
+          {
+            "id": "ssh", "remote": "R:2222:localhost:22", "state": "active", "error": null, "bound": "0.0.0.0:2222",
+            "connections": 0, "bytes_sent": 0, "bytes_received": 0
+          }
+        ]
+      }
+    },
+    {
+      "name": "sessions",
+      "json": {
+        "v": 1, "event": "sessions",
+        "sessions": [
+          {
+            "id": 7, "user": "ops", "addr": "198.51.100.7:51234", "since": 1765584000, "remotes": ["socks"],
+            "connections": 1, "bytes_sent": 0, "bytes_received": 0
+          }
+        ]
+      }
+    },
+    {
+      "name": "traffic",
+      "json": {
+        "v": 1, "event": "traffic", "interval_ms": 1000,
+        "mappings": [{ "id": null, "remote": "3000:localhost:3000", "connections": 2, "sent": 1200, "received": 88000 }],
+        "sessions": [{ "id": 1, "connections": 3, "sent": 0, "received": 512 }]
+      }
+    },
+    {
+      "name": "node report",
+      "json": {
+        "v": 1, "event": "node.report", "fleet": "fl_7a3e", "node": "SHA256:hub1",
+        "report": { "at": 1765584000, "release": 128, "leaf": "sha256:9e0d", "generation": 10, "drifted": false, "stale": false, "last_apply": null }
+      }
+    },
+    {
+      "name": "rollout",
+      "json": {
+        "v": 1, "event": "rollout", "fleet": "fl_7a3e",
+        "rollout": {
+          "release": 128, "enforced_by": "nodes", "not_after": null, "paused": true,
+          "waves": [{ "wave": 1, "not_before": null, "counts": { "pending": 1, "fetched": 0, "applied": 0, "confirmed": 0, "refused": 0, "rolled_back": 0, "stale": 0, "unreachable": 0 } }],
+          "exceptions": []
+        }
+      }
+    },
+    {
+      "name": "release",
+      "json": {
+        "v": 1, "event": "release", "fleet": "fl_7a3e",
+        "release": {
+          "release": 129, "state": "published", "proposer": "alice", "note": null, "proposed": 1765584200, "nodes_changed": 3,
+          "approvals": [{ "group": "spokes", "needed": 1, "signers": ["SHA256:bobkey"] }], "halt": null
+        }
+      }
+    }
+  ],
+  "decoding": [
+    {
+      "name": "fields a newer client adds are ignored",
+      "input": "{\"v\":1,\"id\":20,\"cmd\":\"nodes.list\",\"fleet\":\"fl_7a3e\",\"page\":2}",
+      "request": { "v": 1, "id": 20, "cmd": "nodes.list", "fleet": "fl_7a3e" }
+    },
+    {
+      "name": "an unknown command keeps its id",
+      "input": "{\"v\":1,\"id\":21,\"cmd\":\"fleet.delete\",\"fleet\":\"fl_7a3e\"}",
+      "error": { "id": 21, "code": "unknown-command" }
+    },
+    {
+      "name": "a version the endpoint does not speak",
+      "input": "{\"v\":2,\"id\":22,\"cmd\":\"hello\"}",
+      "error": { "id": 22, "code": "unsupported-version" }
+    },
+    {
+      "name": "no version",
+      "input": "{\"id\":23,\"cmd\":\"hello\"}",
+      "error": { "id": 23, "code": "unsupported-version" }
+    },
+    {
+      "name": "a missing argument",
+      "input": "{\"v\":1,\"id\":24,\"cmd\":\"nodes.list\"}",
+      "error": { "id": 24, "code": "bad-request" }
+    },
+    {
+      "name": "no id",
+      "input": "{\"v\":1,\"cmd\":\"hello\"}",
+      "error": { "id": 0, "code": "bad-request" }
+    },
+    {
+      "name": "not JSON",
+      "input": "hello",
+      "error": { "id": 0, "code": "bad-request" }
+    },
+    {
+      "name": "not an object",
+      "input": "[1,2]",
+      "error": { "id": 0, "code": "bad-request" }
+    }
+  ]
+}
