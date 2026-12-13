@@ -4,7 +4,7 @@
 
 use std::fmt;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::atomic::{AtomicI32, AtomicU64, Ordering};
 use std::task::{Context, Poll};
 
 /// Go's `cnet.ConnCount`: connections ever seen and currently open.
@@ -48,6 +48,62 @@ impl fmt::Display for ConnCount {
             self.count.load(Ordering::Relaxed)
         )
     }
+}
+
+/// Live counters of the connections one mapping or session carries (decision 0010 §4): how
+/// many are open, and the bytes sent into the tunnel and received from it. Relaxed atomics,
+/// added to once per write, so the data path takes no lock.
+#[derive(Debug, Default)]
+pub struct Traffic {
+    open: AtomicU64,
+    sent: AtomicU64,
+    received: AtomicU64,
+}
+
+impl Traffic {
+    /// Connections open now.
+    pub fn open(&self) -> u64 {
+        self.open.load(Ordering::Relaxed)
+    }
+
+    /// Bytes written into the tunnel, towards the peer.
+    pub fn sent(&self) -> u64 {
+        self.sent.load(Ordering::Relaxed)
+    }
+
+    /// Bytes that came out of the tunnel, from the peer.
+    pub fn received(&self) -> u64 {
+        self.received.load(Ordering::Relaxed)
+    }
+
+    /// Count a connection as open until the guard drops.
+    fn conn(&self) -> OpenConn<'_> {
+        self.open.fetch_add(1, Ordering::Relaxed);
+        OpenConn(self)
+    }
+}
+
+/// An open connection of a [`Traffic`]; closes it when dropped.
+struct OpenConn<'a>(&'a Traffic);
+
+impl Drop for OpenConn<'_> {
+    fn drop(&mut self) {
+        self.0.open.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// [`pipe`] between a tunnel side and a local side, counted on `traffic` when there is one:
+/// open while it runs, and each write added as it happens.
+async fn pipe_traffic<T, L>(tunnel: &mut T, local: &mut L, traffic: Option<&Traffic>) -> (u64, u64)
+where
+    T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + ?Sized,
+    L: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + ?Sized,
+{
+    let _open = traffic.map(Traffic::conn);
+    let mut tunnel = Counted::adding_to(tunnel, traffic.map(|t| &t.sent));
+    let mut local = Counted::adding_to(local, traffic.map(|t| &t.received));
+    let _ = copy_both(&mut tunnel, &mut local).await;
+    (tunnel.written(), local.written())
 }
 
 /// `sizestr.ToString`: three significant figures with a decimal (1000-based) scale.
@@ -124,10 +180,7 @@ where
     A: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + ?Sized,
     B: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + ?Sized,
 {
-    let mut a = Counted::new(a);
-    let mut b = Counted::new(b);
-    let _ = copy_both(&mut a, &mut b).await;
-    (b.written(), a.written())
+    pipe_traffic(b, a, None).await
 }
 
 /// A stream that counts the bytes written into it, so a copy that fails still says what it
@@ -135,12 +188,23 @@ where
 pub struct Counted<'a, T: ?Sized> {
     inner: &'a mut T,
     written: u64,
+    /// A shared counter each write is added to as well.
+    total: Option<&'a AtomicU64>,
 }
 
 impl<'a, T: ?Sized> Counted<'a, T> {
     /// Wraps `inner` with nothing written yet.
     pub fn new(inner: &'a mut T) -> Self {
-        Counted { inner, written: 0 }
+        Counted::adding_to(inner, None)
+    }
+
+    /// Wraps `inner`, adding each write to `total` too, when there is one.
+    fn adding_to(inner: &'a mut T, total: Option<&'a AtomicU64>) -> Self {
+        Counted {
+            inner,
+            written: 0,
+            total,
+        }
     }
 
     /// The bytes written through this wrapper so far.
@@ -168,6 +232,9 @@ impl<T: tokio::io::AsyncWrite + Unpin + ?Sized> tokio::io::AsyncWrite for Counte
         let written = Pin::new(&mut *self.inner).poll_write(cx, buf);
         if let Poll::Ready(Ok(n)) = written {
             self.written += n as u64;
+            if let Some(total) = self.total {
+                total.fetch_add(n as u64, Ordering::Relaxed);
+            }
         }
         written
     }
@@ -193,17 +260,19 @@ pub enum Unopened {
 /// Go's `Proxy.pipeRemote` (`share/tunnel/tunnel_in_proxy.go:158-183`) for one connection a
 /// listening proxy accepted: `Open`, then the channel `open` yields, piped both ways (`local`
 /// first, so "sent" is what `local` sent into the tunnel), then `Close (sent X received Y)`.
+/// The connection counts on `traffic`, if given, once its channel is open.
 /// `debug` and `info` print a line at that level under the connection's logger (`conn#N`).
 pub async fn pipe_remote<L, S>(
     mut local: L,
     open: impl std::future::Future<Output = Result<S, Unopened>>,
+    traffic: Option<&Traffic>,
     debug: impl Fn(&str),
     info: impl Fn(&str),
 ) where
     L: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
-    let piped = |mut remote: S| async move { pipe(&mut local, &mut remote).await };
+    let piped = |mut remote: S| async move { pipe_traffic(&mut remote, &mut local, traffic).await };
     pipe_remote_with(open, piped, debug, info).await;
 }
 
@@ -235,15 +304,22 @@ pub async fn pipe_remote_with<S, P, F>(
 /// Pipe one tunnelled connection (`a` is the tunnel side, `b` the target or local side) and
 /// report Go's `tun: conn#N` lines through `log`: `Open [a/b]`, `sent X received Y`, `Close [a/b]`
 /// (`tunnel_out_ssh.go:93-119`).
-pub async fn counted_pipe<A, B>(conns: &ConnCount, a: &mut A, b: &mut B, log: impl Fn(String))
-where
+/// The connection also counts on `traffic`, if given.
+pub async fn counted_pipe<A, B>(
+    conns: &ConnCount,
+    a: &mut A,
+    b: &mut B,
+    traffic: Option<&Traffic>,
+    log: impl Fn(String),
+) where
     A: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + ?Sized,
     B: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + ?Sized,
 {
     let n = conns.new_conn();
     conns.open();
     log(format!("conn#{n}: Open {conns}"));
-    let (sent, received) = pipe(a, b).await;
+    // Go's line names the bytes written into `b` "sent".
+    let (received, sent) = pipe_traffic(a, b, traffic).await;
     log(format!(
         "conn#{n}: sent {} received {}",
         size_str(sent),
@@ -277,7 +353,7 @@ mod tests {
             near.shutdown().await.unwrap();
         });
         let lines = Mutex::new(Vec::new());
-        counted_pipe(&conns, &mut tunnel, &mut target, |l| {
+        counted_pipe(&conns, &mut tunnel, &mut target, None, |l| {
             lines.lock().unwrap().push(l)
         })
         .await;
@@ -306,6 +382,7 @@ mod tests {
         pipe_remote(
             local,
             std::future::ready(open),
+            None,
             |l| lines.lock().unwrap().push(("debug", l.to_owned())),
             |l| lines.lock().unwrap().push(("info", l.to_owned())),
         )

@@ -1044,6 +1044,7 @@ async fn serve_reverse(
     pipe_remote(
         conn,
         opening,
+        None,
         |line| debug!(log, "{name}: {line}"),
         |line| info!(log, "{name}: {line}"),
     )

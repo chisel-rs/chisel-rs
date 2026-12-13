@@ -415,7 +415,7 @@ impl Vpn {
             Proto::Tcp => match chisel_tunnel::tcp::connect_within(&dest, dial_timeout).await {
                 Ok(mut conn) => {
                     reply.accept().await;
-                    counted_pipe(&CONNS, &mut flow(channel), &mut conn, |l| {
+                    counted_pipe(&CONNS, &mut flow(channel), &mut conn, None, |l| {
                         debug!(log, "VPN: {l}");
                     })
                     .await;

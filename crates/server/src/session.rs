@@ -1654,7 +1654,7 @@ impl ChiselHandler {
             let mut flow = flow;
             let mut channel = channel.into_stream();
             let report = |l: String| debug!(log, "session#{id}: vpn: {l}");
-            counted_pipe(&conns, &mut channel, &mut flow.stream, report).await;
+            counted_pipe(&conns, &mut channel, &mut flow.stream, None, report).await;
         });
     }
 
@@ -1690,11 +1690,11 @@ impl ChiselHandler {
             match flow {
                 Some((proto, dst)) => {
                     let mut channel = live.admit(proto, dst, channel.into_stream());
-                    counted_pipe(&conns, &mut channel, &mut conn, report).await;
+                    counted_pipe(&conns, &mut channel, &mut conn, None, report).await;
                 }
                 None => {
                     let mut channel = channel.into_stream();
-                    counted_pipe(&conns, &mut channel, &mut conn, report).await;
+                    counted_pipe(&conns, &mut channel, &mut conn, None, report).await;
                 }
             }
         });
@@ -2465,7 +2465,7 @@ async fn serve_quic_stream(exit: QuicExit, incoming: chisel_tunnel::quic::Incomi
                         return;
                     };
                     let report = |l: String| debug!(options.log, "session#{id}: tun: {l}");
-                    counted_pipe(&exit.conns, &mut stream, &mut conn, report).await;
+                    counted_pipe(&exit.conns, &mut stream, &mut conn, None, report).await;
                 }
             }
         }

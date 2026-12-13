@@ -15,7 +15,7 @@ use chisel_core::remote::{Remote, decode_remote};
 use chisel_core::users::parse_auth;
 use chisel_tunnel::ssh::prohibited;
 use chisel_tunnel::stats::{
-    ConnCount, Counted, Unopened, copy_one_way, pipe_remote, pipe_remote_with,
+    ConnCount, Counted, Traffic, Unopened, copy_one_way, pipe_remote, pipe_remote_with,
 };
 use chisel_tunnel::tcp::OpErrors;
 use chisel_tunnel::{ws_upgrade, ws_upgrade_tls_with};
@@ -283,7 +283,7 @@ impl client::Handler for Handler {
                 channel,
                 reply,
                 target.addr,
-                &CONNS,
+                Some(target.traffic),
                 self.exit.dial_timeout,
             ));
             return Ok(());
@@ -325,12 +325,16 @@ impl client::Handler for Handler {
             }
             Ok(Target::Tcp(_) | Target::Udp(_)) => {}
         }
+        let traffic = self
+            .mappings
+            .as_ref()
+            .and_then(|m| m.reverse_static_traffic(&target));
         tokio::spawn(reverse::serve(
             self.log.clone(),
             channel,
             reply,
             target,
-            &CONNS,
+            traffic,
             self.exit.dial_timeout,
         ));
         Ok(())
@@ -496,7 +500,18 @@ pub async fn run(
         .quic_link
         .map_or_else(|| watch::channel(QuicState::Down).1, |l| l.subscribe());
     let mut listeners = JoinSet::new();
-    if let Err(e) = bind_remotes(log, &remotes, &slot, &quic, opts.ssh_wait, &mut listeners).await {
+    let traffic = |i: usize| opts.mappings.and_then(|m| m.static_traffic(i));
+    if let Err(e) = bind_remotes(
+        log,
+        &remotes,
+        &slot,
+        &quic,
+        opts.ssh_wait,
+        traffic,
+        &mut listeners,
+    )
+    .await
+    {
         listeners.shutdown().await;
         return Err(Failure::Listen(e));
     }
@@ -961,15 +976,17 @@ pub(crate) async fn session_for(slot: &mut Slot, wait: Duration) -> Option<Arc<H
 
 /// Bind every local listener of the non-reverse remotes and start serving them; they outlive
 /// individual SSH connections.
+/// `traffic` gives the counters of each remote, by its place in `remotes`.
 async fn bind_remotes(
     log: &Logger,
     remotes: &[Remote],
     slot: &Slot,
     quic: &QuicSlot,
     wait: Duration,
+    traffic: impl Fn(usize) -> Option<Arc<Traffic>>,
     listeners: &mut JoinSet<()>,
 ) -> Result<(), String> {
-    for remote in remotes.iter().filter(|r| !r.reverse) {
+    for (i, remote) in remotes.iter().enumerate().filter(|(_, r)| !r.reverse) {
         if remote.stdio {
             listeners.spawn(serve_stdio(
                 log.clone(),
@@ -1022,6 +1039,7 @@ async fn bind_remotes(
                 listener,
                 remote.to_string(),
                 remote.remote(),
+                traffic(i),
             ));
         }
     }
@@ -1629,6 +1647,7 @@ async fn open_socks(
 
 /// Accepts local connections and tunnels each through a `chisel` channel, dropping a
 /// connection that finds no tunnel within `wait`.
+#[allow(clippy::too_many_arguments)]
 async fn serve_remote(
     log: Logger,
     slot: Slot,
@@ -1637,12 +1656,15 @@ async fn serve_remote(
     listener: TcpListener,
     name: String,
     dest: String,
+    traffic: Option<Arc<Traffic>>,
 ) {
     let accept = || chisel_tunnel::tcp::accept(&listener);
-    serve_accepted(log, accept, slot, quic, wait, name, dest).await;
+    serve_accepted(log, accept, slot, quic, wait, name, dest, traffic).await;
 }
 
-/// [`serve_remote`]'s loop over any source of accepted connections.
+/// [`serve_remote`]'s loop over any source of accepted connections, each counted on
+/// `traffic` when there is one.
+#[allow(clippy::too_many_arguments)]
 async fn serve_accepted<A, F>(
     log: Logger,
     mut accept: A,
@@ -1651,6 +1673,7 @@ async fn serve_accepted<A, F>(
     wait: Duration,
     name: String,
     dest: String,
+    traffic: Option<Arc<Traffic>>,
 ) where
     A: FnMut() -> F,
     F: Future<Output = std::io::Result<TcpStream>>,
@@ -1671,11 +1694,13 @@ async fn serve_accepted<A, F>(
         count += 1;
         let name = format!("{name}: conn#{count}");
         let log = log.clone();
+        let traffic = traffic.clone();
         tokio::spawn(async move {
             let open = open_tunnel(&mut slot, &quic, wait, &dest);
             pipe_remote(
                 conn,
                 open,
+                traffic.as_deref(),
                 |line| debug!(log, "tun: proxy#{name}: {line}"),
                 |line| info!(log, "tun: proxy#{name}: {line}"),
             )
@@ -1790,6 +1815,7 @@ mod tests {
             Duration::ZERO,
             "p".into(),
             "d".into(),
+            None,
         );
         tokio::time::timeout(Duration::from_millis(200), served)
             .await

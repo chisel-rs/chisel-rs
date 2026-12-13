@@ -672,6 +672,12 @@ impl Client {
             })
             .collect::<Result<Vec<_>, _>>()?;
         let live: Live = watch::Sender::new(None);
+        let statics = config
+            .remotes
+            .iter()
+            .cloned()
+            .zip(remotes.clone())
+            .collect();
         let env = |k: &str| std::env::var(k).ok();
         let ssh_wait = env_duration(&env, "SSH_WAIT", Duration::from_secs(35));
         let max_count = config.max_retry_count.map_or(-1, i64::from);
@@ -704,6 +710,7 @@ impl Client {
                     live.subscribe(),
                     ssh_wait,
                     config.mappings_list_interval,
+                    statics,
                 )),
                 live,
                 ssh_wait,

@@ -100,6 +100,7 @@ pub async fn bind_reverse(
                     pipe_remote(
                         conn,
                         open,
+                        None,
                         |line| debug!(log, "{name}: {line}"),
                         |line| info!(log, "{name}: {line}"),
                     )
