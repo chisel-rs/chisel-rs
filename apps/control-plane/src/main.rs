@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use chisel_control_plane::clock::Clock;
+use chisel_control_plane::limits::Limits;
 use chisel_control_plane::{Config, Service};
 
 const USAGE: &str = "usage: chisel-control-plane --origin URL --domain DOMAIN --database FILE \
@@ -50,6 +51,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
         database: Some(database.ok_or("--database is required")?),
         frontend,
         clock: Clock::system(),
+        limits: Limits::default(),
     };
     Ok(Args {
         config,

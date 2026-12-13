@@ -18,6 +18,7 @@ use crate::control::{self, Published};
 use crate::data::{Sqlite, Storage};
 use crate::guards;
 use crate::ids::{SessionId, TenantId, secret, sha256_hex};
+use crate::limits::Limits;
 use crate::pending::Pending;
 
 /// How a service runs.
@@ -33,6 +34,8 @@ pub struct Config {
     /// The frontend build; `None` for the placeholder page.
     pub frontend: Option<PathBuf>,
     pub clock: Clock,
+    /// The rate, size and waiting-room limits (crs-jnep.26).
+    pub limits: Limits,
 }
 
 /// Why the service could not start.
@@ -150,11 +153,12 @@ impl Service {
             return Err(Error::Config(format!("domain {:?}", config.domain)));
         }
         let store = Sqlite::open(config.database.as_deref()).map_err(Error::Storage)?;
+        let pending = Pending::new(config.limits.pending);
         let inner = Inner {
             config,
             host,
             store: Box::new(store),
-            pending: Mutex::default(),
+            pending: Mutex::new(pending),
             setup: Mutex::default(),
             events: Mutex::default(),
             changes: tokio::sync::watch::channel(0).0,
