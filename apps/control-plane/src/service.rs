@@ -154,6 +154,9 @@ impl Service {
         token
     }
 
+    /// Delivers a fleet's event to the sockets watching that fleet.
+    pub fn publish(&self, _event: chisel_app::api::EventKind) {}
+
     /// The HTTP routes: the control API under `/api/v1`, and the frontend.
     pub fn router(&self) -> Router {
         let inner = self.inner.clone();

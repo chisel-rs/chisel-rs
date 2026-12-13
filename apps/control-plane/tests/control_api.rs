@@ -1,0 +1,514 @@
+//! The chisel-rs-app control API on the control plane's wire (crs-jnep.31; decision 0010 §4,
+//! 0023 §6.3): requests over `POST /api/v1/control`, and requests, answers and the events of
+//! watched fleets over the WebSocket at `/api/v1/control/events`. The golden fixtures of
+//! `fixtures/control_api.json` cross the real transport, and both endpoints keep the REST routes'
+//! session, Host and Origin guards.
+
+mod common;
+
+use std::net::SocketAddr;
+use std::time::Duration;
+
+use axum::body::Body;
+use axum::http::{Method, StatusCode, header};
+use chisel_app::api::{
+    ErrorCode, Event, Fleet, FleetsReply, HelloReply, Outcome, Reply as ApiReply, Response,
+};
+use common::*;
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{Value, json};
+use tokio::net::TcpStream;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::{self, Message};
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
+
+const CONTROL: &str = "/api/v1/control";
+const EVENTS: &str = "/api/v1/control/events";
+/// The fleet the fixtures name; each test puts a real fleet's id in its place.
+const FIXTURE_FLEET: &str = "fl_7a3e";
+
+fn fixtures() -> Value {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../fixtures/control_api.json");
+    serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
+}
+
+/// A fixture's JSON with the fixture fleet replaced by `fleet`.
+fn with_fleet(json: &Value, fleet: &str) -> Value {
+    serde_json::from_str(&json.to_string().replace(FIXTURE_FLEET, fleet)).unwrap()
+}
+
+/// Posts `body` to the control endpoint as JSON.
+async fn control(h: &Harness, who: As<'_>, body: impl Into<String>) -> Reply {
+    let request = Harness::request(Method::POST, CONTROL, who)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body.into()))
+        .unwrap();
+    h.send(request).await
+}
+
+/// The control API response in a reply's body.
+fn response(reply: &Reply) -> Response {
+    serde_json::from_value(reply.body.clone())
+        .unwrap_or_else(|e| panic!("not a control API response ({e}): {}", reply.body))
+}
+
+fn refusal(response: &Response) -> (ErrorCode, &str) {
+    match &response.outcome {
+        Outcome::Error(e) => (e.code, e.text.as_str()),
+        Outcome::Ok(reply) => panic!("expected a refusal, got {reply:?}"),
+    }
+}
+
+/// Alpha's fleet `edge`, created through the REST API.
+async fn fleet(h: &Harness, token: &str, name: &str) -> String {
+    let reply = h
+        .post("/api/v1/fleets", As::Cli(token), json!({ "name": name }))
+        .await;
+    assert_eq!(reply.status, StatusCode::OK, "create fleet: {}", reply.body);
+    reply.body["id"].as_str().unwrap().to_string()
+}
+
+/// The commands the control plane answers today; the rest are refused as `not-available`.
+const SERVED: [&str; 3] = ["hello", "watch", "fleets.list"];
+
+#[tokio::test]
+async fn every_fixture_request_is_answered_over_post() {
+    let (h, token) = alpha().await;
+    let edge = fleet(&h, &token, "edge").await;
+    for request in fixtures()["requests"].as_array().unwrap() {
+        let json = with_fleet(&request["json"], &edge);
+        let cmd = json["cmd"].as_str().unwrap().to_string();
+        let reply = control(&h, As::Cli(&token), json.to_string()).await;
+        let answer = response(&reply);
+        assert_eq!(answer.id, json["id"].as_u64().unwrap(), "{cmd}: the id is echoed");
+        assert_eq!(answer.v, 1, "{cmd}");
+        match cmd.as_str() {
+            "hello" => {
+                assert_eq!(reply.status, StatusCode::OK);
+                let expected = HelloReply {
+                    versions: vec![1],
+                    build: env!("CARGO_PKG_VERSION").into(),
+                    commands: SERVED.iter().map(|c| c.to_string()).collect(),
+                };
+                assert_eq!(answer.outcome, Outcome::Ok(ApiReply::Hello(expected)));
+            }
+            "fleets.list" => {
+                assert_eq!(reply.status, StatusCode::OK);
+                let expected = FleetsReply {
+                    fleets: vec![Fleet {
+                        id: edge.clone(),
+                        name: "edge".into(),
+                        created: START,
+                    }],
+                };
+                assert_eq!(answer.outcome, Outcome::Ok(ApiReply::FleetsList(expected)));
+            }
+            "watch" => {
+                let (code, text) = refusal(&answer);
+                assert_eq!(code, ErrorCode::NotAvailable, "watch over POST");
+                assert!(text.contains(EVENTS), "watch says where: {text}");
+            }
+            "status.get" | "mappings.list" | "sessions.list" => {
+                assert_eq!(reply.status, StatusCode::NOT_IMPLEMENTED, "{cmd}");
+                let (code, text) = refusal(&answer);
+                assert_eq!(code, ErrorCode::NotAvailable, "{cmd}");
+                assert_eq!(text, "the control plane runs no engine", "{cmd}");
+            }
+            _ => {
+                assert_eq!(reply.status, StatusCode::NOT_IMPLEMENTED, "{cmd}");
+                let (code, text) = refusal(&answer);
+                assert_eq!(code, ErrorCode::NotAvailable, "{cmd}");
+                assert!(text.contains("not implemented"), "{cmd}: {text}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_decoding_fixtures_are_answered_over_post_as_the_fixtures_say() {
+    let (h, token) = alpha().await;
+    for case in fixtures()["decoding"].as_array().unwrap() {
+        let name = case["name"].as_str().unwrap();
+        let input = case["input"].as_str().unwrap();
+        let reply = control(&h, As::Cli(&token), input).await;
+        let answer = response(&reply);
+        if let Some(error) = case.get("error") {
+            assert_eq!(answer.id, error["id"].as_u64().unwrap(), "{name}");
+            let code: ErrorCode = serde_json::from_value(error["code"].clone()).unwrap();
+            assert_eq!(refusal(&answer).0, code, "{name}");
+            assert_eq!(reply.status, StatusCode::BAD_REQUEST, "{name}");
+        } else {
+            // Decoded, and answered: the fixture's fleet is none of alpha's.
+            assert_eq!(answer.id, case["request"]["id"].as_u64().unwrap(), "{name}");
+            assert_eq!(refusal(&answer).0, ErrorCode::NotFound, "{name}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_version_or_command_the_control_plane_does_not_speak_is_refused() {
+    let (h, token) = alpha().await;
+    let reply = control(&h, As::Cli(&token), r#"{"v":2,"id":9,"cmd":"hello"}"#).await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST);
+    let answer = response(&reply);
+    assert_eq!(answer.id, 9);
+    let (code, text) = refusal(&answer);
+    assert_eq!(code, ErrorCode::UnsupportedVersion);
+    assert!(text.contains("version 1"), "{text}");
+
+    let reply = control(
+        &h,
+        As::Cli(&token),
+        r#"{"v":1,"id":10,"cmd":"fleet.delete","fleet":"x"}"#,
+    )
+    .await;
+    assert_eq!(reply.status, StatusCode::BAD_REQUEST);
+    let answer = response(&reply);
+    assert_eq!(answer.id, 10);
+    assert_eq!(refusal(&answer).0, ErrorCode::UnknownCommand);
+}
+
+#[tokio::test]
+async fn fleet_commands_reach_only_the_callers_own_fleets() {
+    let (h, a) = alpha().await;
+    let edge = fleet(&h, &a, "edge").await;
+    h.setup("beta", "bob", &key(2)).await;
+    let b = h.login("beta", "bob", &key(2)).await;
+    for fleet in [edge.as_str(), "not-an-id", "00000000000000000000000000000000"] {
+        let body = json!({"v": 1, "id": 3, "cmd": "nodes.list", "fleet": fleet});
+        let reply = control(&h, As::Cli(&b), body.to_string()).await;
+        assert_eq!(reply.status, StatusCode::NOT_FOUND, "{fleet}");
+        let answer = response(&reply);
+        assert_eq!((answer.id, refusal(&answer).0), (3, ErrorCode::NotFound));
+    }
+    let list = control(&h, As::Cli(&b), r#"{"v":1,"id":4,"cmd":"fleets.list"}"#).await;
+    assert_eq!(
+        response(&list).outcome,
+        Outcome::Ok(ApiReply::FleetsList(FleetsReply { fleets: vec![] }))
+    );
+}
+
+#[tokio::test]
+async fn the_post_endpoint_has_the_rest_routes_guards() {
+    let (h, cli) = alpha().await;
+    let browser = h.browser_login(&cli).await;
+    let hello = r#"{"v":1,"id":1,"cmd":"hello"}"#;
+
+    // Signed in as a CLI, with no Origin; as a browser, from the service's origin.
+    assert_eq!(control(&h, As::Cli(&cli), hello).await.status, StatusCode::OK);
+    let reply = control(&h, As::Browser(&browser), hello).await;
+    assert_eq!(reply.status, StatusCode::OK);
+
+    // Not signed in: refused in the control API's shape, with the request's id.
+    let reply = control(&h, As::Nobody, hello).await;
+    assert_eq!(reply.status, StatusCode::UNAUTHORIZED);
+    let answer = response(&reply);
+    assert_eq!((answer.id, refusal(&answer).0), (1, ErrorCode::SignInRequired));
+
+    // Another Host (DNS rebinding).
+    let request = axum::http::Request::builder()
+        .method(Method::POST)
+        .uri(CONTROL)
+        .header(header::HOST, "evil.test")
+        .header(header::AUTHORIZATION, format!("Bearer {cli}"))
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(hello))
+        .unwrap();
+    let reply = h.send(request).await;
+    assert_eq!((reply.status, reply.code()), (StatusCode::BAD_REQUEST, "bad-host"));
+
+    // The browser's cookie from another origin, or with no Origin (CSRF).
+    for origin in [Some("https://evil.test"), None] {
+        let mut b = axum::http::Request::builder()
+            .method(Method::POST)
+            .uri(CONTROL)
+            .header(header::HOST, HOST)
+            .header(header::COOKIE, format!("__Host-chisel-session={browser}"))
+            .header(header::CONTENT_TYPE, "application/json");
+        if let Some(origin) = origin {
+            b = b.header(header::ORIGIN, origin);
+        }
+        let reply = h.send(b.body(Body::from(hello)).unwrap()).await;
+        assert_eq!(
+            (reply.status, reply.code()),
+            (StatusCode::FORBIDDEN, "bad-origin"),
+            "{origin:?}"
+        );
+    }
+
+    // A body a cross-site form could send: not JSON's content type.
+    let request = Harness::request(Method::POST, CONTROL, As::Browser(&browser))
+        .header(header::CONTENT_TYPE, "text/plain")
+        .body(Body::from(hello))
+        .unwrap();
+    let reply = h.send(request).await;
+    assert_eq!(reply.status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    assert_eq!(refusal(&response(&reply)).0, ErrorCode::BadRequest);
+
+    // A request over the size bound.
+    let big = format!(
+        r#"{{"v":1,"id":2,"cmd":"hello","pad":"{}"}}"#,
+        "x".repeat(70 * 1024)
+    );
+    let reply = control(&h, As::Cli(&cli), big).await;
+    assert_eq!(reply.status, StatusCode::PAYLOAD_TOO_LARGE);
+    assert_eq!(refusal(&response(&reply)).0, ErrorCode::BadRequest);
+}
+
+// The WebSocket, over a real listener.
+
+type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+/// Serves the harness's service on a loopback port.
+async fn serve(h: &Harness) -> SocketAddr {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let router = h.service.router();
+    tokio::spawn(async move { axum::serve(listener, router).await });
+    addr
+}
+
+/// Opens the events socket with `Host` `host`, the given `Origin`, signed in as `who` (a
+/// browser's cookie goes without an Origin unless `origin` gives one).
+async fn open_with(
+    addr: SocketAddr,
+    host: &str,
+    origin: Option<&str>,
+    who: As<'_>,
+) -> Result<Socket, StatusCode> {
+    let mut request = format!("ws://{addr}{EVENTS}").into_client_request().unwrap();
+    let headers = request.headers_mut();
+    headers.insert(header::HOST, host.parse().unwrap());
+    if let Some(origin) = origin {
+        headers.insert(header::ORIGIN, origin.parse().unwrap());
+    }
+    match who {
+        As::Nobody => {}
+        As::Cli(token) => {
+            headers.insert(
+                header::AUTHORIZATION,
+                format!("Bearer {token}").parse().unwrap(),
+            );
+        }
+        As::Browser(token) => {
+            headers.insert(
+                header::COOKIE,
+                format!("__Host-chisel-session={token}").parse().unwrap(),
+            );
+        }
+    }
+    match tokio_tungstenite::connect_async(request).await {
+        Ok((socket, _)) => Ok(socket),
+        Err(tungstenite::Error::Http(response)) => Err(response.status()),
+        Err(e) => panic!("the upgrade failed: {e}"),
+    }
+}
+
+/// Opens the events socket as a browser does: the service's Host and Origin.
+async fn open(addr: SocketAddr, who: As<'_>) -> Socket {
+    open_with(addr, HOST, Some(ORIGIN), who)
+        .await
+        .expect("the upgrade")
+}
+
+/// The next text message, as JSON, or `None` if none comes within `wait`.
+async fn next(socket: &mut Socket, wait: Duration) -> Option<Value> {
+    loop {
+        match tokio::time::timeout(wait, socket.next()).await.ok()?? {
+            Ok(Message::Text(text)) => return Some(serde_json::from_str(&text).unwrap()),
+            Ok(Message::Ping(_) | Message::Pong(_)) => continue,
+            Ok(other) => panic!("expected text, got {other:?}"),
+            Err(e) => panic!("the socket failed: {e}"),
+        }
+    }
+}
+
+/// Sends a request and reads its answer.
+async fn ask(socket: &mut Socket, request: Value) -> Value {
+    socket
+        .send(Message::Text(request.to_string().into()))
+        .await
+        .unwrap();
+    next(socket, Duration::from_secs(5))
+        .await
+        .expect("an answer")
+}
+
+/// Whether the service closes the socket within `wait`.
+async fn closes(socket: &mut Socket, wait: Duration) -> bool {
+    let deadline = tokio::time::Instant::now() + wait;
+    loop {
+        match tokio::time::timeout_at(deadline, socket.next()).await {
+            Err(_) => return false,
+            Ok(None | Some(Err(_)) | Some(Ok(Message::Close(_)))) => return true,
+            Ok(Some(Ok(_))) => continue,
+        }
+    }
+}
+
+#[tokio::test]
+async fn the_websocket_carries_requests_and_the_events_of_watched_fleets() {
+    let (h, token) = alpha().await;
+    let edge = fleet(&h, &token, "edge").await;
+    let core = fleet(&h, &token, "core").await;
+    let browser = h.browser_login(&token).await;
+    let addr = serve(&h).await;
+    let mut socket = open(addr, As::Browser(&browser)).await;
+    let fixtures = fixtures();
+
+    let hello = ask(&mut socket, json!({"v": 1, "id": 1, "cmd": "hello"})).await;
+    assert_eq!(hello["ok"]["commands"], json!(SERVED), "{hello}");
+
+    // The fixture's watch, and its fixture answer, exactly.
+    let watch = &fixtures["requests"].as_array().unwrap()[4];
+    assert_eq!(watch["name"], "watch");
+    let answer = ask(&mut socket, with_fleet(&watch["json"], &edge)).await;
+    let expected = fixtures["responses"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["name"] == "watch")
+        .unwrap();
+    assert_eq!(answer, expected["json"]);
+
+    // Each fleet event fixture, for the watched fleet, arrives as the fixture says; an event of
+    // a fleet the socket does not watch never does.
+    let fleet_events: Vec<Value> = fixtures["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["json"].clone())
+        .filter(|e| e.get("fleet").is_some())
+        .collect();
+    assert_eq!(fleet_events.len(), 3, "node.report, rollout and release");
+    for event in &fleet_events {
+        let elsewhere: Event = serde_json::from_value(with_fleet(event, &core)).unwrap();
+        h.service.publish(elsewhere.event);
+        let here = with_fleet(event, &edge);
+        let ours: Event = serde_json::from_value(here.clone()).unwrap();
+        h.service.publish(ours.event);
+        let got = next(&mut socket, Duration::from_secs(5)).await;
+        assert_eq!(got.as_ref(), Some(&here));
+    }
+    assert_eq!(next(&mut socket, Duration::from_millis(300)).await, None);
+
+    // One watch per socket.
+    let again = ask(&mut socket, json!({"v": 1, "id": 6, "cmd": "watch", "fleets": []})).await;
+    assert_eq!(again["error"]["code"], "conflict", "{again}");
+    // A refused version keeps its id here too.
+    let old = ask(&mut socket, json!({"v": 2, "id": 7, "cmd": "hello"})).await;
+    assert_eq!(
+        (old["id"].as_u64(), old["error"]["code"].as_str()),
+        (Some(7), Some("unsupported-version"))
+    );
+}
+
+#[tokio::test]
+async fn another_tenants_fleet_cannot_be_watched() {
+    let (h, a) = alpha().await;
+    let edge = fleet(&h, &a, "edge").await;
+    h.setup("beta", "bob", &key(2)).await;
+    let b = h.login("beta", "bob", &key(2)).await;
+    let addr = serve(&h).await;
+    let mut socket = open(addr, As::Cli(&b)).await;
+    let answer = ask(
+        &mut socket,
+        json!({"v": 1, "id": 5, "cmd": "watch", "fleets": [edge]}),
+    )
+    .await;
+    assert_eq!(answer["error"]["code"], "not-found", "{answer}");
+}
+
+#[tokio::test]
+async fn the_websocket_upgrade_checks_host_origin_and_sign_in() {
+    let (h, cli) = alpha().await;
+    let browser = h.browser_login(&cli).await;
+    let addr = serve(&h).await;
+
+    // A page on another origin, with the browser's cookie: refused before the upgrade.
+    let cross = open_with(addr, HOST, Some("https://evil.test"), As::Browser(&browser)).await;
+    assert_eq!(cross.err(), Some(StatusCode::FORBIDDEN));
+    // A browser's cookie with no Origin.
+    let bare = open_with(addr, HOST, None, As::Browser(&browser)).await;
+    assert_eq!(bare.err(), Some(StatusCode::FORBIDDEN));
+    // A bearer token from another origin.
+    let cross = open_with(addr, HOST, Some("https://evil.test"), As::Cli(&cli)).await;
+    assert_eq!(cross.err(), Some(StatusCode::FORBIDDEN));
+    // Another Host (DNS rebinding).
+    let rebound = open_with(addr, "evil.test", Some(ORIGIN), As::Browser(&browser)).await;
+    assert_eq!(rebound.err(), Some(StatusCode::BAD_REQUEST));
+    // Not signed in.
+    let nobody = open_with(addr, HOST, Some(ORIGIN), As::Nobody).await;
+    assert_eq!(nobody.err(), Some(StatusCode::UNAUTHORIZED));
+
+    // A CLI, with no Origin, and a browser from the service's origin.
+    assert!(open_with(addr, HOST, None, As::Cli(&cli)).await.is_ok());
+    assert!(open(addr, As::Browser(&browser)).await.close(None).await.is_ok());
+}
+
+#[tokio::test]
+async fn a_session_holds_at_most_four_websockets() {
+    let (h, cli) = alpha().await;
+    let other = h.login("alpha", "ann", &key(1)).await;
+    let addr = serve(&h).await;
+    let mut held = Vec::new();
+    for _ in 0..4 {
+        held.push(open(addr, As::Cli(&cli)).await);
+    }
+    let fifth = open_with(addr, HOST, Some(ORIGIN), As::Cli(&cli)).await;
+    assert_eq!(fifth.err(), Some(StatusCode::TOO_MANY_REQUESTS));
+    // Another session of the same operator has its own four.
+    let _theirs = open(addr, As::Cli(&other)).await;
+
+    // Closing one frees its place.
+    held.pop().unwrap().close(None).await.unwrap();
+    let mut reopened = None;
+    for _ in 0..50 {
+        if let Ok(socket) = open_with(addr, HOST, Some(ORIGIN), As::Cli(&cli)).await {
+            reopened = Some(socket);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(reopened.is_some(), "a closed socket frees its place");
+}
+
+#[tokio::test]
+async fn signing_out_closes_the_sessions_websockets() {
+    let (h, cli) = alpha().await;
+    let other = h.login("alpha", "ann", &key(1)).await;
+    let addr = serve(&h).await;
+    let mut ours = open(addr, As::Cli(&cli)).await;
+    let mut theirs = open(addr, As::Cli(&other)).await;
+    let reply = h
+        .call(Method::POST, "/api/v1/logout", As::Cli(&cli), None)
+        .await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    assert!(closes(&mut ours, Duration::from_secs(3)).await);
+    // Another session's socket stays open.
+    let hello = ask(&mut theirs, json!({"v": 1, "id": 1, "cmd": "hello"})).await;
+    assert_eq!(hello["ok"]["cmd"], "hello");
+}
+
+#[tokio::test]
+async fn an_expired_session_loses_its_websocket() {
+    let (h, cli) = alpha().await;
+    let addr = serve(&h).await;
+    let mut socket = open(addr, As::Cli(&cli)).await;
+    // A CLI session lasts 12 hours.
+    h.clock.advance(12 * 3600 + 1);
+    assert!(closes(&mut socket, Duration::from_secs(8)).await);
+}
+
+#[tokio::test]
+async fn a_message_over_the_size_bound_closes_the_websocket() {
+    let (h, cli) = alpha().await;
+    let addr = serve(&h).await;
+    let mut socket = open(addr, As::Cli(&cli)).await;
+    let big = format!(
+        r#"{{"v":1,"id":2,"cmd":"hello","pad":"{}"}}"#,
+        "x".repeat(70 * 1024)
+    );
+    let _ = socket.send(Message::Text(big.into())).await;
+    assert!(closes(&mut socket, Duration::from_secs(3)).await);
+}
