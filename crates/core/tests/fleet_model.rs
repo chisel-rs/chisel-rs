@@ -637,6 +637,185 @@ async fn a_model_that_changes_is_read_again_and_a_bad_one_keeps_the_last() {
 }
 
 // ---------------------------------------------------------------------------------------------
+// The PR 457 review
+
+/// An override is pushable config, but it cannot name a node the relations do not connect: the
+/// neighbour rule holds for the whole view, override included.
+#[test]
+fn an_override_naming_a_node_no_relation_connects_is_refused() {
+    let e = err(&with(
+        small(),
+        (
+            "nodes/c.json",
+            json!({"fingerprint": fp(3), "url": "https://c.example",
+                   "override": {"identities": {"a": {"remotes": ["z"]}}}}),
+        ),
+    ));
+    assert!(e.contains("nodes/c.json"), "{e}");
+    assert!(e.contains("'a'"), "{e}");
+    assert!(e.contains("no relation"), "{e}");
+
+    // The accepting side may override what a relation gives a peer it does connect.
+    let m = model(&with(
+        small(),
+        (
+            "nodes/hub.json",
+            json!({"fingerprint": fp(0), "url": "https://hub.example", "group": "g/hub",
+                   "override": {"identities": {"a": {"remotes": ["z"]}}}}),
+        ),
+    ))
+    .unwrap();
+    let c = compile(&m).expect("an override for a connected peer compiles");
+    assert_eq!(
+        c.views[&fp(0)].config["identities"]["a"],
+        json!({"remotes": ["z"]})
+    );
+}
+
+/// Two names that differ only in case are two files on Linux and one on a case-insensitive file
+/// system, where one node would silently vanish: refused wherever the names come from.
+#[test]
+fn names_that_differ_only_in_case_are_refused() {
+    let e = err(&with(
+        small(),
+        (
+            "nodes/A.json",
+            json!({"fingerprint": fp(9), "url": "https://x.example"}),
+        ),
+    ));
+    assert!(e.contains("only in case"), "{e}");
+    let e = err(&with(
+        small(),
+        (
+            "fleet.json",
+            json!({"fleet": "f", "nodes": {"Hub": {"fingerprint": fp(9), "url": "https://x.example"}}}),
+        ),
+    ));
+    assert!(e.contains("only in case"), "{e}");
+    let e = err(&with(
+        with(small(), ("groups/G.json", json!({"share": "members"}))),
+        ("groups/g.json", json!({"share": "members"})),
+    ));
+    assert!(e.contains("only in case"), "{e}");
+}
+
+/// The hash is over the normal form: lists that are sets (labels, selectors, remotes, networks)
+/// are sorted, and an empty group file is no group file, so neither changes the revision.
+#[test]
+fn set_order_and_empty_group_files_do_not_change_the_hash() {
+    let base = with(
+        small(),
+        (
+            "relations/edges.json",
+            json!({"kind": "link", "from": ["label:edge", "node:c"], "to": ["node:hub"], "remotes": ["x", "y"]}),
+        ),
+    );
+    let a = model(&base).unwrap();
+    let shuffled = with(
+        with(
+            base.clone(),
+            (
+                "relations/edges.json",
+                json!({"kind": "link", "from": ["node:c", "label:edge"], "to": ["node:hub"], "remotes": ["y", "x"]}),
+            ),
+        ),
+        (
+            "nodes/b.json",
+            json!({"fingerprint": fp(2), "url": "https://b.example", "group": "g/edge", "labels": ["zz", "edge"]}),
+        ),
+    );
+    let relabelled = with(
+        base.clone(),
+        (
+            "nodes/b.json",
+            json!({"fingerprint": fp(2), "url": "https://b.example", "group": "g/edge", "labels": ["edge", "zz"]}),
+        ),
+    );
+    assert_eq!(
+        model(&shuffled).unwrap().hash(),
+        model(&relabelled).unwrap().hash()
+    );
+    let empty = model(&with(base, ("groups/g.json", json!({})))).unwrap();
+    assert_eq!(empty.hash(), a.hash());
+}
+
+/// The model's own bounds hold everywhere it is read again, not the defaults.
+#[test]
+fn the_compiler_and_the_index_use_the_models_bounds() {
+    let wide = Bounds {
+        max_selector_labels: 9,
+        ..Bounds::default()
+    };
+    let labels = format!("label:{}", ["edge"; 9].join("+"));
+    let entries = with(
+        small(),
+        (
+            "relations/edges.json",
+            json!({"kind": "link", "from": [labels], "to": ["node:hub"], "remotes": ["x"]}),
+        ),
+    );
+    let m = Model::from_files(&files(&entries), &wide).expect("within the model's bounds");
+    let c = compile(&m).expect("compiles within the model's bounds");
+    assert_eq!(
+        c.views[&fp(0)].config["identities"]["a"],
+        json!({"remotes": ["x"]})
+    );
+    assert_eq!(Index::new(&m).select(&labels).unwrap().len(), 2);
+}
+
+/// Loading runs `f` on another thread: a file that blocks an open must fail the test, not hang it.
+fn within<T: Send + 'static>(what: &str, f: impl FnOnce() -> T + Send + 'static) -> T {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(f());
+    });
+    rx.recv_timeout(Duration::from_secs(10))
+        .unwrap_or_else(|_| panic!("{what} did not return"))
+}
+
+fn written(tag: &str) -> Scratch {
+    let scratch = Scratch::new(tag);
+    for (path, text) in golden().files() {
+        let at = scratch.0.join(&path);
+        std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+        std::fs::write(at, text).unwrap();
+    }
+    scratch
+}
+
+#[cfg(unix)]
+#[test]
+fn a_fifo_in_the_model_is_refused_without_hanging() {
+    let scratch = written("fifo");
+    let fifo = scratch.0.join("nodes/pipe.json");
+    let made = std::process::Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let root = scratch.0.clone();
+    let e = within("loading a model with a FIFO", move || Model::load(&root))
+        .expect_err("a FIFO is refused");
+    assert!(e.contains("not a regular file"), "{e}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_hard_link_in_the_model_is_refused() {
+    let scratch = written("hardlink");
+    let outside = Scratch::new("hardlink-outside");
+    let target = outside.0.join("x.json");
+    std::fs::write(
+        &target,
+        json!({"fingerprint": fp(20), "url": "https://x.example"}).to_string(),
+    )
+    .unwrap();
+    std::fs::hard_link(&target, scratch.0.join("nodes/x.json")).unwrap();
+    let e = Model::load(&scratch.0).expect_err("a hard link is refused");
+    assert!(e.contains("hard link"), "{e}");
+}
+
+// ---------------------------------------------------------------------------------------------
 // Property tests on generated models (no proptest in the tree: a seeded generator)
 
 /// xorshift64*: the cases are the same on every run and every machine.
@@ -664,9 +843,14 @@ const LABELS: [&str; 3] = ["x", "y", "z"];
 struct GenNode {
     name: String,
     fp: String,
-    url: String,
+    url: Option<String>,
+    via: Option<String>,
     group: Option<&'static str>,
     labels: Vec<&'static str>,
+    /// An override: a policy of its own, or an identity entry for any other node.
+    overrides: Option<Value>,
+    /// Written inline in fleet.json when it has nothing a fleet file cannot hold.
+    inline: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -694,15 +878,32 @@ struct Generated {
 impl Generated {
     fn new(rng: &mut Rng, seed: u64) -> Generated {
         let count = 2 + rng.below(7);
-        let nodes: Vec<GenNode> = (0..count)
-            .map(|i| GenNode {
+        let mut nodes: Vec<GenNode> = Vec::new();
+        for i in 0..count {
+            // A route only to an earlier node, so there is never a cycle.
+            let via = (i > 0 && rng.chance(30)).then(|| format!("n{}", rng.below(i)));
+            let url =
+                (via.is_none() || rng.chance(50)).then(|| format!("https://n{i}-{seed}.example"));
+            let overrides = match rng.below(10) {
+                0 => Some(json!({"policy": {"deny": ["198.51.100.0/24"]}})),
+                1 => {
+                    let other = rng.below(count);
+                    (other != i)
+                        .then(|| json!({"identities": {format!("n{other}"): {"remotes": ["o"]}}}))
+                }
+                _ => None,
+            };
+            nodes.push(GenNode {
                 name: format!("n{i}"),
                 fp: format!("SHA256:{:0>43}", format!("{seed}x{i}")),
-                url: format!("https://n{i}-{seed}.example"),
+                url,
+                via,
                 group: rng.chance(80).then(|| GROUPS[rng.below(GROUPS.len())]),
                 labels: LABELS.iter().copied().filter(|_| rng.chance(40)).collect(),
-            })
-            .collect();
+                overrides,
+                inline: rng.chance(30),
+            });
+        }
         let shared = GROUPS.iter().copied().filter(|_| rng.chance(25)).collect();
         let policies = GROUPS.iter().copied().filter(|_| rng.chance(25)).collect();
         let networks = (0..rng.below(3))
@@ -734,10 +935,17 @@ impl Generated {
             };
             if !networks.is_empty() && rng.chance(30) {
                 let from = side(rng);
-                let network = networks[rng.below(networks.len())].0.clone();
+                let mut reached: Vec<String> = networks
+                    .iter()
+                    .filter(|_| rng.chance(60))
+                    .map(|n| n.0.clone())
+                    .collect();
+                if reached.is_empty() {
+                    reached.push(networks[rng.below(networks.len())].0.clone());
+                }
                 relations.push(GenRelation::Reach {
                     from,
-                    networks: vec![network],
+                    networks: reached,
                 });
             } else {
                 let from = side(rng);
@@ -760,17 +968,35 @@ impl Generated {
         let mut put = |path: String, value: Value| {
             out.insert(path, value.to_string().into_bytes());
         };
-        put("fleet.json".into(), json!({"fleet": "gen"}));
+        let mut inline = serde_json::Map::new();
         for n in &self.nodes {
-            let mut node = json!({"fingerprint": n.fp, "url": n.url});
+            let mut node = json!({"fingerprint": n.fp});
+            if let Some(url) = &n.url {
+                node["url"] = json!(url);
+            }
+            if let Some(via) = &n.via {
+                node["via"] = json!(via);
+            }
+            let plain = n.group.is_none() && n.labels.is_empty() && n.overrides.is_none();
+            if n.inline && plain {
+                inline.insert(n.name.clone(), node);
+                continue;
+            }
             if let Some(g) = n.group {
                 node["group"] = json!(g);
             }
             if !n.labels.is_empty() {
                 node["labels"] = json!(n.labels);
             }
+            if let Some(o) = &n.overrides {
+                node["override"] = o.clone();
+            }
             put(format!("nodes/{}.json", n.name), node);
         }
+        put(
+            "fleet.json".into(),
+            json!({"fleet": "gen", "nodes": inline}),
+        );
         for g in GROUPS {
             let mut group = serde_json::Map::new();
             if self.shared.contains(&g) {
@@ -867,6 +1093,51 @@ impl Generated {
         out
     }
 
+    /// The neighbour rule as the compiler applies it, directed: the names each node's view may
+    /// hold. A link's `to` side names its `from` side and never the reverse; a network's owner
+    /// names who may reach it; a shared group's members name each other.
+    fn accepts(&self) -> BTreeMap<String, BTreeSet<String>> {
+        let mut out: BTreeMap<String, BTreeSet<String>> = self
+            .nodes
+            .iter()
+            .map(|n| (n.name.clone(), BTreeSet::new()))
+            .collect();
+        let mut name = |accepts: &String, peer: &String| {
+            if accepts != peer {
+                out.get_mut(accepts).unwrap().insert(peer.clone());
+            }
+        };
+        for r in &self.relations {
+            match r {
+                GenRelation::Link { from, to, .. } => {
+                    for t in self.side(to) {
+                        for f in self.side(from) {
+                            name(&t, &f);
+                        }
+                    }
+                }
+                GenRelation::Reach { from, networks } => {
+                    for (net, _, owner) in &self.networks {
+                        if networks.contains(net) {
+                            for f in self.side(from) {
+                                name(owner, &f);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for g in &self.shared {
+            let members = self.select(&format!("group:{g}"));
+            for a in &members {
+                for b in &members {
+                    name(a, b);
+                }
+            }
+        }
+        out
+    }
+
     /// The networks node `name` may name: those it owns that some relation lets a node reach.
     fn networks_of(&self, name: &str) -> BTreeSet<String> {
         let mut out = BTreeSet::new();
@@ -905,7 +1176,7 @@ fn no_view_names_a_stranger() {
             continue;
         };
         checked += 1;
-        let neighbours = g.neighbours();
+        let accepts = g.accepts();
         for node in &g.nodes {
             let view = &compiled.views[&node.fp];
             let text = String::from_utf8(view.canonical().unwrap()).unwrap();
@@ -919,12 +1190,14 @@ fn no_view_names_a_stranger() {
                     node.name,
                     other.name
                 );
-                assert!(
-                    !text.contains(&other.url),
-                    "seed {seed}: {} names {}'s address",
-                    node.name,
-                    other.name
-                );
+                if let Some(url) = &other.url {
+                    assert!(
+                        !text.contains(url.as_str()),
+                        "seed {seed}: {} names {}'s address",
+                        node.name,
+                        other.name
+                    );
+                }
             }
             let named: BTreeSet<String> = view
                 .config
@@ -933,11 +1206,11 @@ fn no_view_names_a_stranger() {
                 .map(|m| m.keys().cloned().collect())
                 .unwrap_or_default();
             assert!(
-                named.is_subset(&neighbours[&node.name]),
-                "seed {seed}: {} names {:?}, neighbours {:?}",
+                named.is_subset(&accepts[&node.name]),
+                "seed {seed}: {} names {:?}, but the relations justify only {:?}",
                 node.name,
                 named,
-                neighbours[&node.name]
+                accepts[&node.name]
             );
             let allowed = g.networks_of(&node.name);
             for (_, cidr, _) in &g.networks {
@@ -978,7 +1251,7 @@ fn changing_a_node_changes_only_its_own_and_its_neighbours_views() {
         let mut h = g.clone();
         let target = h.nodes[i].name.clone();
         match rng.below(4) {
-            0 => h.nodes[i].url = format!("https://moved-{seed}.example"),
+            0 => h.nodes[i].url = Some(format!("https://moved-{seed}.example")),
             1 => h.nodes[i].fp = format!("SHA256:{:0>43}", format!("{seed}moved")),
             2 => {
                 let label = LABELS[rng.below(LABELS.len())];

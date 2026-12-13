@@ -804,3 +804,84 @@ impl Workspace {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(tag: &str) -> Scratch {
+            let dir = std::env::temp_dir()
+                .join(format!("chisel-model-unit-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Scratch(dir)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn within<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(f());
+        });
+        rx.recv_timeout(Duration::from_secs(10))
+            .expect("the read returned instead of blocking")
+    }
+
+    /// The walk saw a regular file; if a symlink takes its place before the open, the open
+    /// itself refuses to follow it (the review's TOCTOU gap).
+    #[cfg(unix)]
+    #[test]
+    fn a_file_swapped_for_a_symlink_after_the_walk_is_not_followed() {
+        let scratch = Scratch::new("swap");
+        let outside = scratch.0.join("outside.json");
+        std::fs::write(&outside, "{}").unwrap();
+        let link = scratch.0.join("a.json");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        let e = read_file(&link, "nodes/a.json", &Bounds::default()).expect_err("not followed");
+        assert!(e.contains("nodes/a.json"), "{e}");
+    }
+
+    /// A FIFO swapped in after the walk neither blocks the open nor is read.
+    #[cfg(unix)]
+    #[test]
+    fn a_fifo_opened_directly_is_refused_without_blocking() {
+        let scratch = Scratch::new("fifo");
+        let fifo = scratch.0.join("a.json");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(made.success());
+        let e = within(move || read_file(&fifo, "nodes/a.json", &Bounds::default()))
+            .expect_err("a FIFO is refused");
+        assert!(e.contains("not a regular file"), "{e}");
+    }
+
+    /// The watcher's walk goes no deeper than the loader's.
+    #[test]
+    fn the_tree_stamp_is_bounded_in_depth() {
+        let scratch = Scratch::new("deep");
+        let bounds = Bounds::default();
+        let mut deep = scratch.0.clone();
+        for i in 0..bounds.max_group_depth + 10 {
+            deep = deep.join(format!("d{i}"));
+        }
+        std::fs::create_dir_all(&deep).unwrap();
+        let stamp = tree_stamp(&scratch.0, &bounds).expect("a stamp");
+        let depth = |p: &Path| p.strip_prefix(&scratch.0).unwrap().components().count();
+        let deepest = stamp.iter().map(|(p, _)| depth(p)).max().unwrap();
+        assert!(
+            deepest <= bounds.max_group_depth + 1,
+            "walked {deepest} levels deep"
+        );
+    }
+}
