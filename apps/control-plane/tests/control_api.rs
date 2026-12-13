@@ -549,3 +549,73 @@ async fn a_message_over_the_size_bound_closes_the_websocket() {
     let _ = socket.send(Message::Text(oversized().into())).await;
     assert!(closes(&mut socket, Duration::from_secs(3)).await);
 }
+
+#[tokio::test]
+async fn only_a_change_that_ends_a_session_wakes_the_sockets() {
+    let (h, cli) = alpha().await;
+    let addr = serve(&h).await;
+    let mut socket = open(addr, As::Cli(&cli)).await;
+    // Past the socket's first check; its next is 5 s away.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    // The socket's session expires; a later one of the same operator does not.
+    h.clock.advance(11 * 3600);
+    let other = h.login("alpha", "ann", &key(1)).await;
+    h.clock.advance(3600 + 1);
+
+    // Requests that end no session, signed in or not, leave the socket asleep.
+    h.post(
+        "/api/v1/login/challenge",
+        As::Nobody,
+        json!({"tenant": "alpha", "operator": "ann"}),
+    )
+    .await;
+    h.start_browser().await;
+    let hello = control(&h, As::Cli(&other), r#"{"v":1,"id":1,"cmd":"hello"}"#).await;
+    assert_eq!(hello.status, StatusCode::OK);
+    assert!(
+        !closes(&mut socket, Duration::from_millis(800)).await,
+        "a request that ends no session woke the socket"
+    );
+
+    // A sign-out wakes it, and it finds its own session gone.
+    let reply = h
+        .call(Method::POST, "/api/v1/logout", As::Cli(&other), None)
+        .await;
+    assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    assert!(closes(&mut socket, Duration::from_millis(1500)).await);
+}
+
+#[tokio::test]
+async fn a_burst_of_one_tenants_events_does_not_close_another_tenants_socket() {
+    let (h, a) = alpha().await;
+    let edge = fleet(&h, &a, "edge").await;
+    h.setup("beta", "bob", &key(2)).await;
+    let b = h.login("beta", "bob", &key(2)).await;
+    let core = fleet(&h, &b, "core").await;
+    let addr = serve(&h).await;
+    let mut socket = open(addr, As::Cli(&b)).await;
+    let answer = ask(
+        &mut socket,
+        json!({"v": 1, "id": 1, "cmd": "watch", "fleets": [core]}),
+    )
+    .await;
+    assert_eq!(answer["ok"]["cmd"], "watch", "{answer}");
+
+    let report = fixtures()["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["json"]["event"] == "node.report")
+        .unwrap()["json"]
+        .clone();
+    // Alpha's burst, far past what one socket may fall behind by, with no pause for beta's
+    // socket to read.
+    let alphas: Event = serde_json::from_value(with_fleet(&report, &edge)).unwrap();
+    for _ in 0..3000 {
+        h.service.publish(alphas.event.clone());
+    }
+    let betas = with_fleet(&report, &core);
+    let event: Event = serde_json::from_value(betas.clone()).unwrap();
+    h.service.publish(event.event);
+    assert_eq!(next(&mut socket, Duration::from_secs(5)).await, Some(betas));
+}
