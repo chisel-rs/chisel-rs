@@ -2,12 +2,14 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use axum::Router;
-use axum::extract::{Request, State};
-use axum::http::{HeaderValue, header};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, Request, State};
+use axum::http::request::Parts;
+use axum::http::{Extensions, HeaderMap, HeaderValue, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -18,7 +20,7 @@ use crate::control::{self, Published};
 use crate::data::{Sqlite, Storage};
 use crate::guards;
 use crate::ids::{SessionId, TenantId, secret, sha256_hex};
-use crate::limits::Limits;
+use crate::limits::{self, Group, Kind, Limited, Limiter, Limits, Subject};
 use crate::pending::Pending;
 
 /// How a service runs.
@@ -81,6 +83,8 @@ pub(crate) struct Inner {
     pub changes: tokio::sync::watch::Sender<u64>,
     /// The open event sockets of each session.
     pub sockets: Mutex<HashMap<SessionId, usize>>,
+    /// The rate limits' buckets.
+    pub limiter: Mutex<Limiter>,
 }
 
 impl Inner {
@@ -96,6 +100,31 @@ impl Inner {
 
     pub fn pending(&self) -> MutexGuard<'_, Pending> {
         locked(&self.pending)
+    }
+
+    /// The client a request is from: its socket's peer, or what a trusted proxy says.
+    pub fn client_address(&self, extensions: &Extensions, headers: &HeaderMap) -> Option<IpAddr> {
+        let peer = extensions
+            .get::<ConnectInfo<SocketAddr>>()
+            .map(|c| c.0.ip());
+        limits::client_address(peer, headers, &self.config.limits.trusted_proxies)
+    }
+
+    /// The client of a request's head.
+    pub fn client_of(&self, parts: &Parts) -> Option<IpAddr> {
+        self.client_address(&parts.extensions, &parts.headers)
+    }
+
+    /// One request from `subject`'s bucket of `kind`, or `rate-limited`.
+    pub fn take(&self, kind: Kind, subject: Subject) -> Result<(), ApiError> {
+        locked(&self.limiter)
+            .take(kind, subject, self.now())
+            .map_err(|Limited { retry_after }| ApiError::rate_limited(retry_after))
+    }
+
+    /// Gives back a request that turned out not to count.
+    pub fn give_back(&self, kind: Kind, subject: Subject) {
+        locked(&self.limiter).give_back(kind, subject, self.now());
     }
 
     /// Runs `set_up` if `token` is the set-up token, and uses the token up only if it succeeds;
@@ -153,7 +182,9 @@ impl Service {
             return Err(Error::Config(format!("domain {:?}", config.domain)));
         }
         let store = Sqlite::open(config.database.as_deref()).map_err(Error::Storage)?;
-        let pending = Pending::new(config.limits.pending);
+        config.limits.check().map_err(Error::Config)?;
+        let pending = Pending::new(config.limits.pending, config.limits.pending_per_address);
+        let limiter = Mutex::new(Limiter::new(config.limits.clone()));
         let inner = Inner {
             config,
             host,
@@ -163,6 +194,7 @@ impl Service {
             events: Mutex::default(),
             changes: tokio::sync::watch::channel(0).0,
             sockets: Mutex::default(),
+            limiter,
         };
         Ok(Service {
             inner: Arc::new(inner),
@@ -193,14 +225,25 @@ impl Service {
     /// The HTTP routes: the control API under `/api/v1`, and the frontend.
     pub fn router(&self) -> Router {
         let inner = self.inner.clone();
+        let sign_in = middleware::from_fn_with_state((inner.clone(), Kind::SignIn), by_address);
+        let events = middleware::from_fn_with_state((inner.clone(), Kind::Events), by_address);
         Router::new()
             .route("/api/v1", get(api::info))
             .route("/api/v1/setup", post(api::setup))
-            .route("/api/v1/login/challenge", post(api::challenge))
-            .route("/api/v1/login", post(api::login))
+            .route(
+                "/api/v1/login/challenge",
+                post(api::challenge).route_layer(sign_in.clone()),
+            )
+            .route(
+                "/api/v1/login",
+                post(api::login).route_layer(sign_in.clone()),
+            )
             .route("/api/v1/logout", post(api::logout))
             .route("/api/v1/logout/all", post(api::logout_all))
-            .route("/api/v1/browser/start", post(api::browser_start))
+            .route(
+                "/api/v1/browser/start",
+                post(api::browser_start).route_layer(sign_in),
+            )
             .route("/api/v1/browser/complete", post(api::browser_complete))
             .route("/api/v1/browser/requests/{code}", get(api::browser_request))
             .route("/api/v1/browser/approve", post(api::browser_approve))
@@ -223,10 +266,27 @@ impl Service {
             .route("/api/v1/fleets/{id}", get(api::fleet))
             .route("/api/v1/audit", get(api::audit))
             .route("/api/v1/control", post(control::post))
-            .route("/api/v1/control/events", get(control::events))
+            .route(
+                "/api/v1/control/events",
+                get(control::events).route_layer(events),
+            )
             .fallback(api::fallback)
+            .layer(DefaultBodyLimit::max(inner.config.limits.max_body))
             .layer(middleware::from_fn_with_state(inner.clone(), guard))
             .with_state(inner)
+    }
+}
+
+/// The limit of `kind` on the request's client address, before anything else is read or done.
+async fn by_address(
+    State((inner, kind)): State<(Arc<Inner>, Kind)>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let client = inner.client_address(request.extensions(), request.headers());
+    match inner.take(kind, Subject::Address(Group::of(client))) {
+        Ok(()) => next.run(request).await,
+        Err(refusal) => refusal.into_response(),
     }
 }
 

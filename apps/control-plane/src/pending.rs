@@ -1,10 +1,12 @@
 //! What waits in memory for a moment: sign-in challenges (60 s) and browser requests waiting
 //! for a CLI's approval (10 min). Neither outlives a restart, which only means asking again.
 
+use std::cmp::Reverse;
 use std::collections::HashMap;
 
 use crate::data::TenantScope;
 use crate::ids::{OperatorId, SessionId, random_bytes, sha256_hex};
+use crate::limits::Group;
 use crate::login::CHALLENGE_TTL;
 
 /// How long a browser request waits for its approval, in seconds.
@@ -19,6 +21,8 @@ pub struct Challenge {
     pub operator: String,
     pub text: String,
     pub issued: u64,
+    /// The addresses it was asked from.
+    pub source: Group,
 }
 
 /// What a browser request is for.
@@ -40,6 +44,8 @@ pub struct BrowserRequest {
     /// The code the browser shows, `XXXX-XXXX`.
     pub code: String,
     pub address: String,
+    /// The addresses it was asked from.
+    pub source: Group,
     pub user_agent: String,
     pub created: u64,
     pub purpose: Purpose,
@@ -54,54 +60,126 @@ pub struct Pending {
     challenges: HashMap<String, Challenge>,
     /// Keyed by the hash of the browser's pending cookie.
     browsers: HashMap<String, BrowserRequest>,
-    /// The most of each kind held at once: a flood of unauthenticated requests fills this, and
-    /// the oldest give way, not the service's memory.
+    /// The most of each kind held at once.
     capacity: usize,
+    /// The most of each kind one source holds at once.
+    per_source: usize,
 }
 
-/// Drops what has expired, then the oldest entries while `map` is full.
-fn prune<V>(
+/// What waits: when it was made and where it was asked from.
+trait Waiting {
+    fn born(&self) -> u64;
+    fn source(&self) -> Group;
+}
+
+impl Waiting for Challenge {
+    fn born(&self) -> u64 {
+        self.issued
+    }
+
+    fn source(&self) -> Group {
+        self.source
+    }
+}
+
+impl Waiting for BrowserRequest {
+    fn born(&self) -> u64 {
+        self.created
+    }
+
+    fn source(&self) -> Group {
+        self.source
+    }
+}
+
+/// Drops what has expired.
+fn expire<V: Waiting>(map: &mut HashMap<String, V>, ttl: u64, now: u64) {
+    map.retain(|_, v| v.born() + ttl >= now);
+}
+
+/// The key of the oldest entry `pick` takes.
+fn oldest<V: Waiting>(map: &HashMap<String, V>, pick: impl Fn(&V) -> bool) -> Option<String> {
+    map.iter()
+        .filter(|(_, v)| pick(v))
+        .min_by_key(|(_, v)| v.born())
+        .map(|(k, _)| k.clone())
+}
+
+/// Makes room in `map` for one more entry from `source`: drops what has expired; then, while
+/// `source` holds `per_source`, its own oldest; then, while `map` is full, the oldest entry of the
+/// source that holds the most (of those, the one waiting longest). A flood from a few addresses
+/// pushes out only its own entries, and a lone real sign-in goes only once every other source is
+/// down to one entry too.
+fn make_room<V: Waiting>(
     map: &mut HashMap<String, V>,
-    born: impl Fn(&V) -> u64,
+    source: Group,
     ttl: u64,
     now: u64,
-    capacity: usize,
+    (capacity, per_source): (usize, usize),
 ) {
-    map.retain(|_, v| born(v) + ttl >= now);
+    expire(map, ttl, now);
+    while map.values().filter(|v| v.source() == source).count() >= per_source {
+        let Some(key) = oldest(map, |v| v.source() == source) else {
+            break;
+        };
+        map.remove(&key);
+    }
     while map.len() >= capacity {
-        let Some(oldest) = map
-            .iter()
-            .min_by_key(|(_, v)| born(v))
-            .map(|(k, _)| k.clone())
+        let mut held: HashMap<Group, (usize, u64)> = HashMap::new();
+        for v in map.values() {
+            let (count, first) = held.entry(v.source()).or_insert((0, u64::MAX));
+            *count += 1;
+            *first = (*first).min(v.born());
+        }
+        let Some(top) = held
+            .into_iter()
+            .max_by_key(|(_, (count, first))| (*count, Reverse(*first)))
+            .map(|(group, _)| group)
         else {
             break;
         };
-        map.remove(&oldest);
+        let Some(key) = oldest(map, |v| v.source() == top) else {
+            break;
+        };
+        map.remove(&key);
     }
 }
 
 impl Pending {
-    /// An empty waiting room for at most `capacity` of each kind.
-    pub fn new(capacity: usize) -> Pending {
+    /// An empty waiting room for at most `capacity` of each kind, of which one source holds at
+    /// most `per_source`. A flood of unauthenticated requests fills it, and the entries of whoever
+    /// holds the most give way, not the service's memory.
+    pub fn new(capacity: usize, per_source: usize) -> Pending {
         Pending {
             challenges: HashMap::new(),
             browsers: HashMap::new(),
             capacity,
+            per_source,
         }
+    }
+
+    fn bounds(&self) -> (usize, usize) {
+        (self.capacity, self.per_source)
     }
 
     /// Keeps a challenge under a fresh id.
     pub fn add_challenge(&mut self, challenge: Challenge, now: u64) -> String {
-        prune(
+        let bounds = self.bounds();
+        make_room(
             &mut self.challenges,
-            |c| c.issued,
+            challenge.source,
             CHALLENGE_TTL,
             now,
-            self.capacity,
+            bounds,
         );
         let id = crate::ids::hex(&random_bytes::<16>());
         self.challenges.insert(id.clone(), challenge);
         id
+    }
+
+    /// The tenant the challenge `id` names, without taking it.
+    pub fn challenge_tenant(&self, id: &str) -> Option<String> {
+        self.challenges.get(id).map(|c| c.tenant.clone())
     }
 
     /// Takes the challenge `id`: used once, whether its answer is right or not.
@@ -114,18 +192,13 @@ impl Pending {
     /// Keeps a browser request; its secret (for the browser's cookie) and its code.
     pub fn add_browser(
         &mut self,
-        address: String,
+        (address, source): (String, Group),
         user_agent: String,
         purpose: Purpose,
         now: u64,
     ) -> (String, String) {
-        prune(
-            &mut self.browsers,
-            |b| b.created,
-            BROWSER_TTL,
-            now,
-            self.capacity,
-        );
+        let bounds = self.bounds();
+        make_room(&mut self.browsers, source, BROWSER_TTL, now, bounds);
         let secret = crate::ids::secret();
         let code = loop {
             let code = new_code();
@@ -136,6 +209,7 @@ impl Pending {
         let request = BrowserRequest {
             code: code.clone(),
             address,
+            source,
             user_agent,
             created: now,
             purpose,
@@ -148,13 +222,7 @@ impl Pending {
 
     /// The live request with `code`, by the hash of its secret.
     pub fn by_code(&mut self, code: &str, now: u64) -> Option<(&String, &mut BrowserRequest)> {
-        prune(
-            &mut self.browsers,
-            |b| b.created,
-            BROWSER_TTL,
-            now,
-            self.capacity,
-        );
+        expire(&mut self.browsers, BROWSER_TTL, now);
         self.browsers
             .iter_mut()
             .find(|(_, b)| b.code.eq_ignore_ascii_case(code))
@@ -162,13 +230,7 @@ impl Pending {
 
     /// The live request whose secret is `secret`.
     pub fn by_secret(&mut self, secret: &str, now: u64) -> Option<&mut BrowserRequest> {
-        prune(
-            &mut self.browsers,
-            |b| b.created,
-            BROWSER_TTL,
-            now,
-            self.capacity,
-        );
+        expire(&mut self.browsers, BROWSER_TTL, now);
         self.browsers.get_mut(&sha256_hex(secret.as_bytes()))
     }
 
@@ -192,4 +254,68 @@ fn new_code() -> String {
         .collect();
     code.insert(4, '-');
     code
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn challenge(source: u32, issued: u64) -> Challenge {
+        Challenge {
+            tenant: "alpha".into(),
+            operator: "ann".into(),
+            text: String::new(),
+            issued,
+            source: Group::V4(source),
+        }
+    }
+
+    #[test]
+    fn a_source_over_its_share_pushes_out_only_its_own_oldest() {
+        let mut p = Pending::new(100, 3);
+        let real = p.add_challenge(challenge(1, 0), 0);
+        let mut flood = Vec::new();
+        for n in 0..10 {
+            flood.push(p.add_challenge(challenge(2, n), n));
+        }
+        assert_eq!(p.challenges.len(), 4);
+        assert!(p.challenges.contains_key(&real));
+        assert!(flood[7..].iter().all(|id| p.challenges.contains_key(id)));
+    }
+
+    #[test]
+    fn a_full_room_pushes_out_whoever_holds_the_most() {
+        let mut p = Pending::new(10, 3);
+        let real = p.add_challenge(challenge(1, 0), 0);
+        // Fifteen from five sprayed sources fill the room many times over.
+        for n in 0..15 {
+            p.add_challenge(challenge(100 + n / 3, 1), 1);
+            assert!(p.challenges.len() <= 10);
+        }
+        assert!(
+            p.take_challenge(&real, 1).is_some(),
+            "a lone real challenge gave way while others held more"
+        );
+    }
+
+    #[test]
+    fn browser_requests_have_the_same_bounds() {
+        let mut p = Pending::new(5, 2);
+        let (real, _) = p.add_browser(
+            ("a".into(), Group::V4(1)),
+            String::new(),
+            Purpose::SignIn,
+            0,
+        );
+        for n in 0..30 {
+            p.add_browser(
+                ("b".into(), Group::V4(2 + n % 3)),
+                String::new(),
+                Purpose::SignIn,
+                0,
+            );
+            assert!(p.browsers.len() <= 10);
+        }
+        assert!(p.by_secret(&real, 0).is_some());
+    }
 }

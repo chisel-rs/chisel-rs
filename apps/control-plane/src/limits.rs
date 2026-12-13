@@ -15,6 +15,7 @@
 //! proxies: then it is the right-most `X-Forwarded-For` entry that is not itself a trusted proxy.
 //! A header from anyone else is ignored, so a client cannot choose its own address.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::net::IpAddr;
 use std::str::FromStr;
@@ -192,10 +193,34 @@ fn canonical(address: IpAddr) -> IpAddr {
 /// right-most `X-Forwarded-For` entry that is not one. `None` without a peer.
 pub fn client_address(
     peer: Option<IpAddr>,
-    _headers: &HeaderMap,
-    _trusted: &[Cidr],
+    headers: &HeaderMap,
+    trusted: &[Cidr],
 ) -> Option<IpAddr> {
-    peer
+    let peer = canonical(peer?);
+    let is_trusted = |a: IpAddr| trusted.iter().any(|c| c.contains(a));
+    if !is_trusted(peer) {
+        return Some(peer);
+    }
+    let forwarded = headers
+        .get_all("x-forwarded-for")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .map(str::trim)
+        .collect::<Vec<_>>();
+    let mut client = peer;
+    for entry in forwarded.into_iter().rev() {
+        // An entry that is no address is where the trusted chain ends: whoever wrote it, the
+        // last hop we trust saw `client`.
+        let Ok(address) = entry.parse::<IpAddr>().map(canonical) else {
+            break;
+        };
+        client = address;
+        if !is_trusted(address) {
+            break;
+        }
+    }
+    Some(client)
 }
 
 /// The addresses one bucket covers: an IPv4 address, or an IPv6 /64.
@@ -209,10 +234,11 @@ pub enum Group {
 
 impl Group {
     pub fn of(address: Option<IpAddr>) -> Group {
-        match address {
+        match address.map(canonical) {
             Some(IpAddr::V4(a)) => Group::V4(a.to_bits()),
+            // The top 64 bits; the truncation is the grouping.
             #[allow(clippy::cast_possible_truncation)]
-            Some(IpAddr::V6(a)) => Group::V6(a.to_bits() as u64),
+            Some(IpAddr::V6(a)) => Group::V6((a.to_bits() >> 64) as u64),
             None => Group::Unknown,
         }
     }
@@ -321,6 +347,20 @@ impl Limits {
     }
 }
 
+/// A bucket: its level in [`TOKEN`] units at `at`.
+#[derive(Clone, Copy, Debug)]
+struct Bucket {
+    level: u64,
+    at: u64,
+}
+
+impl Bucket {
+    fn level(self, rate: Rate, now: u64) -> u64 {
+        let gained = now.saturating_sub(self.at).saturating_mul(rate.refill());
+        self.level.saturating_add(gained).min(rate.capacity())
+    }
+}
+
 /// A refusal: try again in this many seconds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Limited {
@@ -330,34 +370,92 @@ pub struct Limited {
 /// The buckets.
 pub struct Limiter {
     limits: Limits,
-    table: std::collections::HashSet<(Kind, Subject)>,
+    table: HashMap<(Kind, Subject), Bucket>,
 }
 
 impl Limiter {
     pub fn new(limits: Limits) -> Limiter {
         Limiter {
             limits,
-            table: std::collections::HashSet::new(),
+            table: HashMap::new(),
         }
     }
 
-    pub fn limits(&self) -> &Limits {
-        &self.limits
-    }
-
     /// The buckets held.
-    pub fn len(&self) -> usize {
+    #[cfg(test)]
+    fn len(&self) -> usize {
         self.table.len()
     }
 
     /// Takes one request from `subject`'s bucket of `kind`, or says when there will be one.
-    pub fn take(&mut self, kind: Kind, subject: Subject, _now: u64) -> Result<(), Limited> {
-        self.table.insert((kind, subject));
-        Ok(())
+    pub fn take(&mut self, kind: Kind, subject: Subject, now: u64) -> Result<(), Limited> {
+        let rate = self.limits.rate(kind);
+        let key = (kind, subject);
+        if !self.table.contains_key(&key) {
+            self.make_room(now);
+        }
+        let bucket = self.table.entry(key).or_insert(Bucket {
+            level: rate.capacity(),
+            at: now,
+        });
+        let level = bucket.level(rate, now);
+        *bucket = Bucket { level, at: now };
+        if level >= TOKEN {
+            bucket.level -= TOKEN;
+            Ok(())
+        } else {
+            Err(Limited {
+                retry_after: (TOKEN - level).div_ceil(rate.refill()).max(1),
+            })
+        }
     }
 
     /// Gives back a request [`Limiter::take`] took, for a request that turned out not to count.
-    pub fn give_back(&mut self, _kind: Kind, _subject: Subject, _now: u64) {}
+    pub fn give_back(&mut self, kind: Kind, subject: Subject, now: u64) {
+        let rate = self.limits.rate(kind);
+        if let Some(bucket) = self.table.get_mut(&(kind, subject)) {
+            let level = bucket
+                .level(rate, now)
+                .saturating_add(TOKEN)
+                .min(rate.capacity());
+            *bucket = Bucket { level, at: now };
+        }
+    }
+
+    /// Makes room for one more bucket: drops the full ones, then, if that is not enough, the
+    /// fullest eighth, so the table never grows past its capacity and a spray costs a sort only
+    /// once in every eighth of it.
+    fn make_room(&mut self, now: u64) {
+        let capacity = self.limits.buckets;
+        if self.table.len() < capacity {
+            return;
+        }
+        let limits = &self.limits;
+        self.table.retain(|(kind, _), b| {
+            b.level(limits.rate(*kind), now) < limits.rate(*kind).capacity()
+        });
+        let target = capacity - capacity / 8;
+        if self.table.len() < target {
+            return;
+        }
+        // Fullness as a share of each bucket's own capacity, so a tenant's large bucket is not
+        // taken for a full one.
+        let mut by_fullness: Vec<(u128, (Kind, Subject))> = self
+            .table
+            .iter()
+            .map(|((kind, subject), b)| {
+                let rate = limits.rate(*kind);
+                let share =
+                    u128::from(b.level(rate, now)) * 1_000_000 / u128::from(rate.capacity());
+                (share, (*kind, subject.clone()))
+            })
+            .collect();
+        by_fullness.sort_unstable_by_key(|(share, _)| std::cmp::Reverse(*share));
+        let excess = self.table.len() - target + 1;
+        for (_, key) in by_fullness.into_iter().take(excess) {
+            self.table.remove(&key);
+        }
+    }
 }
 
 #[cfg(test)]

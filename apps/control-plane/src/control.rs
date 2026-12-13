@@ -37,6 +37,7 @@ use crate::api::{self, Credential};
 use crate::data::{self, TenantScope};
 use crate::guards;
 use crate::ids::{FleetId, SessionId, TenantId};
+use crate::limits::{Kind, Subject};
 use crate::roles::Permission;
 use crate::service::{Inner, locked};
 
@@ -164,6 +165,11 @@ pub(crate) async fn post(
         return answer_with(StatusCode::PAYLOAD_TOO_LARGE, Response::error(0, refusal));
     };
     let credential = Credential::of(&headers);
+    if let Some(Err(refusal)) = credential.as_ref().map(|c| c.counted_session(&inner))
+        && refusal.is_rate_limited()
+    {
+        return refusal.into_response();
+    }
     answer(serve(&inner, credential.as_ref(), &bytes, None).0)
 }
 
@@ -318,7 +324,14 @@ pub(crate) async fn events(
     }
     let signed_in = Credential::of(&headers)
         .ok_or_else(api::ApiError::sign_in_required)
-        .and_then(|credential| Ok((credential.session(&inner)?.1, credential)));
+        .and_then(|credential| Ok((credential.session(&inner)?, credential)));
+    // A tenant's upgrades are limited before any socket is opened for them.
+    if let Ok(((scope, _), _)) = &signed_in
+        && let Err(refusal) = inner.take(Kind::TenantEvents, Subject::Tenant(scope.tenant()))
+    {
+        return refusal.into_response();
+    }
+    let signed_in = signed_in.map(|((_, session), credential)| (session, credential));
     let upgrade = match upgrade {
         Ok(upgrade) => upgrade
             .max_message_size(MAX_MESSAGE)
