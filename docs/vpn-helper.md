@@ -30,7 +30,7 @@ One text line each, at most 256 bytes; a reply is `ok`, `ok <words>` or `err <wh
 | `route-add <name> <prefix>` | routes a prefix through the TUN |
 | `route-del <name> <prefix>` | removes a route this connection added |
 | `close <name>` | removes the routes this connection added and forgets the TUN |
-| `forward <name> on\|off` | switches IPv4 forwarding on the TUN (`/proc/sys/net/ipv4/conf/<name>/forwarding`), never the global switch; needs `--allow-nat` |
+| `forward <name> on\|off` | switches IPv4 forwarding on the TUN (`/proc/sys/net/ipv4/conf/<name>/forwarding`), never the global switch; the helper's table first holds the TUN to its masquerades (see below); needs `--allow-nat` |
 | `nat <name> <prefix> <oif>` | masquerades IPv4 traffic from `<prefix>` that came in on the TUN as it leaves through `<oif>`; needs `--allow-nat`, see below |
 
 A connection can only address the TUNs it opened itself, and the routes, forwarding and
@@ -64,7 +64,10 @@ asked for again. A `hello` naming another version than 2 is refused.
 is the same in both, so a client that needs no offload works with either helper and sends no
 `hello`. A client that wants offloaded frames says `hello 2` first: a protocol-1 helper answers
 `err unknown command`, and the client stops there with "upgrade chisel-tun-helper", having sent
-it nothing it would read another way. A helper never sees an older client's `vnet-hdr`.
+it nothing it would read another way. A helper never sees an older client's `vnet-hdr`. Protocol 2
+also has `forward` and `nat` (crs-rqvn; 2 had not been released before them): a helper without
+them answers `err unknown command`, which the server reports as it stops, and a client that
+sends neither works with any helper of protocol 2.
 
 ## Who may use it
 
@@ -95,8 +98,15 @@ unprivileged side can ask for.
   connection opened.
 - **One table.** Every rule lives in the nftables table `ip chisel_tun_helper`, rebuilt whole in one
   `nft -f` transaction on each change, so the kernel holds exactly what live connections asked for:
-  a masquerade per entry (chain `postrouting`), and, in chain `forward`, traffic from `<oif>` to the
-  TUN only as replies (`ct state established,related`). `nft` runs by absolute path, like `ip`.
+  a masquerade per entry (chain `postrouting`) of what came in on its TUN (`iifname`), and, in chain
+  `forward`, traffic from `<oif>` to the TUN only as replies (`ct state established,related`).
+  `nft` runs by absolute path, like `ip`.
+- **What a forwarded TUN may send.** From a TUN whose forwarding the helper switched on, chain
+  `forward` accepts only a source inside one of its masquerades' prefixes leaving through that
+  masquerade's interface, and drops everything else from it: another interface, another TUN, a
+  source outside its prefixes, or anything at all before its first `nat`. The table holds the TUN
+  before its forwarding is switched on, and lets go of it only after it is switched off, so whoever
+  holds the TUN's descriptor (the server) can never use it to forward past its masquerades.
 - **The outgoing interface.** IPv4 forwards a packet when forwarding is on for the interface it came
   in on, so the replies arriving on `<oif>` need forwarding on `<oif>` too. If `<oif>` does not
   forward already, the helper switches it on and adds a guard: forwarded traffic arriving on
@@ -104,10 +114,23 @@ unprivileged side can ask for.
   other path through the host opens. It switches it back when its last masquerade goes. An interface
   that already forwarded is left as it was, without a guard: that routing is the operator's.
 - **Teardown, also after a crash.** Closing the TUN or dropping the connection removes its entries
-  and switches back what was switched for it. The interfaces the helper switched on are written to
-  a state file (`--state PATH`, default `/run/chisel-tun-helper/nat-state`) before they are
-  switched; a helper that starts removes its table and switches back what the file lists before it
-  serves anyone, so a killed helper leaves nothing behind past its next start.
+  and switches back what was switched for it. The outgoing interfaces and the TUNs the helper
+  switched on are written to a state file (`--state PATH`, default
+  `/run/chisel-tun-helper/nat-state`; `out <name>` and `tun <name>` lines) before they are
+  switched. A helper that starts switches back what the file lists, then removes its table, before
+  it serves anyone. An interface that is gone (`ENOENT`, `ENODEV`: a `ppp0` or `wg0` that went with
+  its link) is logged and passed over; another failure leaves the table and the names left in the
+  file, and the helper refuses to start. The file is written to a fresh file, created new with
+  `O_NOFOLLOW`, then renamed over, and read with `O_NOFOLLOW`; a name read back is used only if it
+  is a `--nat-out` interface or a TUN of the helper's prefix; and a state directory others can write
+  is refused at start.
+- **When the helper goes first.** The server holds the TUN's descriptor, so a helper that crashes
+  while the server runs would leave the device, its routes and its forwarding in place, unguarded
+  once a restarted helper removed its table. So the server watches its connection to the helper,
+  and when it closes the server stops with `--vpn-helper: the TUN helper's connection closed`,
+  closing the device, which takes its routes and forwarding with it. The restarted helper switches
+  back whatever the state file still names. A killed helper therefore leaves nothing forwarding:
+  not past the server noticing, and not past the helper's next start.
 - **IPv6.** `forward` is IPv4 only: per-interface IPv6 forwarding does not make the kernel forward
   (`net.ipv6.conf.all.forwarding` does), and a routed IPv6 pool needs no NAT, so IPv6 forwarding
   stays the operator's.
@@ -134,7 +157,8 @@ RuntimeDirectoryPreserve=yes
 into it. The server's user must be one the helper allows. Making the pool reach beyond the server is
 then either yours or, with `--vpn-l3-nat IFACE`, the helper's: the server asks for `forward chisel-l3
 on` and `nat chisel-l3 <the pool's IPv4 prefix> IFACE`, which the helper grants only under the
-drop-in above. All of it goes when the server stops.
+drop-in above. All of it goes when the server stops, and the server stops when the helper's
+connection closes (see "When the helper goes first" above).
 
 ```sh
 chisel server --extended --extension-domain example.org --quic --vpn --vpn-l3 \
