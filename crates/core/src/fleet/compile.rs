@@ -27,7 +27,7 @@ use serde_json::{Map, Value, json};
 
 use super::canonical;
 use super::index::{Granted, Index};
-use super::model::{ERROR_MAX, Model, Selector};
+use super::model::{ERROR_MAX, Model, Selector, ancestors};
 use super::plan::{check_schema, merge_patch};
 use super::release::View;
 use crate::control::safe_text;
@@ -142,10 +142,5 @@ fn compile_checked(model: &Model) -> Result<Compiled, String> {
 
 /// The policy of the deepest group on `group`'s path that sets one.
 fn nearest_policy<'m>(model: &'m Model, group: Option<&str>) -> Option<&'m Map<String, Value>> {
-    let group = group?;
-    let mut ends: Vec<usize> = group.match_indices('/').map(|(i, _)| i).collect();
-    ends.push(group.len());
-    ends.into_iter()
-        .rev()
-        .find_map(|end| model.groups().get(&group[..end])?.policy.as_ref())
+    ancestors(group?).find_map(|at| model.groups().get(at)?.policy.as_ref())
 }

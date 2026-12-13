@@ -5,7 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::model::{Bounds, Model, Relation, Selector, Share};
+use super::model::{Bounds, Model, Relation, Selector, Share, ancestors};
 
 /// A model's lookups, by node name.
 #[derive(Debug, Clone, Default)]
@@ -26,8 +26,8 @@ impl Index {
             index.nodes.insert(name.clone());
             index.by_id.insert(node.fingerprint.clone(), name.clone());
             if let Some(group) = &node.group {
-                for (at, _) in group.match_indices('/').chain([(group.len(), "")]) {
-                    let members = index.groups.entry(group[..at].to_owned()).or_default();
+                for at in ancestors(group) {
+                    let members = index.groups.entry(at.to_owned()).or_default();
                     members.insert(name.clone());
                 }
             }

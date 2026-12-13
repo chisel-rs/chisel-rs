@@ -48,7 +48,7 @@ use super::push::Waves;
 use super::topology::{FleetFile, NAME_RULE, NodeEntry, is_name};
 use crate::control::safe_text;
 use crate::prefix::Prefix;
-use crate::watch::{FileStamp, file_stamp};
+use crate::watch::{FileStamp, file_stamp, watch_since};
 
 /// The most characters of one error shown to the operator.
 pub const ERROR_MAX: usize = 1024;
@@ -584,6 +584,16 @@ fn stem(path: &str, file: &str) -> Result<String, String> {
     Ok(name.to_owned())
 }
 
+/// The groups a node in `group` sits under, deepest first: `a/b/c`, `a/b`, `a`.
+pub fn ancestors(group: &str) -> impl Iterator<Item = &str> {
+    let ends = group
+        .match_indices('/')
+        .map(|(i, _)| i)
+        .chain([group.len()]);
+    let ends: Vec<usize> = ends.collect();
+    ends.into_iter().rev().map(move |end| &group[..end])
+}
+
 /// A group path: 1 to `max_group_depth` names joined by `/`.
 fn check_group(path: &str, bounds: &Bounds) -> Result<(), String> {
     let names: Vec<&str> = path.split('/').collect();
@@ -787,21 +797,10 @@ impl Workspace {
         on_reload: impl Fn(Result<(), String>) + Send + 'static,
     ) -> impl Future<Output = ()> + Send + 'static {
         let workspace = self.clone();
-        let mut seen = self.loaded.clone();
-        async move {
-            let mut pending = false;
-            let mut tick = tokio::time::interval(TREE_POLL);
-            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            loop {
-                tick.tick().await;
-                let now = tree_stamp(&workspace.path, workspace.bounds.max_files);
-                if now != seen {
-                    seen = now;
-                    pending = true;
-                } else if std::mem::take(&mut pending) {
-                    on_reload(workspace.reload());
-                }
-            }
-        }
+        let (path, limit) = (self.path.clone(), self.bounds.max_files);
+        let stamp = move || tree_stamp(&path, limit);
+        watch_since(TREE_POLL, stamp, self.loaded.clone(), move || {
+            on_reload(workspace.reload())
+        })
     }
 }

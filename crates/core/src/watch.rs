@@ -1,5 +1,5 @@
 //! Watching a file for changes: the one watcher of every file that reloads live (the server's
-//! management files, the client's key and TLS material, the admin's fleet file).
+//! management files, the client's key and TLS material, the admin's fleet file and model).
 
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -50,14 +50,26 @@ pub fn watch_file_since(
     reload: impl Fn() + Send + 'static,
 ) -> impl Future<Output = ()> + Send + 'static {
     let path = path.into();
+    watch_since(DEBOUNCE, move || file_stamp(&path), baseline, reload)
+}
+
+/// Call `reload` whenever `stamp` changes from `baseline`, looking every `every`, once it has
+/// stopped changing for one look: the poll behind [`watch_file`], for whatever identifies the
+/// content (a file's stamp, or every stamp of a directory tree).
+pub fn watch_since<S: PartialEq + Send + 'static>(
+    every: Duration,
+    stamp: impl Fn() -> S + Send + 'static,
+    baseline: S,
+    reload: impl Fn() + Send + 'static,
+) -> impl Future<Output = ()> + Send + 'static {
     let mut seen = baseline;
     async move {
         let mut pending = false;
-        let mut tick = tokio::time::interval(DEBOUNCE);
+        let mut tick = tokio::time::interval(every);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tick.tick().await;
-            let now = file_stamp(&path);
+            let now = stamp();
             if now != seen {
                 seen = now;
                 pending = true;
