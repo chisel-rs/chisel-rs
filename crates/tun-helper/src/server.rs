@@ -786,6 +786,86 @@ pub(crate) mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// crs-rqvn review: a helper without `--allow-nat` and no state directory has nothing to
+    /// clean: it starts, touches no table and creates nothing (run by hand with its own socket).
+    #[test]
+    fn without_nat_a_missing_state_directory_is_nothing_to_clean() {
+        let dir = state_dir("missing");
+        let state = dir.join("absent").join("nat-state");
+        let mut fake = Fake::default();
+        let notes = Host::new(Some(state.clone()))
+            .cleanup(&allowing_me(), &mut fake)
+            .unwrap();
+        assert!(notes.is_empty(), "{notes:?}");
+        assert!(fake.calls.lock().unwrap().is_empty());
+        assert!(!dir.join("absent").exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// With `--allow-nat`, a missing state directory is created, private to the helper.
+    #[test]
+    fn with_nat_the_state_directory_is_created_private() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = state_dir("create");
+        let state = dir.join("made").join("nat-state");
+        Host::new(Some(state))
+            .cleanup(&allowing_nat(), &mut Fake::default())
+            .unwrap();
+        let mode = std::fs::metadata(dir.join("made"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o700);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// crs-rqvn review: a state directory another user owns is refused, whatever its mode.
+    #[test]
+    fn a_state_directory_another_user_owns_is_refused() {
+        if me() == 0 {
+            return; // root owns "/": nothing here is another user's
+        }
+        let error = Host::new(Some("/nat-state".into()))
+            .cleanup(&allowing_nat(), &mut Fake::default())
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("owned"), "{error}");
+    }
+
+    /// crs-rqvn review: a FIFO in place of the state file cannot hang the helper's start, and
+    /// a huge file is not read whole: anything but a small regular file is refused.
+    #[test]
+    fn a_planted_fifo_or_huge_state_file_is_refused() {
+        let dir = state_dir("planted");
+        let state = dir.join("nat-state");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&state)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let (done, finished) = std::sync::mpsc::channel();
+        let fifo = state.clone();
+        thread::spawn(move || {
+            let result = Host::new(Some(fifo)).cleanup(&allowing_nat(), &mut Fake::default());
+            let _ = done.send(result.map_err(|e| e.to_string()));
+        });
+        let result = finished
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("the start does not hang on a FIFO");
+        assert!(result.unwrap_err().contains("regular"));
+
+        std::fs::remove_file(&state).unwrap();
+        std::fs::write(&state, "out eth0\n".repeat(10_000)).unwrap();
+        let mut fake = Fake::default();
+        let error = Host::new(Some(state))
+            .cleanup(&allowing_nat(), &mut fake)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("too large"), "{error}");
+        assert!(fake.calls.lock().unwrap().is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     fn allowing_me() -> Policy {
         Policy::new(vec![me()])
     }
