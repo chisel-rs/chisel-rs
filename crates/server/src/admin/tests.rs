@@ -1547,3 +1547,17 @@ async fn a_node_out_of_generation_numbers_refuses_a_release_part() {
     assert_eq!(reply["error"]["Code"], "limit", "{reply}");
     assert_eq!(bob_max(&node.ids), Some(2));
 }
+
+/// A rollback makes a generation of its own, so it too is refused with `limit` once the
+/// numbers run out.
+#[tokio::test]
+async fn a_node_out_of_generation_numbers_refuses_a_rollback() {
+    let node = node("rollback-last", &fleet());
+    let (handle, _, _stop) = login(options(&node, true), alice()).await;
+    let mut admin = Admin::open(&handle).await.unwrap();
+    let last = chained(mappings(2), u64::MAX, None, &[alice()]);
+    assert_eq!(admin.apply(&last, None).await["ok"]["generation"], u64::MAX);
+    let reply = admin.call(json!({"id": 5, "op": "rollback"})).await;
+    assert_eq!(reply["error"]["Code"], "limit", "{reply}");
+    assert_eq!(bob_max(&node.ids), Some(2));
+}
