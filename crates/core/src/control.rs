@@ -522,6 +522,63 @@ mod tests {
         );
     }
 
+    #[test]
+    fn every_invisible_format_or_separator_character_is_hidden() {
+        // General category Cf from each block that has it, and Zl, Zp: a node or a service could
+        // hide text behind any of them (tag characters spell words no one sees).
+        for hidden in [
+            '\u{ad}',
+            '\u{600}',
+            '\u{605}',
+            '\u{6dd}',
+            '\u{70f}',
+            '\u{890}',
+            '\u{8e2}',
+            '\u{180e}',
+            '\u{200b}',
+            '\u{200c}',
+            '\u{200d}',
+            '\u{2060}',
+            '\u{2064}',
+            '\u{206f}',
+            '\u{fff9}',
+            '\u{fffa}',
+            '\u{fffb}',
+            '\u{110bd}',
+            '\u{13430}',
+            '\u{1bca3}',
+            '\u{1d173}',
+            '\u{e0001}',
+            '\u{e0020}',
+            '\u{e0041}',
+            '\u{e007f}',
+            '\u{2028}',
+            '\u{2029}',
+        ] {
+            assert_eq!(
+                safe_text(&format!("a{hidden}b"), SHOWN_MAX),
+                "a?b",
+                "{hidden:?}"
+            );
+        }
+        // Visible text next to those blocks stays as it is.
+        for shown in [
+            '\u{ac}',
+            '\u{ae}',
+            '\u{180d}',
+            '\u{2027}',
+            '\u{202f}',
+            '\u{fffc}',
+            '\u{e0080}',
+        ] {
+            assert_eq!(
+                safe_text(&format!("a{shown}b"), SHOWN_MAX),
+                format!("a{shown}b"),
+                "{shown:?}"
+            );
+        }
+    }
+
     /// A refused challenge's message names what the service sent: never raw, so escapes cannot
     /// hide the warning.
     #[test]

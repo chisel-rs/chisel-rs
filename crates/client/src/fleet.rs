@@ -403,3 +403,46 @@ fn shown(name: &str, failure: Failure) -> Failure {
     }
     .safe()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::AsyncWriteExt;
+
+    #[test]
+    fn a_refused_host_key_is_final_whatever_its_wording() {
+        let refused = SessionError::HostKey("ssh: some new wording".into());
+        assert!(
+            matches!(signed_in("gw", refused), Failure::Error(_)),
+            "a mismatch is never retried"
+        );
+        let other = SessionError::Other("Invalid fingerprint, but not from the key check".into());
+        assert!(
+            matches!(signed_in("gw", other), Failure::Unreachable(_)),
+            "only the key check says the key was refused"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_answer_over_the_cap_is_refused_at_its_length_header() {
+        let (mut node, mut admin) = tokio::io::duplex(64);
+        // The header only: a reader that waited for the body would never finish.
+        node.write_all(&2048u32.to_be_bytes()).await.unwrap();
+        let read = tokio::time::timeout(Duration::from_secs(5), read_bounded(&mut admin, 1024))
+            .await
+            .expect("refused without waiting for the body");
+        match read {
+            Err(Failure::Error(text)) => assert!(text.contains("bytes"), "{text}"),
+            other => panic!("{other:?}"),
+        }
+        let (mut node, mut admin) = tokio::io::duplex(64);
+        node.write_all(&2u32.to_be_bytes()).await.unwrap();
+        node.write_all(b"{}").await.unwrap();
+        assert_eq!(read_bounded(&mut admin, 1024).await.unwrap(), b"{}");
+        drop(node);
+        assert!(matches!(
+            read_bounded(&mut admin, 1024).await,
+            Err(Failure::Unreachable(_))
+        ));
+    }
+}
