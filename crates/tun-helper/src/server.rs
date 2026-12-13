@@ -311,6 +311,8 @@ pub(crate) mod tests {
         pub rules: Arc<Mutex<Rules>>,
         /// Interfaces that are gone: switching their forwarding fails with `ENOENT`.
         pub gone: Arc<Mutex<std::collections::BTreeSet<String>>>,
+        /// Interfaces whose forwarding will not switch off: that fails with `EIO`.
+        pub stuck: Arc<Mutex<std::collections::BTreeSet<String>>>,
     }
 
     impl Backend for Fake {
@@ -351,6 +353,9 @@ pub(crate) mod tests {
         fn set_forwarding(&mut self, name: &str, on: bool) -> io::Result<()> {
             if self.gone.lock().unwrap().contains(name) {
                 return Err(io::Error::from_raw_os_error(libc::ENOENT));
+            }
+            if !on && self.stuck.lock().unwrap().contains(name) {
+                return Err(io::Error::from_raw_os_error(libc::EIO));
             }
             self.calls.lock().unwrap().push(format!(
                 "forwarding {name} {}",
@@ -539,6 +544,40 @@ pub(crate) mod tests {
             "{calls:?}"
         );
         assert_eq!(*fake.rules.lock().unwrap(), Rules::default());
+    }
+
+    /// crs-rqvn review: a TUN whose forwarding will not switch off when it is released keeps its
+    /// drop, rather than forwarding with no rule while the server still holds it.
+    #[test]
+    fn a_tun_whose_forwarding_will_not_switch_off_keeps_its_drop() {
+        let fake = Fake::default();
+        fake.stuck.lock().unwrap().insert("chisel0".into());
+        let (helper, handle) = connect_to(allowing_nat(), Arc::default(), fake.clone());
+        let _fd = helper.open_tun("chisel0", 1400).unwrap();
+        helper.forward("chisel0", true).unwrap();
+        drop(helper);
+        handle.join().unwrap();
+        assert_eq!(fake.rules.lock().unwrap().forwarded, ["chisel0"]);
+    }
+
+    /// crs-rqvn review: an outgoing interface whose forwarding will not switch back stays
+    /// guarded, and with no masquerade left its guard drops everything forwarded from it.
+    #[test]
+    fn an_interface_whose_forwarding_will_not_switch_off_stays_guarded() {
+        let fake = Fake::default();
+        fake.stuck.lock().unwrap().insert("eth0".into());
+        let (helper, handle) = connect_to(allowing_nat(), Arc::default(), fake.clone());
+        let _fd = helper.open_tun("chisel0", 1400).unwrap();
+        helper
+            .nat("chisel0", cidr("100.64.0.0/16"), "eth0")
+            .unwrap();
+        drop(helper);
+        handle.join().unwrap();
+        let rules = fake.rules.lock().unwrap().clone();
+        assert_eq!(rules.guarded, ["eth0"]);
+        assert!(rules.entries.is_empty());
+        let script = crate::nat::script(&rules);
+        assert!(script.contains("forward iifname \"eth0\" drop"), "{script}");
     }
 
     /// The outgoing interface forwards only while a masquerade needs it, and only if the helper

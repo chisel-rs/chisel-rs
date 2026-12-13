@@ -82,6 +82,8 @@ fn the_table_and_forwarding_are_set_and_removed() {
         "{table}"
     );
     assert!(table.contains("iifname \"chiseltest0\" drop"), "{table}");
+    // Only replies reach the TUN, from any interface.
+    assert!(table.contains("oifname \"chiseltest0\" drop"), "{table}");
     assert!(
         table.contains("ct state established,related accept"),
         "{table}"
