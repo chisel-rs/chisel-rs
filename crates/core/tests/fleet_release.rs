@@ -433,7 +433,8 @@ fn release_numbers_only_go_up() {
         ..expect(&signers)
     };
     refused(&old.part(1), &at(&now), "Stale");
-    let same = now.part(1).verify(&at(&now)).unwrap();
+    let part = now.part(1);
+    let same = part.verify(&at(&now)).unwrap();
     assert!(matches!(same.change, Change::Current), "{:?}", same.change);
     let mut owns = now.owns.clone();
     owns[0].view.config = object(&json!({}));
@@ -512,7 +513,8 @@ fn an_unchanged_node_gets_the_header_and_its_proof_alone() {
         accepted: Some(accepted(&before, 1)),
         ..expect(&signers)
     };
-    let verified = after.bare(1).verify(&at).unwrap();
+    let bare = after.bare(1);
+    let verified = bare.verify(&at).unwrap();
     assert!(
         matches!(verified.change, Change::Unchanged),
         "{:?}",
