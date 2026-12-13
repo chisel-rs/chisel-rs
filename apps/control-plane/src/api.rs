@@ -129,7 +129,10 @@ impl ApiError {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        let body = json!({"error": {"code": self.code, "text": self.text}});
+        let mut body = json!({"error": {"code": self.code, "text": self.text}});
+        if let Some(seconds) = self.retry_after {
+            body["error"]["retry_after"] = seconds.into();
+        }
         let mut response = (self.status, Json(body)).into_response();
         if let Some(seconds) = self.retry_after {
             response

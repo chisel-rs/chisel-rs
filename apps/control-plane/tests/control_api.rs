@@ -742,7 +742,10 @@ fn assert_socket_limited(answer: &Value, id: u64, retry_after: u64) {
     assert_eq!(answer["error"]["code"], "rate-limited", "{answer}");
     assert_eq!(answer["error"]["retry_after"], retry_after, "{answer}");
     let typed: Response = serde_json::from_value(answer.clone()).expect("a typed response");
-    assert_eq!(serde_json::to_value(refusal(&typed).0).unwrap(), "rate-limited");
+    assert_eq!(
+        serde_json::to_value(refusal(&typed).0).unwrap(),
+        "rate-limited"
+    );
 }
 
 #[tokio::test]
@@ -762,12 +765,20 @@ async fn a_socket_flood_is_refused_once_the_tenants_bucket_is_empty() {
     // Counted before it is read: a message that is no request, or binary, is refused for the
     // rate, not for its form.
     say(&mut socket, "hello").await;
-    assert_socket_limited(&next(&mut socket, Duration::from_secs(5)).await.unwrap(), 0, 10);
+    assert_socket_limited(
+        &next(&mut socket, Duration::from_secs(5)).await.unwrap(),
+        0,
+        10,
+    );
     socket
         .send(Message::Binary(vec![1, 2, 3].into()))
         .await
         .unwrap();
-    assert_socket_limited(&next(&mut socket, Duration::from_secs(5)).await.unwrap(), 0, 10);
+    assert_socket_limited(
+        &next(&mut socket, Duration::from_secs(5)).await.unwrap(),
+        0,
+        10,
+    );
     // Once the bucket refills, the same socket is answered again.
     h.clock.advance(10);
     let answer = ask(&mut socket, json!({"v": 1, "id": 7, "cmd": "hello"})).await;
@@ -781,7 +792,10 @@ async fn rest_requests_and_socket_messages_share_the_tenants_bucket() {
     let mut socket = open(addr, As::Cli(&cli)).await;
     // Two REST requests and one message spend the burst...
     for _ in 0..2 {
-        assert_eq!(h.get("/api/v1/me", As::Cli(&cli)).await.status, StatusCode::OK);
+        assert_eq!(
+            h.get("/api/v1/me", As::Cli(&cli)).await.status,
+            StatusCode::OK
+        );
     }
     let answer = ask(&mut socket, json!({"v": 1, "id": 1, "cmd": "hello"})).await;
     assert_eq!(answer["ok"]["cmd"], "hello", "{answer}");
@@ -826,7 +840,11 @@ async fn a_socket_survives_refusals_then_closes_past_the_abuse_bound() {
         assert_socket_limited(&answer, 300 + id, 10);
     }
     // One more refused message in a row closes the socket with 4029, unanswered.
-    say(&mut socket, json!({"v": 1, "id": 400, "cmd": "hello"}).to_string()).await;
+    say(
+        &mut socket,
+        json!({"v": 1, "id": 400, "cmd": "hello"}).to_string(),
+    )
+    .await;
     assert_eq!(
         closed_at_once(&mut socket).await,
         CLOSE_TOO_MANY_SOCKETS,

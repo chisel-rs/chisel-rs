@@ -700,6 +700,18 @@ export const responses: { name: string; json: Response }[] = [
       "v": 1
     },
     "name": "a capability the endpoint lacks"
+  },
+  {
+    "json": {
+      "error": {
+        "code": "rate-limited",
+        "retry_after": 4,
+        "text": "too many requests: try again in 4 s"
+      },
+      "id": 9,
+      "v": 1
+    },
+    "name": "a rate-limited request"
   }
 ];
 

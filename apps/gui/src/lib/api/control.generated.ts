@@ -4,7 +4,11 @@
 /**
  * A refusal: a stable code to act on and a text to show.
  */
-export type ApiError = { code: ErrorCode, text: string, };
+export type ApiError = { code: ErrorCode, text: string, 
+/**
+ * For `rate-limited`: the seconds until a retry can succeed. Absent otherwise.
+ */
+retry_after?: number, };
 
 /**
  * What an apply came to.
@@ -29,7 +33,7 @@ export type ClientStatus = { "state": "idle" } | { "state": "connecting" } | { "
  * Why a request was refused. A reader treats a code it does not know as a plain failure and
  * shows the text.
  */
-export type ErrorCode = "bad-request" | "unsupported-version" | "unknown-command" | "not-found" | "not-available" | "forbidden" | "sign-in-required" | "conflict" | "internal";
+export type ErrorCode = "bad-request" | "unsupported-version" | "unknown-command" | "not-found" | "not-available" | "forbidden" | "sign-in-required" | "conflict" | "internal" | "rate-limited";
 
 /**
  * An event: `{"v", "event", …}`, sent after `watch`.

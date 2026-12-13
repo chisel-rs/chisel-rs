@@ -29,7 +29,7 @@ use axum::http::{HeaderMap, StatusCode, header};
 use axum::response::{IntoResponse, Response as HttpResponse};
 use chisel_app::api::{
     ApiError, Command, ErrorCode, Event, EventKind, Fleet, FleetsReply, HelloReply, Outcome, Reply,
-    Request, Response, VERSIONS, decode_request,
+    Request, Response, VERSIONS, decode_request, request_id,
 };
 use tokio::sync::broadcast;
 
@@ -37,7 +37,7 @@ use crate::api::{self, Credential};
 use crate::data::{self, Session, TenantScope};
 use crate::guards;
 use crate::ids::{FleetId, SessionId, TenantId};
-use crate::limits::{Kind, Subject};
+use crate::limits::{Kind, Limited, Subject};
 use crate::roles::Permission;
 use crate::service::{Inner, locked};
 
@@ -50,9 +50,13 @@ pub(crate) const EVENT_BACKLOG: usize = 1024;
 /// How often an open socket checks that its session has not expired or gone idle. A revocation
 /// is noticed at once: every state change that succeeds wakes the sockets ([`Inner::changes`]).
 const RECHECK: Duration = Duration::from_secs(5);
-/// The application close code (4000-4999) for a socket over its session's [`MAX_SOCKETS`]: 4000
-/// plus HTTP's 429, so a browser, which sees no status for a refused upgrade, can tell it.
+/// The application close code (4000-4999) for a socket over its session's [`MAX_SOCKETS`], or one
+/// that kept sending past [`MAX_REFUSALS`]: 4000 plus HTTP's 429, so a browser, which sees no
+/// status for a refused upgrade, can tell it.
 const CLOSE_TOO_MANY_SOCKETS: u16 = 4029;
+/// The `rate-limited` refusals in a row a socket is answered; one more closes it with
+/// [`CLOSE_TOO_MANY_SOCKETS`]. A client that waits as told is answered before it gets here.
+const MAX_REFUSALS: u32 = 32;
 /// How long a socket that the service closes waits for the peer's close before it drops the
 /// connection, so a message still in flight cannot reset it before the peer reads the close.
 const CLOSE_WAIT: Duration = Duration::from_secs(1);
@@ -122,6 +126,7 @@ fn status(response: &Response) -> StatusCode {
         ErrorCode::SignInRequired => StatusCode::UNAUTHORIZED,
         ErrorCode::Conflict => StatusCode::CONFLICT,
         ErrorCode::Internal => StatusCode::INTERNAL_SERVER_ERROR,
+        ErrorCode::RateLimited => StatusCode::TOO_MANY_REQUESTS,
     }
 }
 
@@ -328,7 +333,8 @@ pub(crate) async fn events(
     {
         return refusal.into_response();
     }
-    let signed_in = signed_in.map(|((_, session), credential)| (session, credential));
+    let signed_in =
+        signed_in.map(|((scope, session), credential)| (scope.tenant(), session, credential));
     let upgrade = match upgrade {
         Ok(upgrade) => upgrade
             .max_message_size(MAX_MESSAGE)
@@ -341,13 +347,13 @@ pub(crate) async fn events(
             };
         }
     };
-    let Ok((session, credential)) = signed_in else {
+    let Ok((tenant, session, credential)) = signed_in else {
         return upgrade.on_upgrade(|socket| close(socket, Closing::SignIn));
     };
     let Some(slot) = Slot::claim(&inner, session.id) else {
         return upgrade.on_upgrade(|socket| close(socket, Closing::TooManySockets));
     };
-    upgrade.on_upgrade(move |socket| run(inner, socket, credential, slot))
+    upgrade.on_upgrade(move |socket| run(inner, socket, tenant, credential, slot))
 }
 
 /// What a socket watches, once it has asked.
@@ -442,6 +448,8 @@ enum Closing {
     SessionEnded,
     /// The socket fell [`EVENT_BACKLOG`] events behind.
     FellBehind,
+    /// The socket sent more than [`MAX_REFUSALS`] messages in a row that were `rate-limited`.
+    KeptSending,
 }
 
 impl Closing {
@@ -460,6 +468,10 @@ impl Closing {
             Closing::FellBehind => (
                 close_code::AGAIN,
                 "the socket fell behind; open it again".to_string(),
+            ),
+            Closing::KeptSending => (
+                CLOSE_TOO_MANY_SOCKETS,
+                format!("more than {MAX_REFUSALS} rate-limited requests in a row"),
             ),
         };
         CloseFrame {
@@ -491,12 +503,20 @@ fn too_big(error: &axum::Error) -> bool {
         .is_some_and(|e| matches!(e, tungstenite::Error::Capacity(_)))
 }
 
-/// Serves one socket until it closes, its session ends, or it falls behind.
-async fn run(inner: Arc<Inner>, mut socket: WebSocket, credential: Credential, _slot: Slot) {
+/// Serves one socket of `tenant` until it closes, its session ends, it falls behind, or it keeps
+/// sending past [`MAX_REFUSALS`].
+async fn run(
+    inner: Arc<Inner>,
+    mut socket: WebSocket,
+    tenant: TenantId,
+    credential: Credential,
+    _slot: Slot,
+) {
     let mut changes = inner.changes.subscribe();
     let mut recheck = tokio::time::interval(RECHECK);
     recheck.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut watching: Option<Watching> = None;
+    let mut refused = 0;
     let live = |inner: &Inner| {
         inner
             .store
@@ -507,19 +527,37 @@ async fn run(inner: Arc<Inner>, mut socket: WebSocket, credential: Credential, _
         tokio::select! {
             message = socket.recv() => {
                 let text = match message {
-                    Some(Ok(Message::Text(text))) => text,
-                    Some(Ok(Message::Binary(_))) => {
-                        let refusal = refuse(ErrorCode::BadRequest, "a request is a text message");
-                        if send(&mut socket, &Response::error(0, refusal)).await.is_err() {
-                            return;
-                        }
-                        continue;
-                    }
+                    Some(Ok(Message::Text(text))) => Some(text),
+                    Some(Ok(Message::Binary(_))) => None,
                     Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
                     Some(Err(e)) if too_big(&e) => {
                         return close(socket, Closing::TooBig).await;
                     }
                     Some(Ok(Message::Close(_)) | Err(_)) | None => return,
+                };
+                // Every message counts against its tenant's requests, before it is read: a
+                // request moved from REST to the socket costs the same.
+                if let Err(Limited { retry_after }) =
+                    inner.limit(Kind::TenantApi, Subject::Tenant(tenant))
+                {
+                    refused += 1;
+                    if refused > MAX_REFUSALS {
+                        return close(socket, Closing::KeptSending).await;
+                    }
+                    let id = text.as_ref().map_or(0, |t| request_id(t.as_bytes()));
+                    let refusal = ApiError::rate_limited(retry_after);
+                    if send(&mut socket, &Response::error(id, refusal)).await.is_err() {
+                        return;
+                    }
+                    continue;
+                }
+                refused = 0;
+                let Some(text) = text else {
+                    let refusal = refuse(ErrorCode::BadRequest, "a request is a text message");
+                    if send(&mut socket, &Response::error(0, refusal)).await.is_err() {
+                        return;
+                    }
+                    continue;
                 };
                 let (response, signed_in) =
                     serve(&inner, credential.session(&inner).ok(), text.as_bytes(), Some(&mut watching));
