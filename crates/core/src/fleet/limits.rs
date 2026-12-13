@@ -350,6 +350,61 @@ mod tests {
         assert_eq!(Limits::default().approvals_for(1), 1);
     }
 
+    /// 0021 §4, §9: without the file, a node takes both forms, a release lives at most seven
+    /// days and a part is at most 1 MiB.
+    #[test]
+    fn the_release_limits_default_to_both_forms_seven_days_and_one_mebibyte() {
+        let limits = Limits::default();
+        assert_eq!(limits.accept, Accept::BOTH);
+        assert!(limits.accept.bundle && limits.accept.release);
+        assert_eq!(limits.max_release_days, 7);
+        assert_eq!(limits.max_bundle_bytes, 1 << 20);
+        assert_eq!(Limits::parse("{}").unwrap(), limits);
+    }
+
+    /// 0021 §4: `accept` names the forms the node takes; `max_release_days` and
+    /// `max_bundle_bytes` read as written.
+    #[test]
+    fn the_release_limits_read() {
+        let limits = Limits::parse(
+            &json!({"accept": ["release"], "max_release_days": 2, "max_bundle_bytes": 4194304})
+                .to_string(),
+        )
+        .unwrap();
+        assert_eq!(
+            limits.accept,
+            Accept {
+                bundle: false,
+                release: true
+            }
+        );
+        assert_eq!(limits.max_release_days, 2);
+        assert_eq!(limits.max_bundle_bytes, 4 << 20);
+        let both = Limits::parse(r#"{"accept": ["bundle", "release"]}"#).unwrap();
+        assert_eq!(both.accept, Accept::BOTH);
+    }
+
+    /// Every release limit fails closed: no form at all, an unknown or repeated one, zero days,
+    /// and a size below 4 KiB or above the 64 MiB a node will ever hold.
+    #[test]
+    fn a_bad_release_limit_fails_the_load() {
+        let cases = [
+            (json!({"accept": []}), "accept names no form"),
+            (json!({"accept": ["single"]}), "unknown form \"single\""),
+            (json!({"accept": ["release", "release"]}), "names \"release\" twice"),
+            (json!({"accept": "release"}), "invalid type"),
+            (json!({"max_release_days": 0}), "max_release_days must be at least 1"),
+            (json!({"max_bundle_bytes": 4095}), "max_bundle_bytes"),
+            (json!({"max_bundle_bytes": 67108865}), "max_bundle_bytes"),
+        ];
+        for (file, expected) in cases {
+            let err = Limits::parse(&file.to_string()).unwrap_err();
+            assert!(err.contains(expected), "{file}: {err}");
+        }
+        Limits::parse(r#"{"max_bundle_bytes": 4096}"#).unwrap();
+        Limits::parse(r#"{"max_bundle_bytes": 67108864}"#).unwrap();
+    }
+
     /// `describe` reports the scopes and the floor (0015 §3).
     #[test]
     fn describe_reports_scopes_and_approvals() {
