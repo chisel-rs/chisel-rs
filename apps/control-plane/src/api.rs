@@ -4,11 +4,10 @@
 //! A refusal is `{"error":{"code","text"}}`, as on the client's control socket (0011 §8). An id
 //! of another tenant, or one that does not parse, is `not-found`, like one that does not exist.
 
-use std::net::SocketAddr;
 use std::sync::Arc;
 
 use axum::Json;
-use axum::extract::{ConnectInfo, FromRequest, FromRequestParts, Path, Request, State};
+use axum::extract::{FromRequest, FromRequestParts, Path, Request, State};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
@@ -23,10 +22,11 @@ use crate::data::{
 use crate::frontend;
 use crate::guards::{self, PENDING_COOKIE, SESSION_COOKIE};
 use crate::ids::{CaId, FleetId, OperatorId, hex, random_bytes, secret, sha256_hex};
+use crate::limits::{Address, Group, Kind, Subject};
 use crate::login;
 use crate::pending::{BROWSER_TTL, Challenge, Purpose};
 use crate::roles::{Permission, Role};
-use crate::service::Inner;
+use crate::service::{Charge, Inner};
 
 /// A CLI session lasts this long (0023 §4 item 1).
 const CLI_LIFETIME: u64 = 12 * 3600;
@@ -47,6 +47,8 @@ pub(crate) struct ApiError {
     status: StatusCode,
     code: &'static str,
     text: String,
+    /// `Retry-After`, in seconds.
+    retry_after: Option<u64>,
 }
 
 impl ApiError {
@@ -55,6 +57,18 @@ impl ApiError {
             status,
             code,
             text: text.into(),
+            retry_after: None,
+        }
+    }
+
+    pub(crate) fn rate_limited(retry_after: u64) -> ApiError {
+        ApiError {
+            retry_after: Some(retry_after),
+            ..ApiError::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "rate-limited",
+                format!("too many requests: try again in {retry_after} s"),
+            )
         }
     }
 
@@ -107,10 +121,22 @@ impl ApiError {
     }
 }
 
+impl ApiError {
+    pub(crate) fn is_rate_limited(&self) -> bool {
+        self.retry_after.is_some()
+    }
+}
+
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let body = json!({"error": {"code": self.code, "text": self.text}});
-        (self.status, Json(body)).into_response()
+        let mut response = (self.status, Json(body)).into_response();
+        if let Some(seconds) = self.retry_after {
+            response
+                .headers_mut()
+                .insert(header::RETRY_AFTER, HeaderValue::from(seconds));
+        }
+        response
     }
 }
 
@@ -144,6 +170,11 @@ impl<S: Send + Sync, T: DeserializeOwned> FromRequest<S> for Body<T> {
     async fn from_request(request: Request, state: &S) -> Result<Self, ApiError> {
         match Json::<T>::from_request(request, state).await {
             Ok(Json(value)) => Ok(Body(value)),
+            Err(e) if e.status() == StatusCode::PAYLOAD_TOO_LARGE => Err(ApiError::new(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "too-large",
+                "the request body is too large",
+            )),
             Err(e) => Err(ApiError::bad_request(e.body_text())),
         }
     }
@@ -152,6 +183,8 @@ impl<S: Send + Sync, T: DeserializeOwned> FromRequest<S> for Body<T> {
 /// Where a request came from, for the audit and the CLI's approval prompt.
 pub(crate) struct Client {
     address: String,
+    /// The addresses its limits count against.
+    group: Group,
     user_agent: String,
 }
 
@@ -161,19 +194,24 @@ fn source(address: &str, user_agent: &str) -> String {
 }
 
 impl Client {
+    /// The addresses its limits count against.
+    pub fn group(&self) -> Group {
+        self.group
+    }
+
     fn source(&self) -> String {
         source(&self.address, &self.user_agent)
     }
 }
 
-impl<S: Send + Sync> FromRequestParts<S> for Client {
+impl FromRequestParts<Arc<Inner>> for Client {
     type Rejection = ApiError;
 
-    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, ApiError> {
-        let address = parts
-            .extensions
-            .get::<ConnectInfo<SocketAddr>>()
-            .map_or_else(String::new, |c| c.0.ip().to_string());
+    async fn from_request_parts(parts: &mut Parts, inner: &Arc<Inner>) -> Result<Self, ApiError> {
+        let client = inner.client_of(parts);
+        let address = client
+            .as_ref()
+            .map_or_else(String::new, ToString::to_string);
         let user_agent = parts
             .headers
             .get(header::USER_AGENT)
@@ -185,6 +223,7 @@ impl<S: Send + Sync> FromRequestParts<S> for Client {
             .collect();
         Ok(Client {
             address,
+            group: Address::group(client.as_ref()),
             user_agent,
         })
     }
@@ -229,6 +268,23 @@ impl Credential {
             _ => Err(ApiError::sign_in_required()),
         }
     }
+
+    /// The live session of a request's credential (or of none, which finds none), as a request
+    /// from `group` and of the session's tenant. A credential that finds no session counts against
+    /// its address, before the lookup, so a spray of made-up tokens costs no query once refused;
+    /// one that finds its session gives that back, then counts against its tenant's rate.
+    pub fn signed_in(
+        credential: Option<&Credential>,
+        inner: &Inner,
+        group: Group,
+    ) -> Result<(TenantScope, Session), ApiError> {
+        let miss = inner.charge(vec![(Kind::Credentials, Subject::Address(group))])?;
+        let credential = credential.ok_or_else(ApiError::sign_in_required)?;
+        let (scope, session) = credential.session(inner)?;
+        miss.refund();
+        inner.take(Kind::TenantApi, Subject::Tenant(scope.tenant()))?;
+        Ok((scope, session))
+    }
 }
 
 impl FromRequestParts<Arc<Inner>> for Authed {
@@ -236,8 +292,8 @@ impl FromRequestParts<Arc<Inner>> for Authed {
 
     async fn from_request_parts(parts: &mut Parts, inner: &Arc<Inner>) -> Result<Self, ApiError> {
         let client = Client::from_request_parts(parts, inner).await?;
-        let credential = Credential::of(&parts.headers).ok_or_else(ApiError::sign_in_required)?;
-        let (scope, session) = credential.session(inner)?;
+        let credential = Credential::of(&parts.headers);
+        let (scope, session) = Credential::signed_in(credential.as_ref(), inner, client.group)?;
         Ok(Authed {
             scope,
             session,
@@ -402,9 +458,14 @@ pub(crate) struct ChallengeRequest {
 }
 
 /// A challenge to sign. It is issued for any name, so it says nothing about who exists.
-pub(crate) async fn challenge(State(inner): Shared, Body(r): Body<ChallengeRequest>) -> ApiResult {
+pub(crate) async fn challenge(
+    State(inner): Shared,
+    client: Client,
+    Body(r): Body<ChallengeRequest>,
+) -> ApiResult {
     check_name("tenant", &r.tenant)?;
     check_name("operator", &r.operator)?;
+    inner.take(Kind::TenantSignIn, Subject::TenantName(r.tenant.clone()))?;
     let now = inner.now();
     let nonce = hex(&random_bytes::<32>());
     let text = login::challenge_text(&inner.config.origin, &r.tenant, &r.operator, &nonce, now);
@@ -413,6 +474,8 @@ pub(crate) async fn challenge(State(inner): Shared, Body(r): Body<ChallengeReque
         operator: r.operator,
         text: text.clone(),
         issued: now,
+        source: client.group,
+        order: 0,
     };
     let id = inner.pending().add_challenge(challenge, now);
     Ok(Json(
@@ -436,6 +499,10 @@ pub(crate) async fn login(
     Body(a): Body<Answer>,
 ) -> ApiResult {
     let now = inner.now();
+    // The tenant's limit comes before the challenge is used up or any signature checked.
+    if let Some(tenant) = inner.pending().challenge_tenant(&a.id) {
+        inner.take(Kind::TenantSignIn, Subject::TenantName(tenant))?;
+    }
     let Some(challenge) = inner.pending().take_challenge(&a.id, now) else {
         return Err(ApiError::sign_in_refused());
     };
@@ -520,10 +587,12 @@ pub(crate) async fn logout_all(State(inner): Shared, auth: Authed) -> Result<Res
 /// A browser asks to be signed in: it gets a code to show and a cookie to come back with.
 pub(crate) async fn browser_start(State(inner): Shared, client: Client) -> Response {
     let now = inner.now();
-    let (secret, code) =
-        inner
-            .pending()
-            .add_browser(client.address, client.user_agent, Purpose::SignIn, now);
+    let (secret, code) = inner.pending().add_browser(
+        (client.address, client.group),
+        client.user_agent,
+        Purpose::SignIn,
+        now,
+    );
     let cookie = guards::set_cookie(PENDING_COOKIE, &secret, BROWSER_TTL);
     with_cookies(
         json!({"code": code, "expires": now + BROWSER_TTL}),
@@ -535,17 +604,19 @@ pub(crate) async fn browser_start(State(inner): Shared, client: Client) -> Respo
 /// The browser comes back: once a CLI approved it, it gets its session cookie, once.
 pub(crate) async fn browser_complete(
     State(inner): Shared,
+    client: Client,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
+    // A pending cookie that finds nothing counts against the address, like any credential.
+    let miss = inner.charge(vec![(Kind::Credentials, Subject::Address(client.group))])?;
     let secret = guards::cookie(&headers, PENDING_COOKIE).ok_or_else(ApiError::sign_in_required)?;
     let now = inner.now();
     let mut pending = inner.pending();
     let request = pending
         .by_secret(secret, now)
+        .filter(|r| r.purpose == Purpose::SignIn)
         .ok_or_else(ApiError::sign_in_required)?;
-    if request.purpose != Purpose::SignIn {
-        return Err(ApiError::sign_in_required());
-    }
+    miss.refund();
     let Some(token) = request.token.clone() else {
         return Ok((StatusCode::ACCEPTED, Json(json!({"pending": true}))).into_response());
     };
@@ -567,6 +638,16 @@ fn may_approve(auth: &Authed, purpose: Purpose) -> bool {
     }
 }
 
+/// The limits on looking a code up, by address and by tenant, taken before the lookup and
+/// refunded when it finds its code: codes are 40 bits that live ten minutes, so guessing must
+/// stay slow (threat model T-CP-20).
+fn charge_code_lookup<'a>(inner: &'a Inner, auth: &Authed) -> Result<Charge<'a>, ApiError> {
+    inner.charge(vec![
+        (Kind::Codes, Subject::Address(auth.client.group)),
+        (Kind::TenantCodes, Subject::Tenant(auth.scope.tenant())),
+    ])
+}
+
 /// What the CLI shows before its operator approves: which browser asked.
 pub(crate) async fn browser_request(
     State(inner): Shared,
@@ -574,6 +655,7 @@ pub(crate) async fn browser_request(
     Path(code): Path<String>,
 ) -> ApiResult {
     let now = inner.now();
+    let miss = charge_code_lookup(&inner, &auth)?;
     let mut pending = inner.pending();
     let (_, request) = pending
         .by_code(&code, now)
@@ -581,6 +663,7 @@ pub(crate) async fn browser_request(
     if !may_approve(&auth, request.purpose) {
         return Err(ApiError::not_found());
     }
+    miss.refund();
     let purpose = if request.purpose == Purpose::SignIn {
         "sign-in"
     } else {
@@ -611,6 +694,7 @@ pub(crate) async fn browser_approve(
         return Err(ApiError::forbidden("only the CLI approves a browser"));
     }
     let now = inner.now();
+    let miss = charge_code_lookup(&inner, &auth)?;
     // Checking that the request is unapproved and claiming it happen under one lock, so two
     // approvals racing for one code cannot both make a session.
     let (key, purpose, source) = {
@@ -621,6 +705,7 @@ pub(crate) async fn browser_approve(
         if !may_approve(&auth, request.purpose) {
             return Err(ApiError::not_found());
         }
+        miss.refund();
         if request.approving || request.token.is_some() {
             return Err(ApiError::new(
                 StatusCode::CONFLICT,
@@ -713,11 +798,12 @@ pub(crate) async fn step_up(State(inner): Shared, auth: Authed) -> ApiResult {
     };
     let Client {
         address,
+        group,
         user_agent,
     } = auth.client;
     let (_, code) = inner
         .pending()
-        .add_browser(address, user_agent, purpose, now);
+        .add_browser((address, group), user_agent, purpose, now);
     Ok(Json(json!({"code": code, "expires": now + BROWSER_TTL})))
 }
 

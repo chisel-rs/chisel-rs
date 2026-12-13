@@ -44,6 +44,26 @@ and prints only that file's path. The file is created afresh with mode 0600 and 
 link; the token is never printed, since stdout often ends up in the journal or a container's log.
 Open the URL, or post its token to `POST /api/v1/setup`, then delete the file.
 
+### Limits, and the client address behind a proxy
+
+Every limit has a default and a flag (behaviour B-522, threat model T-CP-10 and T-CP-20):
+`--limit NAME=BURST/PER_MINUTE` for the buckets `sign-in`, `tenant-sign-in`, `codes`,
+`tenant-codes`, `events`, `tenant-events`, `tenant-api` and `credentials`; `--max-body BYTES`
+(64 KiB); `--pending N` and `--pending-per-address N` (the waiting room, 10 000 and 32);
+`--limit-buckets N` (65 536). A refusal is `429 rate-limited` with `Retry-After`.
+
+Limits count by client address: the TCP peer, IPv4 as itself and IPv6 by its /64. Behind a
+TLS-terminating proxy every request comes from the proxy, so name it with `--trusted-proxy
+ADDR[/PREFIX]` (repeat it for several). **List only proxies you run**: a trusted proxy's
+`X-Forwarded-For` decides the address that the limits count, the audit records and the CLI's
+`--approve` prompt shows, so trusting a hop a client controls lets that client choose all three. A
+network broader than /8 (IPv4) or /32 (IPv6) is refused. Only from those peers is the header
+believed, and the client is its right-most entry that is not itself a trusted proxy; the proxy must
+append the address it saw (nginx `proxy_add_x_forwarded_for`, Caddy and HAProxy do by default).
+Entries with a port (`192.0.2.1:5000`, `[2001:db8::1]:443`) or an IPv6 zone are read as their
+address; an entry that is no address counts as a client of its own. Without `--trusted-proxy` the
+header is ignored.
+
 ## The sign-in protocol, for a CLI
 
 `chisel control login` (crs-jnep.25; `chisel help control`) is the CLI's half: it pins the origin

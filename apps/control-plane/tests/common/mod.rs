@@ -2,12 +2,15 @@
 //! network, and the CLI's half of sign-in.
 #![allow(dead_code)]
 
+use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 
 use axum::Router;
 use axum::body::Body;
+use axum::extract::ConnectInfo;
 use axum::http::{HeaderMap, Method, Request, StatusCode, header};
 use chisel_control_plane::clock::Clock;
+use chisel_control_plane::limits::Limits;
 use chisel_control_plane::{Config, Service, login};
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
@@ -139,6 +142,19 @@ impl Harness {
         database: Option<std::path::PathBuf>,
         frontend: Option<std::path::PathBuf>,
     ) -> Harness {
+        Harness::build(database, frontend, Limits::default())
+    }
+
+    /// A service with these limits.
+    pub fn with_limits(limits: Limits) -> Harness {
+        Harness::build(None, None, limits)
+    }
+
+    fn build(
+        database: Option<std::path::PathBuf>,
+        frontend: Option<std::path::PathBuf>,
+        limits: Limits,
+    ) -> Harness {
         let clock = Clock::manual(START);
         let service = Service::open(Config {
             origin: ORIGIN.into(),
@@ -146,6 +162,7 @@ impl Harness {
             database,
             frontend,
             clock: clock.clone(),
+            limits,
         })
         .unwrap();
         let router = service.router();
@@ -156,8 +173,18 @@ impl Harness {
         }
     }
 
-    /// Sends a request as it is.
+    /// Sends a request as it is, from no peer address.
     pub async fn send(&self, request: Request<Body>) -> Reply {
+        self.send_from(None, request).await
+    }
+
+    /// Sends a request as if from `peer`, the socket's address the service sees.
+    pub async fn send_from(&self, peer: Option<IpAddr>, mut request: Request<Body>) -> Reply {
+        if let Some(peer) = peer {
+            request
+                .extensions_mut()
+                .insert(ConnectInfo(SocketAddr::new(peer, 40_000)));
+        }
         let response = self.router.clone().oneshot(request).await.unwrap();
         let status = response.status();
         let headers = response.headers().clone();
@@ -213,6 +240,21 @@ impl Harness {
 
     pub async fn post(&self, path: &str, who: As<'_>, body: Value) -> Reply {
         self.call(Method::POST, path, who, Some(body)).await
+    }
+
+    /// A JSON `POST` from `peer`.
+    pub async fn post_from(
+        &self,
+        peer: Option<IpAddr>,
+        path: &str,
+        who: As<'_>,
+        body: Value,
+    ) -> Reply {
+        let request = Harness::request(Method::POST, path, who)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        self.send_from(peer, request).await
     }
 
     /// Sets up a tenant with its first owner, by a fresh set-up token.
@@ -284,7 +326,13 @@ impl Harness {
 
     /// A browser (user agent `test-browser/1`) asks to be signed in.
     pub async fn start_browser(&self) -> Reply {
-        self.send(
+        self.start_browser_from(None).await
+    }
+
+    /// A browser at `peer` asks to be signed in.
+    pub async fn start_browser_from(&self, peer: Option<IpAddr>) -> Reply {
+        self.send_from(
+            peer,
             Harness::request(Method::POST, "/api/v1/browser/start", As::Nobody)
                 .header(header::ORIGIN, ORIGIN)
                 .header(header::USER_AGENT, "test-browser/1")

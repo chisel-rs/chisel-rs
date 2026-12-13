@@ -58,7 +58,9 @@ async fn a_code_is_approved_once_however_many_approvals_race() {
     let h = std::sync::Arc::new(h);
     let rounds = 20;
     for round in 0..rounds {
-        let start = h.start_browser().await;
+        // A browser of its own each round, so the rounds stay within one address's limit.
+        let peer = std::net::IpAddr::from([192, 0, 2, u8::try_from(round).unwrap()]);
+        let start = h.start_browser_from(Some(peer)).await;
         let code = start.body["code"].as_str().unwrap().to_string();
         let racers: Vec<_> = (0..8)
             .map(|_| {

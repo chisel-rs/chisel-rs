@@ -2,8 +2,13 @@
 //!
 //! ```text
 //! chisel-control-plane --origin https://control.example --domain example.org \
-//!     --database control.sqlite [--listen 127.0.0.1:8443] [--frontend DIR] [--new-tenant]
+//!     --database control.sqlite [--listen 127.0.0.1:8443] [--frontend DIR] [--new-tenant] \
+//!     [--limit NAME=BURST/PER_MINUTE]... [--trusted-proxy ADDR[/PREFIX]]... [--max-body BYTES] \
+//!     [--pending N] [--pending-per-address N] [--limit-buckets N]
 //! ```
+//!
+//! The limits' names and defaults are those of [`Limits`]; `--trusted-proxy` names a proxy whose
+//! `X-Forwarded-For` is believed (none by default).
 //!
 //! It serves plain HTTP on `--listen`, for a TLS-terminating proxy in front of it at `--origin`
 //! (in-binary TLS comes with the packaging slice, C5). At first start, and with `--new-tenant`,
@@ -16,10 +21,14 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use chisel_control_plane::clock::Clock;
+use chisel_control_plane::limits::{Kind, Limits};
 use chisel_control_plane::{Config, Service};
 
 const USAGE: &str = "usage: chisel-control-plane --origin URL --domain DOMAIN --database FILE \
-[--listen ADDR] [--frontend DIR] [--new-tenant]";
+[--listen ADDR] [--frontend DIR] [--new-tenant] [--limit NAME=BURST/PER_MINUTE]... \
+[--trusted-proxy ADDR[/PREFIX]]... [--max-body BYTES] [--pending N] [--pending-per-address N] \
+[--limit-buckets N]
+limits: sign-in, tenant-sign-in, codes, tenant-codes, events, tenant-events, tenant-api";
 
 struct Args {
     config: Config,
@@ -31,6 +40,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
     let (mut origin, mut domain, mut database, mut frontend) = (None, None, None, None);
     let mut listen: SocketAddr = "127.0.0.1:8443".parse().expect("a socket address");
     let mut new_tenant = false;
+    let mut limits = Limits::default();
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or(format!("{arg} needs a value"));
         match arg.as_str() {
@@ -40,6 +50,23 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
             "--frontend" => frontend = Some(PathBuf::from(value()?)),
             "--listen" => listen = value()?.parse().map_err(|e| format!("--listen: {e}"))?,
             "--new-tenant" => new_tenant = true,
+            "--limit" => {
+                let text = value()?;
+                let (name, rate) = text
+                    .split_once('=')
+                    .ok_or(format!("--limit {text:?}: want NAME=BURST/PER_MINUTE"))?;
+                let kind = Kind::parse(name).ok_or(format!("--limit: no limit {name:?}"))?;
+                *limits.rate_mut(kind) = rate.parse().map_err(|e| format!("--limit: {e}"))?;
+            }
+            "--trusted-proxy" => limits.trusted_proxies.push(
+                value()?
+                    .parse()
+                    .map_err(|e| format!("--trusted-proxy: {e}"))?,
+            ),
+            "--max-body" => limits.max_body = count(&arg, &value()?)?,
+            "--pending" => limits.pending = count(&arg, &value()?)?,
+            "--pending-per-address" => limits.pending_per_address = count(&arg, &value()?)?,
+            "--limit-buckets" => limits.buckets = count(&arg, &value()?)?,
             "-h" | "--help" => return Err(USAGE.into()),
             other => return Err(format!("unknown argument {other:?}\n{USAGE}")),
         }
@@ -50,12 +77,19 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
         database: Some(database.ok_or("--database is required")?),
         frontend,
         clock: Clock::system(),
+        limits,
     };
     Ok(Args {
         config,
         listen,
         new_tenant,
     })
+}
+
+/// A count given to `flag`.
+fn count(flag: &str, text: &str) -> Result<usize, String> {
+    text.parse()
+        .map_err(|_| format!("{flag} {text:?}: want a whole number"))
 }
 
 /// Where the set-up URL of `database` is written.
@@ -124,6 +158,87 @@ async fn main() -> ExitCode {
         Err(e) => {
             eprintln!("chisel-control-plane: {e}");
             ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chisel_control_plane::limits::{Kind, Rate};
+
+    const BASE: [&str; 6] = [
+        "--origin",
+        "https://control.example",
+        "--domain",
+        "example.org",
+        "--database",
+        "control.sqlite",
+    ];
+
+    fn args(extra: &[&str]) -> Result<Args, String> {
+        parse(BASE.iter().chain(extra).map(ToString::to_string))
+    }
+
+    #[test]
+    fn the_limits_have_defaults_and_each_can_be_overridden() {
+        assert_eq!(args(&[]).unwrap().config.limits, Limits::default());
+        let limits = args(&[
+            "--limit",
+            "sign-in=5/2",
+            "--limit",
+            "tenant-api=100/50",
+            "--trusted-proxy",
+            "10.0.0.0/8",
+            "--trusted-proxy",
+            "::1",
+            "--max-body",
+            "1024",
+            "--pending",
+            "500",
+            "--pending-per-address",
+            "4",
+            "--limit-buckets",
+            "1000",
+        ])
+        .unwrap()
+        .config
+        .limits;
+        assert_eq!(limits.rate(Kind::SignIn), Rate::new(5, 2));
+        assert_eq!(limits.rate(Kind::TenantApi), Rate::new(100, 50));
+        assert_eq!(limits.rate(Kind::Codes), Limits::default().codes);
+        assert_eq!(
+            limits.trusted_proxies,
+            vec!["10.0.0.0/8".parse().unwrap(), "::1".parse().unwrap()]
+        );
+        assert_eq!(
+            (
+                limits.max_body,
+                limits.pending,
+                limits.pending_per_address,
+                limits.buckets
+            ),
+            (1024, 500, 4, 1000)
+        );
+    }
+
+    #[test]
+    fn a_tenants_request_rate_leaves_room_for_several_dashboards() {
+        assert_eq!(Limits::default().tenant_api, Rate::new(1200, 1800));
+    }
+
+    #[test]
+    fn a_bad_limit_is_refused() {
+        for bad in [
+            &["--limit", "nothing=1/1"][..],
+            &["--limit", "sign-in=0/1"],
+            &["--limit", "sign-in"],
+            &["--trusted-proxy", "10.0.0.0/40"],
+            &["--trusted-proxy", "0.0.0.0/0"],
+            &["--trusted-proxy", "::/0"],
+            &["--max-body", "lots"],
+        ] {
+            assert!(args(bad).is_err(), "{bad:?} was taken");
         }
     }
 }
