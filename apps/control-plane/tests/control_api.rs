@@ -49,6 +49,34 @@ async fn control(h: &Harness, who: As<'_>, body: impl Into<String>) -> Reply {
     h.send(request).await
 }
 
+/// A JSON post to the control endpoint with this `Host`, `Origin` and credential header, as no
+/// well-behaved client would send it.
+fn post_as(
+    host: &str,
+    origin: Option<&str>,
+    (name, value): (header::HeaderName, String),
+    body: &'static str,
+) -> axum::http::Request<Body> {
+    let mut b = axum::http::Request::builder()
+        .method(Method::POST)
+        .uri(CONTROL)
+        .header(header::HOST, host)
+        .header(name, value)
+        .header(header::CONTENT_TYPE, "application/json");
+    if let Some(origin) = origin {
+        b = b.header(header::ORIGIN, origin);
+    }
+    b.body(Body::from(body)).unwrap()
+}
+
+/// A request over the 64 KiB bound on a message.
+fn oversized() -> String {
+    format!(
+        r#"{{"v":1,"id":2,"cmd":"hello","pad":"{}"}}"#,
+        "x".repeat(70 * 1024)
+    )
+}
+
 /// The control API response in a reply's body.
 fn response(reply: &Reply) -> Response {
     serde_json::from_value(reply.body.clone())
@@ -223,15 +251,8 @@ async fn the_post_endpoint_has_the_rest_routes_guards() {
     );
 
     // Another Host (DNS rebinding).
-    let request = axum::http::Request::builder()
-        .method(Method::POST)
-        .uri(CONTROL)
-        .header(header::HOST, "evil.test")
-        .header(header::AUTHORIZATION, format!("Bearer {cli}"))
-        .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(hello))
-        .unwrap();
-    let reply = h.send(request).await;
+    let bearer = (header::AUTHORIZATION, format!("Bearer {cli}"));
+    let reply = h.send(post_as("evil.test", None, bearer, hello)).await;
     assert_eq!(
         (reply.status, reply.code()),
         (StatusCode::BAD_REQUEST, "bad-host")
@@ -239,16 +260,8 @@ async fn the_post_endpoint_has_the_rest_routes_guards() {
 
     // The browser's cookie from another origin, or with no Origin (CSRF).
     for origin in [Some("https://evil.test"), None] {
-        let mut b = axum::http::Request::builder()
-            .method(Method::POST)
-            .uri(CONTROL)
-            .header(header::HOST, HOST)
-            .header(header::COOKIE, format!("__Host-chisel-session={browser}"))
-            .header(header::CONTENT_TYPE, "application/json");
-        if let Some(origin) = origin {
-            b = b.header(header::ORIGIN, origin);
-        }
-        let reply = h.send(b.body(Body::from(hello)).unwrap()).await;
+        let cookie = (header::COOKIE, format!("__Host-chisel-session={browser}"));
+        let reply = h.send(post_as(HOST, origin, cookie, hello)).await;
         assert_eq!(
             (reply.status, reply.code()),
             (StatusCode::FORBIDDEN, "bad-origin"),
@@ -266,11 +279,7 @@ async fn the_post_endpoint_has_the_rest_routes_guards() {
     assert_eq!(refusal(&response(&reply)).0, ErrorCode::BadRequest);
 
     // A request over the size bound.
-    let big = format!(
-        r#"{{"v":1,"id":2,"cmd":"hello","pad":"{}"}}"#,
-        "x".repeat(70 * 1024)
-    );
-    let reply = control(&h, As::Cli(&cli), big).await;
+    let reply = control(&h, As::Cli(&cli), oversized()).await;
     assert_eq!(reply.status, StatusCode::PAYLOAD_TOO_LARGE);
     assert_eq!(refusal(&response(&reply)).0, ErrorCode::BadRequest);
 }
@@ -537,10 +546,6 @@ async fn a_message_over_the_size_bound_closes_the_websocket() {
     let (h, cli) = alpha().await;
     let addr = serve(&h).await;
     let mut socket = open(addr, As::Cli(&cli)).await;
-    let big = format!(
-        r#"{{"v":1,"id":2,"cmd":"hello","pad":"{}"}}"#,
-        "x".repeat(70 * 1024)
-    );
-    let _ = socket.send(Message::Text(big.into())).await;
+    let _ = socket.send(Message::Text(oversized().into())).await;
     assert!(closes(&mut socket, Duration::from_secs(3)).await);
 }
