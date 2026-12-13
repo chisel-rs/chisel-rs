@@ -981,6 +981,31 @@ mod tests {
         );
     }
 
+    /// crs-rqvn (a hang of the `tun` CI job): a read of 0 bytes ends the reader. Dropping the
+    /// tasks points the descriptor at `/dev/null`, which reads 0 at once and never blocks, so
+    /// a reader still awake then read on forever without yielding: its abort never took effect,
+    /// and the runtime's shutdown waited for it. The runtime is shut down in the background
+    /// here, so a reader that spins fails the test instead of hanging it.
+    #[test]
+    fn a_reader_that_reads_end_of_file_stops() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let ended = rt.block_on(async {
+            let (kernel, ours) = std::os::unix::net::UnixStream::pair().unwrap();
+            let tun = Tun::from_fd("tun7", 1400, OwnedFd::from(ours)).unwrap();
+            let (device, end) = packet_device(8);
+            let _tasks = tun.pump(end).unwrap();
+            drop(kernel);
+            let mut outgoing = device.outgoing().lock().await;
+            tokio::time::timeout(Duration::from_secs(5), outgoing.recv()).await
+        });
+        rt.shutdown_background();
+        assert!(matches!(ended, Ok(None)), "the reader ended: {ended:?}");
+    }
+
     /// The real device's name and the right to attach it, or `None` (the test skips) without
     /// `CHISEL_TEST_TUN`.
     async fn real_tun() -> Option<(String, tokio::sync::MutexGuard<'static, ()>)> {
