@@ -11,7 +11,9 @@ use chisel_app::typescript;
 const WRITE: &str = "CHISEL_WRITE_GENERATED";
 
 fn repo(path: &str) -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..").join(path)
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join(path)
 }
 
 /// The checked-in file at `path` is `want`, byte for byte; with `CHISEL_WRITE_GENERATED` set,

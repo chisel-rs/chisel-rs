@@ -5,8 +5,7 @@
 use std::collections::BTreeSet;
 
 use chisel_app::api::{
-    self, ApiError, Command, ErrorCode, Event, EventKind, Reply, Request, Response,
-    decode_request,
+    self, ApiError, Command, ErrorCode, Event, EventKind, Reply, Request, Response, decode_request,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -23,7 +22,12 @@ fn cases(section: &str) -> Vec<(String, Value)> {
         .as_array()
         .unwrap_or_else(|| panic!("no section {section:?}"))
         .iter()
-        .map(|case| (case["name"].as_str().unwrap().to_owned(), case["json"].clone()))
+        .map(|case| {
+            (
+                case["name"].as_str().unwrap().to_owned(),
+                case["json"].clone(),
+            )
+        })
         .collect()
 }
 
@@ -32,7 +36,11 @@ fn round_trips<T: DeserializeOwned + Serialize>(section: &str) {
     for (name, json) in cases(section) {
         let parsed: T = serde_json::from_value(json.clone())
             .unwrap_or_else(|e| panic!("{section} {name:?} does not parse: {e}"));
-        assert_eq!(serde_json::to_value(&parsed).unwrap(), json, "{section} {name:?}");
+        assert_eq!(
+            serde_json::to_value(&parsed).unwrap(),
+            json,
+            "{section} {name:?}"
+        );
     }
 }
 
@@ -94,7 +102,10 @@ fn requests_decode_or_are_refused_with_their_id() {
                 assert_eq!(got["v"], api::VERSION, "{name:?}");
                 assert_eq!(got["id"], case["error"]["id"], "{name:?}");
                 assert_eq!(got["error"]["code"], case["error"]["code"], "{name:?}");
-                assert!(got["error"]["text"].as_str().is_some_and(|t| !t.is_empty()), "{name:?}");
+                assert!(
+                    got["error"]["text"].as_str().is_some_and(|t| !t.is_empty()),
+                    "{name:?}"
+                );
             }
             (got, _) => panic!("{name:?}: decoded as {got:?}"),
         }
@@ -113,7 +124,10 @@ fn responses_and_events_are_stamped_with_this_version() {
     let watch = Response::ok(5, Reply::Watch);
     assert_eq!(serde_json::to_value(&watch).unwrap(), response("watch"));
     let refusal = Response::error(7, ApiError::new(ErrorCode::NotFound, "not found"));
-    assert_eq!(serde_json::to_value(&refusal).unwrap(), response("a refusal"));
+    assert_eq!(
+        serde_json::to_value(&refusal).unwrap(),
+        response("a refusal")
+    );
     let event: Event = serde_json::from_value(event_json("status")).unwrap();
     assert_eq!(
         serde_json::to_value(Event::new(event.event)).unwrap(),
