@@ -235,8 +235,9 @@ impl Hub {
             return Ok(current("unchanged", record(hash)));
         }
         let plan = self.plan_whole(&view.config, grant, login)?;
+        let seq = self.next_generation()?;
         let generation = Generation {
-            seq: self.store().state().high + 1,
+            seq,
             hash: hash.clone(),
             kind: Kind::Apply,
             by: login.to_owned(),
@@ -250,6 +251,13 @@ impl Hub {
             plan,
             release: Some(record(hash)),
         })))
+    }
+
+    /// The number of a generation the node makes itself: the next after the highest ever.
+    fn next_generation(&self) -> Result<u64, Refusal> {
+        let high = self.store().state().high;
+        high.checked_add(1)
+            .ok_or_else(|| Refusal::new(Code::Limit, "the node has no generation number left"))
     }
 
     /// [`Hub::commit`], and for a release part its record, written first so a release in force
