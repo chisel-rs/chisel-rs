@@ -670,7 +670,7 @@ jobs:
       - id: filter
         env:
           EVENT: ${{ github.event_name }}
-          PATHS: '["crates/**", "vendor/**", "fixtures/**", "Cargo.toml", "Cargo.lock", ".github/workflows/rust.yml", "scripts/coverage-summary", "scripts/install-pebble"]'
+          PATHS: '["crates/**", "vendor/**", "fixtures/**", "Cargo.toml", "Cargo.lock", ".github/workflows/rust.yml", "scripts/coverage-summary", "scripts/coverage-tests", "scripts/install-pebble"]'
         run: python3 scripts/ci-gate changes >> "$GITHUB_OUTPUT"
 
   coverage:
@@ -707,15 +707,7 @@ jobs:
       # report, so this step's failure only warns. The vpn and ext runs add to the same profile.
       - name: Run the tests, instrumented
         continue-on-error: true
-        run: |
-          cargo llvm-cov clean --workspace
-          status=0
-          cargo llvm-cov --no-report --workspace --no-fail-fast || status=1
-          cargo llvm-cov --no-report --no-fail-fast -p chisel-rs-client --features vpn || status=1
-          cargo llvm-cov --no-report --no-fail-fast -p chisel-rs --features ext || status=1
-          cargo llvm-cov --no-report --no-fail-fast -p chisel-rs --features vpn --test tun_fd || status=1
-          cargo llvm-cov --no-report --no-fail-fast -p chisel-rs-core -p chisel-rs-server -p chisel-rs-client -p chisel-rs-ext-example --features chisel-rs-ext-example/ext || status=1
-          exit "$status"
+        run: scripts/coverage-tests
       - name: Report (lcov, HTML)
         run: |
           mkdir -p target/coverage
