@@ -9,6 +9,7 @@
   Sign in with a certificate              --identities          chisel help certs
   Add and remove tunnels while running    --control             chisel help mappings
   Go through other servers (jump hosts)   --chain               chisel help chain
+  Push config to a fleet of nodes         chisel admin          chisel help admin
   Faster transport over UDP               --quic                chisel help quic
   Quantum-safe key exchange only          --require-pq          chisel help pq
   Find printers on an offered network     --vpn-discover        chisel help discovery

@@ -9,8 +9,9 @@ and answer the diff it would make, which changes nothing) and **apply** it as a 
 confirm window, rollback, a local freeze and local approval. It also takes a **release part**
 ([decision 0021](decisions/0021-fleet-config-distribution.md) §4): one signed header over the whole fleet,
 and only this node's view of it (below). On the admin's side, a **fleet file** pins the nodes and a
-**topology** maps them from what each describes (below). Push from the admin's side, the release tooling,
-stores and the GUI follow.
+**topology** maps them from what each describes, and **`chisel admin`** plans, pushes (in waves, guarded
+by drift), rolls back, adopts and watches, from the CLI or a local control socket (below). The release
+tooling, stores and the GUI follow.
 
 ## Turning it on
 
@@ -345,7 +346,99 @@ never adds trust:
 - the same or an overlapping network on two nodes is a **conflict**. A node already refuses an overlap
   of its own; the map is where an overlap across nodes shows.
 
-The admin's client that asks the nodes (with `chisel admin`) comes with config push (crs-rdqf.6).
+## chisel admin
+
+The admin's side, from one machine: the fleet file, the admin's key (an unencrypted OpenSSH ed25519 key,
+private to its owner; it signs in to the nodes and signs their bundles) and the extension domain. It is a
+chisel-rs extension, so it needs `--extended`; without it, `chisel admin` is a usage error.
+
+```bash
+chisel admin --extended --extension-domain fleet.example --fleet fleet.json --key ~/.ssh/fleet_ed25519 plan --desired desired.json --waves 1,rest
+```
+
+The **desired file** gives each node's config by its name in the fleet file, in a bundle's `config` form
+(above): `{"gw-a": {"identities": {"bob": {"mappings": {"max": 2}}}}, "lab-b": {…}}`.
+
+| Command | What it does |
+|---|---|
+| `describe [node]` | the map (nodes, networks, links, hints, conflicts), or what one node says of itself |
+| `plan --desired <file> [--waves 1,3,rest]` | signs each node's bundle on its own chain and has the node plan it: its diff, refusals, approvals and effects, its drift, and the waves a push would take. Changes nothing |
+| `push --desired <file>` | pushes in waves: `--waves`, `--stop-on-failure`, `--confirm-secs`, `--valid-for` (default 15m, at most 24h), `--repush a,b` |
+| `rollback <node>` | the node re-applies its previous generation as a new one; asked once, never retried |
+| `adopt <node> --desired <file>` | makes what the node has in force the base of the next push, and shows the config it claims against your desired one |
+| `watch [--interval 10s]` | each node's state and drift, then each change, until interrupted (1s to 1h) |
+| `serve` | serves all of the above on the `--control` socket (below) |
+
+| Flag | Meaning |
+|---|---|
+| `--fleet <file>`, `--key <file>`, `--extension-domain <domain>` | what every command but `--control` needs |
+| `--no-drift` | do not track drift |
+| `--json` | print the control socket's lines instead of text |
+| `--timeout <d>` | how long one call to a node may take (default 30s) |
+| `--ceiling <limits file>` | the ceiling a node's claimed config must fit to be adopted (default: the node defaults') |
+| `--control <path>` | the socket `serve` listens on; any other command is sent to it |
+
+**The waves.** A push takes the nodes deepest `via` first, then by name. `--waves 1,3` makes a wave of one,
+then three, then one more wave of every node left, as if `rest` were written; `plan` prints that last wave
+as `(the rest)`, so nothing is pushed in a wave you did not see.
+
+**Drift is on by default here** (off in the library): every push that goes in is recorded beside the
+fleet file (`<fleet file>.drift`), and `plan` shows each node `in-sync`, `DRIFTED` (its bundle, its own
+config, or both, changed behind you) or `unknown`. A push to a node that is not in sync is refused unless
+nothing is in force there yet, or you name it with `--repush`; `adopt` is the other way out. `--no-drift`
+records and guards nothing. A push that went in and could not be recorded (a drift file that does not
+load or cannot be written) is a `WARNING` on stderr, with `--json` too, and the push exits 3.
+
+**Adopt** shows the config the node claims as a diff against yours, path by path (`claimed -> desired`),
+and says that it is unverified: it is the node's own word, checked against `--ceiling` and the planner's
+grammar before it is recorded, and every node checks each bundle itself anyway. A rollback moves the
+bundle in force, so the node shows drifted afterwards until you adopt it or re-push it.
+
+**What reaches your terminal.** Everything a node writes (refusals, errors, report fields, its plan) is
+shown with control characters, invisible format characters and line separators as `?`, and cut to 256
+characters, in the text output and in every JSON line.
+
+**Exit codes**
+
+| Code | Meaning |
+|---|---|
+| 0 | every node did what was asked |
+| 1 | a usage error, or the admin's side could not run it: a file, the key, the socket, a name the fleet file does not pin, a bad option. No node was asked |
+| 3 | partial: some nodes did and some did not, or a push went in and was not recorded |
+| 4 | refused: no node did what was asked (each refused, was unreachable or failed) |
+
+### The control socket
+
+`chisel admin … --control <path> serve` serves the same commands as newline-delimited JSON on a Unix
+socket, so the CLI and a GUI share one implementation: `chisel admin --extended --control <path> push
+--desired desired.json` sends the request there and prints the answer as the CLI does. The socket is the
+mapping socket's ([decision 0011](decisions/0011-dynamic-mappings.md) §8): mode `0600` in a directory the
+user owns, and only peers running as its owner are answered.
+
+```json
+{"cmd": "fleet.push", "desired": {"gw-a": {…}}, "waves": "1,rest", "repush": ["gw-a"]}
+{"event": {"event": "wave", "index": 0, "nodes": ["gw-a"], "rest": false}}
+{"event": {"event": "node", "name": "gw-a", "id": "SHA256:…", "wave": 0, "outcome": {"outcome": "applied", "generation": 4, "confirmed": false}}}
+{"ok": true, "cmd": "fleet.push", "status": "ok", "result": {"order": […], "results": […], "stopped": null, "unrecorded": {}}}
+```
+
+The commands are `fleet.describe` (`node`), `fleet.plan` (`desired`, `waves`), `fleet.push` (`desired`,
+`waves`, `stop_on_failure`, `confirm_secs`, `valid_for`, `repush`), `fleet.rollback` (`node`),
+`fleet.adopt` (`node`, `desired`) and `fleet.watch` (`interval`). A reply's `status` is `ok`, `partial`
+or `refused`, as exit codes 0, 3 and 4; a request not run is `{"ok": false, "error": {"code", "text"}}`
+with `invalid` (an error of the admin's side), `bad-request`, `busy` or `timeout`. `chisel admin --json`
+prints exactly these lines.
+
+Bounds: a request line is at most 1 MiB (a longer one is refused and the connection closed); an unknown
+field or command is `bad-request`; at most four operations run at once and one push, and a request past
+either is `busy`; a request runs at most two minutes, a push its validity and an hour of confirm windows
+past it, and `watch` until its connection closes; at most 16 connections are served at once. Unix only for
+now.
+
+**Role symmetry** ([decision 0017](decisions/0017-role-symmetry.md)): the admin is neither role, a
+process of its own on the admin's machine, and a node is administered whether it is a server or a client
+that accepts sessions, as far as the admin's client reaches it (a node reached only through the session it
+holds, decision 0020, is not dialled yet).
 
 ## The fleet model
 

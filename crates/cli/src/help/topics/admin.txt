@@ -1,0 +1,42 @@
+
+  Fleet admin: plan, push and roll back config on many nodes (chisel-rs only)
+
+  What it is: from one machine, push config to the nodes of a fleet file,
+  each pinned by its host key and each checking your signed bundle itself.
+
+  Use it when: several chisel servers take policy from one admin.
+
+  On each node, grant your key admin (see docs/fleet.md for the grant):
+    chisel server --extended --extension-domain example.org \
+      --identities identities.json --admin --admin-name gw-a
+
+  Map the fleet, then plan and push each node's desired config:
+    chisel admin --extended --extension-domain example.org \
+      --fleet fleet.json --key ~/.chisel/fleet_ed25519 describe
+    chisel admin --extended --extension-domain example.org \
+      --fleet fleet.json --key ~/.chisel/fleet_ed25519 \
+      plan --desired desired.json --waves 1,rest
+    chisel admin --extended --extension-domain example.org \
+      --fleet fleet.json --key ~/.chisel/fleet_ed25519 \
+      push --desired desired.json --waves 1,rest --stop-on-failure
+
+  Drift is tracked beside the fleet file: a node changed behind you is not
+  pushed over unless you say so, or you adopt what it has:
+    chisel admin --extended --extension-domain example.org \
+      --fleet fleet.json --key ~/.chisel/fleet_ed25519 \
+      push --desired desired.json --repush gw-a
+    chisel admin --extended --extension-domain example.org \
+      --fleet fleet.json --key ~/.chisel/fleet_ed25519 \
+      adopt gw-a --desired desired.json
+    chisel admin --extended --extension-domain example.org \
+      --fleet fleet.json --key ~/.chisel/fleet_ed25519 rollback gw-a
+
+  Serve the same commands on a local socket (for a GUI, or --control):
+    chisel admin --extended --extension-domain example.org \
+      --fleet fleet.json --key ~/.chisel/fleet_ed25519 \
+      --control /tmp/admin.sock serve
+    chisel admin --extended --control /tmp/admin.sock watch --interval 30s
+
+  Exit codes: 0 done, 1 usage error or not run, 3 partial, 4 refused.
+  --json prints the socket's lines; --no-drift tracks nothing.
+
