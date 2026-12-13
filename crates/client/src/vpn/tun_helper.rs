@@ -126,3 +126,35 @@ impl Drop for TunHelper {
         let _ = self.stream.shutdown(Shutdown::Both);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What a reader returns, one call each; then the end of the stream.
+    struct Script(Vec<io::Result<usize>>);
+
+    impl Read for Script {
+        fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+            match self.0.is_empty() {
+                true => Ok(0),
+                false => self.0.remove(0),
+            }
+        }
+    }
+
+    /// crs-rqvn review: a signal interrupting the watcher's read is not the helper going.
+    #[test]
+    fn the_watch_reads_past_an_interrupt_and_ends_at_the_close() {
+        let mut stream = Script(vec![
+            Err(io::ErrorKind::Interrupted.into()),
+            Ok(3),
+            Err(io::ErrorKind::Interrupted.into()),
+        ]);
+        until_closed(&mut stream);
+        assert!(stream.0.is_empty(), "every read was made before the close");
+        let mut broken = Script(vec![Err(io::ErrorKind::ConnectionReset.into()), Ok(1)]);
+        until_closed(&mut broken);
+        assert_eq!(broken.0.len(), 1, "an error is the end");
+    }
+}
