@@ -45,6 +45,8 @@ struct FakeNode {
     refuse_plan: Option<Refusal>,
     unreachable: bool,
     hang: bool,
+    /// Holds its answer to an `apply` it has already put in force until a permit comes.
+    hold: Option<Arc<tokio::sync::Semaphore>>,
     /// Its `describe` label, and a string in its plan answer.
     label: String,
 }
@@ -71,6 +73,7 @@ impl Fake {
                     refuse_plan: None,
                     unreachable: false,
                     hang: false,
+                    hold: None,
                     label: n.to_string(),
                 };
                 (n.to_string(), node)
@@ -161,9 +164,17 @@ impl Admin for Fake {
             return Box::pin(std::future::pending());
         }
         let fake = self.clone();
+        let hold = match call {
+            Call::Apply { .. } => self.nodes.lock().unwrap()[&name].hold.clone(),
+            _ => None,
+        };
         Box::pin(async move {
             tokio::task::yield_now().await;
-            fake.handle(&name, call)
+            let answer = fake.handle(&name, call);
+            if let Some(hold) = hold {
+                let _ = hold.acquire().await.unwrap();
+            }
+            answer
         })
     }
 }
@@ -836,4 +847,51 @@ async fn a_watch_ends_when_its_peer_goes_away() {
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+}
+
+#[tokio::test]
+async fn a_push_runs_to_its_end_and_records_every_node_after_its_client_goes_away() {
+    let hold_b = Arc::new(tokio::sync::Semaphore::new(0));
+    let hold_c = Arc::new(tokio::sync::Semaphore::new(0));
+    let fake = Fake::new()
+        .with("b", |n| n.hold = Some(hold_b.clone()))
+        .with("c", |n| n.hold = Some(hold_c.clone()));
+    let s = setup(fake, true);
+    let bounds = bounds();
+    let (mut lines, mut write) = connect(&s.ops, &bounds);
+    let push = json!({"cmd": "fleet.push", "desired": desired(&NAMES), "waves": "1"});
+    send(&mut write, &push.to_string()).await;
+    for want in ["wave", "node", "wave"] {
+        let line = next(&mut lines).await.unwrap();
+        assert_eq!(line["event"]["event"], want, "{line}");
+    }
+    // b and c have the bundle in force, their answers on the way: the client hangs up (^C).
+    drop((lines, write));
+    // b's answer comes, and its line finds the client gone; then c's.
+    hold_b.add_permits(1);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    hold_c.add_permits(1);
+
+    let drift = s.ops.fleet().drift_file().unwrap();
+    let started = std::time::Instant::now();
+    for name in NAMES {
+        let applied = s.fake.nodes.lock().unwrap()[name].applied.clone();
+        assert!(applied.is_some(), "{name} applied");
+        loop {
+            let recorded = drift.get(name).unwrap().and_then(|p| p.bundle);
+            if recorded.map(|d| d.to_string()) == applied {
+                break;
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "{name} has the push in force and it was never recorded"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+    // And the push lock is free again: the next push runs.
+    let (mut lines, mut write) = connect(&s.ops, &bounds);
+    send(&mut write, r#"{"cmd":"fleet.push","desired":{"a":{}}}"#).await;
+    let first = next(&mut lines).await.unwrap();
+    assert_eq!(first["event"]["event"], "wave", "{first}");
 }
