@@ -36,3 +36,6 @@ export { sections, type Section } from "./shell/sections.ts";
 export { t, setLocale, direction, type MessageKey } from "./i18n/index.ts";
 export { apply as applyPreferences, applyLocale, fromSearch, type Preferences } from "./preferences.ts";
 export { THEMES, ROLES, themes, type ThemeName, type Role } from "./tokens/themes.ts";
+
+// The control API's types, generated from the Rust crate chisel-rs-app (crs-jnep.4).
+export type * from "./api/control.generated.ts";

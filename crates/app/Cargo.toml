@@ -1,0 +1,22 @@
+[package]
+name = "chisel-rs-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "The GUI's app core (decision 0010 §4): the typed, versioned JSON control API every shell speaks."
+# Internal to the GUI shells and the control plane (decision 0010 §4): built from this tree,
+# not published, so its API can grow without a crates.io release.
+publish = false
+
+[lib]
+name = "chisel_app"
+
+[dependencies]
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json.workspace = true
+# The frontend's TypeScript types are generated from these Rust types (decision 0010 §14), so
+# the two cannot drift; serde-compat (its default) reads the serde attributes.
+ts-rs = "12.0.1"
