@@ -1124,11 +1124,11 @@ pub(crate) async fn bare_session<S>(
     server: &ServerUrl,
     opts: Options<'_>,
     dial: impl Future<Output = Result<S, String>>,
-) -> Result<Session, String>
+) -> Result<Session, SessionError>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let (session, _ended) = connect_session(server, opts, Serves::of(&[]), dial).await?;
+    let (session, _ended) = session_over(server, opts, Serves::of(&[]), dial).await?;
     Ok(session)
 }
 
@@ -1184,6 +1184,19 @@ async fn connect_session<S>(
     serves: Serves,
     dial: impl Future<Output = Result<S, String>>,
 ) -> Result<(Handle<Handler>, Ended), String>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+{
+    Ok(session_over(server, opts, serves, dial).await?)
+}
+
+/// [`connect_session`], saying whether a failure was the host key's.
+async fn session_over<S>(
+    server: &ServerUrl,
+    opts: Options<'_>,
+    serves: Serves,
+    dial: impl Future<Output = Result<S, String>>,
+) -> Result<(Handle<Handler>, Ended), SessionError>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -1298,13 +1311,36 @@ impl Serves {
     }
 }
 
+/// Why a session could not be made, telling a refused host key apart from everything else.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SessionError {
+    /// The server's host key is not the pinned one: nothing was sent.
+    HostKey(String),
+    /// Anything else: the dial, the upgrade, the handshake or the sign-in.
+    Other(String),
+}
+
+impl From<String> for SessionError {
+    fn from(text: String) -> SessionError {
+        SessionError::Other(text)
+    }
+}
+
+impl From<SessionError> for String {
+    fn from(error: SessionError) -> String {
+        match error {
+            SessionError::HostKey(text) | SessionError::Other(text) => text,
+        }
+    }
+}
+
 /// SSH handshake and [`authenticate`], over an upgraded WebSocket.
 async fn ssh_session<S>(
     ws: S,
     opts: Options<'_>,
     serves: Serves,
     tls_group: Option<String>,
-) -> Result<(Handle<Handler>, Ended), String>
+) -> Result<(Handle<Handler>, Ended), SessionError>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -1330,15 +1366,12 @@ where
     };
     let mut session = client::connect_stream(Arc::new(ssh_config(opts.require_pq)), ws, handler)
         .await
-        .map_err(|e| {
-            log_handshake_failed(
-                log,
-                rejection
-                    .lock()
-                    .unwrap()
-                    .take()
-                    .unwrap_or_else(|| refusal_text(&e, opts.require_pq)),
-            )
+        .map_err(|e| match rejection.lock().unwrap().take() {
+            // Only the host-key check sets it: the key is not the one `--fingerprint` pins.
+            Some(refused) => SessionError::HostKey(log_handshake_failed(log, refused)),
+            None => {
+                SessionError::Other(log_handshake_failed(log, refusal_text(&e, opts.require_pq)))
+            }
         })?;
     authenticate(&mut session, opts).await?;
     let negotiated = Negotiated {

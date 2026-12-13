@@ -19,7 +19,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use chisel_core::admin::{self, MAX_FRAME, Refusal, Request, read_frame, write_frame};
+use chisel_core::admin::{self, MAX_FRAME, Refusal, Request, read_frame_within, write_frame};
 use chisel_core::extensions::{Negotiation, Offer, validate_domain};
 use chisel_core::fleet::push::{Admin, Call, CallFuture, Failure};
 use chisel_core::fleet::topology::{Describe, DescribeFuture, Route};
@@ -28,7 +28,7 @@ use russh::Channel;
 use russh::keys::PrivateKey;
 use serde_json::Value;
 
-use crate::connect::{self, Options, Session};
+use crate::connect::{self, Options, Session, SessionError};
 use crate::reload::Reloaded;
 use crate::server_url::{ServerUrl, parse_server_url};
 
@@ -206,10 +206,7 @@ impl FleetAdmin {
         write_frame(&mut stream, &body)
             .await
             .map_err(|e| Failure::Unreachable(format!("sending the request: {e}")))?;
-        let answer = read_frame(&mut stream)
-            .await
-            .map_err(|e| Failure::Unreachable(format!("reading the answer: {e}")))?
-            .ok_or_else(|| Failure::Unreachable("the node closed the channel unanswered".into()))?;
+        let answer = read_bounded(&mut stream, self.max_answer).await?;
         read_answer(request.id, &answer, self.max_answer)
     }
 
@@ -275,7 +272,9 @@ impl Offers {
     }
 }
 
-/// One request of `op`; each call has its own channel, so the id is always 1.
+/// One request of `op`. The id is always 1: each call is one fresh session, pinned, with one
+/// channel and one request on it, so no other answer can be in flight, and `read_answer`
+/// still checks the echo.
 fn request(op: &str) -> Request {
     Request {
         id: 1,
@@ -322,15 +321,32 @@ fn hops(route: &Route) -> Result<Vec<Hop<'_>>, Failure> {
         .collect()
 }
 
-/// A sign-in to hop `name` that failed: a host key other than the pin is final, anything else
-/// is worth retrying.
-fn signed_in(name: &str, error: String) -> Failure {
-    if error.contains("Invalid fingerprint") {
-        Failure::Error(format!(
-            "{name}: the host key is not the pinned fingerprint; nothing was sent ({error})"
-        ))
-    } else {
-        Failure::Unreachable(format!("{name}: {error}"))
+/// A sign-in to hop `name` that failed: a host key other than the pin (as the handshake's key
+/// check says, never as a text says) is final, anything else is worth retrying.
+fn signed_in(name: &str, error: SessionError) -> Failure {
+    match error {
+        SessionError::HostKey(text) => Failure::Error(format!(
+            "{name}: the host key is not the pinned fingerprint; nothing was sent ({text})"
+        )),
+        SessionError::Other(text) => Failure::Unreachable(format!("{name}: {text}")),
+    }
+}
+
+/// The answer's frame, at most `max` bytes: a longer one is refused at its length header, before
+/// its body is read, and is final; a stream that fails or ends is unreachable.
+async fn read_bounded<R: tokio::io::AsyncRead + Unpin>(
+    from: &mut R,
+    max: usize,
+) -> Result<Vec<u8>, Failure> {
+    match read_frame_within(from, max).await {
+        Ok(Some(body)) => Ok(body),
+        Ok(None) => Err(Failure::Unreachable(
+            "the node closed the channel unanswered".into(),
+        )),
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => Err(Failure::Error(format!(
+            "an answer over the {max} bytes this client reads: {e}"
+        ))),
+        Err(e) => Err(Failure::Unreachable(format!("reading the answer: {e}"))),
     }
 }
 

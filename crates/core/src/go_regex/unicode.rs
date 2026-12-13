@@ -70,6 +70,17 @@ fn tables(name: &str) -> Option<(Table, Table, bool)> {
     Some((table, fold, false))
 }
 
+/// Whether `c` is in the general category `category` (`Cf`, `Zl`, ...) of the generated
+/// tables; `false` for a name they do not have.
+pub(crate) fn in_category(category: &str, c: char) -> bool {
+    let c = u32::from(c);
+    named(&CATEGORIES, |n| n == category).is_some_and(|(table, _)| {
+        table
+            .iter()
+            .any(|&(lo, hi, stride)| (lo..=hi).contains(&c) && (c - lo) % stride == 0)
+    })
+}
+
 /// The table and fold table of the first entry of `tables` whose name
 /// satisfies `is`.
 fn named(tables: &[(&str, Table, Table)], is: impl Fn(&str) -> bool) -> Option<(Table, Table)> {

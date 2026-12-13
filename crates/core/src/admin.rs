@@ -193,6 +193,16 @@ impl Refusal {
 /// The next frame's body; `None` at the end of the stream. A frame over [`MAX_FRAME`] is an
 /// error, and nothing after it can be read.
 pub async fn read_frame<R: AsyncRead + Unpin>(from: &mut R) -> io::Result<Option<Vec<u8>>> {
+    read_frame_within(from, MAX_FRAME).await
+}
+
+/// [`read_frame`] with a frame of at most `max` bytes (never more than [`MAX_FRAME`]): a longer
+/// one is refused at its length, before its body is read, as `InvalidData`.
+pub async fn read_frame_within<R: AsyncRead + Unpin>(
+    from: &mut R,
+    max: usize,
+) -> io::Result<Option<Vec<u8>>> {
+    let max = max.min(MAX_FRAME);
     let mut length = [0; 4];
     match from.read_exact(&mut length).await {
         Ok(_) => {}
@@ -200,11 +210,12 @@ pub async fn read_frame<R: AsyncRead + Unpin>(from: &mut R) -> io::Result<Option
         Err(e) => return Err(e),
     }
     let length = u32::from_be_bytes(length) as usize;
-    if length > MAX_FRAME {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "frame over 1 MiB",
-        ));
+    if length > max {
+        let text = match max {
+            MAX_FRAME => "frame over 1 MiB".to_owned(),
+            _ => format!("a frame of {length} bytes, over {max}"),
+        };
+        return Err(io::Error::new(io::ErrorKind::InvalidData, text));
     }
     let mut body = vec![0; length];
     from.read_exact(&mut body).await?;
