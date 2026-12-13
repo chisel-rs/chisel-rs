@@ -8,6 +8,7 @@
 mod sshsig;
 
 use chisel_core::fleet::bundle::{self, Bundle, Error, MAX_SIGNATURES};
+use chisel_core::fleet::canonical;
 use chisel_core::fleet::release::{
     self, Accepted, Change, Digest, Expect, Header, MAX_PROOF, Own, Part, Rollout, Side, Step, View,
 };
@@ -44,12 +45,16 @@ fn digest(v: &Value) -> Digest {
 }
 
 fn salt(v: &Value) -> [u8; 32] {
-    let hex = text(v);
-    let mut salt = [0u8; 32];
-    for (i, byte) in salt.iter_mut().enumerate() {
-        *byte = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).unwrap();
-    }
-    salt
+    Digest::parse(&format!("sha256:{}", text(v)))
+        .expect("64 lowercase hex digits")
+        .0
+}
+
+/// A salt of its own for each `label`, derived rather than written out.
+fn salt_of(label: &str) -> [u8; 32] {
+    Digest::parse(&canonical::digest(label.as_bytes()))
+        .unwrap()
+        .0
 }
 
 fn object(v: &Value) -> Map<String, Value> {
@@ -144,7 +149,7 @@ fn own(node: &str, net: &str, salt: u8) -> Own {
             target: node.into(),
             config: object(&json!({"vpn": {"allow": [net]}})),
         },
-        salt: [salt; 32],
+        salt: salt_of(&format!("{node} {salt}")),
         rollout: Rollout {
             wave: 0,
             not_before: time("2026-12-12T10:00:00Z"),

@@ -1279,12 +1279,12 @@ fn release_parts(number: u64, config: &Value, signers: &[&TestKey]) -> (String, 
     let owns = [
         Own {
             view: view(config),
-            salt: [7; 32],
+            salt: salt_of("this node"),
             rollout: rollout.clone(),
         },
         Own {
             view: neighbour,
-            salt: [9; 32],
+            salt: salt_of("its neighbour"),
             rollout,
         },
     ];
@@ -1574,6 +1574,14 @@ async fn a_node_out_of_generation_numbers_refuses_a_rollback() {
     let reply = admin.call(json!({"id": 5, "op": "rollback"})).await;
     assert_eq!(reply["error"]["Code"], "limit", "{reply}");
     assert_eq!(bob_max(&node.ids), Some(2));
+}
+
+/// A salt of its own for each `label`, derived rather than written out.
+fn salt_of(label: &str) -> [u8; 32] {
+    use chisel_core::fleet::{canonical, release::Digest};
+    Digest::parse(&canonical::digest(label.as_bytes()))
+        .unwrap()
+        .0
 }
 
 /// The release this node accepted last, as its store keeps it.
