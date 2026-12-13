@@ -44,6 +44,10 @@ jiff = "1.1.0"
 # Reads the SANs and public key of a verified client certificate (identities `certs`).
 x509-parser = "0.18.1"
 
+# O_NOFOLLOW and O_NONBLOCK for reading fleet-model files (already in the tree).
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 # Go's US-English OS error text on Windows (errno).
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, features = ["Win32_System_Diagnostics_Debug"] }

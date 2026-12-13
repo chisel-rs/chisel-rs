@@ -16,12 +16,17 @@ pub struct Index {
     groups: BTreeMap<String, BTreeSet<String>>,
     labels: BTreeMap<String, BTreeSet<String>>,
     neighbours: BTreeMap<String, BTreeSet<String>>,
+    /// The model's bounds, for reading a selector as the model was read.
+    bounds: Bounds,
 }
 
 impl Index {
     /// Indexes `model`.
     pub fn new(model: &Model) -> Index {
-        let mut index = Index::default();
+        let mut index = Index {
+            bounds: model.bounds().clone(),
+            ..Index::default()
+        };
         for (name, node) in model.nodes() {
             index.nodes.insert(name.clone());
             index.by_id.insert(node.fingerprint.clone(), name.clone());
@@ -68,7 +73,7 @@ impl Index {
 
     /// The names of the nodes the selector text covers.
     pub fn select(&self, text: &str) -> Result<BTreeSet<String>, String> {
-        Ok(self.resolve(&Selector::parse(text, &Bounds::default())?))
+        Ok(self.resolve(&Selector::parse(text, &self.bounds)?))
     }
 
     /// The union of what `selectors` cover; a selector that does not parse covers nothing (the

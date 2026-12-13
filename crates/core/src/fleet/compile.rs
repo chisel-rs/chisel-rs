@@ -82,7 +82,7 @@ fn compile_checked(model: &Model) -> Result<Compiled, String> {
     let index = Index::new(model);
     for (name, relation) in model.relations() {
         for text in relation.selectors() {
-            let selector = Selector::parse(text, &Default::default())?;
+            let selector = Selector::parse(text, model.bounds())?;
             if index.resolve(&selector).is_empty() {
                 return Err(format!(
                     "relations/{name}.json: selector '{text}' covers no node"
@@ -124,6 +124,18 @@ fn compile_checked(model: &Model) -> Result<Compiled, String> {
         }
         if let Some(patch) = &node.overrides {
             config = merge_patch(&config, &Value::Object(patch.clone()));
+            // The neighbour rule holds for the whole view: an override may change what a
+            // relation gives a peer, never name a node no relation connects.
+            let connected = entries.get(name);
+            let named = config.get("identities").and_then(Value::as_object);
+            for peer in named.into_iter().flat_map(Map::keys) {
+                if !connected.is_some_and(|peers| peers.contains_key(peer)) {
+                    return Err(format!(
+                        "nodes/{name}.json: the override names identity '{peer}', which no \
+                         relation connects to this node"
+                    ));
+                }
+            }
         }
         check_schema(&config)
             .map_err(|e| format!("nodes/{name}.json: the view is not pushable: {e}"))?;

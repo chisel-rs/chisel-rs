@@ -13,7 +13,8 @@ expected views below and run the script.
 The tree hash, as the model's normal form defines it:
   tree  = {<path>: <the file's JSON value>} over every model file, with the fleet file's inline
           nodes moved to nodes/<name>.json, so a fleet file and the same nodes in a directory
-          are one model
+          are one model; lists that are sets (labels, from, to, remotes, networks) sorted
+          without repeats, and an empty group file left out
   hash  = "sha256:" + hex(SHA-256(canonical({"format": 1, "tree": tree})))
 """
 
@@ -43,6 +44,12 @@ def tree(model):
     files = {}
     for path in sorted(model.rglob("*.json")):
         files[path.relative_to(model).as_posix()] = json.loads(path.read_text())
+    for path, value in list(files.items()):
+        for key in ("labels", "from", "to", "remotes", "networks"):
+            if isinstance(value.get(key), list):
+                value[key] = sorted(set(value[key]))
+        if path.startswith("groups/") and value == {}:
+            del files[path]
     head = files.pop("fleet.json")
     for name, node in head.pop("nodes", {}).items():
         files[f"nodes/{name}.json"] = node

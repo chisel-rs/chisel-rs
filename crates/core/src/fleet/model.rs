@@ -221,6 +221,7 @@ pub struct Model {
     pub(crate) networks: BTreeMap<String, Network>,
     pub(crate) relations: BTreeMap<String, Relation>,
     pub(crate) rollout: Option<String>,
+    pub(crate) bounds: Bounds,
 }
 
 #[derive(Deserialize)]
@@ -278,6 +279,7 @@ impl Model {
             networks: BTreeMap::new(),
             relations: BTreeMap::new(),
             rollout: None,
+            bounds: bounds.clone(),
         };
         for (path, bytes) in files {
             let segments = check_path(path)?;
@@ -315,7 +317,11 @@ impl Model {
                     names.push(stem(path, file)?);
                     let group = names.join("/");
                     check_group(&group, bounds).map_err(|e| format!("{path}: {e}"))?;
-                    model.groups.insert(group, typed(path, value)?);
+                    let settings: Group = typed(path, value)?;
+                    // An empty group file says nothing a missing one does not.
+                    if settings != Group::default() {
+                        model.groups.insert(group, settings);
+                    }
                 }
                 _ => return Err(format!("{path}: not a file of a fleet model")),
             }
@@ -338,8 +344,37 @@ impl Model {
             };
             model.nodes.insert(name, node);
         }
+        // Bounds hold on what the files say, before repeats are folded away.
         model.check(bounds)?;
+        model.normalise();
+        no_case_collisions(model.tree().keys())?;
         Ok(model)
+    }
+
+    /// The normal form's lists that are sets (labels, selectors, remotes, networks), sorted
+    /// and without repeats, so their order in a file changes neither the hash nor a view.
+    /// Policy lists keep their order: a refusal names its rule by position.
+    fn normalise(&mut self) {
+        fn set(list: &mut Vec<String>) {
+            list.sort();
+            list.dedup();
+        }
+        for node in self.nodes.values_mut() {
+            node.labels.sort();
+        }
+        for relation in self.relations.values_mut() {
+            match relation {
+                Relation::Link { from, to, remotes } => {
+                    set(from);
+                    set(to);
+                    set(remotes);
+                }
+                Relation::Reach { from, networks } => {
+                    set(from);
+                    set(networks);
+                }
+            }
+        }
     }
 
     fn check(&self, bounds: &Bounds) -> Result<(), String> {
@@ -446,6 +481,11 @@ impl Model {
     /// The rollout defaults' waves, `1,3,rest`, if the model sets them.
     pub fn rollout(&self) -> Option<&str> {
         self.rollout.as_deref()
+    }
+
+    /// The bounds the model was read within, which every later reading of it keeps.
+    pub fn bounds(&self) -> &Bounds {
+        &self.bounds
     }
 
     /// The fleet file the model contains (0015 §3): every node with its pin and route, as the
@@ -561,6 +601,32 @@ fn typed<T: DeserializeOwned>(path: &str, value: Value) -> Result<T, String> {
     serde_json::from_value(value).map_err(|e| format!("{path}: {e}"))
 }
 
+/// Refuses two paths, or two directories on them, that differ only in case: a case-insensitive
+/// file system (macOS, Windows) keeps one of them and silently loses the other.
+fn no_case_collisions<'a>(paths: impl Iterator<Item = &'a String>) -> Result<(), String> {
+    let mut seen: BTreeMap<String, &str> = BTreeMap::new();
+    for path in paths {
+        let ends = path.match_indices('/').map(|(i, _)| i).chain([path.len()]);
+        for end in ends {
+            let prefix = &path[..end];
+            let folded = prefix.to_ascii_lowercase();
+            match seen.get(&folded) {
+                Some(other) if *other != prefix => {
+                    return Err(format!(
+                        "{other} and {prefix} differ only in case, which a case-insensitive \
+                         file system cannot keep apart"
+                    ));
+                }
+                Some(_) => {}
+                None => {
+                    seen.insert(folded, prefix);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// The segments of a relative path inside the root, refusing anything that could leave it.
 fn check_path(path: &str) -> Result<Vec<&str>, String> {
     let segments: Vec<&str> = path.split('/').collect();
@@ -632,17 +698,19 @@ fn no_private_key(value: &Value) -> Result<(), String> {
 /// Every file of the model at `path`, by relative path: a directory walked without following a
 /// symlink, or a fleet file alone as `fleet.json`.
 fn read_tree(path: &Path, bounds: &Bounds) -> Result<BTreeMap<String, Vec<u8>>, String> {
-    let meta = std::fs::metadata(path).map_err(|e| format!("model {}: {e}", path.display()))?;
+    // The root is the operator's own choice, so a link to it is resolved; nothing under it is.
+    let root = std::fs::canonicalize(path).map_err(|e| format!("model {}: {e}", path.display()))?;
+    let meta = std::fs::metadata(&root).map_err(|e| format!("model {}: {e}", path.display()))?;
     let mut files = BTreeMap::new();
     if meta.is_file() {
         files.insert(
             "fleet.json".to_owned(),
-            read_file(path, "fleet.json", bounds)?,
+            read_file(&root, "fleet.json", bounds)?,
         );
         return Ok(files);
     }
     let mut total = 0;
-    walk(path, "", bounds, &mut files, &mut total)?;
+    walk(&root, "", bounds, &mut files, &mut total)?;
     Ok(files)
 }
 
@@ -701,9 +769,29 @@ fn walk(
     Ok(())
 }
 
-/// Reads at most one byte past the bound, so a huge file costs no more than that.
+/// Reads one regular file, at most one byte past the bound, so a huge file costs no more than
+/// that. The open itself refuses a symlink and never blocks (a FIFO swapped in after the walk
+/// looked), and what was opened must be a regular file with one link: a hard link would bring
+/// in a file from outside the model.
 fn read_file(at: &Path, path: &str, bounds: &Bounds) -> Result<Vec<u8>, String> {
-    let file = std::fs::File::open(at).map_err(|e| format!("{path}: {e}"))?;
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(
+        &mut options,
+        libc::O_NOFOLLOW | libc::O_NONBLOCK,
+    );
+    let file = options.open(at).map_err(|e| format!("{path}: {e}"))?;
+    let meta = file.metadata().map_err(|e| format!("{path}: {e}"))?;
+    if !meta.is_file() {
+        return Err(format!("{path}: not a regular file"));
+    }
+    #[cfg(unix)]
+    if std::os::unix::fs::MetadataExt::nlink(&meta) > 1 {
+        return Err(format!(
+            "{path}: a hard link, which a model does not follow"
+        ));
+    }
     let mut bytes = Vec::new();
     file.take(bounds.max_file_bytes as u64 + 1)
         .read_to_end(&mut bytes)
@@ -718,8 +806,11 @@ fn read_file(at: &Path, path: &str, bounds: &Bounds) -> Result<Vec<u8>, String> 
 /// or reading content; hidden entries are left out as the loader leaves them out.
 type TreeStamp = Option<Vec<(PathBuf, Option<FileStamp>)>>;
 
-fn tree_stamp(path: &Path, limit: usize) -> TreeStamp {
-    fn walk(dir: &Path, out: &mut Vec<(PathBuf, Option<FileStamp>)>, limit: usize) {
+fn tree_stamp(path: &Path, bounds: &Bounds) -> TreeStamp {
+    type Out = Vec<(PathBuf, Option<FileStamp>)>;
+    // As deep as the loader goes (`walk`), and as many entries as it reads.
+    let (limit, deepest) = (bounds.max_files, bounds.max_group_depth + 1);
+    fn walk(dir: &Path, depth: usize, out: &mut Out, limit: usize, deepest: usize) {
         let Ok(entries) = std::fs::read_dir(dir) else {
             return;
         };
@@ -736,15 +827,15 @@ fn tree_stamp(path: &Path, limit: usize) -> TreeStamp {
             let stamp = file_stamp(&at);
             let is_dir = std::fs::symlink_metadata(&at).is_ok_and(|m| m.is_dir());
             out.push((at.clone(), stamp));
-            if is_dir {
-                walk(&at, out, limit);
+            if is_dir && depth + 1 < deepest {
+                walk(&at, depth + 1, out, limit, deepest);
             }
         }
     }
     let meta = std::fs::metadata(path).ok()?;
     let mut out = vec![(path.to_path_buf(), file_stamp(path))];
     if meta.is_dir() {
-        walk(path, &mut out, limit);
+        walk(path, 0, &mut out, limit, deepest);
     }
     Some(out)
 }
@@ -768,7 +859,7 @@ impl Workspace {
     pub fn load(path: impl AsRef<Path>) -> Result<Workspace, String> {
         let path = path.as_ref().to_path_buf();
         let bounds = Bounds::default();
-        let loaded = tree_stamp(&path, bounds.max_files);
+        let loaded = tree_stamp(&path, &bounds);
         let model = Model::load_with(&path, &bounds)?;
         Ok(Workspace {
             path,
@@ -797,8 +888,8 @@ impl Workspace {
         on_reload: impl Fn(Result<(), String>) + Send + 'static,
     ) -> impl Future<Output = ()> + Send + 'static {
         let workspace = self.clone();
-        let (path, limit) = (self.path.clone(), self.bounds.max_files);
-        let stamp = move || tree_stamp(&path, limit);
+        let (path, bounds) = (self.path.clone(), self.bounds.clone());
+        let stamp = move || tree_stamp(&path, &bounds);
         watch_since(TREE_POLL, stamp, self.loaded.clone(), move || {
             on_reload(workspace.reload())
         })
