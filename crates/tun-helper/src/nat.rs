@@ -357,23 +357,24 @@ impl Host {
         let mut inner = self.lock();
         let mine = |c: &u64, name: &str| *c == conn && tun.is_none_or(|t| name == t);
         let before = inner.entries.len() + inner.forwarded.len();
-        let mut stuck = Vec::new();
-        for (c, name) in inner.forwarded.iter().filter(|(c, n)| mine(c, n)) {
+        let mut stuck = false;
+        inner.forwarded.retain(|(c, name)| {
+            if !mine(c, name) {
+                return true;
+            }
             match backend.set_forwarding(name, false) {
                 Err(e) if !gone(&e) => {
                     eprintln!(
                         "chisel-tun-helper: {name}: forwarding stays on ({e}); its drop stays"
                     );
-                    stuck.push((*c, name.clone()));
+                    stuck = true;
+                    true
                 }
-                _ => {}
+                _ => false,
             }
-        }
-        inner
-            .forwarded
-            .retain(|(c, n)| !mine(c, n) || stuck.contains(&(*c, n.clone())));
+        });
         inner.entries.retain(|(c, e)| !mine(c, &e.tun));
-        if inner.entries.len() + inner.forwarded.len() != before || !stuck.is_empty() {
+        if inner.entries.len() + inner.forwarded.len() != before || stuck {
             self.settle(&mut inner, backend);
         }
     }
