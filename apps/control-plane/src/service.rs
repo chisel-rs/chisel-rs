@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -20,7 +20,7 @@ use crate::control::{self, Published};
 use crate::data::{Sqlite, Storage};
 use crate::guards;
 use crate::ids::{SessionId, TenantId, secret, sha256_hex};
-use crate::limits::{self, Group, Kind, Limited, Limiter, Limits, Subject};
+use crate::limits::{self, Address, Kind, Limited, Limiter, Limits, Subject};
 use crate::pending::Pending;
 
 /// How a service runs.
@@ -103,7 +103,7 @@ impl Inner {
     }
 
     /// The client a request is from: its socket's peer, or what a trusted proxy says.
-    pub fn client_address(&self, extensions: &Extensions, headers: &HeaderMap) -> Option<IpAddr> {
+    pub fn client_address(&self, extensions: &Extensions, headers: &HeaderMap) -> Option<Address> {
         let peer = extensions
             .get::<ConnectInfo<SocketAddr>>()
             .map(|c| c.0.ip());
@@ -111,7 +111,7 @@ impl Inner {
     }
 
     /// The client of a request's head.
-    pub fn client_of(&self, parts: &Parts) -> Option<IpAddr> {
+    pub fn client_of(&self, parts: &Parts) -> Option<Address> {
         self.client_address(&parts.extensions, &parts.headers)
     }
 
@@ -284,7 +284,7 @@ async fn by_address(
     next: Next,
 ) -> Response {
     let client = inner.client_address(request.extensions(), request.headers());
-    match inner.take(kind, Subject::Address(Group::of(client))) {
+    match inner.take(kind, Subject::Address(Address::group(client.as_ref()))) {
         Ok(()) => next.run(request).await,
         Err(refusal) => refusal.into_response(),
     }

@@ -223,12 +223,19 @@ mod tests {
     }
 
     #[test]
+    fn a_tenants_request_rate_leaves_room_for_several_dashboards() {
+        assert_eq!(Limits::default().tenant_api, Rate::new(1200, 1800));
+    }
+
+    #[test]
     fn a_bad_limit_is_refused() {
         for bad in [
             &["--limit", "nothing=1/1"][..],
             &["--limit", "sign-in=0/1"],
             &["--limit", "sign-in"],
             &["--trusted-proxy", "10.0.0.0/40"],
+            &["--trusted-proxy", "0.0.0.0/0"],
+            &["--trusted-proxy", "::/0"],
             &["--max-body", "lots"],
         ] {
             assert!(args(bad).is_err(), "{bad:?} was taken");

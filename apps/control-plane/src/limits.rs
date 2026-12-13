@@ -92,13 +92,17 @@ pub enum Kind {
     Events,
     /// The same, by the session's tenant.
     TenantEvents,
+    /// Credentials that find no session (a bearer token, a session or pending cookie, or none
+    /// where one is needed), by address, counted before the lookup.
+    Credentials,
     /// Every signed-in REST request and `POST /api/v1/control`, by tenant (not yet the
     /// messages on an open event socket).
     TenantApi,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 7] = [
+    pub const ALL: [Kind; 8] = [
+        Kind::Credentials,
         Kind::SignIn,
         Kind::TenantSignIn,
         Kind::Codes,
@@ -118,6 +122,7 @@ impl Kind {
             Kind::Events => "events",
             Kind::TenantEvents => "tenant-events",
             Kind::TenantApi => "tenant-api",
+            Kind::Credentials => "credentials",
         }
     }
 
@@ -190,17 +195,47 @@ fn canonical(address: IpAddr) -> IpAddr {
     }
 }
 
+/// A client's address: an IP address, or a forwarded entry that is none, kept as at most
+/// [`MAX_UNPARSED`] printable characters.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Address {
+    Ip(IpAddr),
+    Unparsed(String),
+}
+
+/// The longest unparsed forwarded entry kept.
+pub const MAX_UNPARSED: usize = 64;
+
+impl fmt::Display for Address {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Address::Ip(ip) => write!(f, "{ip}"),
+            Address::Unparsed(text) => write!(f, "{text}"),
+        }
+    }
+}
+
+impl Address {
+    /// The bucket group of a client, or of none.
+    pub fn group(address: Option<&Address>) -> Group {
+        match address {
+            Some(Address::Ip(ip)) => Group::of(Some(*ip)),
+            _ => Group::Unknown,
+        }
+    }
+}
+
 /// The client a request is from: the socket's `peer`, or, when the peer is a trusted proxy, the
 /// right-most `X-Forwarded-For` entry that is not one. `None` without a peer.
 pub fn client_address(
     peer: Option<IpAddr>,
     headers: &HeaderMap,
     trusted: &[Cidr],
-) -> Option<IpAddr> {
+) -> Option<Address> {
     let peer = canonical(peer?);
     let is_trusted = |a: IpAddr| trusted.iter().any(|c| c.contains(a));
     if !is_trusted(peer) {
-        return Some(peer);
+        return Some(Address::Ip(peer));
     }
     let forwarded = headers
         .get_all("x-forwarded-for")
@@ -221,7 +256,7 @@ pub fn client_address(
             break;
         }
     }
-    Some(client)
+    Some(Address::Ip(client))
 }
 
 /// The addresses one bucket covers: an IPv4 address, or an IPv6 /64.
@@ -234,6 +269,11 @@ pub enum Group {
 }
 
 impl Group {
+    /// The group the waiting room counts by.
+    pub fn room(self) -> Group {
+        self
+    }
+
     pub fn of(address: Option<IpAddr>) -> Group {
         match address.map(canonical) {
             Some(IpAddr::V4(a)) => Group::V4(a.to_bits()),
@@ -264,6 +304,7 @@ pub struct Limits {
     pub events: Rate,
     pub tenant_events: Rate,
     pub tenant_api: Rate,
+    pub credentials: Rate,
     /// The most buckets held at once.
     pub buckets: usize,
     /// The most challenges, and the most browser requests, waiting at once.
@@ -289,6 +330,7 @@ impl Default for Limits {
             events: Rate::new(20, 30),
             tenant_events: Rate::new(100, 120),
             tenant_api: Rate::new(600, 600),
+            credentials: Rate::new(30, 30),
             buckets: 65_536,
             pending: 10_000,
             pending_per_address: 32,
@@ -308,6 +350,7 @@ impl Limits {
             Kind::Events => self.events,
             Kind::TenantEvents => self.tenant_events,
             Kind::TenantApi => self.tenant_api,
+            Kind::Credentials => self.credentials,
         }
     }
 
@@ -320,6 +363,7 @@ impl Limits {
             Kind::Events => &mut self.events,
             Kind::TenantEvents => &mut self.tenant_events,
             Kind::TenantApi => &mut self.tenant_api,
+            Kind::Credentials => &mut self.credentials,
         }
     }
 
@@ -547,17 +591,18 @@ mod tests {
         let outsider: IpAddr = "192.0.2.1".parse().unwrap();
         assert_eq!(
             client_address(Some(outsider), &headers, &trusted),
-            Some(outsider)
+            Some(Address::Ip(outsider))
         );
-        assert_eq!(client_address(Some(proxy), &headers, &[]), Some(proxy));
+        assert_eq!(
+            client_address(Some(proxy), &headers, &[]),
+            Some(Address::Ip(proxy))
+        );
         // The right-most address the trusted chain did not add; the left-most is the client's
         // own word.
         assert_eq!(
             client_address(Some(proxy), &headers, &trusted),
-            Some("203.0.113.9".parse().unwrap())
+            Some(Address::Ip("203.0.113.9".parse().unwrap()))
         );
-        headers.insert("x-forwarded-for", "nonsense".parse().unwrap());
-        assert_eq!(client_address(Some(proxy), &headers, &trusted), Some(proxy));
     }
 
     #[test]
@@ -570,10 +615,89 @@ mod tests {
         assert!(!net.contains("2001:db9::1".parse().unwrap()));
         assert!("10.0.0.0/33".parse::<Cidr>().is_err());
         assert!(
-            "0.0.0.0/0"
+            "10.0.0.0/8"
                 .parse::<Cidr>()
                 .unwrap()
-                .contains("192.0.2.1".parse().unwrap())
+                .contains("10.200.0.1".parse().unwrap())
         );
+    }
+
+    #[test]
+    fn a_trusted_proxy_network_is_never_broader_than_slash_8_or_slash_32() {
+        for bad in [
+            "0.0.0.0/0",
+            "::/0",
+            "10.0.0.0/7",
+            "2001::/31",
+            "::ffff:0.0.0.0/95",
+        ] {
+            assert!(bad.parse::<Cidr>().is_err(), "{bad} was taken");
+        }
+        for good in ["10.0.0.0/8", "2001:db8::/32", "192.0.2.7", "::1"] {
+            assert!(good.parse::<Cidr>().is_ok(), "{good} was refused");
+        }
+        // A mapped IPv4 network is that IPv4 network.
+        let mapped: Cidr = "::ffff:10.0.0.0/104".parse().unwrap();
+        assert_eq!(mapped, "10.0.0.0/8".parse().unwrap());
+        assert!(mapped.contains("::ffff:10.1.2.3".parse().unwrap()));
+        assert!(!mapped.contains("11.0.0.1".parse().unwrap()));
+    }
+
+    fn forwarded(entry: &str) -> Option<Address> {
+        let proxy: IpAddr = "10.0.0.5".parse().unwrap();
+        let trusted = ["10.0.0.0/24".parse::<Cidr>().unwrap()];
+        let mut headers = HeaderMap::new();
+        headers.insert("x-forwarded-for", entry.parse().unwrap());
+        client_address(Some(proxy), &headers, &trusted)
+    }
+
+    #[test]
+    fn forwarded_entries_with_ports_brackets_and_zones_are_addresses() {
+        for (entry, want) in [
+            ("203.0.113.9:4711", "203.0.113.9"),
+            ("[2001:db8::7]", "2001:db8::7"),
+            ("[2001:db8::7]:443", "2001:db8::7"),
+            ("2001:db8::7", "2001:db8::7"),
+            ("fe80::1%eth0", "fe80::1"),
+            ("[fe80::1%eth0]:80", "fe80::1"),
+            ("[::ffff:192.0.2.1]:80", "192.0.2.1"),
+        ] {
+            assert_eq!(
+                forwarded(entry),
+                Some(Address::Ip(want.parse().unwrap())),
+                "{entry}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_unparseable_forwarded_entry_is_a_client_of_its_own_never_the_proxy() {
+        let unknown = forwarded("unknown").unwrap();
+        assert_eq!(unknown, Address::Unparsed("unknown".into()));
+        let proxy = Address::Ip("10.0.0.5".parse().unwrap());
+        assert_ne!(Address::group(Some(&unknown)), Address::group(Some(&proxy)));
+        assert_ne!(
+            Address::group(Some(&unknown)),
+            Address::group(forwarded("_hidden").as_ref())
+        );
+        assert_eq!(
+            Address::group(Some(&unknown)),
+            Address::group(forwarded("unknown").as_ref())
+        );
+        let Some(Address::Unparsed(long)) = forwarded(&"x\u{7f}".repeat(200)) else {
+            panic!("an unparsed entry");
+        };
+        assert!(long.len() <= MAX_UNPARSED, "{} characters kept", long.len());
+    }
+
+    #[test]
+    fn the_waiting_room_counts_ipv6_by_its_slash_48() {
+        let group = |a: &str| Group::of(Some(a.parse().unwrap()));
+        let (a, b) = (group("2001:db8:1:2::1"), group("2001:db8:1:ff::1"));
+        assert_ne!(a, b, "the buckets count by /64");
+        assert_eq!(a.room(), b.room());
+        assert_ne!(a.room(), group("2001:db8:2::1").room());
+        assert_eq!(group("192.0.2.1").room(), group("192.0.2.1"));
+        assert_ne!(group("192.0.2.1").room(), group("192.0.2.2").room());
     }
 }

@@ -318,4 +318,36 @@ mod tests {
         }
         assert!(p.by_secret(&real, 0).is_some());
     }
+
+    #[test]
+    fn a_full_room_of_single_entries_pushes_out_the_newest_not_the_oldest() {
+        let mut p = Pending::new(10, 3);
+        let real = p.add_challenge(challenge(1, 0), 0);
+        for n in 0..50 {
+            p.add_challenge(challenge(1000 + n, u64::from(1 + n)), u64::from(1 + n));
+            assert!(p.challenges.len() <= 10);
+        }
+        assert!(
+            p.take_challenge(&real, 51).is_some(),
+            "a spray of one entry per address pushed out the oldest, real, challenge"
+        );
+    }
+
+    #[test]
+    fn a_slash_48_spray_counts_as_one_source() {
+        let mut p = Pending::new(10, 3);
+        let real = p.add_challenge(challenge(1, 0), 0);
+        let slash_48: u64 = 0x2001_0db8_0001_0000;
+        for n in 0..100u64 {
+            let mut c = challenge(0, 1 + n);
+            c.source = Group::V6(slash_48 + n);
+            p.add_challenge(c, 1 + n);
+        }
+        assert!(
+            p.challenges.len() <= 4,
+            "one /48 holds {} challenges",
+            p.challenges.len() - 1
+        );
+        assert!(p.take_challenge(&real, 101).is_some());
+    }
 }

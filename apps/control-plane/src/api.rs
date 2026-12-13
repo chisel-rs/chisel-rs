@@ -22,7 +22,7 @@ use crate::data::{
 use crate::frontend;
 use crate::guards::{self, PENDING_COOKIE, SESSION_COOKIE};
 use crate::ids::{CaId, FleetId, OperatorId, hex, random_bytes, secret, sha256_hex};
-use crate::limits::{Group, Kind, Subject};
+use crate::limits::{Address, Group, Kind, Subject};
 use crate::login;
 use crate::pending::{BROWSER_TTL, Challenge, Purpose};
 use crate::roles::{Permission, Role};
@@ -204,7 +204,7 @@ impl FromRequestParts<Arc<Inner>> for Client {
 
     async fn from_request_parts(parts: &mut Parts, inner: &Arc<Inner>) -> Result<Self, ApiError> {
         let client = inner.client_of(parts);
-        let address = client.map_or_else(String::new, |a| a.to_string());
+        let address = client.as_ref().map_or_else(String::new, ToString::to_string);
         let user_agent = parts
             .headers
             .get(header::USER_AGENT)
@@ -216,7 +216,7 @@ impl FromRequestParts<Arc<Inner>> for Client {
             .collect();
         Ok(Client {
             address,
-            group: Group::of(client),
+            group: Address::group(client.as_ref()),
             user_agent,
         })
     }
