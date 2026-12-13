@@ -1345,8 +1345,10 @@ impl ChiselHandler {
         if routes.is_empty() {
             return refused("no route of an address's family");
         }
-        if hub.own_unreadable(true) {
-            return refused("the server's own IPv6 addresses cannot be read");
+        if let Some(family) = hub.unreadable_family(&addresses) {
+            return refused(&format!(
+                "the server's own {family} addresses cannot be read"
+            ));
         }
         let mut paths = self.quic_path.subscribe();
         let attached = tokio::time::timeout(WAIT, paths.wait_for(Option::is_some)).await;

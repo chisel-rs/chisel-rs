@@ -248,6 +248,15 @@ impl Hub {
         self.own.read().unwrap().state.unknown(v6)
     }
 
+    /// The family of the first of `addresses` whose server's own addresses could not be read,
+    /// so the session holding them must not be granted L3 (0019 §6.4: fail closed).
+    pub(crate) fn unreadable_family(&self, addresses: &[IpAddr]) -> Option<&'static str> {
+        addresses
+            .iter()
+            .find(|a| self.own_unreadable(a.is_ipv6()))
+            .map(|a| if a.is_ipv6() { "IPv6" } else { "IPv4" })
+    }
+
     /// The device's own MTU, when it has said one.
     pub(crate) fn mtu(&self) -> Option<usize> {
         Some(self.device.mtu()).filter(|mtu| *mtu > 0)
