@@ -8,8 +8,9 @@ stream events; it bounds every admin by its own limits file; it can **plan** a s
 and answer the diff it would make, which changes nothing) and **apply** it as a new generation, with a
 confirm window, rollback, a local freeze and local approval. It also takes a **release part**
 ([decision 0021](decisions/0021-fleet-config-distribution.md) §4): one signed header over the whole fleet,
-and only this node's view of it (below). Discovery, push from the admin's side, the release tooling, stores
-and the GUI follow.
+and only this node's view of it (below). On the admin's side, a **fleet file** pins the nodes and a
+**topology** maps them from what each describes (below). Push from the admin's side, the release tooling,
+stores and the GUI follow.
 
 ## Turning it on
 
@@ -300,6 +301,50 @@ clear it.
 
 With `--require-pq` the server offers only post-quantum key exchange, so every admin session uses
 it.
+
+## The fleet file and the map
+
+The admin keeps a **fleet file** on its own machine. It is never pushed, and it is the only list of nodes
+the admin trusts ([decision 0015](decisions/0015-fleet-admin.md) §3; [decision 0021](decisions/0021-fleet-config-distribution.md)
+§3 grows it into the fleet model):
+
+```json
+{
+  "fleet": "home",
+  "nodes": {
+    "gw-a":   { "url": "https://gw-a.example:443", "fingerprint": "SHA256:…" },
+    "lab-b":  { "url": "http://10.9.0.2:8080", "fingerprint": "SHA256:…", "via": "gw-a" },
+    "laptop": { "fingerprint": "SHA256:…", "via": "gw-a" }
+  }
+}
+```
+
+| Key | Meaning |
+|---|---|
+| `fleet` | the fleet's name, as bundles and releases carry it |
+| `nodes` | the pinned nodes, by your name for each (1 to 64 letters, digits, `.`, `_`, `-`) |
+| `fingerprint` | the node's host key, `SHA256:…` as `chisel server` prints it: the node id and the pin |
+| `url` | the node's own server, `http`, `https`, `ws` or `wss` |
+| `via` | the node whose tunnel reaches this one: a chain hop, a reverse offer, or the server a client node holds its session with |
+
+A node needs a `url`, a `via` or both: a node that is only a client has no address and is reached
+through its server. The file is read strictly (an unknown key, a bad fingerprint, a `via` to nowhere or
+round a cycle, two names for one key: each refused, with the reason), and reloaded when it changes; a file
+that does not load leaves the last one in force.
+
+**The map.** `chisel_core::fleet::topology::Fleet::topology` asks each pinned node to `describe` itself
+and builds the **topology** the GUI draws: nodes (up, unreachable, or answering as another node), the
+networks they report, the links between them, **hints** and **conflicts**. Discovery fills in the map and
+never adds trust:
+
+- a neighbour a node reports that the file does not pin is a **hint** ("`lab-b` reports a chain to an
+  unknown node `SHA256:…`; add it to the fleet file?"), never dialled;
+- a node that answers as another node id is shown as a mismatch, and nothing it said is used;
+- a report is bounded (4096 entries of a kind, short strings), and what is dropped is a hint;
+- the same or an overlapping network on two nodes is a **conflict**. A node already refuses an overlap
+  of its own; the map is where an overlap across nodes shows.
+
+The admin's client that asks the nodes (with `chisel admin`) comes with config push (crs-rdqf.6).
 
 ## Reaching a node behind a firewall
 

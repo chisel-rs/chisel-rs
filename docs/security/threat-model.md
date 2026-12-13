@@ -218,7 +218,9 @@ node limits** (crs-rdqf.3): the `--admin-limits` file (scopes, ceilings, an appr
 node's own diff; and **apply** (crs-rdqf.4): `apply`, `confirm` and `rollback`, the generation store with
 its atomic swap, the confirm window and its auto-rollback (also at start), one apply at a time, the freeze
 file, local approval through the store's `accept` file, and the audit of every apply, confirm, rollback,
-freeze and revoke. T-FLEET-3 to 8 are built for what a bundle can push today (identities' policy fields
+freeze and revoke; and, on the admin's side, **the fleet file and the map** (crs-rdqf.5): no listener and no dial
+of its own, only the pinned nodes asked through the admin's client, and a node's report trusted for nothing
+(T-FLEET-16). T-FLEET-3 to 8 are built for what a bundle can push today (identities' policy fields
 and the global policy); a pushed listener move is planned but not applied yet, so its confirm-over-the-new-
 address rule (0015 §6) waits for the bead that applies it. Two new local surfaces: the store directory
 (`--admin-store`) holds signed bundles and the pushed policy, and whoever can write it can put config in
@@ -249,6 +251,7 @@ it can send requests.
 | T-FLEET-13 | **E**: a join grants more than the node's owner meant | a join only creates a clamped grant in a local file the admin cannot write; it never changes limits, adds a second admin or raises a ceiling; it needs the node's own `--fleet-join` and trust anchor (0015 §14.1, §14.4, §14.8) |
 | T-FLEET-14 | **S**: an impostor admin answers a node's enrolment or pull | the node verifies the admin against its trust anchor before it creates a grant, and verifies every pulled bundle's signatures and `target` exactly as a pushed one (0015 §11, §14.3) |
 | T-FLEET-15 | **E**: a replicated admin service (consensus) is thought to contain a stolen key | it does not: consensus agrees on a valid writer's commands. Mitigated by M-of-N signing checked by each node (`approvals`), not by replication (0015 §10, layer 9) |
+| T-FLEET-16 | **S/T/D**: a node poisons the admin's map: it reports links to nodes it invents, answers as another node, or sends a huge or malformed `describe` | the map is the admin's only: a node is asked only if the fleet file pins its host key, a reported neighbour the file does not pin is a hint that is never dialled and adds no trust, a report under another node id is discarded whole, and every report is read boundedly (4096 entries of a kind, 256-byte strings, malformed entries dropped and counted). The map decides nothing: pushes still go only to pinned nodes, each checking its own signatures (0015 §3, crs-rdqf.5) |
 
 ### 4.10 mTLS beside identities (0006 §10, §11, accepted, built in v0.5)
 
