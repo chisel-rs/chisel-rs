@@ -129,3 +129,77 @@ async fn main() -> ExitCode {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chisel_control_plane::limits::{Kind, Rate};
+
+    const BASE: [&str; 6] = [
+        "--origin",
+        "https://control.example",
+        "--domain",
+        "example.org",
+        "--database",
+        "control.sqlite",
+    ];
+
+    fn args(extra: &[&str]) -> Result<Args, String> {
+        parse(BASE.iter().chain(extra).map(ToString::to_string))
+    }
+
+    #[test]
+    fn the_limits_have_defaults_and_each_can_be_overridden() {
+        assert_eq!(args(&[]).unwrap().config.limits, Limits::default());
+        let limits = args(&[
+            "--limit",
+            "sign-in=5/2",
+            "--limit",
+            "tenant-api=100/50",
+            "--trusted-proxy",
+            "10.0.0.0/8",
+            "--trusted-proxy",
+            "::1",
+            "--max-body",
+            "1024",
+            "--pending",
+            "500",
+            "--pending-per-address",
+            "4",
+            "--limit-buckets",
+            "1000",
+        ])
+        .unwrap()
+        .config
+        .limits;
+        assert_eq!(limits.rate(Kind::SignIn), Rate::new(5, 2));
+        assert_eq!(limits.rate(Kind::TenantApi), Rate::new(100, 50));
+        assert_eq!(limits.rate(Kind::Codes), Limits::default().codes);
+        assert_eq!(
+            limits.trusted_proxies,
+            vec!["10.0.0.0/8".parse().unwrap(), "::1".parse().unwrap()]
+        );
+        assert_eq!(
+            (
+                limits.max_body,
+                limits.pending,
+                limits.pending_per_address,
+                limits.buckets
+            ),
+            (1024, 500, 4, 1000)
+        );
+    }
+
+    #[test]
+    fn a_bad_limit_is_refused() {
+        for bad in [
+            &["--limit", "nothing=1/1"][..],
+            &["--limit", "sign-in=0/1"],
+            &["--limit", "sign-in"],
+            &["--trusted-proxy", "10.0.0.0/40"],
+            &["--max-body", "lots"],
+        ] {
+            assert!(args(bad).is_err(), "{bad:?} was taken");
+        }
+    }
+}
