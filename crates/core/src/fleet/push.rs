@@ -33,7 +33,7 @@ use tokio::time::Instant;
 
 use super::MAX_TEXT;
 use super::bundle::{Body, Bundle};
-use super::drift::{DriftFile, Observed, Pushed, judge, refusal};
+use super::drift::{Drift, DriftFile, Observed, Pushed, judge, refusal};
 use super::release::Digest;
 use super::topology::{Fleet, FleetFile, NodeEntry, Route};
 use crate::admin::{Code, Refusal};
@@ -520,6 +520,7 @@ impl Run<'_> {
                 self.options,
             )
             .expect("every name was checked against the file");
+            node.tracked = self.drift.is_some();
             if !self.options.repush.contains(name) {
                 node.record = self.drift.map(|drift| drift.get(name));
             }
@@ -579,6 +580,9 @@ struct Conversation {
     /// While drift is tracked and the node is not re-pushed: its record, or why there is none.
     /// The push goes ahead only over what it records.
     record: Option<Result<Option<Pushed>, String>>,
+    /// Whether drift is tracked: then a retry goes ahead only while the node's own config is
+    /// still what the push read, re-pushed or not.
+    tracked: bool,
 }
 
 /// The bundle a push sends a node, signed once and resent on every retry.
@@ -644,6 +648,7 @@ impl Conversation {
             desired: desired.clone(),
             options: options.clone(),
             record: None,
+            tracked: false,
         })
     }
 
@@ -774,6 +779,15 @@ impl Conversation {
                         Code::Conflict,
                         "the node moved since the push read it: plan again",
                     )));
+                }
+                if self.tracked && chain.local != bundle.local {
+                    // Edited while the retry waited: the admin never saw it (0015 §11).
+                    let edited = Drift::Drifted {
+                        bundle: false,
+                        local: true,
+                    };
+                    let refusal = refusal(&edited, None).expect("drifted is refused");
+                    return Attempt::Done(Outcome::Refused(refusal));
                 }
                 &*bundle
             }

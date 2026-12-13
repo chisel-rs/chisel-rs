@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -23,7 +23,7 @@ use super::MAX_TEXT;
 use super::drift::DriftFile;
 use crate::control::safe_text;
 use crate::prefix::Prefix;
-use crate::watch::{FileStamp, file_stamp, watch_file_since};
+use crate::watch::{DEBOUNCE, FileStamp, file_stamp, watch_file_since};
 
 /// The admin's fleet file (0015 §3): the fleet's name and the pinned nodes, by name.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -634,8 +634,9 @@ pub struct Fleet {
     loaded: Option<FileStamp>,
     file: Arc<RwLock<Arc<FleetFile>>>,
     describer: Arc<dyn Describe>,
-    /// What the admin last pushed to each node: `None` until [`Fleet::track_drift`].
-    drift: Option<DriftFile>,
+    /// What the admin last pushed to each node: empty until [`Fleet::track_drift`]. Shared by
+    /// every clone, so a watch made before drift is tracked still reloads it.
+    drift: Arc<OnceLock<DriftFile>>,
 }
 
 impl Fleet {
@@ -649,7 +650,7 @@ impl Fleet {
             loaded,
             file: Arc::new(RwLock::new(Arc::new(file))),
             describer,
-            drift: None,
+            drift: Arc::default(),
         })
     }
 
@@ -661,21 +662,22 @@ impl Fleet {
     /// Tracks drift (0015 §11): what the admin pushes to each node is recorded in the drift
     /// file beside the fleet file ([`DriftFile::beside`]), and a push over a node's config that
     /// the record does not match is refused unless the admin re-pushes it by name. Off unless
-    /// asked for.
-    pub fn track_drift(mut self) -> Fleet {
-        self.drift = Some(DriftFile::load(DriftFile::beside(&self.path)));
+    /// asked for; once on, it is on for every clone of this `Fleet`, and stays on.
+    pub fn track_drift(self) -> Fleet {
+        self.drift
+            .get_or_init(|| DriftFile::load(DriftFile::beside(&self.path)));
         self
     }
 
     /// The drift file, once drift is tracked.
     pub fn drift_file(&self) -> Option<&DriftFile> {
-        self.drift.as_ref()
+        self.drift.get()
     }
 
     /// Reads the drift file again: one that does not load leaves every node's drift unknown.
     /// Nothing to do while drift is not tracked.
     pub fn reload_drift(&self) -> Result<(), String> {
-        self.drift.as_ref().map_or(Ok(()), DriftFile::reload)
+        self.drift_file().map_or(Ok(()), DriftFile::reload)
     }
 
     /// The fleet file in force.
@@ -690,8 +692,9 @@ impl Fleet {
         Ok(())
     }
 
-    /// Reloads the fleet file, and the drift file when drift is tracked, whenever either
-    /// changes from what was read, telling `on_reload` how it went, until the future is dropped.
+    /// Reloads the fleet file, and the drift file once drift is tracked (before or after this
+    /// call), whenever either changes from what was read, telling `on_reload` how it went, until
+    /// the future is dropped.
     pub fn watch(
         &self,
         on_reload: impl Fn(Result<(), String>) + Send + 'static,
@@ -704,14 +707,18 @@ impl Fleet {
         let file = watch_file_since(self.path.clone(), self.loaded.clone(), move || {
             told(fleet.reload())
         });
-        let drift = self.drift.as_ref().map(|drift| drift.watch(tell));
-        async move {
-            match drift {
-                Some(drift) => {
-                    tokio::join!(file, drift);
+        let slot = self.drift.clone();
+        let drift = async move {
+            let drift = loop {
+                if let Some(drift) = slot.get() {
+                    break drift.clone();
                 }
-                None => file.await,
-            }
+                tokio::time::sleep(DEBOUNCE).await;
+            };
+            drift.watch(tell).await
+        };
+        async move {
+            tokio::join!(file, drift);
         }
     }
 
