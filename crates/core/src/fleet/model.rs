@@ -48,7 +48,7 @@ use super::push::Waves;
 use super::topology::{FleetFile, NAME_RULE, NodeEntry, is_name};
 use crate::control::safe_text;
 use crate::prefix::Prefix;
-use crate::watch::{FileStamp, file_stamp, watch_since};
+use crate::watch::{FileStamp, file_stamp, watch_since_async};
 
 /// The most characters of one error shown to the operator.
 pub const ERROR_MAX: usize = 1024;
@@ -887,12 +887,27 @@ impl Workspace {
         &self,
         on_reload: impl Fn(Result<(), String>) + Send + 'static,
     ) -> impl Future<Output = ()> + Send + 'static {
-        let workspace = self.clone();
+        // A walk of every file, and a reload of all of them, are blocking work: neither runs
+        // on the runtime's own threads.
         let (path, bounds) = (self.path.clone(), self.bounds.clone());
-        let stamp = move || tree_stamp(&path, &bounds);
-        watch_since(TREE_POLL, stamp, self.loaded.clone(), move || {
-            on_reload(workspace.reload())
-        })
+        let stamp = move || {
+            let (path, bounds) = (path.clone(), bounds.clone());
+            async move {
+                tokio::task::spawn_blocking(move || tree_stamp(&path, &bounds))
+                    .await
+                    .unwrap_or(None)
+            }
+        };
+        let workspace = self.clone();
+        let reload = move || {
+            let workspace = workspace.clone();
+            async move {
+                tokio::task::spawn_blocking(move || workspace.reload())
+                    .await
+                    .unwrap_or_else(|e| Err(format!("reloading the model: {e}")))
+            }
+        };
+        watch_since_async(TREE_POLL, stamp, self.loaded.clone(), reload, on_reload)
     }
 }
 

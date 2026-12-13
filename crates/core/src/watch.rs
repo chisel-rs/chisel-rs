@@ -54,14 +54,39 @@ pub fn watch_file_since(
 }
 
 /// Call `reload` whenever `stamp` changes from `baseline`, looking every `every`, once it has
-/// stopped changing for one look: the poll behind [`watch_file`], for whatever identifies the
-/// content (a file's stamp, or every stamp of a directory tree).
+/// stopped changing for one look: the poll behind [`watch_file`].
 pub fn watch_since<S: PartialEq + Send + 'static>(
     every: Duration,
     stamp: impl Fn() -> S + Send + 'static,
     baseline: S,
     reload: impl Fn() + Send + 'static,
 ) -> impl Future<Output = ()> + Send + 'static {
+    watch_since_async(
+        every,
+        move || std::future::ready(stamp()),
+        baseline,
+        move || {
+            reload();
+            std::future::ready(())
+        },
+        |()| {},
+    )
+}
+
+/// [`watch_since`] for a stamp and a reload that are futures, such as work moved off the
+/// runtime with `spawn_blocking`: `then` gets each reload's result.
+pub fn watch_since_async<S, T, Stamp, Reload>(
+    every: Duration,
+    mut stamp: impl FnMut() -> Stamp + Send + 'static,
+    baseline: S,
+    mut reload: impl FnMut() -> Reload + Send + 'static,
+    mut then: impl FnMut(T) + Send + 'static,
+) -> impl Future<Output = ()> + Send + 'static
+where
+    S: PartialEq + Send + 'static,
+    Stamp: Future<Output = S> + Send,
+    Reload: Future<Output = T> + Send,
+{
     let mut seen = baseline;
     async move {
         let mut pending = false;
@@ -69,12 +94,12 @@ pub fn watch_since<S: PartialEq + Send + 'static>(
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
             tick.tick().await;
-            let now = stamp();
+            let now = stamp().await;
             if now != seen {
                 seen = now;
                 pending = true;
             } else if std::mem::take(&mut pending) {
-                reload();
+                then(reload().await);
             }
         }
     }
