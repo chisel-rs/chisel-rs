@@ -85,7 +85,7 @@ fn a_bad_fleet_file_is_refused_with_the_reason() {
     let cases: Vec<(String, &str)> = vec![
         ("not json".into(), "fleet file"),
         (
-            format!(r#"{{"fleet":"home","nodes":{{}},"extra":1}}"#),
+            r#"{"fleet":"home","nodes":{},"extra":1}"#.to_owned(),
             "unknown field",
         ),
         (
@@ -94,7 +94,7 @@ fn a_bad_fleet_file_is_refused_with_the_reason() {
             ),
             "unknown field",
         ),
-        (format!(r#"{{"fleet":"","nodes":{{}}}}"#), "fleet name"),
+        (r#"{"fleet":"","nodes":{}}"#.to_owned(), "fleet name"),
         (
             format!(
                 r#"{{"fleet":"home","nodes":{{"a b":{{"url":"https://a","fingerprint":"{a}"}}}}}}"#
