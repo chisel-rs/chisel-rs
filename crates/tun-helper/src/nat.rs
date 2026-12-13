@@ -171,13 +171,18 @@ fn private_dir(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Remove `path` if it is there (a link itself, never what it points at).
+fn remove_if_there(path: &Path) -> io::Result<()> {
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        other => other,
+    }
+}
+
 /// Replace `path` with `text`, never through a link: a fresh file, created new, then renamed over.
 fn write_state(path: &Path, text: &str) -> io::Result<()> {
     let fresh = path.with_extension("new");
-    match std::fs::remove_file(&fresh) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        other => other?,
-    }
+    remove_if_there(&fresh)?;
     OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -255,10 +260,7 @@ impl Host {
         }
         backend.apply_nat(&Rules::default())?;
         if let Some(path) = &self.state {
-            match std::fs::remove_file(path) {
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                other => other?,
-            }
+            remove_if_there(path)?;
         }
         Ok(notes)
     }
@@ -270,13 +272,10 @@ impl Host {
             return Ok(());
         };
         let text = inner.state();
-        if text.is_empty() {
-            return match std::fs::remove_file(path) {
-                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-                other => other,
-            };
+        match text.is_empty() {
+            true => remove_if_there(path),
+            false => write_state(path, &text),
         }
-        write_state(path, &text)
     }
 
     /// A new connection's id.
