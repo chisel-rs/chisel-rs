@@ -584,6 +584,19 @@ impl Context {
         let _applying = hub.begin()?;
         let login = &self.peer.principal.name;
         let local = hub.limits().apply == Apply::LocalApproval;
+        // Keep `document` for the local operator as the generation `seq` named `hash`.
+        let hold = |seq, hash: &str| {
+            let pending = Pending {
+                seq,
+                hash: hash.to_owned(),
+                by: login.clone(),
+                bundle: document.to_owned(),
+                confirm_secs: confirm_secs(request.confirm_secs, false)?,
+            };
+            hub.store().hold(&pending).map_err(store_refusal)?;
+            hub.emit("pending", json!({"seq": seq, "hash": hash}));
+            Ok::<_, Refusal>(())
+        };
         let prepared = match hub.prepare(document, &grant, login)? {
             Outcome::Apply(prepared) => *prepared,
             // An unchanged release moves the node's release floor: under local approval the
@@ -593,15 +606,7 @@ impl Context {
                 record,
                 signers,
             } if local => {
-                let pending = Pending {
-                    seq: record.generation,
-                    hash: record.view.clone(),
-                    by: login.clone(),
-                    bundle: document.to_owned(),
-                    confirm_secs: confirm_secs(request.confirm_secs, false)?,
-                };
-                hub.store().hold(&pending).map_err(store_refusal)?;
-                hub.emit("pending", json!({"seq": pending.seq, "hash": pending.hash}));
+                hold(record.generation, &record.view)?;
                 *detail = Some(current_fields(&record, signers, "pending"));
                 return Ok(
                     json!({"pending": true, "release": record.release, "hash": record.view}),
@@ -625,15 +630,7 @@ impl Context {
         } = prepared;
         let (seq, hash) = (generation.seq, generation.hash.as_str());
         if local {
-            let pending = Pending {
-                seq,
-                hash: hash.to_owned(),
-                by: login.clone(),
-                bundle: document.to_owned(),
-                confirm_secs: confirm_secs(request.confirm_secs, false)?,
-            };
-            hub.store().hold(&pending).map_err(store_refusal)?;
-            hub.emit("pending", json!({"seq": seq, "hash": hash}));
+            hold(seq, hash)?;
             audited["verdict"] = "pending".into();
             *detail = Some(audited);
             let mut answer = named;
