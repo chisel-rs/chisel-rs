@@ -543,7 +543,7 @@ fn parse_refuses_malformed_documents() {
     let admin = key();
     let good = document(&three(128, &[&admin]).part(1));
     parse(&good).unwrap();
-    let zero = format!("sha256:{}", "0".repeat(64));
+    let upper = format!("sha256:{}", "AB".repeat(32));
     let cases: Vec<(&str, Box<dyn Fn(&mut Value)>)> = vec![
         ("format 1", Box::new(|d| d["format"] = 1.into())),
         ("another kind", Box::new(|d| d["kind"] = "bundle".into())),
@@ -570,7 +570,7 @@ fn parse_refuses_malformed_documents() {
         ),
         (
             "an upper-case root",
-            Box::new(move |d| d["header"]["root"] = zero.to_uppercase().replace("SHA256", "sha256").into()),
+            Box::new(move |d| d["header"]["root"] = upper.clone().into()),
         ),
         (
             "a time with an offset",
