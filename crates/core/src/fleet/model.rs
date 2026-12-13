@@ -933,6 +933,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     fn within<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
