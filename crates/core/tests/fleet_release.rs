@@ -9,8 +9,7 @@ use std::process::{Command, Stdio};
 
 use chisel_core::fleet::bundle::{self, Bundle, Error, MAX_SIGNATURES};
 use chisel_core::fleet::release::{
-    self, Accepted, Change, Digest, Expect, Header, MAX_PROOF, Own, Part, Rollout, Side, Step,
-    View,
+    self, Accepted, Change, Digest, Expect, Header, MAX_PROOF, Own, Part, Rollout, Side, Step, View,
 };
 use chisel_core::identities::fingerprint;
 use jiff::Timestamp;
@@ -99,12 +98,8 @@ fn leaves_roots_and_proofs_match_the_fixture() {
         for node in tree["nodes"].as_array().unwrap() {
             let view = view_of(&node["view"]);
             assert_eq!(view.hash().unwrap(), text(&node["view_hash"]), "{name}");
-            let leaf = release::leaf(
-                &salt(&node["salt"]),
-                &view,
-                &rollout_of(&node["rollout"]),
-            )
-            .unwrap();
+            let leaf =
+                release::leaf(&salt(&node["salt"]), &view, &rollout_of(&node["rollout"])).unwrap();
             assert_eq!(leaf, digest(&node["leaf"]), "{name}");
             assert_eq!(leaf.to_string(), text(&node["leaf"]), "{name}");
             let proof = proof_of(&node["proof"]);
@@ -327,7 +322,11 @@ fn an_unknown_signer_is_denied_and_too_few_need_approvals() {
         approvals: 2,
         ..expect(&both)
     };
-    let error = refused(&three(128, &[&admin, &admin]).part(1), &two, "NeedApprovals");
+    let error = refused(
+        &three(128, &[&admin, &admin]).part(1),
+        &two,
+        "NeedApprovals",
+    );
     assert_eq!(
         error,
         Error::NeedApprovals { need: 2, have: 1 },
@@ -534,6 +533,9 @@ fn document(part: &Part) -> Value {
     serde_json::from_slice(&part.to_json().unwrap()).unwrap()
 }
 
+/// One way to spoil a good document.
+type Spoil = Box<dyn Fn(&mut Value)>;
+
 fn parse(value: &Value) -> Result<Part, Error> {
     Part::parse(value.to_string().as_bytes(), LIMIT)
 }
@@ -544,7 +546,7 @@ fn parse_refuses_malformed_documents() {
     let good = document(&three(128, &[&admin]).part(1));
     parse(&good).unwrap();
     let upper = format!("sha256:{}", "AB".repeat(32));
-    let cases: Vec<(&str, Box<dyn Fn(&mut Value)>)> = vec![
+    let cases: Vec<(&str, Spoil)> = vec![
         ("format 1", Box::new(|d| d["format"] = 1.into())),
         ("another kind", Box::new(|d| d["kind"] = "bundle".into())),
         ("an unknown field", Box::new(|d| d["extra"] = 1.into())),
@@ -560,10 +562,7 @@ fn parse_refuses_malformed_documents() {
             "a header of another kind",
             Box::new(|d| d["header"]["kind"] = "part".into()),
         ),
-        (
-            "release 0",
-            Box::new(|d| d["header"]["release"] = 0.into()),
-        ),
+        ("release 0", Box::new(|d| d["header"]["release"] = 0.into())),
         (
             "a root that is no digest",
             Box::new(|d| d["header"]["root"] = "sha256:00".into()),
@@ -585,7 +584,10 @@ fn parse_refuses_malformed_documents() {
             "an upper-case salt",
             Box::new(|d| d["salt"] = "AB".repeat(32).into()),
         ),
-        ("a salt that is not hex", Box::new(|d| d["salt"] = "zz".repeat(32).into())),
+        (
+            "a salt that is not hex",
+            Box::new(|d| d["salt"] = "zz".repeat(32).into()),
+        ),
         (
             "a view of format 1",
             Box::new(|d| d["view"]["format"] = 1.into()),
@@ -628,7 +630,11 @@ fn parse_refuses_malformed_documents() {
     for field in ["header", "proof"] {
         let mut bad = good.clone();
         bad.as_object_mut().unwrap().remove(field);
-        assert_eq!(parse(&bad).unwrap_err().code(), "Invalid", "without {field}");
+        assert_eq!(
+            parse(&bad).unwrap_err().code(),
+            "Invalid",
+            "without {field}"
+        );
     }
     let duplicate = br#"{"format":2,"format":2}"#;
     assert_eq!(Part::parse(duplicate, LIMIT).unwrap_err().code(), "Invalid");
@@ -666,10 +672,7 @@ fn the_two_forms_never_read_as_each_other() {
     });
     bundle.sign(&admin, DOMAIN).unwrap();
     let document = bundle.to_json().unwrap();
-    assert_eq!(
-        Part::parse(&document, LIMIT).unwrap_err().code(),
-        "Invalid"
-    );
+    assert_eq!(Part::parse(&document, LIMIT).unwrap_err().code(), "Invalid");
     assert_eq!(release::form(&document), Some(release::Form::Bundle));
     assert_eq!(release::form(&part), Some(release::Form::Release));
     assert_eq!(release::form(b"{}"), None);
@@ -778,8 +781,8 @@ fn we_verify_ssh_keygens_header_signature_only_in_its_namespace() {
         (release::namespace(DOMAIN), true),
         (bundle::namespace(DOMAIN), false),
     ] {
-        let armored = ssh_keygen(&dir.0, &["-Y", "sign", "-f", "admin", "-n", &ns], &message)
-            .unwrap();
+        let armored =
+            ssh_keygen(&dir.0, &["-Y", "sign", "-f", "admin", "-n", &ns], &message).unwrap();
         let mut part = release.part(1);
         part.header.add_signature(&armored).unwrap();
         assert_eq!(part.header.signatures[0].key, signer);

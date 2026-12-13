@@ -1367,7 +1367,11 @@ async fn apply_puts_a_release_part_in_force_and_audits_it() {
             "generation": 1,
         })
     );
-    assert!(!std::fs::read_to_string(&node.audit).unwrap().contains("SSH SIGNATURE"));
+    assert!(
+        !std::fs::read_to_string(&node.audit)
+            .unwrap()
+            .contains("SSH SIGNATURE")
+    );
     let (ids, _hub) = restart(&node);
     assert_eq!(bob_max(&ids), Some(2));
 }
@@ -1383,14 +1387,22 @@ async fn release_numbers_only_go_up_and_an_unchanged_node_applies_nothing() {
     assert_eq!(admin.apply(&part, None).await["ok"]["generation"], 1);
 
     let again = admin.apply(&part, None).await;
-    assert_eq!(again["ok"], json!({"release": 128, "current": true}), "{again}");
+    assert_eq!(
+        again["ok"],
+        json!({"release": 128, "current": true}),
+        "{again}"
+    );
     let (older, _) = release_parts(127, &mappings(2), &[alice()]);
     let stale = admin.apply(&older, None).await;
     assert_eq!(stale["error"]["Code"], "stale", "{stale}");
 
     let (_, bare) = release_parts(129, &mappings(2), &[alice()]);
     let unchanged = admin.apply(&bare, None).await;
-    assert_eq!(unchanged["ok"], json!({"release": 129, "current": true}), "{unchanged}");
+    assert_eq!(
+        unchanged["ok"],
+        json!({"release": 129, "current": true}),
+        "{unchanged}"
+    );
     let config = admin.call(json!({"id": 3, "op": "config.get"})).await;
     assert_eq!(config["ok"]["generations"], json!([1]), "{config}");
     let verdicts: Vec<Value> = audit_entries(&node)
@@ -1399,7 +1411,9 @@ async fn release_numbers_only_go_up_and_an_unchanged_node_applies_nothing() {
         .map(|e| e["bundle"]["verdict"].clone())
         .collect();
     assert_eq!(verdicts, ["applied", "current", "unchanged"]);
-    let stale = admin.apply(&release_parts(128, &mappings(2), &[alice()]).1, None).await;
+    let stale = admin
+        .apply(&release_parts(128, &mappings(2), &[alice()]).1, None)
+        .await;
     assert_eq!(stale["error"]["Code"], "stale", "{stale}");
 
     let (changed, _) = release_parts(130, &mappings(3), &[alice()]);
@@ -1433,10 +1447,7 @@ async fn a_release_part_the_node_cannot_take_is_refused_with_its_code() {
     let node = limited("release-refused", &fleet(), Some(&limits));
     let (handle, _, _stop) = login(options(&node, true), alice()).await;
     let mut admin = Admin::open(&handle).await.unwrap();
-    for (signers, code) in [
-        (vec![phone()], "denied"),
-        (vec![alice()], "need-approvals"),
-    ] {
+    for (signers, code) in [(vec![phone()], "denied"), (vec![alice()], "need-approvals")] {
         let (part, _) = release_parts(128, &mappings(2), &signers);
         let reply = admin.apply(&part, None).await;
         assert_eq!(reply["error"]["Code"], code, "{reply}");
@@ -1458,7 +1469,10 @@ async fn accept_chooses_the_forms_a_node_takes() {
         .apply(&bundle(mappings(2), &node_id(), &[alice()]), None)
         .await;
     assert_eq!(reply["error"]["Code"], "denied", "{reply}");
-    assert_eq!(reply["error"]["Text"], "the node does not accept single bundles");
+    assert_eq!(
+        reply["error"]["Text"],
+        "the node does not accept single bundles"
+    );
     let (part, _) = release_parts(128, &mappings(2), &[alice()]);
     assert_eq!(admin.apply(&part, None).await["ok"]["generation"], 1);
 
@@ -1511,6 +1525,10 @@ async fn local_approval_holds_a_release_part_until_the_operator_accepts_it() {
     std::fs::write(format!("{}/accept", node.store), format!("{hash}\n")).unwrap();
     eventually("the part is accepted", || bob_max(&node.ids) == Some(2)).await;
     let again = admin.apply(&part, None).await;
-    assert_eq!(again["ok"], json!({"release": 128, "current": true}), "{again}");
+    assert_eq!(
+        again["ok"],
+        json!({"release": 128, "current": true}),
+        "{again}"
+    );
     watching.abort();
 }
