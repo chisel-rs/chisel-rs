@@ -190,9 +190,9 @@ describe("invoke", () => {
   });
 
   it("treats an error code it does not know as a plain failure with its text", async () => {
-    const { api } = harness((request) => ({ v: 1, id: request.id, error: { code: "rate-limited", text: "slow down" } }));
+    const { api } = harness((request) => ({ v: 1, id: request.id, error: { code: "quota-spent", text: "slow down" } }));
     await expect(api.invoke({ cmd: "fleets.list" })).rejects.toMatchObject({
-      code: "rate-limited",
+      code: "quota-spent",
       text: "slow down",
       known: false,
     });
