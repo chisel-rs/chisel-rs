@@ -10,11 +10,15 @@ use serde_json::{Map, Value};
 /// `$XDG_CONFIG_HOME/chisel/config.json`, else `~/.config/chisel/config.json` (on Windows,
 /// under `%APPDATA%`).
 pub fn default_path(env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    Some(config_dir(env)?.join("chisel").join("config.json"))
+}
+
+/// The user's config directory: `$XDG_CONFIG_HOME`, else `%APPDATA%`, else `~/.config`.
+pub fn config_dir(env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
     let set = |name: &str| env(name).filter(|v| !v.is_empty()).map(PathBuf::from);
-    let base = set("XDG_CONFIG_HOME")
+    set("XDG_CONFIG_HOME")
         .or_else(|| set("APPDATA"))
-        .or_else(|| set("HOME").map(|home| home.join(".config")))?;
-    Some(base.join("chisel").join("config.json"))
+        .or_else(|| set("HOME").map(|home| home.join(".config")))
 }
 
 /// The file `--config` or `$CHISEL_CONFIG` names, else the default one: where a command
@@ -73,17 +77,8 @@ pub fn load(flag: Option<&str>) -> Result<File, String> {
 
 /// Writes `content` to `path`, private to its owner, making its directory.
 pub fn write_private_file(path: &Path, content: &str) -> Result<(), String> {
-    let error = |e: std::io::Error| format!("{}: {e}", path.display());
-    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-        let mut builder = std::fs::DirBuilder::new();
-        #[cfg(unix)]
-        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-        builder.recursive(true).create(dir).map_err(error)?;
-    }
-    let name = path
-        .to_str()
-        .ok_or_else(|| format!("{}: not a UTF-8 path", path.display()))?;
-    chisel_core::join::write_private(name, content).map_err(error)
+    chisel_core::fsperm::write_private_file(path, content.as_bytes())
+        .map_err(|e| format!("{}: {e}", path.display()))
 }
 
 /// Refuses to replace the settings of a client of another server, unless `force`.

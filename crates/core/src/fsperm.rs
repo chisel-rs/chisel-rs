@@ -3,6 +3,7 @@
 //! elsewhere every check passes, as there are no mode bits to read.
 
 use std::fs::OpenOptions;
+use std::path::Path;
 
 /// The permission bits of `path`, `None` when it cannot be read or has none (not Unix).
 #[cfg(unix)]
@@ -69,6 +70,33 @@ pub fn private_options() -> OpenOptions {
     }
     #[cfg(not(unix))]
     OpenOptions::new()
+}
+
+/// Replaces `path` with `content` through a private file created new beside it (`<name>.new`)
+/// and renamed over it: a reader sees the old file or the new one, and a link planted at
+/// either name is replaced, never followed.
+pub fn replace_private(path: &Path, content: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut next = path.as_os_str().to_owned();
+    next.push(".new");
+    let next = std::path::PathBuf::from(next);
+    let _ = std::fs::remove_file(&next);
+    let mut file = private_options().create_new(true).write(true).open(&next)?;
+    file.write_all(content)?;
+    file.sync_all()?;
+    drop(file);
+    std::fs::rename(&next, path)
+}
+
+/// [`replace_private`], first making `path`'s directory (`0700`) when it is missing.
+pub fn write_private_file(path: &Path, content: &[u8]) -> std::io::Result<()> {
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+        builder.recursive(true).create(dir)?;
+    }
+    replace_private(path, content)
 }
 
 #[cfg(all(test, unix))]

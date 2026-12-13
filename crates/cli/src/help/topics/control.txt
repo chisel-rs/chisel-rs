@@ -1,0 +1,34 @@
+
+  chisel help control
+
+  Sign in to a control plane (decision 0023) with an SSH key or an OpenSSH
+  certificate, and sign your browser in from the CLI. No password is used.
+
+  1. Sign in. The key is yours; the service only checks a signature.
+
+    chisel control login https://control.example.com --tenant acme --operator alice --key ~/.ssh/id_ed25519
+
+     Add --certificate FILE for an OpenSSH user certificate from one of the
+     tenant's CAs (principal acme/alice), and --tls-ca FILE when the service's
+     certificate is not from a public CA.
+
+     Before signing, the CLI shows the address you typed, the account and the
+     key. It signs only a challenge for that exact address, in the namespace
+     chisel-control-login@<domain>, with the service's clock within 5 minutes
+     of yours, so a look-alike service cannot pass your signature on.
+
+     The session (12 hours) is kept, readable only by you, in
+     ~/.config/chisel/control/<host>.json.
+
+  2. Sign a browser in. The sign-in page shows a code:
+
+    chisel control login https://control.example.com --approve ABCD-EFGH
+
+     The CLI shows which browser asked (its address and user agent) and for
+     what (sign-in or step-up), and approves only if you answer y. Answer y
+     only for the browser you are using now.
+
+  A refused sign-in says why it may have been refused: the key is not
+  registered, or the certificate is expired, revoked or for someone else.
+  Check the clock if the CLI says it differs from the service's.
+

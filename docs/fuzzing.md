@@ -23,6 +23,7 @@ crate has one [cargo-fuzz](https://github.com/rust-fuzz/cargo-fuzz) (libFuzzer) 
 | `l3_packets` | a run of packets, each a length byte (top bit: toward the peer) and its bytes (0019 §6) | never panics; a parsed header lies inside the packet; every packet is counted once, as a pass or a drop; a packet from the peer that passes has an assigned source; the flow table stays within its cap; the mirror of a TCP or UDP packet the peer opened is delivered |
 | `identities` | an `--identities` file | never panics, `mappings` and `vpn` entries included; each identity has a name without `:` and keys no other identity has; each VPN resolver is within its `allow`; the internal-address rule as for `vpn_allow` |
 | `mappings_wire` | a mapping request, reply or `mapping-conn` open (0011 §4) | never panics; survives serde; an id that validates is 1 to 64 safe bytes |
+| `control_response` | the control plane's answer to `chisel control login` (0023 §4, crs-jnep.25) | never panics; an answer over the 4 KiB cap is refused; a parsed answer has a status 200 to 599 and a body that is exactly what follows its blank line, as long as its single `Content-Length` says (chunked and unframed answers are refused) |
 | `chain` | a `--chain @file` (0012 §1) | never panics; a chain it accepts has 1 to 16 hops (the reader is compiled in from `crates/cli/src/cmd/`) |
 
 Seeds come from `fixtures/`, the golden data generated from Go (`remotes.json`, `config.json`,

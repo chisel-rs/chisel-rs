@@ -8,6 +8,7 @@ pub mod client;
 pub mod config_file;
 #[cfg(any(unix, windows))]
 pub mod control;
+pub mod control_plane;
 pub mod follow;
 mod headers;
 pub mod invite;

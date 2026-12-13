@@ -53,6 +53,13 @@ doc = false
 bench = false
 
 [[bin]]
+name = "control_response"
+path = "fuzz_targets/control_response.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
 name = "authfile"
 path = "fuzz_targets/authfile.rs"
 test = false
