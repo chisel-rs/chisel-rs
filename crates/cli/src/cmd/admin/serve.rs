@@ -193,7 +193,9 @@ where
         }
     };
     tokio::pin!(run);
-    let mut listening = true;
+    // Only a watch, which has no end of its own, ends with its connection: any other request
+    // is answered even to a peer that has shut down its side after sending it.
+    let mut listening = limit.is_none();
     let reply = loop {
         tokio::select! {
             biased;
@@ -203,7 +205,7 @@ where
                 }
             }
             reply = &mut run => break reply,
-            // The peer hung up: stop the operation. A line sent ahead waits for its turn.
+            // The watch's peer hung up: stop it. A line sent ahead waits for its turn.
             filled = read.fill_buf(), if listening => match filled {
                 Ok([]) | Err(_) => return false,
                 Ok(_) => listening = false,
