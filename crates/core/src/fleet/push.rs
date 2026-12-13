@@ -1,0 +1,831 @@
+//! Pushing config to a fleet (decision 0015 §11, §12): [`Fleet::plan`] and [`Fleet::push`], the
+//! admin's side of the node's `config.get`, `plan`, `apply` and `confirm`.
+//!
+//! A push is N independent conversations, never a distributed transaction: each node gets its
+//! own bundle, signed for its id and built on its own chain (`seq` past its highest generation,
+//! `prev` the hash it applied), and partial success is a normal result. Nodes go in **waves**
+//! (`1,3,rest`), each finished, confirms included, before the next starts; with
+//! `stop_on_failure` a failure stops the later waves. A node reached `via` another goes before
+//! the node it is reached through, so a push to the hop cannot cut the path to it first. An
+//! unreachable node (a call unanswered for `call_timeout` counts) is retried with back-off
+//! until its bundle's validity ends; then it is expired, and the admin plans again against its
+//! current state. A retry resends the bundle signed the first time, and only while the node
+//! still has the hash it was built on: a node that moved meanwhile is a `Conflict`, never
+//! overwritten. A confirm that does not arrive is retried within its window, and a push is
+//! called rolled back only once the node shows it.
+//!
+//! The transport and the key are seams, [`Admin`] and [`Signer`]: the engine never dials and
+//! never holds a private key unless the caller gives it one ([`KeySigner`]). Role symmetry
+//! (decision 0017): a node of the fleet is a server or a client alike.
+
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, HashMap};
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::Duration;
+
+use jiff::{SignedDuration, Timestamp};
+use russh::keys::PrivateKey;
+use serde::Serialize;
+use serde_json::{Map, Value};
+use tokio::time::Instant;
+
+use super::bundle::{Body, Bundle};
+use super::release::Digest;
+use super::topology::{Fleet, FleetFile, NodeEntry};
+use crate::admin::{Code, Refusal};
+
+/// One request to a node's `admin@D` channel (0015 §4).
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub enum Call {
+    /// `config.get`: the node's pushable config and its chain.
+    ConfigGet,
+    /// `plan`: what the bundle would do; changes nothing.
+    Plan {
+        /// The bundle document.
+        bundle: String,
+    },
+    /// `apply`: put the bundle in force.
+    Apply {
+        /// The bundle document.
+        bundle: String,
+        /// The confirm window asked for, if any.
+        confirm_secs: Option<u64>,
+    },
+    /// `confirm`: keep the generation the last apply put in force.
+    Confirm,
+}
+
+/// Why a call did not answer `ok`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Failure {
+    /// The node could not be reached, or the answer was lost: worth retrying.
+    Unreachable(String),
+    /// The node refused, with its code and reason.
+    Refused(Refusal),
+    /// Something on the admin's side: a malformed answer, a signer that failed.
+    Error(String),
+}
+
+/// What an [`Admin`] call answers: the node's `ok` value, or why there is none.
+pub type CallFuture = Pin<Box<dyn Future<Output = Result<Value, Failure>> + Send>>;
+
+/// Sends one request to a pinned node: the seam the admin's client fills (crs-rdqf.6.2), over
+/// whichever route reaches the node. It must check the node's host key against
+/// `entry.fingerprint` and bound what it reads before it parses it.
+pub trait Admin: Send + Sync {
+    /// Send `call` to node `name`, pinned by `entry`.
+    fn call(&self, name: &str, entry: &NodeEntry, call: Call) -> CallFuture;
+}
+
+/// What a [`Signer`] answers: the bundle with one more signature.
+pub type SignFuture = Pin<Box<dyn Future<Output = Result<Bundle, String>> + Send>>;
+
+/// Adds the admin's signature to a bundle, in the namespace of `domain`: a key in memory, an SSH
+/// agent or a hardware token (0015 §12).
+pub trait Signer: Send + Sync {
+    /// Sign `bundle` and give it back.
+    fn sign(&self, bundle: Bundle, domain: &str) -> SignFuture;
+}
+
+/// A [`Signer`] holding the private key itself.
+pub struct KeySigner {
+    key: PrivateKey,
+}
+
+impl KeySigner {
+    pub fn new(key: PrivateKey) -> KeySigner {
+        KeySigner { key }
+    }
+}
+
+impl Signer for KeySigner {
+    fn sign(&self, mut bundle: Bundle, domain: &str) -> SignFuture {
+        let signed = bundle
+            .sign(&self.key, domain)
+            .map(|()| bundle)
+            .map_err(|e| e.to_string());
+        Box::pin(async move { signed })
+    }
+}
+
+/// How many nodes each wave takes (0015 §11): counts, then optionally `rest`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Waves {
+    counts: Vec<usize>,
+}
+
+impl Waves {
+    /// Reads `1,3,rest`: positive counts, and `rest` only last. The nodes no count takes go in
+    /// one last wave, whether `rest` is written or not.
+    pub fn parse(spec: &str) -> Result<Waves, String> {
+        let parts: Vec<&str> = spec.split(',').collect();
+        let mut counts = Vec::new();
+        for (i, part) in parts.iter().enumerate() {
+            if *part == "rest" && i + 1 == parts.len() {
+                break;
+            }
+            let count = Some(part)
+                .filter(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+                .and_then(|p| p.parse::<usize>().ok())
+                .filter(|&n| n > 0)
+                .ok_or_else(|| {
+                    format!(
+                        "waves {spec:?}: {part:?} is not a positive count, and `rest` may only come last"
+                    )
+                })?;
+            counts.push(count);
+        }
+        Ok(Waves { counts })
+    }
+
+    /// The sizes of the waves over `nodes` nodes.
+    pub fn split(&self, nodes: usize) -> Vec<usize> {
+        let mut left = nodes;
+        let mut sizes = Vec::new();
+        for &count in &self.counts {
+            if left == 0 {
+                break;
+            }
+            let size = count.min(left);
+            sizes.push(size);
+            left -= size;
+        }
+        if left > 0 {
+            sizes.push(left);
+        }
+        sizes
+    }
+}
+
+/// How a push runs: the defaults, each settable.
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct PushOptions {
+    /// The extension domain: bundles are signed in its namespace.
+    pub domain: String,
+    /// The waves; the default is one wave of every node.
+    pub waves: Waves,
+    /// Whether a failure in a wave stops the later waves. Default: no.
+    pub stop_on_failure: bool,
+    /// How long a bundle is valid (its `not_after`), and so how long an unreachable node is
+    /// retried. Default: 15 minutes (0015 §5).
+    pub valid_for: Duration,
+    /// The confirm window to ask for; `None` leaves it to the node (0015 §8).
+    pub confirm_secs: Option<u64>,
+    /// The first wait before retrying an unreachable node; it doubles. Default: 1 second.
+    pub retry_first: Duration,
+    /// The longest wait between retries. Default: 1 minute.
+    pub retry_max: Duration,
+    /// How long one call may go unanswered before it counts as unreachable. Default: 30
+    /// seconds.
+    pub call_timeout: Duration,
+}
+
+impl PushOptions {
+    pub fn new(domain: impl Into<String>) -> PushOptions {
+        PushOptions {
+            domain: domain.into(),
+            waves: Waves::default(),
+            stop_on_failure: false,
+            valid_for: Duration::from_secs(15 * 60),
+            confirm_secs: None,
+            retry_first: Duration::from_secs(1),
+            retry_max: Duration::from_secs(60),
+            call_timeout: Duration::from_secs(30),
+        }
+    }
+
+    /// The longest `valid_for`: a day.
+    pub const MAX_VALID: Duration = Duration::from_secs(24 * 3600);
+
+    /// Why these options cannot run a push, if they cannot.
+    fn check(&self) -> Result<(), String> {
+        if self.valid_for.is_zero() || self.valid_for > PushOptions::MAX_VALID {
+            return Err(format!(
+                "valid_for {:?} is not between 0 and {:?}",
+                self.valid_for,
+                PushOptions::MAX_VALID
+            ));
+        }
+        if self.retry_first.is_zero() || self.retry_max < self.retry_first {
+            return Err(format!(
+                "retry_first {:?} must be above 0 and at most retry_max {:?}",
+                self.retry_first, self.retry_max
+            ));
+        }
+        if self.call_timeout.is_zero() {
+            return Err("call_timeout must be above 0".into());
+        }
+        Ok(())
+    }
+}
+
+/// How the push to one node ended (0015 §11).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(tag = "outcome", rename_all = "kebab-case")]
+#[non_exhaustive]
+pub enum Outcome {
+    /// In force as `generation`; `confirmed` when the node asked for a confirm and got it.
+    Applied { generation: u64, confirmed: bool },
+    /// Held for the node's local operator (`apply: "local-approval"`).
+    Pending,
+    /// The node refused it.
+    Refused(Refusal),
+    /// It went in, the confirm did not, and the node shows it rolled back.
+    RolledBack { text: String },
+    /// It went in, the confirm did not, and the node still shows it: it may yet roll back.
+    Unknown { text: String },
+    /// The node stayed unreachable until the bundle expired: plan again.
+    Expired { last: String },
+    /// Something on the admin's side, or a malformed answer.
+    Error { text: String },
+    /// Not tried: an earlier wave failed.
+    Skipped,
+}
+
+impl Outcome {
+    /// Whether it counts as a failure for `stop_on_failure`.
+    pub fn failed(&self) -> bool {
+        matches!(
+            self,
+            Outcome::Refused(_)
+                | Outcome::RolledBack { .. }
+                | Outcome::Unknown { .. }
+                | Outcome::Expired { .. }
+                | Outcome::Error { .. }
+        )
+    }
+}
+
+/// One node's result.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[non_exhaustive]
+pub struct NodeResult {
+    /// The admin's name for it.
+    pub name: String,
+    /// Its node id.
+    pub id: String,
+    /// The wave it was in, from 0.
+    pub wave: usize,
+    pub outcome: Outcome,
+}
+
+/// What a push reports as it goes.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(tag = "event", rename_all = "kebab-case")]
+#[non_exhaustive]
+pub enum PushEvent {
+    /// Wave `index` starts with these nodes.
+    Wave { index: usize, nodes: Vec<String> },
+    /// One node is done.
+    Node(NodeResult),
+    /// Wave `wave` failed and the later waves are skipped.
+    Stopped { wave: usize, reason: String },
+}
+
+/// What a push did.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[non_exhaustive]
+pub struct PushReport {
+    /// The nodes in the order they were pushed.
+    pub order: Vec<String>,
+    /// Every node's result, in that order.
+    pub results: Vec<NodeResult>,
+    /// The wave that stopped the push, if one did.
+    pub stopped: Option<usize>,
+}
+
+/// One node's plan: the bundle the admin signed, and the node's answer (0015 §5).
+#[derive(Debug, Clone)]
+#[non_exhaustive]
+pub struct NodePlan {
+    /// The signed bundle; push it with `apply` before it expires.
+    pub bundle: Bundle,
+    /// The node's own diff, refusals and effects.
+    pub plan: Value,
+}
+
+/// The longest text from a node kept: a refusal's reason, an error.
+const MAX_TEXT: usize = 256;
+
+impl Fleet {
+    /// The order a push goes in: a node reached `via` another before the node it is reached
+    /// through (deepest first), then by name.
+    pub fn push_order(&self, names: &[String]) -> Vec<String> {
+        let file = self.file();
+        let mut order = names.to_vec();
+        order.sort_by(|a, b| file.hops(b).cmp(&file.hops(a)).then_with(|| a.cmp(b)));
+        order
+    }
+
+    /// Builds and signs node `name`'s bundle of `desired` on its own chain, and asks the node to
+    /// plan it. Nothing changes on the node.
+    pub async fn plan(
+        &self,
+        admin: Arc<dyn Admin>,
+        signer: Arc<dyn Signer>,
+        name: &str,
+        desired: &Map<String, Value>,
+        options: &PushOptions,
+    ) -> Result<NodePlan, Failure> {
+        options.check().map_err(Failure::Error)?;
+        let node = Conversation::new(admin, signer, &self.file(), name, desired, options)
+            .ok_or_else(|| Failure::Refused(Refusal::new(Code::Invalid, stranger(name))))?;
+        let chain = node.chain().await?;
+        let bundle = node.bundle(&chain, options.valid_for).await?;
+        let document = seal(&bundle)?.document;
+        let plan = node.ask(Call::Plan { bundle: document }).await?;
+        Ok(NodePlan { bundle, plan })
+    }
+
+    /// Pushes `desired` to each of its nodes, in waves (0015 §11), telling `on` as it goes. A
+    /// name the fleet file does not pin is refused before any node is asked.
+    pub async fn push(
+        &self,
+        admin: Arc<dyn Admin>,
+        signer: Arc<dyn Signer>,
+        desired: &BTreeMap<String, Map<String, Value>>,
+        options: &PushOptions,
+        mut on: impl FnMut(&PushEvent),
+    ) -> Result<PushReport, String> {
+        options.check()?;
+        let file = self.file();
+        if let Some(stranger_name) = desired.keys().find(|n| !file.nodes.contains_key(*n)) {
+            return Err(stranger(stranger_name));
+        }
+        let names: Vec<String> = desired.keys().cloned().collect();
+        let order = self.push_order(&names);
+        let mut report = PushReport {
+            order: order.clone(),
+            results: Vec::new(),
+            stopped: None,
+        };
+        let mut queue = order.iter();
+        for (index, size) in options.waves.split(order.len()).into_iter().enumerate() {
+            let wave: Vec<&String> = queue.by_ref().take(size).collect();
+            on(&PushEvent::Wave {
+                index,
+                nodes: wave.iter().map(|n| n.to_string()).collect(),
+            });
+            let mut outcomes = BTreeMap::new();
+            if report.stopped.is_none() {
+                let run = Run {
+                    file: &file,
+                    admin: &admin,
+                    signer: &signer,
+                    desired,
+                    options,
+                };
+                for level in by_depth(&file, &wave) {
+                    run.level(level, |name, outcome| {
+                        on(&PushEvent::Node(result(
+                            &file.nodes[&name],
+                            &name,
+                            index,
+                            &outcome,
+                        )));
+                        outcomes.insert(name, outcome);
+                    })
+                    .await;
+                }
+            }
+            let failed = outcomes.values().filter(|o| o.failed()).count();
+            for name in &wave {
+                let outcome = outcomes.remove(*name).unwrap_or_else(|| {
+                    let skipped = Outcome::Skipped;
+                    on(&PushEvent::Node(result(
+                        &file.nodes[*name],
+                        name,
+                        index,
+                        &skipped,
+                    )));
+                    skipped
+                });
+                report
+                    .results
+                    .push(result(&file.nodes[*name], name, index, &outcome));
+            }
+            if options.stop_on_failure && failed > 0 && report.stopped.is_none() {
+                report.stopped = Some(index);
+                on(&PushEvent::Stopped {
+                    wave: index,
+                    reason: format!("{failed} of {} nodes failed", wave.len()),
+                });
+            }
+        }
+        Ok(report)
+    }
+}
+
+/// A wave's nodes by `via` depth, deepest first: a node is done, confirm included, before the
+/// node that reaches it is touched (0015 §11, reach-through-self).
+fn by_depth<'a>(file: &FleetFile, wave: &[&'a String]) -> Vec<Vec<&'a String>> {
+    let mut levels: BTreeMap<Reverse<usize>, Vec<&String>> = BTreeMap::new();
+    for name in wave {
+        levels
+            .entry(Reverse(file.hops(name)))
+            .or_default()
+            .push(name);
+    }
+    levels.into_values().collect()
+}
+
+/// What every node of a push shares.
+struct Run<'a> {
+    file: &'a FleetFile,
+    admin: &'a Arc<dyn Admin>,
+    signer: &'a Arc<dyn Signer>,
+    desired: &'a BTreeMap<String, Map<String, Value>>,
+    options: &'a PushOptions,
+}
+
+impl Run<'_> {
+    /// Pushes to `level`'s nodes at once, telling `done` of each as it ends; a node whose task
+    /// panicked ends in an error, and the others still finish.
+    async fn level(&self, level: Vec<&String>, mut done: impl FnMut(String, Outcome)) {
+        let mut running = tokio::task::JoinSet::new();
+        let mut names = HashMap::new();
+        for name in level {
+            let node = Conversation::new(
+                self.admin.clone(),
+                self.signer.clone(),
+                self.file,
+                name,
+                &self.desired[name],
+                self.options,
+            )
+            .expect("every name was checked against the file");
+            names.insert(running.spawn(node.push()).id(), name.clone());
+        }
+        while let Some(ended) = running.join_next_with_id().await {
+            match ended {
+                Ok((id, outcome)) => done(names[&id].clone(), outcome),
+                Err(e) => done(
+                    names[&e.id()].clone(),
+                    Outcome::Error {
+                        text: format!("the push to this node panicked: {e}"),
+                    },
+                ),
+            }
+        }
+    }
+}
+
+fn result(entry: &NodeEntry, name: &str, wave: usize, outcome: &Outcome) -> NodeResult {
+    NodeResult {
+        name: name.to_owned(),
+        id: entry.fingerprint.clone(),
+        wave,
+        outcome: outcome.clone(),
+    }
+}
+
+/// What a node's `config.get` says its chain is.
+struct Chain {
+    /// One past the node's highest generation.
+    next: u64,
+    /// The hash of the bundle in force.
+    applied: Option<String>,
+}
+
+/// The admin's conversation with one node.
+struct Conversation {
+    admin: Arc<dyn Admin>,
+    signer: Arc<dyn Signer>,
+    name: String,
+    entry: NodeEntry,
+    fleet: String,
+    desired: Map<String, Value>,
+    options: PushOptions,
+}
+
+/// The bundle a push sends a node, signed once and resent on every retry.
+struct Sealed {
+    document: String,
+    hash: String,
+    seq: u64,
+    /// The hash it was built on: the node must still have it in force.
+    prev: Option<String>,
+}
+
+/// One attempt's end: an outcome, or unreachable and worth retrying.
+enum Attempt {
+    Done(Outcome),
+    Retry(String),
+}
+
+/// Waits that double from `retry_first` to `retry_max`, until a deadline.
+struct Backoff {
+    wait: Duration,
+    max: Duration,
+    until: Instant,
+}
+
+impl Backoff {
+    fn new(options: &PushOptions, until: Instant) -> Backoff {
+        Backoff {
+            wait: options.retry_first,
+            max: options.retry_max,
+            until,
+        }
+    }
+
+    /// Waits before the next try; `false` once the deadline has come.
+    async fn pause(&mut self) -> bool {
+        let now = Instant::now();
+        if now >= self.until {
+            return false;
+        }
+        tokio::time::sleep(self.wait.min(self.until - now)).await;
+        self.wait = self.wait.saturating_mul(2).min(self.max);
+        Instant::now() < self.until
+    }
+}
+
+impl Conversation {
+    /// The conversation with node `name`; `None` if the fleet file does not pin it.
+    fn new(
+        admin: Arc<dyn Admin>,
+        signer: Arc<dyn Signer>,
+        file: &FleetFile,
+        name: &str,
+        desired: &Map<String, Value>,
+        options: &PushOptions,
+    ) -> Option<Conversation> {
+        Some(Conversation {
+            admin,
+            signer,
+            name: name.to_owned(),
+            entry: file.nodes.get(name)?.clone(),
+            fleet: file.fleet.clone(),
+            desired: desired.clone(),
+            options: options.clone(),
+        })
+    }
+
+    /// One call, bounded in time and in the text it brings back.
+    async fn ask(&self, call: Call) -> Result<Value, Failure> {
+        let limit = self.options.call_timeout;
+        match tokio::time::timeout(limit, self.admin.call(&self.name, &self.entry, call)).await {
+            Ok(answer) => answer.map_err(bounded),
+            Err(_) => Err(Failure::Unreachable(format!("no answer within {limit:?}"))),
+        }
+    }
+
+    /// `config.get`, read strictly.
+    async fn chain(&self) -> Result<Chain, Failure> {
+        let answer = self.ask(Call::ConfigGet).await?;
+        let malformed = |what: &str| Failure::Error(format!("a malformed config.get: {what}"));
+        let seq = answer
+            .get("seq")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| malformed("no seq"))?;
+        let applied = match answer.get("applied") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(hash)) if Digest::parse(hash).is_some() => Some(hash.clone()),
+            Some(_) => return Err(malformed("applied is not a sha256 hash")),
+        };
+        let mut high = seq;
+        if let Some(generations) = answer.get("generations") {
+            let generations = generations
+                .as_array()
+                .ok_or_else(|| malformed("generations is not a list"))?;
+            for generation in generations {
+                let generation = generation
+                    .as_u64()
+                    .ok_or_else(|| malformed("a generation is not a number"))?;
+                high = high.max(generation);
+            }
+        }
+        let next = high
+            .checked_add(1)
+            .ok_or_else(|| malformed("seq at its maximum"))?;
+        Ok(Chain { next, applied })
+    }
+
+    /// The node's bundle of `desired` on `chain`, valid for `valid_for`, signed.
+    async fn bundle(&self, chain: &Chain, valid_for: Duration) -> Result<Bundle, Failure> {
+        let issued = Timestamp::now();
+        let not_after = SignedDuration::try_from(valid_for)
+            .ok()
+            .and_then(|d| issued.checked_add(d).ok())
+            .ok_or_else(|| Failure::Error(format!("a validity of {valid_for:?} is too long")))?;
+        let body = Body {
+            fleet: self.fleet.clone(),
+            target: self.entry.fingerprint.clone(),
+            seq: chain.next,
+            prev: chain.applied.clone(),
+            issued,
+            not_after,
+            config: self.desired.clone(),
+            overrides: None,
+        };
+        self.signer
+            .sign(Bundle::new(body), &self.options.domain)
+            .await
+            .map_err(|e| Failure::Error(format!("signing: {e}")))
+    }
+
+    /// Pushes to the node, retrying while it is unreachable, until the bundle would expire.
+    async fn push(self) -> Outcome {
+        let deadline = Instant::now() + self.options.valid_for;
+        let mut backoff = Backoff::new(&self.options, deadline);
+        let mut sealed = None;
+        let mut sent = false;
+        loop {
+            let error = match self.attempt(deadline, &mut sealed, &mut sent).await {
+                Attempt::Done(outcome) => return outcome,
+                Attempt::Retry(error) => error,
+            };
+            if !backoff.pause().await {
+                return Outcome::Expired { last: error };
+            }
+        }
+    }
+
+    /// One try: read the chain, sign the bundle on the first, apply it, confirm it if asked.
+    /// `sent` says an apply may have gone in without its answer.
+    async fn attempt(
+        &self,
+        deadline: Instant,
+        sealed: &mut Option<Sealed>,
+        sent: &mut bool,
+    ) -> Attempt {
+        let chain = match self.chain().await {
+            Ok(chain) => chain,
+            Err(failure) => return failed(failure),
+        };
+        let bundle = match sealed {
+            Some(bundle) => {
+                if *sent && chain.applied.as_deref() == Some(bundle.hash.as_str()) {
+                    // The apply went in and its answer was lost: a confirm may wait for it.
+                    return Attempt::Done(self.confirm(bundle, false, deadline).await);
+                }
+                if chain.applied != bundle.prev {
+                    return Attempt::Done(Outcome::Refused(Refusal::new(
+                        Code::Conflict,
+                        "the node moved since the push read it: plan again",
+                    )));
+                }
+                &*bundle
+            }
+            None => {
+                let left = deadline.saturating_duration_since(Instant::now());
+                match self.bundle(&chain, left).await.and_then(|b| seal(&b)) {
+                    Ok(bundle) => &*sealed.insert(bundle),
+                    Err(failure) => return failed(failure),
+                }
+            }
+        };
+        let apply = Call::Apply {
+            bundle: bundle.document.clone(),
+            confirm_secs: self.options.confirm_secs,
+        };
+        let answer = match self.ask(apply).await {
+            Ok(answer) => answer,
+            Err(failure) => {
+                *sent = true;
+                return failed(failure);
+            }
+        };
+        if answer.get("pending").and_then(Value::as_bool) == Some(true) {
+            return Attempt::Done(Outcome::Pending);
+        }
+        match answer.get("generation").and_then(Value::as_u64) {
+            Some(generation) if generation == bundle.seq => {}
+            other => {
+                return Attempt::Done(Outcome::Error {
+                    text: format!(
+                        "a malformed apply answer: generation {other:?}, not the bundle's {}",
+                        bundle.seq
+                    ),
+                });
+            }
+        }
+        let window = answer
+            .get("confirm_secs")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        if window == 0 {
+            return Attempt::Done(Outcome::Applied {
+                generation: bundle.seq,
+                confirmed: false,
+            });
+        }
+        let window = Duration::from_secs(window).min(self.options.valid_for);
+        Attempt::Done(self.confirm(bundle, true, Instant::now() + window).await)
+    }
+
+    /// Confirms `bundle`, retrying a confirm that does not arrive until `until`. `windowed`: the
+    /// node said a confirm waits; otherwise one may (an apply whose answer was lost).
+    async fn confirm(&self, bundle: &Sealed, windowed: bool, until: Instant) -> Outcome {
+        let mut backoff = Backoff::new(&self.options, until);
+        let error = loop {
+            match self.ask(Call::Confirm).await {
+                Ok(_) => {
+                    return Outcome::Applied {
+                        generation: bundle.seq,
+                        confirmed: true,
+                    };
+                }
+                Err(Failure::Refused(refusal)) => {
+                    let nothing_waits = refusal.code == Code::Stale;
+                    return self
+                        .settled(bundle, refusal.text, nothing_waits, windowed)
+                        .await;
+                }
+                Err(Failure::Unreachable(e) | Failure::Error(e)) => {
+                    if !backoff.pause().await {
+                        break e;
+                    }
+                }
+            }
+        };
+        let text = format!("the confirm could not be sent: {error}");
+        self.settled(bundle, text, false, windowed).await
+    }
+
+    /// What became of `bundle` after a confirm that did not go through, by what the node has in
+    /// force: rolled back only once it shows another hash. `nothing_waits`: the node said no
+    /// confirm was waiting, so a bundle in force stays (`confirmed` if a window was asked for:
+    /// an earlier confirm landed).
+    async fn settled(
+        &self,
+        bundle: &Sealed,
+        text: String,
+        nothing_waits: bool,
+        windowed: bool,
+    ) -> Outcome {
+        match self.chain().await {
+            Ok(chain) if chain.applied.as_deref() != Some(bundle.hash.as_str()) => {
+                Outcome::RolledBack { text }
+            }
+            Ok(_) if nothing_waits => Outcome::Applied {
+                generation: bundle.seq,
+                confirmed: windowed,
+            },
+            Ok(_) => Outcome::Unknown { text },
+            Err(failure) => Outcome::Unknown {
+                text: format!("{text}; and then {}", describe(&failure)),
+            },
+        }
+    }
+}
+
+/// The signed `bundle`, ready to send: its document, hash (the next bundle's `prev`), `seq` and
+/// `prev`.
+fn seal(bundle: &Bundle) -> Result<Sealed, Failure> {
+    let error = |e: String| Failure::Error(format!("the bundle: {e}"));
+    let document = bundle.to_json().map_err(|e| error(e.to_string()))?;
+    Ok(Sealed {
+        document: String::from_utf8(document).map_err(|e| error(e.to_string()))?,
+        hash: bundle.hash().map_err(|e| error(e.to_string()))?,
+        seq: bundle.body.seq,
+        prev: bundle.body.prev.clone(),
+    })
+}
+
+fn describe(failure: &Failure) -> String {
+    match failure {
+        Failure::Unreachable(e) => format!("unreachable: {e}"),
+        Failure::Refused(r) => format!("refused ({}): {}", r.code.as_str(), r.text),
+        Failure::Error(e) => e.clone(),
+    }
+}
+
+fn stranger(name: &str) -> String {
+    format!("{name:?} is not a node of the fleet file")
+}
+
+/// A failed step as an attempt's end: unreachable is retried, the rest is final.
+fn failed(failure: Failure) -> Attempt {
+    match failure {
+        Failure::Unreachable(error) => Attempt::Retry(error),
+        Failure::Refused(refusal) => Attempt::Done(Outcome::Refused(refusal)),
+        Failure::Error(text) => Attempt::Done(Outcome::Error { text }),
+    }
+}
+
+/// `failure` with its node-written text cut to [`MAX_TEXT`].
+fn bounded(failure: Failure) -> Failure {
+    match failure {
+        Failure::Unreachable(e) => Failure::Unreachable(cut(e)),
+        Failure::Refused(r) => Failure::Refused(Refusal::new(r.code, cut(r.text))),
+        Failure::Error(e) => Failure::Error(cut(e)),
+    }
+}
+
+fn cut(text: String) -> String {
+    if text.len() <= MAX_TEXT {
+        return text;
+    }
+    let mut end = MAX_TEXT;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}…", &text[..end])
+}
