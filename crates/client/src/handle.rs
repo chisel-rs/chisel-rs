@@ -672,7 +672,7 @@ impl Client {
             })
             .collect::<Result<Vec<_>, _>>()?;
         let live: Live = watch::Sender::new(None);
-        let statics = config
+        let static_remotes = config
             .remotes
             .iter()
             .cloned()
@@ -710,7 +710,7 @@ impl Client {
                     live.subscribe(),
                     ssh_wait,
                     config.mappings_list_interval,
-                    statics,
+                    static_remotes,
                 )),
                 live,
                 ssh_wait,

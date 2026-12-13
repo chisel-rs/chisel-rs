@@ -182,7 +182,7 @@ pub(crate) struct Mappings {
     /// How often a connection lists the server's mappings (§5).
     list_every: Duration,
     /// The static remotes, in their order, with their counters (decision 0010 §4).
-    statics: Vec<Static>,
+    static_remotes: Vec<Static>,
 }
 
 /// A static remote of the config, as [`Mappings::list`] shows it.
@@ -303,14 +303,14 @@ impl std::fmt::Debug for Mappings {
 }
 
 impl Mappings {
-    /// The mappings of a client whose config has the static remotes `statics`, each as its
+    /// The mappings of a client whose config has the static remotes `static_remotes`, each as its
     /// text and decoded.
     pub fn new(
         log: Logger,
         slot: Slot,
         wait: Duration,
         list_every: Duration,
-        statics: Vec<(String, Remote)>,
+        static_remotes: Vec<(String, Remote)>,
     ) -> Mappings {
         Mappings {
             log,
@@ -319,7 +319,7 @@ impl Mappings {
             ops: tokio::sync::Mutex::default(),
             state: Arc::default(),
             list_every,
-            statics: statics
+            static_remotes: static_remotes
                 .into_iter()
                 .map(|(text, remote)| Static {
                     text,
@@ -332,14 +332,14 @@ impl Mappings {
 
     /// The counters of static remote `i`, in config order.
     pub fn static_traffic(&self, i: usize) -> Option<Arc<Traffic>> {
-        self.statics.get(i).map(|s| s.traffic.clone())
+        self.static_remotes.get(i).map(|s| s.traffic.clone())
     }
 
     /// The counters of the first static reverse remote whose target is `target`: what the
     /// server's `chisel` channel names.
     pub fn reverse_static_traffic(&self, target: &str) -> Option<Arc<Traffic>> {
         let s = self
-            .statics
+            .static_remotes
             .iter()
             .find(|s| s.remote.reverse && s.remote.remote() == target);
         s.map(|s| s.traffic.clone())
@@ -445,12 +445,12 @@ impl Mappings {
     /// Every mapping: the static remotes, which the server holds while connected, then the
     /// dynamic mappings in the order they were added.
     pub fn list(&self) -> Vec<MappingStats> {
-        let statics = self
-            .statics
+        let static_remotes = self
+            .static_remotes
             .iter()
             .map(|s| stats(None, &s.text, MappingState::Active, None, &s.traffic));
         let state = self.state();
-        statics
+        static_remotes
             .chain(state.desired.iter().map(Desired::stats))
             .collect()
     }
