@@ -25,9 +25,14 @@ fn generated(path: &str, want: &str) {
         return;
     }
     let have = std::fs::read_to_string(&file).unwrap_or_default();
+    // Regenerating does not help a file that differs only by its line endings.
+    assert!(
+        have.replace("\r\n", "\n") == want,
+        "{path} is stale: run `{WRITE}=1 cargo test -p chisel-rs-app --test typescript`"
+    );
     assert!(
         have == want,
-        "{path} is stale: run `{WRITE}=1 cargo test -p chisel-rs-app --test typescript`"
+        "{path} has CRLF line endings: pin it to eol=lf in .gitattributes"
     );
 }
 
