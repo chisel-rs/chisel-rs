@@ -73,3 +73,30 @@ fn a_fixture_file_of_another_schema_is_refused() {
     let other = r#"{"schema":"chisel-rs/control-api/v2","requests":[],"responses":[],"events":[]}"#;
     assert!(typescript::fixtures(other).is_err());
 }
+
+/// The files the drift tests compare byte for byte are checked out with LF on every OS: a
+/// Windows checkout's CRLF would make them differ from what the generator writes.
+#[test]
+fn the_compared_files_are_checked_out_with_lf_everywhere() {
+    let files = [
+        "apps/gui/src/lib/api/control.generated.ts",
+        "apps/gui/src/lib/api/fixtures.generated.ts",
+        "fixtures/control_api.json",
+    ];
+    let out = std::process::Command::new("git")
+        .current_dir(repo(""))
+        .args(["check-attr", "eol", "--"])
+        .args(files)
+        .output()
+        .expect("git runs");
+    let out = String::from_utf8(out.stdout).unwrap();
+    let unpinned: Vec<&str> = out
+        .lines()
+        .filter(|line| !line.ends_with(": eol: lf"))
+        .collect();
+    assert_eq!(
+        unpinned,
+        Vec::<&str>::new(),
+        "pin these to eol=lf in .gitattributes"
+    );
+}
