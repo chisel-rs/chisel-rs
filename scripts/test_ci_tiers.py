@@ -30,8 +30,8 @@ SKIP_QUEUE = "github.event_name != 'merge_group'"
 MERGE_QUEUE = {
     # The control plane's own workspace is small, so its fmt, clippy and test join the fast gate.
     "rust.yml": {"changes", "rust", "gate", "ci-gate", "semver-gate", "tun-gate", "crates-gate",
-                 "fuzz-gate", "control-plane-changes", "control-plane", "control-plane-gate",
-                 "required"},
+                 "fuzz-gate", "coverage-gate", "control-plane-changes", "control-plane",
+                 "control-plane-gate", "required"},
     "conformance.yml": {"changes", "smoke", "gate", "e2e-gate"},
     "checks.yml": {"commit-lint", "scripts-tests", "codespell", "gitleaks", "secrets-gate",
                    "deny-changes", "deny", "deny-gate", "analyze", "govulncheck-changes",
@@ -111,7 +111,7 @@ class LightPullRequestsSkipTheMatrices(unittest.TestCase):
 
     FILTERS = {
         "rust.yml": ["changes", "ci-changes", "semver-changes", "tun-changes", "crates-changes",
-                     "fuzz-changes", "control-plane-changes"],
+                     "fuzz-changes", "coverage-changes", "control-plane-changes"],
         "conformance.yml": ["changes", "platforms-changes", "e2e-changes"],
     }
     CHANGES = {

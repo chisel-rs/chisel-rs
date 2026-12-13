@@ -35,6 +35,7 @@ PARTS = [
     ("rust.yml", "semver-changes", "semver-gate", "Semver gate", {"semver-checks"}),
     ("rust.yml", "crates-changes", "crates-gate", "Crates gate", {"dry-run"}),
     ("rust.yml", "fuzz-changes", "fuzz-gate", "Fuzz gate", {"fuzz-replay", "fuzz-build", "fuzz"}),
+    ("rust.yml", "coverage-changes", "coverage-gate", "Coverage gate", {"coverage"}),
     ("conformance.yml", "changes", "gate", "Conformance gate",
      {"unit", "build", "smoke", "suite"}),
     ("checks.yml", "deny-changes", "deny-gate", "Deny gate", {"deny"}),
@@ -111,7 +112,8 @@ class Workflows(unittest.TestCase):
         apart = {
             "rust.yml": {"tun-changes", "real-tun", "tun-gate", "semver-changes", "semver-gate",
                          "ci-changes", "ci-gate", "crates-changes", "crates-gate", "fuzz-changes",
-                         "fuzz-gate", "changes", "gate", "required", "control-plane-changes",
+                         "fuzz-gate", "coverage-changes", "coverage-gate", "changes", "gate",
+                         "required", "control-plane-changes",
                          "control-plane", "control-plane-gate"},
             "conformance.yml": {"changes", "gate", "coverage", "platforms-changes", "platform", "e2e-changes", "topology",
                 "e2e-gate"},
