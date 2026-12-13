@@ -50,7 +50,7 @@ pub fn script(rules: &Rules) -> String {
     let t = TABLE;
     // Adding the table first makes the delete succeed when there is none.
     let mut s = format!("add table ip {t}\ndelete table ip {t}\n");
-    if rules.entries.is_empty() && rules.forwarded.is_empty() {
+    if *rules == Rules::default() {
         return s;
     }
     let mut line = |text: String| {
@@ -85,10 +85,15 @@ pub fn script(rules: &Rules) -> String {
             pairs.push((&e.oif, &e.tun));
         }
     }
-    for (oif, tun) in &pairs {
-        let from = format!("add rule ip {t} forward iifname \"{oif}\" oifname \"{tun}\"");
-        line(format!("{from} ct state established,related accept"));
-        line(format!("{from} drop"));
+    // Only replies reach a TUN the helper masquerades or forwards, from any interface: no
+    // destination, on the LAN or a bridge that already forwards, can reach the clients (0007).
+    let mut tuns: Vec<&str> = pairs.iter().map(|(_, tun)| *tun).collect();
+    tuns.extend(rules.forwarded.iter().map(String::as_str));
+    let mut seen = BTreeSet::new();
+    for tun in tuns.into_iter().filter(|tun| seen.insert(*tun)) {
+        let to = format!("add rule ip {t} forward oifname \"{tun}\"");
+        line(format!("{to} ct state established,related accept"));
+        line(format!("{to} drop"));
     }
     for oif in &rules.guarded {
         let tuns: Vec<String> = pairs
@@ -96,11 +101,13 @@ pub fn script(rules: &Rules) -> String {
             .filter(|(o, _)| o == oif)
             .map(|(_, tun)| format!("\"{tun}\""))
             .collect();
-        if !tuns.is_empty() {
-            line(format!(
+        // No masquerade left (its forwarding would not switch back): nothing is forwarded from it.
+        match tuns.is_empty() {
+            true => line(format!("add rule ip {t} forward iifname \"{oif}\" drop")),
+            false => line(format!(
                 "add rule ip {t} forward iifname \"{oif}\" oifname != {{ {} }} drop",
                 tuns.join(", ")
-            ));
+            )),
         }
     }
     s
@@ -379,18 +386,29 @@ impl Host {
     }
 
     /// Remove connection `conn`'s entries and forwarding (only those of `tun`, when given): its
-    /// TUNs' forwarding is switched off first (best effort: the device goes with its last
-    /// descriptor), then the table lets go of them.
+    /// TUNs' forwarding is switched off first, then the table lets go of them. A TUN whose
+    /// forwarding will not switch off (and is not gone) keeps its drop, noted for the next start.
     pub(crate) fn release(&self, conn: u64, tun: Option<&str>, backend: &mut dyn Backend) {
         let mut inner = self.lock();
         let mine = |c: &u64, name: &str| *c == conn && tun.is_none_or(|t| name == t);
         let before = inner.entries.len() + inner.forwarded.len();
-        for (_, name) in inner.forwarded.iter().filter(|(c, n)| mine(c, n)) {
-            let _ = backend.set_forwarding(name, false);
+        let mut stuck = Vec::new();
+        for (c, name) in inner.forwarded.iter().filter(|(c, n)| mine(c, n)) {
+            match backend.set_forwarding(name, false) {
+                Err(e) if !gone(&e) => {
+                    eprintln!(
+                        "chisel-tun-helper: {name}: forwarding stays on ({e}); its drop stays"
+                    );
+                    stuck.push((*c, name.clone()));
+                }
+                _ => {}
+            }
         }
-        inner.forwarded.retain(|(c, n)| !mine(c, n));
+        inner
+            .forwarded
+            .retain(|(c, n)| !mine(c, n) || stuck.contains(&(*c, n.clone())));
         inner.entries.retain(|(c, e)| !mine(c, &e.tun));
-        if inner.entries.len() + inner.forwarded.len() != before {
+        if inner.entries.len() + inner.forwarded.len() != before || !stuck.is_empty() {
             self.settle(&mut inner, backend);
         }
     }
@@ -405,8 +423,15 @@ impl Host {
             .cloned()
             .collect();
         for oif in unused {
-            if backend.set_forwarding(&oif, false).is_ok() {
-                inner.guarded.remove(&oif);
+            match backend.set_forwarding(&oif, false) {
+                Err(e) if !gone(&e) => {
+                    eprintln!(
+                        "chisel-tun-helper: {oif}: forwarding stays on ({e}); its guard stays"
+                    );
+                }
+                _ => {
+                    inner.guarded.remove(&oif);
+                }
             }
         }
         let _ = backend.apply_nat(&inner.rules());
