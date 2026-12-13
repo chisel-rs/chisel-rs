@@ -1530,6 +1530,20 @@ async fn local_approval_holds_a_release_part_until_the_operator_accepts_it() {
         json!({"release": 128, "current": true}),
         "{again}"
     );
+    // The operator's accept is audited with what the apply that held it named.
+    let entries = audit_entries(&node);
+    let held = entries.iter().find(|e| e["op"] == "apply").unwrap();
+    let accepted = entries
+        .iter()
+        .find(|e| e["op"] == "accept" && e["result"] == "ok")
+        .unwrap();
+    for field in ["form", "release", "root", "leaf", "hash", "signers"] {
+        assert_eq!(
+            accepted["bundle"][field], held["bundle"][field],
+            "{field}: {accepted}"
+        );
+    }
+    assert_eq!(accepted["bundle"]["verdict"], "applied", "{accepted}");
     watching.abort();
 }
 
@@ -1560,4 +1574,92 @@ async fn a_node_out_of_generation_numbers_refuses_a_rollback() {
     let reply = admin.call(json!({"id": 5, "op": "rollback"})).await;
     assert_eq!(reply["error"]["Code"], "limit", "{reply}");
     assert_eq!(bob_max(&node.ids), Some(2));
+}
+
+/// The release this node accepted last, as its store keeps it.
+fn accepted_release(node: &Node) -> Value {
+    let text = std::fs::read_to_string(format!("{}/release.json", node.store)).unwrap();
+    serde_json::from_str(&text).unwrap()
+}
+
+/// Review of PR 444: a release whose confirm window closed is rolled back, and pushing the same
+/// release again applies it again; the record never makes a view it does not run current.
+#[tokio::test]
+async fn an_equal_release_whose_view_rolled_back_applies_again() {
+    let node = node("release-expired", &fleet());
+    let (handle, _, _stop) = login(options(&node, true), alice()).await;
+    let mut admin = Admin::open(&handle).await.unwrap();
+    let (part, _) = release_parts(128, &mappings(2), &[alice()]);
+    assert_eq!(admin.apply(&part, Some(60)).await["ok"]["generation"], 1);
+    node.hub.expire(1);
+    assert_eq!(bob_max(&node.ids), None);
+    let again = admin.apply(&part, None).await;
+    assert_eq!(again["ok"]["generation"], 2, "{again}");
+    assert_eq!(bob_max(&node.ids), Some(2));
+    assert_eq!(accepted_release(&node)["generation"], 2);
+}
+
+/// Review of PR 444: a node that recorded a release and died before the swap runs the older
+/// config; the same release pushed again is applied, not taken as current.
+#[tokio::test]
+async fn a_record_written_before_a_crash_does_not_make_its_release_current() {
+    use chisel_core::fleet::release::Part;
+    let node = node("release-crash", &fleet());
+    let (handle, _, _stop) = login(options(&node, true), alice()).await;
+    let mut admin = Admin::open(&handle).await.unwrap();
+    let (part, _) = release_parts(128, &mappings(2), &[alice()]);
+    let parsed = Part::parse(part.as_bytes(), 1 << 20).unwrap();
+    let own = parsed.own.as_ref().unwrap();
+    let leaf = chisel_core::fleet::release::leaf(&own.salt, &own.view, &own.rollout).unwrap();
+    let record = chisel_core::fleet::store::Release {
+        fleet: "home".into(),
+        release: 128,
+        root: parsed.header.root.to_string(),
+        leaf: leaf.to_string(),
+        view: own.view.hash().unwrap(),
+        generation: 1,
+    };
+    node.hub.store().set_release(&record).unwrap();
+    let reply = admin.apply(&part, None).await;
+    assert_eq!(reply["ok"]["generation"], 1, "{reply}");
+    assert_eq!(bob_max(&node.ids), Some(2));
+}
+
+/// Review of PR 444: under `local-approval` an unchanged release, which moves the node's
+/// release floor, is held for the operator like any other part.
+#[tokio::test]
+async fn local_approval_holds_an_unchanged_release_too() {
+    let limits = json!({"scopes": ["identities", "policy"], "apply": "local-approval"});
+    let node = limited("release-held-bare", &fleet(), Some(&limits));
+    let watching = tokio::spawn(node.hub.clone().watch_local(crate::log::stderr()));
+    let (handle, _, _stop) = login(options(&node, true), alice()).await;
+    let mut admin = Admin::open(&handle).await.unwrap();
+    let hash = view(&mappings(2)).hash().unwrap();
+    let accept = format!("{}/accept", node.store);
+    let (part, _) = release_parts(128, &mappings(2), &[alice()]);
+    assert_eq!(admin.apply(&part, None).await["ok"]["pending"], true);
+    std::fs::write(&accept, format!("{hash}\n")).unwrap();
+    eventually("128 is accepted", || bob_max(&node.ids) == Some(2)).await;
+
+    let (_, bare) = release_parts(129, &mappings(2), &[alice()]);
+    let reply = admin.apply(&bare, None).await;
+    assert_eq!(
+        reply["ok"],
+        json!({"pending": true, "release": 129, "hash": hash}),
+        "{reply}"
+    );
+    assert_eq!(accepted_release(&node)["release"], 128);
+    std::fs::write(&accept, format!("{hash}\n")).unwrap();
+    eventually("129 is accepted", || {
+        accepted_release(&node)["release"] == 129
+    })
+    .await;
+    let entry = audit_entries(&node)
+        .into_iter()
+        .filter(|e| e["op"] == "accept" && e["result"] == "ok")
+        .last()
+        .unwrap();
+    assert_eq!(entry["bundle"]["verdict"], "unchanged", "{entry}");
+    assert_eq!(entry["bundle"]["release"], 129, "{entry}");
+    watching.abort();
 }

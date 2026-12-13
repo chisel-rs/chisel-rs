@@ -372,6 +372,7 @@ fn the_accepted_release_survives_a_restart_and_a_rollback() {
         root: format!("sha256:{:064x}", 1),
         leaf: format!("sha256:{:064x}", 2),
         view: format!("sha256:{:064x}", 3),
+        generation: 1,
     };
     store.build(&generation(1)).unwrap();
     store.swap(1, at(60), "alice").unwrap();

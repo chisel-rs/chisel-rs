@@ -409,8 +409,9 @@ fn accepted(release: &Release, i: usize) -> Accepted<'static> {
     }
 }
 
-/// 0021 §4 check 2: a lower release is `Stale`, an equal one is current (a no-op), and an
-/// equal number over another root is a conflict, never a quiet no-op.
+/// 0021 §4 check 2: a lower release is `Stale`; an equal one without a view is current (a
+/// no-op), and with its view is checked whole and handed over, so a node that no longer runs
+/// it can apply it again; an equal number over another root is a conflict, never a quiet no-op.
 #[test]
 fn release_numbers_only_go_up() {
     let admin = key();
@@ -422,9 +423,19 @@ fn release_numbers_only_go_up() {
         ..expect(&signers)
     };
     refused(&old.part(1), &at(&now), "Stale");
-    let part = now.part(1);
-    let same = part.verify(&at(&now)).unwrap();
+    let bare = now.bare(1);
+    let same = bare.verify(&at(&now)).unwrap();
     assert!(matches!(same.change, Change::Current), "{:?}", same.change);
+    let part = now.part(1);
+    let again = part.verify(&at(&now)).unwrap();
+    assert!(
+        matches!(again.change, Change::View(_)),
+        "{:?}",
+        again.change
+    );
+    let mut salted = now.part(1);
+    salted.own.as_mut().unwrap().salt[0] ^= 1;
+    refused(&salted, &at(&now), "Invalid");
     let mut owns = now.owns.clone();
     owns[0].view.config = object(&json!({}));
     let forked = release_of(128, owns, &[&admin]);
@@ -485,7 +496,7 @@ fn a_part_before_its_not_before_is_refused() {
         .collect();
     owns[1].rollout.not_before = time("2026-12-12T13:00:00Z");
     let release = release_of(128, owns, &[&admin]);
-    let error = refused(&release.part(1), &expect(&signers), "Conflict");
+    let error = refused(&release.part(1), &expect(&signers), "NotYet");
     assert!(error.to_string().contains("not before"), "{error}");
 }
 
@@ -712,4 +723,41 @@ fn we_verify_ssh_keygens_header_signature_only_in_its_namespace() {
         let verified = part.verify(&expect(&signers));
         assert_eq!(verified.is_ok(), ok, "{ns}: {verified:?}");
     }
+}
+
+/// A header issued in the future is `NotYet` beyond a few minutes of clock skew, and no release
+/// lives past the node's clock plus `max_release_days`: one issued ten years ahead with a week
+/// to live is never replayable for ten years.
+#[test]
+fn a_release_issued_in_the_future_is_not_yet_and_bounded_by_the_clock() {
+    let admin = key();
+    let signers = [print(&admin)];
+    let at = |now: &str, days: u32| Expect {
+        now: time(now),
+        max_release_days: days,
+        ..expect(&signers)
+    };
+    let mut ahead = three(128, &[]);
+    ahead.header.issued = time("2036-12-12T10:00:00Z");
+    ahead.header.not_after = time("2036-12-19T10:00:00Z");
+    ahead.header.sign(&admin, DOMAIN).unwrap();
+    let error = refused(&ahead.part(1), &at("2026-12-12T12:00:00Z", 7), "NotYet");
+    assert!(error.to_string().contains("issued"), "{error}");
+
+    let mut skewed = three(128, &[]);
+    skewed.header.issued = time("2026-12-12T12:04:00Z");
+    skewed.header.not_after = time("2026-12-19T12:00:00Z");
+    skewed.header.sign(&admin, DOMAIN).unwrap();
+    skewed
+        .part(1)
+        .verify(&at("2026-12-12T12:00:00Z", 7))
+        .unwrap();
+    refused(&skewed.part(1), &at("2026-12-12T11:54:00Z", 7), "NotYet");
+
+    let error = refused(
+        &three(128, &[&admin]).part(1),
+        &at("2026-12-12T09:59:00Z", 7),
+        "Limit",
+    );
+    assert!(error.to_string().contains("max_release_days"), "{error}");
 }
