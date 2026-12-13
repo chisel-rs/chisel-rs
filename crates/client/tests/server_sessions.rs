@@ -39,6 +39,12 @@ fn counters(s: &SessionStats) -> (u64, u64, u64) {
     (s.connections, s.bytes_sent, s.bytes_received)
 }
 
+/// The next session list `changes` yields, within [`LONG`].
+async fn next(changes: &mut chisel_server::SessionChanges) -> Vec<SessionStats> {
+    let listed = timeout(LONG, changes.next()).await.expect("a change");
+    listed.expect("the server is alive")
+}
+
 /// The server's only session.
 fn only(server: &chisel_server::Server) -> SessionStats {
     let sessions = server.sessions();
@@ -91,10 +97,6 @@ async fn a_session_is_listed_with_its_user_remotes_and_counters() {
 async fn session_changes_follow_clients_coming_and_going() {
     let server = server().await;
     let mut changes = server.session_changes();
-    let next = |changes: &mut chisel_server::SessionChanges| {
-        let fut = changes.next();
-        async move { timeout(LONG, fut).await.expect("a change").expect("alive") }
-    };
     assert!(next(&mut changes).await.is_empty(), "the list now first");
     let client = connected(&server, &[]).await;
     let listed = next(&mut changes).await;
