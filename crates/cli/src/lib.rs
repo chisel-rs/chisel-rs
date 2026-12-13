@@ -19,6 +19,14 @@
 //! | `c.Ready(ctx)` | [`ready`](client::Client::ready), under `tokio::time::timeout` |
 //! | `c.Close()` / `c.Wait()` | [`close`](client::Client::close) / [`wait`](client::Client::wait) |
 //!
+//! Beyond Go, for a GUI or a dashboard (decision 0010 §4): a client's
+//! [`status`](client::Client::status) and [`status_changes`](client::Client::status_changes)
+//! (connecting, connected with its latency, retrying, stopped with the error) and its
+//! [`mappings`](client::Client::mappings), static and dynamic, with their open connections and
+//! bytes each way; a server's [`status`](server::Server::status),
+//! [`status_changes`](server::Server::status_changes), [`sessions`](server::Server::sessions)
+//! and [`session_changes`](server::Server::session_changes).
+//!
 //! The handles run on the caller's tokio runtime. The library installs no signal handlers
 //! and writes no pid file (the binary does), and reads none of the CLI's `$HOST`, `$PORT`,
 //! `$AUTH` or `$CHISEL_KEY` fallbacks; it does read the `CHISEL_*` tuning variables, as
