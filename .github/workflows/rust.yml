@@ -222,7 +222,8 @@ jobs:
         run: python3 scripts/ci-gate verdict
 
   # The control plane (decision 0023 §2.2): its own Cargo workspace, lock file and checks, so
-  # its own job, filter and gate. A push to dev is filtered the same way, from its `before`.
+  # its own job, filter and gate. A push to dev is filtered the same way, from its `before`. It
+  # builds crates/app by path and tests against fixtures/control_api.json, so those run it too.
   control-plane-changes:
     name: Path filter
     runs-on: ubuntu-24.04
@@ -237,7 +238,7 @@ jobs:
         env:
           EVENT: ${{ github.event_name }}
           BEFORE: ${{ github.event.before || github.event.merge_group.base_sha }}
-          PATHS: '["apps/control-plane/**", ".github/workflows/rust.yml"]'
+          PATHS: '["apps/control-plane/**", "crates/app/**", "fixtures/control_api.json", ".github/workflows/rust.yml"]'
         run: python3 scripts/ci-gate changes >> "$GITHUB_OUTPUT"
 
   control-plane:
