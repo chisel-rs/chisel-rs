@@ -81,7 +81,7 @@ A release is a merge of `dev` into `main`, then a tag on that merge commit.
 2. **Release PR:** open a PR from `dev` into `main` (`gh api repos/chisel-rs/chisel-rs/pulls -f title='Release vX.Y.Z' -f head=dev -f base=main -f body=...`). Wait for its checks: every required one, gates included (see "Branch protection").
 3. **Merge with a merge commit** (`merge_method=merge`). Never squash or rebase: `main`'s first-parent history is then one merge per release, and every commit on `dev` keeps its SHA. `main`'s tree after the merge is exactly `dev`'s.
 4. **Tag `main`:** `git fetch origin && git tag -a vX.Y.Z -m 'chisel-rs vX.Y.Z' origin/main && git push origin vX.Y.Z`. `release.yml` drafts the GitHub release; publishing it starts `Publish crates`, whose publish job **waits** for the maintainer to approve the `crates-io` environment (the user approves it; `docs/publishing.md`).
-5. **Nothing flows back.** `dev` is an ancestor of `main` after the merge, so the next release merge is conflict-free and `dev` needs no back-merge. (The binary's version comes from `Cargo.toml`, not from `git describe`, so `dev` not seeing the tag changes nothing.)
+5. **Nothing flows back.** `dev` is an ancestor of `main` after the merge, so the next release merge is conflict-free and `dev` needs no back-merge. That is why `main`'s ruleset does not require "branch up to date": `dev` never contains the previous release's merge commit, and `main` only ever takes `dev`. (The binary's version comes from `Cargo.toml`, not from `git describe`, so `dev` not seeing the tag changes nothing.)
 
 The user approves each release; the orchestrator prepares the release PR and hands it over (merges need the user, see AGENTS.md).
 
@@ -114,10 +114,10 @@ gh run list --branch dev --event push --limit 20 --json workflowName,headSha,sta
 No output means every workflow's newest finished-or-running push run on `dev` is green or still running. A line is a red `dev`: open its URL, and the failed job's summary names the failing tests (`go run ./cmd/summary`) or step.
 
 ## Branch protection
-Set by the maintainer (admin rights). One ruleset per branch, both **active** with no bypass actors:
-- **`dev`:** restrict deletions; block force pushes; require a pull request before merging, with merge commits as the only allowed merge method (0 approvals: the orchestrator reviews, and merges need the user); require status checks to pass, branch up to date before merging.
-- **`main`:** the same rules. Its pull requests come only from `dev`.
-- Required checks, for both: `Commit messages and red/green order`, `scripts/ unit tests` (Commit lint), `Spelling`, `Analyze (actions)`, `Analyze (go)`, `Analyze (python)`, `Analyze (rust)` (CodeQL), and the gates `CI gate`, `Conformance gate`, `Crates gate`, `Deny gate`, `Fuzz gate`, `Rust gate`, `Semver gate`. All of them start on every pull request: a required check that never starts blocks the merge.
+Set by the maintainer (admin rights). One ruleset per branch, both **active** with no bypass actors (not even organisation admins: every session acts with the maintainer's `gh` login, so a bypass would also let any session push to `dev` or `main`):
+- **`dev`:** restrict deletions; block force pushes; require a pull request before merging, with merge commits as the only allowed merge method (0 approvals: the orchestrator reviews, and merges need the user), and extra approval for unattributed changes; require status checks to pass (not "branch up to date": the merge queue already tests each PR on the latest `dev`); the merge queue (merge commits, up to 4 per group, 5 built at once, a 120-minute check timeout); code scanning (CodeQL: a security alert of high or higher, or an error, blocks); code quality (errors block).
+- **`main`:** the same rules without the merge queue, and also without "branch up to date" (step 5 of "Releases" says why). Its pull requests come only from `dev`.
+- Required checks, for both: `Commit messages and red/green order`, `scripts/ unit tests` (Commit lint), `Spelling`, `Analyze (actions)`, `Analyze (go)`, `Analyze (python)`, `Analyze (rust)` (CodeQL), and the gates `CI gate`, `Conformance gate`, `Crates gate`, `Deny gate`, `Fuzz gate`, `Rust gate`, `Semver gate`. All of them start on every pull request: a required check that never starts blocks the merge. (The `Deny gate` is not yet in either ruleset's list, crs-bfna; add it there to match.)
 - The gates (crs-rgax): CI, Conformance, the crates dry run, Deny (cargo-deny, `deny.toml`), Fuzz, Rust and Semver are path-filtered, so each filters pull requests in a `Path filter` job instead of on its trigger, and ends with an always-running gate job (`scripts/ci-gate`). The gate passes when its workflow's jobs passed or the filter skipped them, and fails when one failed or was cancelled. So require the gate, never a job behind a filter (`fmt, clippy, test`, `Conformance ratchet`, `Build & Test`, `Dry run`): on a docs-only pull request those are skipped. The Conformance gate does not wait for `Go coverage gap report` (advisory, pf-wrt). Fuzz's gate waits for the replay and for each target's instrumented seed replay (blocking by design); its 60 s of random fuzzing stays advisory.
 - **One check per workflow (crs-cywa), for the maintainer to switch to:** once the jobs are on `dev` and `main`, each ruleset's list can shrink to `Checks required`, `Rust required` and `Conformance gate`. `Checks required` stands for commit lint, the scripts tests, spelling, the four `Analyze` jobs and the Deny gate; `Rust required` for the Rust, CI, Semver, Crates and Fuzz gates, and the Control plane gate (decision 0023 §2.2: the control plane's own workspace in `apps/control-plane`, a gate no ruleset names, so `Rust required` is the only check that blocks on it). They report under those names only on pull requests and merge groups. The list below stays valid until then.
 - The `required_status_checks` rule, for both rulesets:
@@ -125,7 +125,7 @@ Set by the maintainer (admin rights). One ruleset per branch, both **active** wi
   {
     "type": "required_status_checks",
     "parameters": {
-      "strict_required_status_checks_policy": true,
+      "strict_required_status_checks_policy": false,
       "required_status_checks": [
         {"context": "Commit messages and red/green order"},
         {"context": "scripts/ unit tests"},
