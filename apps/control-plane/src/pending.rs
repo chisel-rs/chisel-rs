@@ -314,7 +314,7 @@ mod tests {
                 Purpose::SignIn,
                 0,
             );
-            assert!(p.browsers.len() <= 10);
+            assert!(p.browsers.len() <= 5);
         }
         assert!(p.by_secret(&real, 0).is_some());
     }

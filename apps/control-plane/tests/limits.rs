@@ -360,8 +360,9 @@ async fn forwarded_for_is_ignored_unless_the_peer_is_a_trusted_proxy() {
 }
 
 #[tokio::test]
-async fn a_flood_from_one_address_does_not_push_out_anothers_waiting_sign_ins() {
-    // A waiting room of 50 of each kind, which the flood fills four times over.
+async fn a_flood_from_many_addresses_does_not_push_out_anothers_waiting_sign_ins() {
+    // A waiting room of 50 of each kind, ten to an address; twenty flooding addresses fill it
+    // four times over.
     let h = Harness::with_limits(Limits {
         pending: 50,
         pending_per_address: 10,
@@ -369,7 +370,7 @@ async fn a_flood_from_one_address_does_not_push_out_anothers_waiting_sign_ins() 
     });
     h.setup("alpha", "ann", &key(1)).await;
     let cli = h.login("alpha", "ann", &key(1)).await;
-    let (real, flood) = (ip("198.51.100.7"), ip("192.0.2.1"));
+    let real = ip("198.51.100.7");
 
     let start = h.start_browser_from(Some(real)).await;
     let code = start.body["code"].as_str().unwrap().to_string();
@@ -378,7 +379,8 @@ async fn a_flood_from_one_address_does_not_push_out_anothers_waiting_sign_ins() 
     let id = challenge.body["id"].as_str().unwrap().to_string();
     let text = challenge.body["challenge"].as_str().unwrap().to_string();
 
-    for _ in 0..200 {
+    for n in 0..200 {
+        let flood = ip(&format!("192.0.2.{}", 1 + n % 20));
         h.start_browser_from(Some(flood)).await;
         challenge_from(&h, flood, "alpha").await;
     }
