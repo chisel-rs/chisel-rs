@@ -39,3 +39,26 @@ export { THEMES, ROLES, themes, type ThemeName, type Role } from "./tokens/theme
 
 // The control API's types, generated from the Rust crate chisel-rs-app (crs-jnep.4).
 export type * from "./api/control.generated.ts";
+
+// The control API client over the web transport (crs-jnep.32).
+export {
+  API_VERSION,
+  ControlApi,
+  MAX_MESSAGE,
+  Refusal,
+  TransportError,
+  type Command as ControlCommand,
+  type CommandName,
+  type CommandTransport,
+  type ControlApiOptions,
+  type EventKind,
+  type EventOf,
+  type OpenSocket,
+  type ReplyTo,
+  type RetryReason,
+  type Socket,
+  type SocketHandlers,
+  type SocketState,
+  type TransportErrorKind,
+} from "./api/client.ts";
+export { CONTROL_PATH, EVENTS_PATH, httpCommands, webSocketEvents, type Fetch } from "./api/transport.ts";
