@@ -1,19 +1,18 @@
-"""Rust line coverage, uploaded to GitHub for the ruleset rule "Restrict code coverage" (crs-cctq).
+"""Rust line coverage in CI, with the minimum enforced by the job itself (crs-cctq).
 
-The rule judges the line coverage uploaded with `actions/upload-code-coverage` (Cobertura XML
-only), on a pull request against the default branch, `main`. It does not wait for an upload, so
-the check that uploads is a required one: `Rust coverage` sits behind its own path filter and the
-`Coverage gate`, which `Rust required` stands for. So:
+GitHub's own coverage rule ("Restrict code coverage") needs Code Quality, a paid feature, so the
+job enforces the floor instead: `cargo llvm-cov report --fail-under-lines 90` fails `Rust
+coverage`, so the `Coverage gate`, and through it `Rust required`. So:
 
-- pull requests and pushes to main and dev run it (a push to main is the default branch's
-  baseline); the merge queue and the nightly timer skip it, and the gate reports the skip as a
-  pass, so the queue never waits on a coverage run;
-- `cargo llvm-cov --no-report --no-fail-fast`, then a separate `cargo llvm-cov report`, so a flaky
-  test (crs-3m9r) cannot stop the report; tests and fuzz are left out of the number, and vendored
-  russh is not a workspace member, so it is never instrumented;
-- the job alone may write code quality, and only this Rust report is uploaded, never the Go one;
-- the job summary carries a per-crate table (`scripts/coverage-summary`), and the HTML and lcov
-  are an artifact.
+- pull requests run it behind its own path filter; pushes to main and dev run it too, as an
+  advisory record; the merge queue and the nightly timer skip it, and the gate reports the skip as
+  a pass, so the queue never waits on a coverage run;
+- `cargo llvm-cov --no-report --no-fail-fast`, then separate `cargo llvm-cov report` steps, so a
+  flaky test (crs-3m9r) cannot stop the report; tests and fuzz are left out of the number, and
+  vendored russh is not a workspace member, so it is never instrumented;
+- the minimum is checked last, so the per-crate job summary (`scripts/coverage-summary`) and the
+  HTML and lcov artifact are there even when it fails;
+- nothing is uploaded to GitHub Code Quality.
 """
 
 import re
@@ -50,8 +49,9 @@ class CoverageJob(unittest.TestCase):
         cond = condition(self.changes)
         self.assertIn(SKIP_QUEUE, cond)
         self.assertIn("github.event_name != 'schedule'", cond)
-        # Every push to main uploads the baseline, whatever it changed.
+        # A push runs whatever it changed, and gates nothing: an advisory record.
         self.assertNotIn("BEFORE:", self.changes)
+        self.assertIn("pushes to main and dev run it as an advisory record", self.text)
 
     def test_the_filter_follows_the_rust_code_and_the_summary_script(self):
         paths = filter_env(self.changes)["PATHS"]
@@ -63,9 +63,9 @@ class CoverageJob(unittest.TestCase):
         run = step_with(self.body, "cargo llvm-cov --no-report")
         self.assertIn("--workspace", run)
         self.assertIn("--no-fail-fast", run)
-        # A failed test is the `rust` job's to report; here it must not stop the upload.
+        # A failed test is the `rust` job's to report; here it must not stop the report.
         self.assertIn("continue-on-error: true", run)
-        report = step_with(self.body, "cargo llvm-cov report --cobertura")
+        report = step_with(self.body, "cargo llvm-cov report --lcov")
         self.assertLess(self.body.index(run), self.body.index(report))
         # cargo llvm-cov report does not create the output path's directory.
         self.assertLess(report.index("mkdir -p target/coverage"), report.index("cargo llvm-cov report"))
@@ -79,24 +79,19 @@ class CoverageJob(unittest.TestCase):
         self.assertNotRegex("crates/core/src/lib.rs", regex.group(1))
         self.assertEqual(self.body.count('--ignore-filename-regex "$IGNORE"'), 3)
 
-    def test_the_cobertura_report_is_uploaded_the_github_way(self):
-        upload = step_with(self.body, "uses: actions/upload-code-coverage@")
-        self.assertRegex(upload, r"actions/upload-code-coverage@[0-9a-f]{40} # v1")
-        self.assertIn("language: Rust", upload)
-        self.assertIn("label: code-coverage/cargo-llvm-cov", upload)
-        report = step_with(self.body, "cargo llvm-cov report --cobertura")
-        output = re.search(r"--output-path (\S+)", report).group(1)
-        self.assertIn(f"file: {output}", upload)
-        # A fork's token cannot write code quality.
-        self.assertIn("github.event.pull_request.head.repo.full_name == github.repository", upload)
+    def test_the_minimum_is_enforced_after_the_summary_and_the_artifact(self):
+        floor = step_with(self.body, "--fail-under-lines")
+        self.assertIn('cargo llvm-cov report --fail-under-lines 90 --ignore-filename-regex "$IGNORE"', floor)
+        self.assertNotIn("continue-on-error", floor)
+        for before in ("scripts/coverage-summary", "uses: actions/upload-artifact@"):
+            with self.subTest(before=before):
+                self.assertLess(self.body.index(step_with(self.body, before)), self.body.index(floor))
 
-    def test_only_this_job_writes_code_quality(self):
-        self.assertIn("    permissions:\n      contents: read\n      code-quality: write\n", self.body)
+    def test_nothing_is_uploaded_to_code_quality(self):
         for name in ("rust.yml", "conformance.yml", "checks.yml", "nightly.yml"):
             with self.subTest(workflow=name):
-                expected = 1 if name == "rust.yml" else 0
-                self.assertEqual(workflow(name).count("code-quality: write"), expected)
-                self.assertEqual(workflow(name).count("upload-code-coverage"), expected)
+                self.assertNotIn("code-quality", workflow(name))
+                self.assertNotIn("upload-code-coverage", workflow(name))
 
     def test_a_per_crate_summary_and_the_reports_as_an_artifact(self):
         summary = step_with(self.body, "scripts/coverage-summary")
@@ -112,9 +107,13 @@ class CoverageJob(unittest.TestCase):
 
     def test_the_maintainer_steps_are_written_down(self):
         docs = (ROOT / "docs" / "orchestration.md").read_text()
-        for words in ("Restrict code coverage", "`Rust coverage`", "make coverage-rust"):
+        for words in ("`Rust coverage`", "`Coverage gate`", "--fail-under-lines 90",
+                      "make coverage-rust"):
             self.assertIn(words, docs)
-        self.assertIn("coverage-rust:", (ROOT / "Makefile").read_text())
+        self.assertNotIn("Restrict code coverage", docs)
+        makefile = (ROOT / "Makefile").read_text()
+        self.assertIn("coverage-rust:", makefile)
+        self.assertIn("--fail-under-lines 90", makefile)
 
 
 LCOV = """\
