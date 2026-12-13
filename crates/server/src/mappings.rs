@@ -15,7 +15,7 @@ use chisel_core::mappings::wire::{
 use chisel_core::mappings::{MappingPolicy, Proto};
 use chisel_core::remote::{Remote, decode_remote};
 use chisel_tunnel::ssh::prohibited;
-use chisel_tunnel::stats::{Unopened, pipe, pipe_remote};
+use chisel_tunnel::stats::{Traffic, Unopened, pipe_remote, pipe_traffic};
 use chisel_tunnel::udp::Limits;
 use chisel_tunnel::udp_flows::{serve_connected, serve_peers};
 use russh::Channel;
@@ -96,6 +96,8 @@ pub struct Link {
     pub domain: String,
     /// `CHISEL_DIAL_TIMEOUT`, for forward mappings' dials.
     pub dial_timeout: Duration,
+    /// The session's counters, which its mappings' TCP connections add to.
+    pub traffic: Arc<Traffic>,
 }
 
 #[derive(Default)]
@@ -605,6 +607,7 @@ impl SessionMappings {
             match table.entries.get_mut(&id) {
                 Some(entry) => {
                     let table = self.table.clone();
+                    let traffic = self.link.traffic.clone();
                     entry.conns.insert(
                         n,
                         tokio::spawn(async move {
@@ -612,7 +615,7 @@ impl SessionMappings {
                             let mut channel = channel.into_stream();
                             match dst {
                                 Dst::Tcp(mut dst) => {
-                                    pipe(&mut channel, &mut dst).await;
+                                    pipe_traffic(&mut channel, &mut dst, Some(&traffic)).await;
                                 }
                                 Dst::Udp(socket, limits) => {
                                     serve_connected(channel, socket, limits).await;
@@ -680,6 +683,7 @@ impl SessionMappings {
         let typ = wire::wire_name(wire::CONN, &self.link.domain);
         let log = self.link.log.clone();
         let prefix = format!("session#{}: mapping {id}", self.link.session);
+        let traffic = self.link.traffic.clone();
         async move {
             let open = json!(ConnOpen { id: id.clone() });
             loop {
@@ -703,6 +707,7 @@ impl SessionMappings {
                     open.clone(),
                     log.clone(),
                     format!("{prefix}: conn#{n}"),
+                    traffic.clone(),
                 );
                 let table = table.clone();
                 let id = id.clone();
@@ -1033,6 +1038,7 @@ async fn serve_reverse(
     open: Vec<u8>,
     log: Logger,
     name: String,
+    traffic: Arc<Traffic>,
 ) {
     let opening = async move {
         handle
@@ -1044,7 +1050,7 @@ async fn serve_reverse(
     pipe_remote(
         conn,
         opening,
-        None,
+        Some(&traffic),
         |line| debug!(log, "{name}: {line}"),
         |line| info!(log, "{name}: {line}"),
     )

@@ -93,8 +93,13 @@ impl Drop for OpenConn<'_> {
 }
 
 /// [`pipe`] between a tunnel side and a local side, counted on `traffic` when there is one:
-/// open while it runs, and each write added as it happens.
-async fn pipe_traffic<T, L>(tunnel: &mut T, local: &mut L, traffic: Option<&Traffic>) -> (u64, u64)
+/// open while it runs, and each write added as it happens. The bytes written into the tunnel
+/// side, then into the local side.
+pub async fn pipe_traffic<T, L>(
+    tunnel: &mut T,
+    local: &mut L,
+    traffic: Option<&Traffic>,
+) -> (u64, u64)
 where
     T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + ?Sized,
     L: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + ?Sized,

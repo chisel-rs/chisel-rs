@@ -27,7 +27,9 @@ mod offer_proxy;
 mod quic;
 mod reverse;
 mod session;
+mod sessions;
 mod stamp;
+mod status;
 mod throttle;
 mod users;
 mod vpn;
@@ -35,6 +37,8 @@ mod watch;
 
 pub use chisel_tunnel::packet_device::{DeviceEnd, PacketDevice, packet_device};
 pub use handle::{Config, Error, Server, TlsConfig, User};
+pub use sessions::{SessionChanges, SessionStats};
+pub use status::{Status, StatusChanges};
 
 /// Entry points for the `fuzz/` crate only (feature `fuzzing`); not an API.
 #[cfg(feature = "fuzzing")]

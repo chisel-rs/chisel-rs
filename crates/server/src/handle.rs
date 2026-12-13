@@ -17,6 +17,8 @@ use tokio::sync::{oneshot, watch};
 use crate::identities::{ExtPolicy, Identities};
 use crate::join::Joins;
 use crate::log::info;
+use crate::sessions::{Registry, SessionChanges, SessionStats};
+use crate::status::{Publisher, Status, StatusChanges};
 use crate::users::{Users, pinned_users};
 use crate::{acme, http, session};
 
@@ -798,6 +800,10 @@ pub struct Server {
     offer_consumers: Option<HashMap<String, crate::offer_flows::ConsumerEntry>>,
     lifecycle: Lifecycle<String>,
     running: Mutex<Option<Running>>,
+    /// What the server is doing, for [`Server::status`].
+    status: Arc<Publisher>,
+    /// The configured sessions, for [`Server::sessions`].
+    sessions: Arc<Registry>,
 }
 
 struct Running {
@@ -942,6 +948,8 @@ impl Server {
             config,
             lifecycle: Lifecycle::default(),
             running: Mutex::new(None),
+            status: Arc::default(),
+            sessions: Arc::default(),
         })
     }
 
@@ -989,7 +997,10 @@ impl Server {
             return Err(Error::AlreadyStarted);
         }
         let started = self.serve(host, port).await;
-        if started.is_err() {
+        if let Err(e) = &started {
+            self.status.set(Status::Stopped {
+                error: Some(e.to_string()),
+            });
             self.lifecycle.abandon();
         }
         started
@@ -1169,12 +1180,16 @@ impl Server {
                 )
             }),
             log: self.log.clone(),
+            sessions: self.sessions.clone(),
             ..session::Options::from_env(&|k| std::env::var(k).ok())
         };
         let (stop, stopped) = oneshot::channel();
         let (kill, mut killed) = watch::channel(false);
         let key = self.key.clone();
         let finisher = self.lifecycle.finisher();
+        let status = self.status.clone();
+        // Before the task that publishes the stop can run.
+        status.set(Status::Listening { addr });
         tokio::spawn(async move {
             let shutdown = async {
                 let _ = stopped.await;
@@ -1190,6 +1205,12 @@ impl Server {
             // `wait` returns. Established SSH sessions run in tasks of their own and live on,
             // like Go's hijacked connections.
             stop_watchers();
+            status.set(Status::Stopped {
+                error: result
+                    .as_ref()
+                    .err()
+                    .map(|e| Error::Serve(e.clone()).to_string()),
+            });
             finisher.finish(result);
         });
         *self.lock() = Some(Running {
@@ -1296,6 +1317,29 @@ impl Server {
     /// The address the server listens on, once started.
     pub fn local_addr(&self) -> Option<SocketAddr> {
         self.lock().as_ref().map(|r| r.addr)
+    }
+
+    /// What the server is doing now (decision 0010 §4): idle until [`Server::start`], then
+    /// listening, and at last stopped.
+    pub fn status(&self) -> Status {
+        self.status.now()
+    }
+
+    /// The server's status changes: the status now first, then each change.
+    pub fn status_changes(&self) -> StatusChanges {
+        self.status.subscribe()
+    }
+
+    /// The configured sessions, by number, with their counters read now (decision 0010 §4).
+    /// A session is listed once its config is accepted, until it ends.
+    pub fn sessions(&self) -> Vec<SessionStats> {
+        self.sessions.list()
+    }
+
+    /// The session list as it changes: the list now first, then after each session that
+    /// comes or goes.
+    pub fn session_changes(&self) -> SessionChanges {
+        self.sessions.subscribe()
     }
 
     /// Wait until the server stops (Go `Wait`). A shutdown or close is `Ok`. Several tasks
