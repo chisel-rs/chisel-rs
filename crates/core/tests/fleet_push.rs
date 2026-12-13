@@ -209,6 +209,7 @@ impl Nodes {
             Call::Plan { .. } => "plan",
             Call::Apply { .. } => "apply",
             Call::Confirm => "confirm",
+            Call::Rollback => "rollback",
             _ => "other",
         };
         self.log.lock().unwrap().push((name.to_owned(), op));
@@ -281,6 +282,15 @@ impl Nodes {
                     )));
                 }
                 Ok(json!({"generation": node.seq}))
+            }
+            Call::Rollback => {
+                // Back to generation 3 as a new generation, as a real node does (0015 §8).
+                let to = 3;
+                let generation = node.generations.iter().max().copied().unwrap_or(0) + 1;
+                node.generations.push(generation);
+                node.seq = generation;
+                node.applied = Some(base(name));
+                Ok(json!({"generation": generation, "to": to, "hash": base(name)}))
             }
             _ => Err(Failure::Refused(Refusal::new(Code::Invalid, "unknown op"))),
         }
@@ -1837,4 +1847,44 @@ async fn a_plan_shows_the_nodes_drift_while_drift_is_tracked() {
         plan.drift, None,
         "nothing to show while drift is not tracked"
     );
+}
+
+#[tokio::test]
+async fn rollback_asks_the_named_node_alone_and_a_stranger_is_refused_unasked() {
+    let (fleet, nodes, _) = setup("rollback", &[]);
+    let admin: Arc<dyn Admin> = Arc::new(nodes.clone());
+    let answer = fleet
+        .rollback(admin.clone(), "nas", Duration::from_secs(5))
+        .await
+        .expect("the node rolls back");
+    assert_eq!(answer["to"], 3, "{answer}");
+    assert_eq!(answer["generation"], 4, "{answer}");
+    assert_eq!(nodes.calls(), vec![("nas".to_owned(), "rollback")]);
+
+    match fleet
+        .rollback(admin.clone(), "stranger", Duration::from_secs(5))
+        .await
+    {
+        Err(Failure::Refused(r)) => assert_eq!(r.code, Code::Invalid, "{r:?}"),
+        other => panic!("a name the fleet file does not pin: {other:?}"),
+    }
+    assert_eq!(nodes.calls().len(), 1, "no node is asked for a stranger");
+
+    let (fleet, nodes, _) = setup(
+        "rollback-refused",
+        &[(
+            "nas",
+            Script {
+                unreachable: 1,
+                ..Script::default()
+            },
+        )],
+    );
+    match fleet
+        .rollback(Arc::new(nodes), "nas", Duration::from_secs(5))
+        .await
+    {
+        Err(Failure::Unreachable(_)) => {}
+        other => panic!("a rollback is asked once, never retried: {other:?}"),
+    }
 }

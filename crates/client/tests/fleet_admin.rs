@@ -145,6 +145,20 @@ async fn config_get_and_a_refused_plan_come_back_through_the_admin_seam() {
 }
 
 #[tokio::test]
+async fn rollback_reaches_the_node_as_its_own_op() {
+    let key = ed25519();
+    let gw = admin_node("rollback", &key).await;
+    let file = fleet(json!({"gw": {"url": gw.url(), "fingerprint": gw.pin()}}));
+    match transport(&key).call(&route(&file, "gw"), Call::Rollback).await {
+        // An op the node did not know would be `invalid` ("unknown operation").
+        Err(Failure::Refused(refusal)) => assert_eq!(refusal.code, Code::Denied, "{refusal:?}"),
+        other => panic!("a reader may not roll back: {other:?}"),
+    }
+    let ops: Vec<Value> = gw.audit().iter().map(|e| e["op"].clone()).collect();
+    assert!(ops.contains(&json!("rollback")), "{ops:?}");
+}
+
+#[tokio::test]
 async fn a_node_that_does_not_agree_admin_for_this_key_is_an_error_not_a_retry() {
     let key = ed25519();
     let expired = json!({"admin": {"role": "operator", "not_after": "2020-01-01T00:00:00Z"}});

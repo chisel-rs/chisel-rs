@@ -1,0 +1,701 @@
+//! `chisel admin` and its control-socket mirror (decision 0015 §12, crs-rdqf.6.4), over fake
+//! nodes behind the `Admin` and `Describe` seams: the operations, what they show, their exit
+//! codes, and the socket's bounds.
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use chisel_core::admin::{Code, Refusal};
+use chisel_core::fleet::bundle::Bundle;
+use chisel_core::fleet::canonical;
+use chisel_core::fleet::push::{Admin, Call, CallFuture, Failure, KeySigner};
+use chisel_core::fleet::topology::{Describe, DescribeFuture, Fleet, Route};
+use chisel_test_keys::TempFile;
+use serde_json::{Map, Value, json};
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::sync::mpsc;
+
+use super::ops::{Ops, Reply, Request, Status};
+use super::render;
+use super::serve::{Bounds, session};
+
+const DOMAIN: &str = "chisel.test";
+
+/// Text a hostile node writes: a terminal escape, a bidi override, a C1 control.
+const HOSTILE: &str = "evil\u{1b}[2J\u{202e}gnp.exe\u{9b}31m";
+
+fn fp(n: u8) -> String {
+    let c = (b'A' + n) as char;
+    format!("SHA256:{}", c.to_string().repeat(43))
+}
+
+const NAMES: [&str; 3] = ["a", "b", "c"];
+
+/// One fake node.
+#[derive(Clone)]
+struct FakeNode {
+    id: String,
+    seq: u64,
+    applied: Option<String>,
+    local: String,
+    /// The pushed config it claims (`config.get`'s `fleet`).
+    fleet: Map<String, Value>,
+    refuse_apply: Option<Refusal>,
+    refuse_plan: Option<Refusal>,
+    unreachable: bool,
+    hang: bool,
+    /// Its `describe` label, and a string in its plan answer.
+    label: String,
+}
+
+#[derive(Clone)]
+struct Fake {
+    nodes: Arc<Mutex<BTreeMap<String, FakeNode>>>,
+    calls: Arc<Mutex<Vec<(String, &'static str)>>>,
+}
+
+impl Fake {
+    fn new() -> Fake {
+        let nodes = NAMES
+            .iter()
+            .enumerate()
+            .map(|(i, n)| {
+                let node = FakeNode {
+                    id: fp(i as u8),
+                    seq: 0,
+                    applied: None,
+                    local: canonical::digest(format!("{n}-files-1").as_bytes()),
+                    fleet: Map::new(),
+                    refuse_apply: None,
+                    refuse_plan: None,
+                    unreachable: false,
+                    hang: false,
+                    label: n.to_string(),
+                };
+                (n.to_string(), node)
+            })
+            .collect();
+        Fake {
+            nodes: Arc::new(Mutex::new(nodes)),
+            calls: Arc::default(),
+        }
+    }
+
+    fn with(self, name: &str, change: impl FnOnce(&mut FakeNode)) -> Fake {
+        change(self.nodes.lock().unwrap().get_mut(name).unwrap());
+        self
+    }
+
+    fn edit(&self, name: &str, change: impl FnOnce(&mut FakeNode)) {
+        change(self.nodes.lock().unwrap().get_mut(name).unwrap());
+    }
+
+    fn calls(&self) -> Vec<(String, &'static str)> {
+        self.calls.lock().unwrap().clone()
+    }
+
+    fn handle(&self, name: &str, call: Call) -> Result<Value, Failure> {
+        let op = match &call {
+            Call::ConfigGet => "config.get",
+            Call::Plan { .. } => "plan",
+            Call::Apply { .. } => "apply",
+            Call::Confirm => "confirm",
+            Call::Rollback => "rollback",
+            _ => "other",
+        };
+        self.calls.lock().unwrap().push((name.to_owned(), op));
+        let mut nodes = self.nodes.lock().unwrap();
+        let node = nodes.get_mut(name).unwrap();
+        if node.unreachable {
+            return Err(Failure::Unreachable("connection refused".into()));
+        }
+        match call {
+            Call::ConfigGet => Ok(json!({
+                "seq": node.seq,
+                "hash": node.local,
+                "applied": node.applied,
+                "generations": (1..=node.seq).collect::<Vec<u64>>(),
+                "config": {"identities": {"bob": {}}},
+                "fleet": node.fleet,
+            })),
+            Call::Plan { bundle } => {
+                if let Some(refusal) = node.refuse_plan.clone() {
+                    return Err(Failure::Refused(refusal));
+                }
+                let bundle = Bundle::parse(bundle.as_bytes()).unwrap();
+                Ok(json!({
+                    "ok": true, "seq": bundle.body.seq, "hash": bundle.hash().unwrap(),
+                    "diff": [{"path": "identities.bob.mappings", "from": null,
+                              "to": {"max": 2, "note": node.label}}],
+                    "refused": [], "needs": {"approvals": 1, "have": 1},
+                    "effects": [format!("re-checks {}", node.label)], "confirm_secs": 0,
+                }))
+            }
+            Call::Apply { bundle, .. } => {
+                if let Some(refusal) = node.refuse_apply.clone() {
+                    return Err(Failure::Refused(refusal));
+                }
+                let bundle = Bundle::parse(bundle.as_bytes()).unwrap();
+                node.seq = bundle.body.seq;
+                node.applied = Some(bundle.hash().unwrap());
+                node.fleet = bundle.body.config.clone();
+                Ok(json!({"generation": node.seq, "hash": node.applied, "confirm_secs": 0}))
+            }
+            Call::Confirm => Err(Failure::Refused(Refusal::new(Code::Stale, "nothing waits"))),
+            Call::Rollback => {
+                let to = node.seq.saturating_sub(1);
+                node.seq += 1;
+                node.applied = Some(canonical::digest(format!("{name}-rolled").as_bytes()));
+                Ok(json!({"generation": node.seq, "to": to, "note": node.label}))
+            }
+            _ => Err(Failure::Refused(Refusal::new(Code::Invalid, "unknown op"))),
+        }
+    }
+}
+
+impl Admin for Fake {
+    fn call(&self, route: &Route, call: Call) -> CallFuture {
+        let name = route.name().to_owned();
+        if self.nodes.lock().unwrap()[&name].hang {
+            return Box::pin(std::future::pending());
+        }
+        let fake = self.clone();
+        Box::pin(async move {
+            tokio::task::yield_now().await;
+            fake.handle(&name, call)
+        })
+    }
+}
+
+impl Describe for Fake {
+    fn describe(&self, route: &Route) -> DescribeFuture {
+        let node = self.nodes.lock().unwrap()[route.name()].clone();
+        Box::pin(async move {
+            if node.unreachable {
+                return Err(format!("unreachable: {HOSTILE}"));
+            }
+            Ok(json!({"node": node.id, "name": node.label, "version": "0.4.1",
+                      "extensions": ["admin"], "listen": ["127.0.0.1:1"]}))
+        })
+    }
+}
+
+/// The fleet file of nodes a, b and c, and the fake behind it.
+struct Setup {
+    ops: Arc<Ops>,
+    fake: Fake,
+    _file: TempFile,
+}
+
+fn setup(fake: Fake, drift: bool) -> Setup {
+    let nodes: Map<String, Value> = NAMES
+        .iter()
+        .enumerate()
+        .map(|(i, n)| {
+            let entry = json!({"url": format!("http://{n}.example:8080"), "fingerprint": fp(i as u8)});
+            (n.to_string(), entry)
+        })
+        .collect();
+    let file = TempFile::new(
+        "fleet.json",
+        &json!({"fleet": "lab", "nodes": nodes}).to_string(),
+    );
+    let mut fleet = Fleet::load(file.path(), Arc::new(fake.clone())).unwrap();
+    if drift {
+        fleet = fleet.track_drift();
+    }
+    let signer = Arc::new(KeySigner::new(chisel_test_keys::ed25519()));
+    let ops = Ops::new(fleet, Arc::new(fake.clone()), signer, DOMAIN)
+        .call_timeout(Duration::from_secs(5))
+        .retry(Duration::from_millis(5), Duration::from_millis(20));
+    Setup {
+        ops: Arc::new(ops),
+        fake,
+        _file: file,
+    }
+}
+
+fn desired(names: &[&str]) -> Value {
+    let map: Map<String, Value> = names
+        .iter()
+        .map(|n| {
+            let config = json!({"identities": {"bob": {"mappings": {"max": 2}}}});
+            (n.to_string(), config)
+        })
+        .collect();
+    Value::Object(map)
+}
+
+fn request(line: Value) -> Request {
+    serde_json::from_value(line).expect("a request")
+}
+
+/// Runs `line`, giving the reply and every event line, as the CLI and the socket see them.
+async fn run(ops: &Ops, line: Value) -> (Reply, Vec<Value>) {
+    let (tx, mut rx) = mpsc::channel(1024);
+    let reply = ops.run(request(line), &tx).await;
+    drop(tx);
+    let mut events = Vec::new();
+    while let Some(event) = rx.recv().await {
+        events.push(event);
+    }
+    (reply, events)
+}
+
+/// Everything the CLI would print for `reply` and `events`, stdout and stderr.
+fn shown(reply: &Reply, events: &[Value]) -> (String, String) {
+    let (mut out, mut err) = (String::new(), String::new());
+    for event in events {
+        let s = render::event(event);
+        out.push_str(&s.out);
+        err.push_str(&s.err);
+    }
+    let s = render::reply(reply);
+    out.push_str(&s.out);
+    err.push_str(&s.err);
+    (out, err)
+}
+
+/// No character that drives a terminal or reorders text: what `safe_text` turns into `?`.
+fn assert_safe(text: &str) {
+    for c in ['\u{1b}', '\u{202e}', '\u{9b}'] {
+        assert!(!text.contains(c), "{c:?} reached the output: {text:?}");
+    }
+}
+
+#[tokio::test]
+async fn plan_shows_each_nodes_drift_its_diff_and_the_waves_with_the_rest_named() {
+    let s = setup(Fake::new(), true);
+    let (reply, _) = run(
+        &s.ops,
+        json!({"cmd": "fleet.plan", "desired": desired(&NAMES), "waves": "1"}),
+    )
+    .await;
+    assert!(reply.ok, "{reply:?}");
+    assert_eq!(reply.status, Some(Status::Ok));
+    let result = reply.result.clone().unwrap();
+    assert_eq!(
+        result["waves"],
+        json!([
+            {"index": 0, "nodes": ["a"], "rest": false},
+            {"index": 1, "nodes": ["b", "c"], "rest": true},
+        ]),
+        "the leftover nodes are a wave of their own, named as such: {result}"
+    );
+    let nodes = result["nodes"].as_array().unwrap();
+    assert_eq!(nodes.len(), 3);
+    for node in nodes {
+        assert_eq!(node["drift"]["drift"], "unknown", "{node}");
+        assert_eq!(node["plan"]["ok"], true, "{node}");
+    }
+    let (out, _) = shown(&reply, &[]);
+    assert!(out.contains("wave 2 (the rest): b, c"), "{out}");
+    assert!(out.contains("identities.bob.mappings"), "{out}");
+    assert!(out.contains("drift: unknown"), "{out}");
+    assert!(
+        s.fake.calls().iter().all(|(_, op)| *op != "apply"),
+        "a plan applies nothing"
+    );
+
+    let (reply, _) = run(
+        &s.ops,
+        json!({"cmd": "fleet.plan", "desired": desired(&NAMES), "waves": "1,2"}),
+    )
+    .await;
+    let waves = &reply.result.unwrap()["waves"];
+    assert_eq!(waves[1]["rest"], false, "every node in a counted wave: {waves}");
+}
+
+#[tokio::test]
+async fn push_applies_and_records_and_the_next_plan_is_in_sync() {
+    let s = setup(Fake::new(), true);
+    let (reply, events) = run(
+        &s.ops,
+        json!({"cmd": "fleet.push", "desired": desired(&NAMES), "waves": "1,rest"}),
+    )
+    .await;
+    assert_eq!(reply.status, Some(Status::Ok), "{reply:?}");
+    assert_eq!(reply.exit_code(), 0);
+    let kinds: Vec<&str> = events
+        .iter()
+        .map(|e| e["event"]["event"].as_str().unwrap())
+        .collect();
+    assert_eq!(kinds, ["wave", "node", "wave", "node", "node"], "{events:?}");
+    let (out, _) = shown(&reply, &events);
+    assert!(out.contains("applied generation 1"), "{out}");
+
+    let (reply, _) = run(
+        &s.ops,
+        json!({"cmd": "fleet.plan", "desired": desired(&NAMES)}),
+    )
+    .await;
+    for node in reply.result.clone().unwrap()["nodes"].as_array().unwrap() {
+        assert_eq!(node["drift"]["drift"], "in-sync", "{node}");
+    }
+    let (out, _) = shown(&reply, &[]);
+    assert!(out.contains("drift: in-sync"), "{out}");
+}
+
+#[tokio::test]
+async fn exit_codes_say_success_partial_failure_and_refusal() {
+    let s = setup(Fake::new(), false);
+    let (reply, _) = run(&s.ops, json!({"cmd": "fleet.push", "desired": desired(&NAMES)})).await;
+    assert_eq!((reply.status, reply.exit_code()), (Some(Status::Ok), 0));
+
+    let refuse = |n: &mut FakeNode| {
+        n.refuse_apply = Some(Refusal::new(Code::Denied, "the node is frozen"));
+    };
+    let s = setup(Fake::new().with("b", refuse), false);
+    let (reply, _) = run(&s.ops, json!({"cmd": "fleet.push", "desired": desired(&NAMES)})).await;
+    assert_eq!((reply.status, reply.exit_code()), (Some(Status::Partial), 3));
+
+    let s = setup(
+        Fake::new().with("a", refuse).with("b", refuse).with("c", refuse),
+        false,
+    );
+    let (reply, _) = run(&s.ops, json!({"cmd": "fleet.push", "desired": desired(&NAMES)})).await;
+    assert_eq!((reply.status, reply.exit_code()), (Some(Status::Refused), 4));
+    let (_, err) = shown(&reply, &[]);
+    assert!(err.contains("refused (denied): the node is frozen"), "{err}");
+
+    let (reply, _) = run(&s.ops, json!({"cmd": "fleet.rollback", "node": "a"})).await;
+    assert_eq!((reply.status, reply.exit_code()), (Some(Status::Ok), 0));
+}
+
+#[tokio::test]
+async fn a_name_outside_the_fleet_file_is_an_error_before_any_node_is_asked() {
+    let s = setup(Fake::new(), true);
+    for line in [
+        json!({"cmd": "fleet.push", "desired": desired(&["a", "stranger"])}),
+        json!({"cmd": "fleet.plan", "desired": desired(&["stranger"])}),
+        json!({"cmd": "fleet.rollback", "node": "stranger"}),
+        json!({"cmd": "fleet.adopt", "node": "stranger", "desired": desired(&["a"])}),
+        json!({"cmd": "fleet.push", "desired": desired(&["a"]), "repush": ["stranger"]}),
+        json!({"cmd": "fleet.describe", "node": "stranger"}),
+        json!({"cmd": "fleet.push", "desired": desired(&["a"]), "waves": "0,rest"}),
+        json!({"cmd": "fleet.push", "desired": desired(&["a"]), "valid_for": "48h"}),
+    ] {
+        let (reply, _) = run(&s.ops, line.clone()).await;
+        assert!(!reply.ok, "{line}: {reply:?}");
+        assert_eq!(reply.exit_code(), 1, "{line}");
+    }
+    assert!(s.fake.calls().is_empty(), "{:?}", s.fake.calls());
+}
+
+#[tokio::test]
+async fn node_written_text_is_escaped_in_every_output() {
+    let fake = Fake::new()
+        .with("a", |n| n.label = HOSTILE.into())
+        .with("b", |n| {
+            n.refuse_apply = Some(Refusal::new(Code::Conflict, HOSTILE));
+            n.label = HOSTILE.into();
+        })
+        .with("c", |n| n.unreachable = true);
+    let s = setup(fake, true);
+    let mut all = Vec::new();
+    for line in [
+        json!({"cmd": "fleet.plan", "desired": desired(&["a", "b"])}),
+        json!({"cmd": "fleet.push", "desired": desired(&["a", "b"])}),
+        json!({"cmd": "fleet.rollback", "node": "a"}),
+        json!({"cmd": "fleet.describe"}),
+        json!({"cmd": "fleet.describe", "node": "a"}),
+    ] {
+        all.push(run(&s.ops, line).await);
+    }
+    for (reply, events) in &all {
+        // The lines the socket and `--json` give, and what the CLI prints.
+        assert_safe(&serde_json::to_string(reply).unwrap());
+        for event in events {
+            assert_safe(&event.to_string());
+        }
+        let (out, err) = shown(reply, events);
+        assert_safe(&out);
+        assert_safe(&err);
+    }
+    let (out, _) = shown(&all[0].0, &all[0].1);
+    assert!(out.contains("evil?[2J?gnp.exe?31m"), "shown, made safe: {out}");
+}
+
+#[tokio::test]
+async fn a_drifted_node_is_pushed_over_only_when_named_with_repush() {
+    let s = setup(Fake::new(), true);
+    let push = json!({"cmd": "fleet.push", "desired": desired(&["a"])});
+    let (reply, _) = run(&s.ops, push.clone()).await;
+    assert_eq!(reply.status, Some(Status::Ok));
+    s.fake.edit("a", |n| {
+        n.local = canonical::digest(b"a-files-2");
+    });
+
+    let (reply, _) = run(&s.ops, json!({"cmd": "fleet.plan", "desired": desired(&["a"])})).await;
+    let node = &reply.result.clone().unwrap()["nodes"][0];
+    assert_eq!(node["drift"]["drift"], "drifted", "{node}");
+    let (out, _) = shown(&reply, &[]);
+    assert!(out.contains("--repush a"), "the plan says how to push over it: {out}");
+
+    let (reply, _) = run(&s.ops, push).await;
+    assert_eq!(reply.status, Some(Status::Refused), "{reply:?}");
+    let (_, err) = shown(&reply, &[]);
+    assert!(err.contains("drifted"), "{err}");
+
+    let (reply, _) = run(
+        &s.ops,
+        json!({"cmd": "fleet.push", "desired": desired(&["a"]), "repush": ["a"]}),
+    )
+    .await;
+    assert_eq!(reply.status, Some(Status::Ok), "{reply:?}");
+}
+
+#[tokio::test]
+async fn a_push_that_went_in_unrecorded_is_loud_and_partial() {
+    let s = setup(Fake::new(), true);
+    let drift = s.ops.fleet().drift_file().unwrap().path().to_owned();
+    std::fs::write(&drift, "not json").unwrap();
+    s.ops.fleet().reload_drift().unwrap_err();
+    let (reply, events) = run(&s.ops, json!({"cmd": "fleet.push", "desired": desired(&["a"])})).await;
+    assert_eq!(reply.status, Some(Status::Partial), "{reply:?}");
+    assert_eq!(reply.exit_code(), 3);
+    let (_, err) = shown(&reply, &events);
+    assert!(err.contains("WARNING"), "{err}");
+    assert!(err.contains("not recorded"), "{err}");
+}
+
+#[tokio::test]
+async fn adopt_shows_the_claimed_config_as_a_diff_against_the_desired_one() {
+    let s = setup(Fake::new(), true);
+    let mut want = desired(&["a"]);
+    want["a"] = json!({"identities": {"bob": {"mappings": {"max": 3}}}});
+    let (reply, _) = run(
+        &s.ops,
+        json!({"cmd": "fleet.adopt", "node": "a", "desired": want}),
+    )
+    .await;
+    assert_eq!(reply.status, Some(Status::Ok), "{reply:?}");
+    let result = reply.result.clone().unwrap();
+    assert_eq!(
+        result["diff"],
+        json!([{"path": "identities", "from": null,
+                "to": {"bob": {"mappings": {"max": 3}}}}]),
+        "{result}"
+    );
+    let (out, _) = shown(&reply, &[]);
+    assert!(out.contains("unverified"), "{out}");
+    assert!(out.contains("identities"), "{out}");
+
+    // And the next plan is in sync: what it has is the base now.
+    let (reply, _) = run(&s.ops, json!({"cmd": "fleet.plan", "desired": desired(&["a"])})).await;
+    assert_eq!(reply.result.unwrap()["nodes"][0]["drift"]["drift"], "in-sync");
+
+    let (reply, _) = run(
+        &s.ops,
+        json!({"cmd": "fleet.adopt", "node": "b", "desired": desired(&["a"])}),
+    )
+    .await;
+    let (out, _) = shown(&reply, &[]);
+    assert!(
+        out.contains("no desired config for b"),
+        "a node missing from the desired file is diffed against nothing, and said so: {out}"
+    );
+}
+
+#[tokio::test]
+async fn adopt_needs_drift_tracking() {
+    let s = setup(Fake::new(), false);
+    let (reply, _) = run(
+        &s.ops,
+        json!({"cmd": "fleet.adopt", "node": "a", "desired": desired(&["a"])}),
+    )
+    .await;
+    assert!(!reply.ok, "{reply:?}");
+    assert_eq!(reply.exit_code(), 1);
+}
+
+#[tokio::test]
+async fn rollback_reports_the_generation_it_went_back_to() {
+    let s = setup(Fake::new(), false);
+    run(&s.ops, json!({"cmd": "fleet.push", "desired": desired(&["a"])})).await;
+    run(&s.ops, json!({"cmd": "fleet.push", "desired": desired(&["a"])})).await;
+    let (reply, _) = run(&s.ops, json!({"cmd": "fleet.rollback", "node": "a"})).await;
+    assert_eq!(reply.status, Some(Status::Ok), "{reply:?}");
+    let (out, _) = shown(&reply, &[]);
+    assert!(out.contains("a: rolled back to generation 1, as generation 3"), "{out}");
+    let s2 = setup(Fake::new().with("a", |n| n.unreachable = true), false);
+    let (reply, _) = run(&s2.ops, json!({"cmd": "fleet.rollback", "node": "a"})).await;
+    assert_eq!((reply.status, reply.exit_code()), (Some(Status::Refused), 4));
+}
+
+#[tokio::test]
+async fn describe_maps_the_fleet_or_shows_one_node() {
+    let s = setup(Fake::new().with("c", |n| n.unreachable = true), false);
+    let (reply, _) = run(&s.ops, json!({"cmd": "fleet.describe"})).await;
+    assert_eq!(reply.status, Some(Status::Partial), "one node down: {reply:?}");
+    let topology = &reply.result.clone().unwrap()["topology"];
+    assert_eq!(topology["nodes"].as_array().unwrap().len(), 3, "{topology}");
+    let (out, _) = shown(&reply, &[]);
+    assert!(out.contains("a (SHA256:"), "{out}");
+    assert!(out.contains("unreachable"), "{out}");
+
+    let (reply, _) = run(&s.ops, json!({"cmd": "fleet.describe", "node": "a"})).await;
+    assert_eq!(reply.status, Some(Status::Ok));
+    assert_eq!(reply.result.unwrap()["info"]["name"], "a");
+}
+
+#[tokio::test]
+async fn watch_tells_each_node_once_and_then_only_what_changed() {
+    let s = setup(Fake::new(), true);
+    run(&s.ops, json!({"cmd": "fleet.push", "desired": desired(&NAMES)})).await;
+    let (tx, mut rx) = mpsc::channel(64);
+    let ops = s.ops.clone();
+    let watch = tokio::spawn(async move {
+        ops.run(request(json!({"cmd": "fleet.watch", "interval": "1s"})), &tx)
+            .await
+    });
+    let mut first = Vec::new();
+    for _ in 0..3 {
+        first.push(rx.recv().await.unwrap());
+    }
+    let names: Vec<&str> = first
+        .iter()
+        .map(|e| e["event"]["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, NAMES, "{first:?}");
+    for event in &first {
+        assert_eq!(event["event"]["event"], "node", "{event}");
+        assert_eq!(event["event"]["state"], "up", "{event}");
+        assert_eq!(event["event"]["drift"]["drift"], "in-sync", "{event}");
+    }
+    s.fake.edit("b", |n| n.local = canonical::digest(b"b-files-2"));
+    let next = rx.recv().await.unwrap();
+    assert_eq!(next["event"]["name"], "b", "only the node that changed: {next}");
+    assert_eq!(next["event"]["drift"]["drift"], "drifted", "{next}");
+    s.fake.edit("c", |n| n.unreachable = true);
+    let next = rx.recv().await.unwrap();
+    assert_eq!(next["event"]["name"], "c", "{next}");
+    assert_eq!(next["event"]["state"], "unreachable", "{next}");
+    let (out, _) = shown(&Reply::default(), &[next]);
+    assert!(out.contains("c unreachable"), "{out}");
+    watch.abort();
+}
+
+#[test]
+fn a_request_with_an_unknown_field_or_command_is_refused() {
+    for line in [
+        r#"{"cmd":"fleet.describe","nodee":"a"}"#,
+        r#"{"cmd":"fleet.push","desired":{},"wave":"1"}"#,
+        r#"{"cmd":"fleet.explode"}"#,
+        r#"{"desired":{}}"#,
+    ] {
+        assert!(serde_json::from_str::<Request>(line).is_err(), "{line}");
+    }
+    assert!(serde_json::from_str::<Request>(r#"{"cmd":"fleet.describe"}"#).is_ok());
+}
+
+/// The bounds the socket tests use: small, so they are reached quickly.
+fn bounds() -> Arc<Bounds> {
+    Arc::new(Bounds::new(256, 2, Duration::from_secs(60)))
+}
+
+/// One socket connection to `ops`, served on a duplex pipe.
+fn connect(
+    ops: &Arc<Ops>,
+    bounds: &Arc<Bounds>,
+) -> (
+    tokio::io::Lines<BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>>,
+    tokio::io::WriteHalf<tokio::io::DuplexStream>,
+) {
+    let (client, server) = tokio::io::duplex(1 << 16);
+    tokio::spawn(session(server, ops.clone(), bounds.clone()));
+    let (read, write) = tokio::io::split(client);
+    (BufReader::new(read).lines(), write)
+}
+
+async fn send(write: &mut tokio::io::WriteHalf<tokio::io::DuplexStream>, line: &str) {
+    write.write_all(line.as_bytes()).await.unwrap();
+    write.write_all(b"\n").await.unwrap();
+}
+
+async fn next(
+    lines: &mut tokio::io::Lines<BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>>,
+) -> Option<Value> {
+    let line = tokio::time::timeout(Duration::from_secs(10), lines.next_line())
+        .await
+        .expect("an answer in time")
+        .unwrap()?;
+    Some(serde_json::from_str(&line).unwrap())
+}
+
+#[tokio::test]
+async fn the_socket_answers_a_line_with_the_same_lines_as_the_cli() {
+    let s = setup(Fake::new(), true);
+    let (mut lines, mut write) = connect(&s.ops, &bounds());
+    send(&mut write, r#"{"cmd":"fleet.push","desired":{"a":{}}}"#).await;
+    let wave = next(&mut lines).await.unwrap();
+    assert_eq!(wave["event"]["event"], "wave", "{wave}");
+    let node = next(&mut lines).await.unwrap();
+    assert_eq!(node["event"]["event"], "node", "{node}");
+    let reply = next(&mut lines).await.unwrap();
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert_eq!(reply["status"], "ok", "{reply}");
+    assert_eq!(reply["cmd"], "fleet.push", "{reply}");
+
+    send(&mut write, r#"{"cmd":"fleet.describe","nodee":"a"}"#).await;
+    let reply = next(&mut lines).await.unwrap();
+    assert_eq!(reply["error"]["code"], "bad-request", "{reply}");
+    assert!(
+        reply["error"]["text"].as_str().unwrap().contains("nodee"),
+        "{reply}"
+    );
+}
+
+#[tokio::test]
+async fn a_line_over_the_cap_is_refused_and_the_connection_closed() {
+    let s = setup(Fake::new(), true);
+    let (mut lines, mut write) = connect(&s.ops, &bounds());
+    let long = format!(r#"{{"cmd":"fleet.describe","node":"{}"}}"#, "a".repeat(1000));
+    send(&mut write, &long).await;
+    let reply = next(&mut lines).await.unwrap();
+    assert_eq!(reply["error"]["code"], "bad-request", "{reply}");
+    assert!(
+        reply["error"]["text"].as_str().unwrap().contains("256"),
+        "{reply}"
+    );
+    assert!(next(&mut lines).await.is_none(), "the connection is closed");
+    assert!(s.fake.calls().is_empty());
+}
+
+#[tokio::test]
+async fn operations_past_the_limit_are_busy_and_one_push_runs_at_a_time() {
+    let s = setup(Fake::new().with("c", |n| n.hang = true), true);
+    let bounds = bounds();
+    let (mut l1, mut w1) = connect(&s.ops, &bounds);
+    send(&mut w1, r#"{"cmd":"fleet.push","desired":{"c":{}}}"#).await;
+    let wave = next(&mut l1).await.unwrap();
+    assert_eq!(wave["event"]["event"], "wave", "the push is running: {wave}");
+
+    let (mut l2, mut w2) = connect(&s.ops, &bounds);
+    send(&mut w2, r#"{"cmd":"fleet.push","desired":{"a":{}}}"#).await;
+    let reply = next(&mut l2).await.unwrap();
+    assert_eq!(reply["error"]["code"], "busy", "one push at a time: {reply}");
+
+    let (mut l3, mut w3) = connect(&s.ops, &bounds);
+    send(&mut w3, r#"{"cmd":"fleet.rollback","node":"c"}"#).await;
+    let (mut l4, mut w4) = connect(&s.ops, &bounds);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    send(&mut w4, r#"{"cmd":"fleet.describe","node":"a"}"#).await;
+    let reply = next(&mut l4).await.unwrap();
+    assert_eq!(reply["error"]["code"], "busy", "two operations at most: {reply}");
+    drop((l3, w3));
+}
+
+#[tokio::test]
+async fn a_request_past_its_timeout_is_answered_and_the_next_one_runs() {
+    let s = setup(Fake::new().with("c", |n| n.hang = true), true);
+    let bounds = Arc::new(Bounds::new(1 << 16, 4, Duration::from_millis(200)));
+    let (mut lines, mut write) = connect(&s.ops, &bounds);
+    send(&mut write, r#"{"cmd":"fleet.rollback","node":"c"}"#).await;
+    let reply = next(&mut lines).await.unwrap();
+    assert_eq!(reply["error"]["code"], "timeout", "{reply}");
+    send(&mut write, r#"{"cmd":"fleet.rollback","node":"a"}"#).await;
+    let reply = next(&mut lines).await.unwrap();
+    assert_eq!(reply["status"], "ok", "{reply}");
+}
