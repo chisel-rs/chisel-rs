@@ -47,6 +47,8 @@ enum Command {
     /// Changes a running client's dynamic mappings through its `--control` socket or pipe
     #[cfg(any(unix, windows))]
     Mapping(cmd::control::MappingArgs),
+    /// Administers the nodes of a fleet file (decision 0015; needs --extended)
+    Admin(Box<cmd::admin::AdminArgs>),
 }
 
 fn main() -> ExitCode {
@@ -87,6 +89,13 @@ fn main() -> ExitCode {
         if let Some(file) = expanded.file.clone() {
             follow(file, args.clone(), expanded.args, changed.clone());
         }
+        let cli = match cli {
+            Cli {
+                command: Some(Command::Admin(args)),
+                ..
+            } => return ExitCode::from(cmd::admin::run(*args)),
+            cli => cli,
+        };
         if let Err(msg) = run(cli) {
             // Go: `log.Fatal(err)`.
             chisel_core::log::print_stamped(&msg);
@@ -115,6 +124,7 @@ impl Command {
             | Command::Control(_) => Ok(()),
             #[cfg(any(unix, windows))]
             Command::Mapping(_) => Ok(()),
+            Command::Admin(a) => cmd::admin::require_extended(a),
         }
     }
 }
@@ -141,6 +151,7 @@ fn run(cli: Cli) -> Result<(), String> {
         Some(Command::Control(command)) => cmd::control_plane::run(command),
         #[cfg(any(unix, windows))]
         Some(Command::Mapping(args)) => cmd::control::run(args),
+        Some(Command::Admin(_)) => Err("chisel admin runs on its own".into()),
         None => Err("a command is required".into()),
     }
 }

@@ -61,6 +61,30 @@ impl Control {
     }
 }
 
+impl Control {
+    /// Serves connections with `handle` until the task is dropped. Only peers running as this
+    /// user (the socket file's owner) are handed over.
+    pub async fn serve_with<F, Fut>(self, handle: F)
+    where
+        F: Fn(tokio::net::UnixStream) -> Fut,
+        Fut: std::future::Future<Output = ()> + Send + 'static,
+    {
+        use std::os::unix::fs::MetadataExt;
+        let Ok(me) = std::fs::metadata(&self.path).map(|m| m.uid()) else {
+            return;
+        };
+        loop {
+            let Ok((conn, _)) = self.listener.accept().await else {
+                continue;
+            };
+            if conn.peer_cred().map(|c| c.uid()).ok() != Some(me) {
+                continue;
+            }
+            tokio::spawn(handle(conn));
+        }
+    }
+}
+
 impl Drop for Control {
     fn drop(&mut self) {
         let _ = std::fs::remove_file(&self.path);
