@@ -96,6 +96,19 @@ ratchet-ext:
 coverage:
 	cd conformance && go run ./cmd/coverage
 
+# Rust line coverage, as CI's `Rust coverage` job measures it (crs-cctq): needs cargo-llvm-cov.
+# Reports in target/coverage/ (HTML, lcov); prints the per-crate table, then fails under 90%.
+COVERAGE_IGNORE := (^|/)(tests|fuzz|vendor)/
+.PHONY: coverage-rust
+coverage-rust:
+	cargo llvm-cov clean --workspace
+	cargo llvm-cov --no-report --workspace --no-fail-fast || true
+	mkdir -p target/coverage
+	cargo llvm-cov report --lcov --output-path target/coverage/lcov.info --ignore-filename-regex '$(COVERAGE_IGNORE)'
+	cargo llvm-cov report --html --output-dir target/coverage --ignore-filename-regex '$(COVERAGE_IGNORE)'
+	python3 scripts/coverage-summary target/coverage/lcov.info
+	cargo llvm-cov report --fail-under-lines 90 --ignore-filename-regex '$(COVERAGE_IGNORE)'
+
 # Opt-in slow lane (default keepalive and other long timers): docs/slow-lane.md.
 .PHONY: ratchet-slow
 ratchet-slow:

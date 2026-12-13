@@ -33,7 +33,7 @@ AGGREGATES = (
     ("checks.yml", "Checks required", ["commit-lint", "scripts-tests", "codespell", "analyze",
                                        "deny-gate"]),
     ("rust.yml", "Rust required", ["gate", "ci-gate", "semver-gate", "crates-gate", "fuzz-gate",
-                                   "control-plane-gate"]),
+                                   "coverage-gate", "control-plane-gate"]),
 )
 
 

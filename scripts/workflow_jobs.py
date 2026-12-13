@@ -75,6 +75,8 @@ def needs(job_text):
 
 
 CONDITION = re.compile(r"(?m)^    if: (.+)$")
+# In a job's or a step's `if:`, it leaves the merge queue out (the CI tiers, crs-4ooh.1).
+SKIP_QUEUE = "github.event_name != 'merge_group'"
 # The status functions: in a job's `if:`, one makes it run even when a job it needs was skipped.
 STATUS_FUNCTIONS = re.compile(r"always\(\)|cancelled\(\)|failure\(\)|success\(\)")
 

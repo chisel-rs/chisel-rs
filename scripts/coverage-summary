@@ -1,0 +1,61 @@
+#!/usr/bin/env python3
+"""Per-crate line coverage from an lcov report, as a Markdown table (bead crs-cctq).
+
+  coverage-summary LCOV   Prints a table with a row per workspace crate (`crates/<name>/`) and a
+                          total, for $GITHUB_STEP_SUMMARY. CI's `Rust coverage` job and
+                          `make coverage-rust` run it on cargo llvm-cov's lcov output.
+
+A file outside `crates/` is refused: the report should hold only the workspace's sources.
+"""
+
+import re
+import sys
+
+CRATE = re.compile(r"(?:^|/)crates/([^/]+)/")
+
+
+def per_crate(lcov):
+    """{crate: (lines, lines hit)}, summed over the report's source files."""
+    totals = {}
+    crate = None
+    for line in lcov.splitlines():
+        key, _, value = line.partition(":")
+        if key == "SF":
+            m = CRATE.search(value)
+            if not m:
+                raise ValueError(f"not a workspace crate's file: {value}")
+            crate = m.group(1)
+            totals.setdefault(crate, (0, 0))
+        elif key in ("LF", "LH"):
+            lines, hit = totals[crate]
+            totals[crate] = (lines + int(value), hit) if key == "LF" else (lines, hit + int(value))
+    return totals
+
+
+def percent(lines, hit):
+    return f"{100 * hit / lines:.1f}%" if lines else "n/a"
+
+
+def markdown(totals):
+    rows = ["| crate | lines | covered | line coverage |", "| --- | ---: | ---: | ---: |"]
+    for crate in sorted(totals):
+        lines, hit = totals[crate]
+        rows.append(f"| {crate} | {lines} | {hit} | {percent(lines, hit)} |")
+    lines = sum(n for n, _ in totals.values())
+    hit = sum(h for _, h in totals.values())
+    rows.append(f"| **total** | {lines} | {hit} | {percent(lines, hit)} |")
+    return "\n".join(rows) + "\n"
+
+
+def main(argv):
+    if len(argv) != 1:
+        sys.exit("usage: coverage-summary LCOV")
+    with open(argv[0], encoding="utf-8") as f:
+        totals = per_crate(f.read())
+    print("## Rust line coverage\n")
+    print(markdown(totals))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
