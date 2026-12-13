@@ -5,9 +5,12 @@
 //! Bounded: a request line is at most [`Bounds::MAX_LINE`] bytes (a longer one is refused and
 //! the connection closed, since nothing after it can be trusted to start a line), a client
 //! waits at most its request's timeout (`watch` excepted: it ends with its connection), a push,
-//! rollback or adopt runs to its end and records what it did whatever becomes of its client, at most
-//! [`Bounds::MAX_OPS`] operations run at once and one push, a request past either is `busy`,
-//! and at most [`MAX_CONNECTIONS`] connections are served at once. Unknown fields are refused.
+//! rollback or adopt runs to its end and records what it did whatever becomes of its client, at
+//! most [`Bounds::MAX_OPS`] operations run at once and one push, rollback or adopt among them,
+//! at most [`Bounds::MAX_WATCHES`] watches run apart from them, a request past any of these is
+//! `busy`, a connection is closed after [`Bounds::READ_IDLE`] without a request and dropped once
+//! a line has waited [`Bounds::WRITE_IDLE`] to be read, and at most [`MAX_CONNECTIONS`]
+//! connections are served at once. Unknown fields are refused.
 //! The socket itself is the mapping socket's: mode 0600 in a directory the user owns, and only
 //! peers running as the socket's owner are answered.
 
@@ -36,8 +39,12 @@ pub struct Bounds {
     max_line: usize,
     max_ops: usize,
     ops: Arc<Semaphore>,
+    max_watches: usize,
+    watches: Arc<Semaphore>,
     push: Arc<Semaphore>,
     timeout: Duration,
+    read_idle: Duration,
+    write_idle: Duration,
 }
 
 impl Bounds {
@@ -47,17 +54,44 @@ impl Bounds {
     pub const MAX_OPS: usize = 4;
     /// How long a request other than a push or a watch may run.
     pub const TIMEOUT: Duration = Duration::from_secs(120);
+    /// The most watches at once, apart from the operations.
+    pub const MAX_WATCHES: usize = 8;
+    /// How long a connection may go without sending a request.
+    pub const READ_IDLE: Duration = Duration::from_secs(300);
+    /// How long a line may wait for the client to read it before the client is dropped.
+    pub const WRITE_IDLE: Duration = Duration::from_secs(30);
 
     /// Lines of at most `max_line` bytes, `max_ops` operations at once, each request but a push
-    /// or a watch within `timeout`.
+    /// or a watch within `timeout`; [`Bounds::MAX_WATCHES`] watches, and the default idle times.
     pub fn new(max_line: usize, max_ops: usize, timeout: Duration) -> Bounds {
         Bounds {
             max_line,
             max_ops,
             ops: Arc::new(Semaphore::new(max_ops)),
+            max_watches: Bounds::MAX_WATCHES,
+            watches: Arc::new(Semaphore::new(Bounds::MAX_WATCHES)),
             push: Arc::new(Semaphore::new(1)),
             timeout,
+            read_idle: Bounds::READ_IDLE,
+            write_idle: Bounds::WRITE_IDLE,
         }
+    }
+
+    /// At most `max` watches at once.
+    #[cfg(test)]
+    pub fn watches(mut self, max: usize) -> Bounds {
+        self.max_watches = max;
+        self.watches = Arc::new(Semaphore::new(max));
+        self
+    }
+
+    /// A connection is closed after `read` without a request, and dropped once a line has
+    /// waited `write` for it to read.
+    #[cfg(test)]
+    pub fn idle(mut self, read: Duration, write: Duration) -> Bounds {
+        self.read_idle = read;
+        self.write_idle = write;
+        self
     }
 
     /// How long `request` may run: a push for its validity and a confirm window past it, a
@@ -108,10 +142,18 @@ async fn read_line<R: AsyncBufRead + Unpin>(
     Ok(Some(Ok(line)))
 }
 
-async fn write_line<W: AsyncWrite + Unpin>(to: &mut W, line: &impl serde::Serialize) -> bool {
+/// Writes `line`: `false` if the client is gone, or has not read it within `idle`.
+async fn write_line<W: AsyncWrite + Unpin>(
+    to: &mut W,
+    line: &impl serde::Serialize,
+    idle: Duration,
+) -> bool {
     let mut text = serde_json::to_string(line).unwrap_or_else(|_| "{}".into());
     text.push('\n');
-    to.write_all(text.as_bytes()).await.is_ok()
+    matches!(
+        tokio::time::timeout(idle, to.write_all(text.as_bytes())).await,
+        Ok(Ok(()))
+    )
 }
 
 /// One connection: each request line answered with its lines, until the peer hangs up.
@@ -122,20 +164,22 @@ where
     let (read, mut write) = tokio::io::split(conn);
     let mut read = tokio::io::BufReader::new(read);
     loop {
-        let line = match read_line(&mut read, bounds.max_line).await {
-            Ok(Some(Ok(line))) => line,
-            Ok(Some(Err(TooLong))) => {
+        let read_next = read_line(&mut read, bounds.max_line);
+        let line = match tokio::time::timeout(bounds.read_idle, read_next).await {
+            Ok(Ok(Some(Ok(line)))) => line,
+            Ok(Ok(Some(Err(TooLong)))) => {
                 let text = format!("a request line over {} bytes", bounds.max_line);
-                write_line(&mut write, &Reply::failed(None, "bad-request", &text)).await;
+                let refusal = Reply::failed(None, "bad-request", &text);
+                write_line(&mut write, &refusal, bounds.write_idle).await;
                 return;
             }
-            Ok(None) | Err(_) => return,
+            Ok(Ok(None) | Err(_)) | Err(_) => return,
         };
         let answered = match admit(&line, &bounds) {
             Ok((request, permits)) => {
                 answer(&mut read, &mut write, &ops, &bounds, request, permits).await
             }
-            Err(refusal) => write_line(&mut write, &refusal).await,
+            Err(refusal) => write_line(&mut write, &refusal, bounds.write_idle).await,
         };
         if !answered {
             return;
@@ -143,38 +187,43 @@ where
     }
 }
 
-/// What a running request holds: its operation slot and, for a push, the push lock.
+/// What a running request holds: its operation or watch slot and, for one that changes nodes,
+/// the push lock.
 struct Permits {
     _slot: OwnedSemaphorePermit,
-    _push: Option<OwnedSemaphorePermit>,
+    _lock: Option<OwnedSemaphorePermit>,
 }
 
 /// The request on `line` and the permits it runs under, or the reply refusing it: a line that
-/// is not a request is `bad-request`, one past the operation limit or a second push `busy`.
+/// is not a request is `bad-request`; one past the operation or watch limit, or a push, rollback
+/// or adopt while another runs, is `busy`.
 fn admit(line: &[u8], bounds: &Bounds) -> Result<(Request, Permits), Reply> {
     let request = serde_json::from_slice::<Request>(line)
         .map_err(|e| Reply::failed(None, "bad-request", &e.to_string()))?;
-    let busy = |what: &str| Reply::failed(Some(request.cmd()), "busy", what);
-    let slot = bounds
-        .ops
-        .clone()
-        .try_acquire_owned()
-        .map_err(|_| busy(&format!("{} operations are running", bounds.max_ops)))?;
-    let push = match request {
-        Request::Push { .. } => Some(
-            bounds
-                .push
-                .clone()
-                .try_acquire_owned()
-                .map_err(|_| busy("a push is running"))?,
-        ),
-        _ => None,
+    let busy = |what: String| Reply::failed(Some(request.cmd()), "busy", &what);
+    let slot = match request {
+        Request::Watch { .. } => bounds
+            .watches
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| busy(format!("{} watches are running", bounds.max_watches)))?,
+        _ => bounds
+            .ops
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| busy(format!("{} operations are running", bounds.max_ops)))?,
+    };
+    let lock = if request.changes_nodes() {
+        let held = bounds.push.clone().try_acquire_owned();
+        Some(held.map_err(|_| busy("a push, rollback or adopt is running".to_owned()))?)
+    } else {
+        None
     };
     Ok((
         request,
         Permits {
             _slot: slot,
-            _push: push,
+            _lock: lock,
         },
     ))
 }
@@ -236,7 +285,7 @@ where
         tokio::select! {
             biased;
             Some(event) = rx.recv() => {
-                if !write_line(write, &event).await {
+                if !write_line(write, &event, bounds.write_idle).await {
                     return false;
                 }
             }
@@ -260,9 +309,9 @@ where
         }
     };
     while let Ok(event) = rx.try_recv() {
-        if !write_line(write, &event).await {
+        if !write_line(write, &event, bounds.write_idle).await {
             return false;
         }
     }
-    write_line(write, &reply).await
+    write_line(write, &reply, bounds.write_idle).await
 }
