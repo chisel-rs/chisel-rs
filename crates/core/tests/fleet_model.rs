@@ -621,7 +621,11 @@ async fn a_model_that_changes_is_read_again_and_a_bad_one_keeps_the_last() {
     .unwrap();
     eventually("the new file", || workspace.model().hash() != first).await;
     let second = workspace.model().hash();
-    assert!(outcomes.lock().unwrap().iter().any(Result::is_ok));
+    // The model is swapped before the callback runs, so wait for the outcome too.
+    eventually("a reload's outcome", || {
+        outcomes.lock().unwrap().iter().any(Result::is_ok)
+    })
+    .await;
 
     std::fs::write(scratch.0.join("groups/emea.json"), "{ broken").unwrap();
     eventually("a refused reload", || {
@@ -764,6 +768,7 @@ fn the_compiler_and_the_index_use_the_models_bounds() {
 }
 
 /// Loading runs `f` on another thread: a file that blocks an open must fail the test, not hang it.
+#[cfg(unix)]
 fn within<T: Send + 'static>(what: &str, f: impl FnOnce() -> T + Send + 'static) -> T {
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
@@ -773,6 +778,7 @@ fn within<T: Send + 'static>(what: &str, f: impl FnOnce() -> T + Send + 'static)
         .unwrap_or_else(|_| panic!("{what} did not return"))
 }
 
+#[cfg(unix)]
 fn written(tag: &str) -> Scratch {
     let scratch = Scratch::new(tag);
     for (path, text) in golden().files() {
