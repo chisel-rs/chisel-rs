@@ -383,10 +383,16 @@ impl LivePolicy {
         }
     }
 
-    /// Whether the identity still has the L3 mode (0019 §6).
-    pub(crate) fn l3(&mut self) -> bool {
+    /// Whether the identity still has the L3 mode (0019 §6), and still has each of `addresses`.
+    pub(crate) fn l3_at(&mut self, addresses: &[IpAddr]) -> bool {
         self.refresh();
-        self.current.as_ref().is_some_and(|g| g.policy.l3)
+        self.current.as_ref().is_some_and(|g| {
+            let holds = |a: &IpAddr| {
+                g.addresses
+                    .is_some_and(|ours| *a == IpAddr::V4(ours.v4) || *a == IpAddr::V6(ours.v6))
+            };
+            g.policy.l3 && addresses.iter().all(holds)
+        })
     }
 
     /// Waits for the next reload of the identities.

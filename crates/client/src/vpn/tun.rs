@@ -29,6 +29,7 @@
 use std::fmt;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::net::UnixStream;
 use std::sync::Arc;
 
 use tokio::io::Interest;
@@ -36,6 +37,57 @@ use tokio::io::unix::AsyncFd;
 use tokio::task::JoinHandle;
 
 use super::gso::{self, VNET_HDR_LEN, VnetHdr};
+
+/// Receive up to `buf.len()` bytes from `socket` and the descriptor that came with them, if
+/// any (`SCM_RIGHTS`): how the TUN helper hands a TUN over ([`super::TunHelper`]). Every
+/// descriptor that came is taken, so none leaks; the first is kept.
+pub(super) fn recv_with_fd(
+    socket: &UnixStream,
+    buf: &mut [u8],
+) -> io::Result<(usize, Option<OwnedFd>)> {
+    let mut control = [0u64; 16];
+    let mut iov = libc::iovec {
+        iov_base: buf.as_mut_ptr().cast(),
+        iov_len: buf.len(),
+    };
+    // SAFETY: an all-zero msghdr is valid (integers and null pointers).
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_iov = &mut iov;
+    msg.msg_iovlen = 1;
+    msg.msg_control = control.as_mut_ptr().cast();
+    msg.msg_controllen = std::mem::size_of_val(&control) as _;
+    let n = loop {
+        // SAFETY: `msg` points at `iov` and `control`, both writable and live through the call.
+        let n = unsafe { libc::recvmsg(socket.as_raw_fd(), &mut msg, libc::MSG_CMSG_CLOEXEC) };
+        if n >= 0 {
+            break n as usize;
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() != io::ErrorKind::Interrupted {
+            return Err(error);
+        }
+    };
+    let mut first = None;
+    // SAFETY: the kernel filled `control` with the headers CMSG_NXTHDR walks, and each SCM_RIGHTS descriptor is new and owned by this process, taken once.
+    unsafe {
+        let mut cmsg = libc::CMSG_FIRSTHDR(&msg);
+        while !cmsg.is_null() {
+            if (*cmsg).cmsg_level == libc::SOL_SOCKET && (*cmsg).cmsg_type == libc::SCM_RIGHTS {
+                let bytes = (*cmsg).cmsg_len as usize - libc::CMSG_LEN(0) as usize;
+                let data = libc::CMSG_DATA(cmsg).cast::<RawFd>();
+                for i in 0..bytes / std::mem::size_of::<RawFd>() {
+                    let fd = OwnedFd::from_raw_fd(std::ptr::read_unaligned(data.add(i)));
+                    first.get_or_insert(fd);
+                }
+            }
+            cmsg = libc::CMSG_NXTHDR(&msg, cmsg);
+        }
+    }
+    if msg.msg_flags & libc::MSG_CTRUNC != 0 {
+        return Err(io::Error::other("descriptors were truncated"));
+    }
+    Ok((n, first))
+}
 use super::{DeviceEnd, PacketDevice, VpnSetup, packet_device};
 
 /// `IFF_VNET_HDR`: each frame leads with a `virtio_net_hdr`, so it may be a large TCP packet.
@@ -420,7 +472,11 @@ impl Tun {
             let fd = fd.clone();
             tokio::spawn(async move {
                 let mut buf = vec![0u8; 65536 + VNET_HDR_LEN];
-                while let Ok(n) = ready(&fd, Interest::READABLE, |raw| read(raw, &mut buf)).await {
+                // A read of 0 is the end: after `TunTasks::drop` the descriptor is
+                // `/dev/null`, which reads 0 at once, so reading on would spin unaborted.
+                while let Ok(n @ 1..) =
+                    ready(&fd, Interest::READABLE, |raw| read(raw, &mut buf)).await
+                {
                     let packets = if vnet {
                         // A frame that cannot be split is dropped, as a packet the engine
                         // cannot parse is.
@@ -725,12 +781,24 @@ mod tests {
         assert_eq!(mtu_warning("tun7", 1280, 1400), None);
     }
 
+    /// A device `tun7` of `mtu` over one end of a datagram socket pair, standing in for a TUN
+    /// (with the offload header when `vnet`), and the other end, where the kernel would be.
+    fn fake_tun(mtu: usize, vnet: bool) -> (UnixDatagram, Tun) {
+        let (kernel, ours) = UnixDatagram::pair().unwrap();
+        let ours = OwnedFd::from(ours);
+        let tun = if vnet {
+            Tun::from_vnet_fd("tun7", mtu, ours)
+        } else {
+            Tun::from_fd("tun7", mtu, ours)
+        };
+        (kernel, tun.unwrap())
+    }
+
     /// The pump, on a datagram socket pair standing in for the TUN fd: packets read from
     /// the device reach the VPN, and packets from the VPN are written to it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn packets_are_pumped_both_ways() {
-        let (kernel, ours) = UnixDatagram::pair().unwrap();
-        let tun = Tun::from_fd("tun7", 1400, OwnedFd::from(ours)).unwrap();
+        let (kernel, tun) = fake_tun(1400, false);
         let (device, end) = packet_device(8);
         let _tasks = tun.pump(end).unwrap();
         // From the "kernel" into the VPN.
@@ -778,8 +846,7 @@ mod tests {
     /// large packet, one packet each, as the plain device would have carried them.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_offloaded_tun_reads_a_large_packet_as_its_segments() {
-        let (kernel, ours) = UnixDatagram::pair().unwrap();
-        let tun = Tun::from_vnet_fd("tun7", 1400, OwnedFd::from(ours)).unwrap();
+        let (kernel, tun) = fake_tun(1400, true);
         assert!(tun.offloaded());
         let (device, end) = packet_device(8);
         let _tasks = tun.pump(end).unwrap();
@@ -805,8 +872,7 @@ mod tests {
             GSO_TCPV4, VNET_HDR_LEN, VnetHdr,
             tests::{ACK, data, tcp4},
         };
-        let (kernel, ours) = UnixDatagram::pair().unwrap();
-        let tun = Tun::from_vnet_fd("tun7", 1400, OwnedFd::from(ours)).unwrap();
+        let (kernel, tun) = fake_tun(1400, true);
         let (device, end) = packet_device(8);
         for i in 0..4u32 {
             device
@@ -831,8 +897,7 @@ mod tests {
     /// takes as a plain packet.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_offloaded_tun_writes_other_packets_behind_an_empty_header() {
-        let (kernel, ours) = UnixDatagram::pair().unwrap();
-        let tun = Tun::from_vnet_fd("tun7", 1400, OwnedFd::from(ours)).unwrap();
+        let (kernel, tun) = fake_tun(1400, true);
         let (device, end) = packet_device(8);
         let _tasks = tun.pump(end).unwrap();
         device.incoming().send(packet(3, 100)).await.unwrap();
@@ -897,8 +962,7 @@ mod tests {
     /// crs-obsp: the packet device says the TUN's MTU, so the stack's TCP follows the link.
     #[tokio::test]
     async fn the_device_carries_the_tuns_mtu() {
-        let (_kernel, ours) = UnixDatagram::pair().unwrap();
-        let tun = Tun::from_fd("tun7", 9000, OwnedFd::from(ours)).unwrap();
+        let (_kernel, tun) = fake_tun(9000, false);
         let (device, _tasks) = tun.into_device(8).unwrap();
         assert_eq!(device.mtu(), 9000);
     }
@@ -917,8 +981,7 @@ mod tests {
     /// runs one thread, so an abort cannot take effect before the first `await`).
     #[tokio::test]
     async fn dropping_the_tasks_releases_the_descriptor_at_once() {
-        let (kernel, ours) = UnixDatagram::pair().unwrap();
-        let tun = Tun::from_fd("tun7", 1400, OwnedFd::from(ours)).unwrap();
+        let (kernel, tun) = fake_tun(1400, false);
         let (_device, end) = packet_device(8);
         let tasks = tun.pump(end).unwrap();
         assert!(kernel.send(&packet(1, 60)).is_ok(), "the peer is there");
@@ -927,6 +990,31 @@ mod tests {
             kernel.send(&packet(2, 60)).is_err(),
             "the descriptor is still held after the drop"
         );
+    }
+
+    /// crs-rqvn (a hang of the `tun` CI job): a read of 0 bytes ends the reader. Dropping the
+    /// tasks points the descriptor at `/dev/null`, which reads 0 at once and never blocks, so
+    /// a reader still awake then read on forever without yielding: its abort never took effect,
+    /// and the runtime's shutdown waited for it. The runtime is shut down in the background
+    /// here, so a reader that spins fails the test instead of hanging it.
+    #[test]
+    fn a_reader_that_reads_end_of_file_stops() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let ended = rt.block_on(async {
+            let (kernel, ours) = std::os::unix::net::UnixStream::pair().unwrap();
+            let tun = Tun::from_fd("tun7", 1400, OwnedFd::from(ours)).unwrap();
+            let (device, end) = packet_device(8);
+            let _tasks = tun.pump(end).unwrap();
+            drop(kernel);
+            let mut outgoing = device.outgoing().lock().await;
+            tokio::time::timeout(Duration::from_secs(5), outgoing.recv()).await
+        });
+        rt.shutdown_background();
+        assert!(matches!(ended, Ok(None)), "the reader ended: {ended:?}");
     }
 
     /// The real device's name and the right to attach it, or `None` (the test skips) without

@@ -10,6 +10,8 @@
 //! route-add <name> <prefix>    route a prefix through the TUN
 //! route-del <name> <prefix>    remove such a route
 //! close <name>                 remove the routes this connection added and forget the TUN
+//! forward <name> on|off        switch the TUN's IPv4 forwarding (needs --allow-nat)
+//! nat <name> <prefix> <oif>    masquerade the prefix from the TUN out of <oif> (needs --allow-nat)
 //! ```
 //!
 //! A reply is `ok`, `ok <words>` or `err <why>`.
@@ -65,6 +67,15 @@ impl fmt::Display for Cidr {
     }
 }
 
+impl Cidr {
+    /// Whether `inner` lies wholly inside this prefix (same family, as long or longer).
+    pub fn contains(&self, inner: Cidr) -> bool {
+        self.addr.is_ipv4() == inner.addr.is_ipv4()
+            && inner.len >= self.len
+            && mask(inner.addr, self.len) == mask(self.addr, self.len)
+    }
+}
+
 impl std::str::FromStr for Cidr {
     type Err = ProtocolError;
     fn from_str(text: &str) -> Result<Cidr, ProtocolError> {
@@ -97,6 +108,15 @@ pub enum Command {
     },
     Close {
         name: String,
+    },
+    Forward {
+        name: String,
+        on: bool,
+    },
+    Nat {
+        name: String,
+        prefix: Cidr,
+        oif: String,
     },
 }
 
@@ -206,17 +226,48 @@ pub fn parse(line: &str) -> Result<Command, ProtocolError> {
             name: (*name).into(),
         }),
         ["close", ..] => err("close takes a name"),
+        ["forward", name, on @ ("on" | "off")] => Ok(Command::Forward {
+            name: (*name).into(),
+            on: *on == "on",
+        }),
+        ["forward", _, _] => err("forward takes on or off"),
+        ["forward", ..] => err("forward takes a name and on or off"),
+        ["nat", name, prefix, oif] => {
+            let prefix = parse_cidr(prefix)?;
+            if !prefix.addr.is_ipv4() {
+                return err("nat takes an IPv4 prefix");
+            }
+            valid_iface(oif)?;
+            Ok(Command::Nat {
+                name: (*name).into(),
+                prefix,
+                oif: (*oif).into(),
+            })
+        }
+        ["nat", ..] => err("nat takes a name, an IPv4 prefix and an interface"),
         _ => err("unknown command"),
     }
+}
+
+/// Whether `name` is a plain interface name: at most [`MAX_NAME`] bytes of letters, digits,
+/// `-`, `_` and `.`, and not `.` or `..`. Nothing in it can be a word or a wildcard of `ip` or
+/// `nft`, or leave `/proc/sys/net/ipv4/conf/`.
+pub fn valid_iface(name: &str) -> Result<(), ProtocolError> {
+    let plain = name
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
+    if name.is_empty() || name.len() > MAX_NAME || !plain || name == "." || name == ".." {
+        return Err(ProtocolError(format!(
+            "invalid interface {name:?}: at most {MAX_NAME} letters, digits, - _ ."
+        )));
+    }
+    Ok(())
 }
 
 /// Whether `name` is an interface name the helper will touch: at most [`MAX_NAME`] bytes of
 /// letters, digits, `-`, `_` and `.`, and starting with `prefix` (so it can never name `eth0`).
 pub fn valid_name(name: &str, prefix: &str) -> Result<(), ProtocolError> {
-    let plain = name
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
-    if name.is_empty() || name.len() > MAX_NAME || !plain || !name.starts_with(prefix) {
+    if valid_iface(name).is_err() || !name.starts_with(prefix) {
         return Err(ProtocolError(format!(
             "invalid name {name:?}: at most {MAX_NAME} letters, digits, - _ . starting with {prefix:?}"
         )));
@@ -237,6 +288,10 @@ impl Command {
             Command::RouteAdd { name, prefix } => format!("route-add {name} {prefix}\n"),
             Command::RouteDel { name, prefix } => format!("route-del {name} {prefix}\n"),
             Command::Close { name } => format!("close {name}\n"),
+            Command::Forward { name, on } => {
+                format!("forward {name} {}\n", if *on { "on" } else { "off" })
+            }
+            Command::Nat { name, prefix, oif } => format!("nat {name} {prefix} {oif}\n"),
         }
     }
 }
@@ -295,6 +350,9 @@ mod tests {
             "close chisel0",
             "open-tun chisel0 1400 vnet-hdr",
             "hello 2",
+            "forward chisel0 on",
+            "forward chisel0 off",
+            "nat chisel0 100.64.0.0/16 eth0",
         ] {
             let command = parse(line).unwrap_or_else(|e| panic!("{line}: {e}"));
             assert_eq!(command.encode(), format!("{line}\n"));
@@ -352,10 +410,46 @@ mod tests {
             ("route-add chisel0 not-an-ip/8", "prefix"),
             ("addr chisel0 10.0.0.1", "prefix"),
             ("close", "takes a name"),
+            ("forward chisel0", "takes a name and on or off"),
+            ("forward chisel0 yes", "on or off"),
+            (
+                "nat chisel0 100.64.0.0/16",
+                "takes a name, an IPv4 prefix and an interface",
+            ),
+            ("nat chisel0 fd00::/48 eth0", "IPv4"),
+            ("nat chisel0 100.64.0.0 eth0", "prefix"),
+            ("nat chisel0 100.64.0.0/16 eth0\"", "interface"),
+            ("nat chisel0 100.64.0.0/16 eth*", "interface"),
+            (
+                "nat chisel0 100.64.0.0/16 a-very-long-interface",
+                "interface",
+            ),
+            ("nat chisel0 100.64.0.0/16 ..", "interface"),
         ] {
             let error = parse(line).expect_err(line).to_string();
             assert!(error.contains(why), "{line:?}: {error}");
         }
+    }
+
+    /// Decision 0019 §4 (slice L4): `forward` and `nat` carry only a TUN name, on or off, an
+    /// IPv4 prefix and a plain interface name: nothing the helper could pass on as a rule.
+    #[test]
+    fn forward_and_nat_carry_narrow_arguments() {
+        assert_eq!(
+            parse("forward chisel0 on").unwrap(),
+            Command::Forward {
+                name: "chisel0".into(),
+                on: true
+            }
+        );
+        assert_eq!(
+            parse("nat chisel0 100.64.7.9/16 eth0").unwrap(),
+            Command::Nat {
+                name: "chisel0".into(),
+                prefix: cidr("100.64.0.0/16"),
+                oif: "eth0".into()
+            }
+        );
     }
 
     #[test]

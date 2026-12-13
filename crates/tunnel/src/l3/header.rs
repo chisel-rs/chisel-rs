@@ -165,6 +165,16 @@ impl Parsed {
             ..self.clone()
         }
     }
+
+    /// Whether the packet is an ICMP or ICMPv6 error, which quotes the packet that caused it.
+    pub fn is_icmp_error(&self) -> bool {
+        let v6 = self.src.is_ipv6();
+        let kind = self.icmp.map(|(kind, _)| kind);
+        kind.is_some_and(|kind| match v6 {
+            true => kind < ICMP6_TYPES.request,
+            false => matches!(kind, 3 | 4 | 5 | 11 | 12),
+        })
+    }
 }
 
 /// A flow's 5-tuple as one packet shows it.

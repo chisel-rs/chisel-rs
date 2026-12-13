@@ -97,6 +97,10 @@ mod socks;
 mod tun;
 #[cfg(all(feature = "vpn", target_os = "linux"))]
 pub use tun::{Tun, TunError, TunTasks};
+#[cfg(all(feature = "vpn", target_os = "linux"))]
+mod tun_helper;
+#[cfg(all(feature = "vpn", target_os = "linux"))]
+pub use tun_helper::TunHelper;
 
 pub use offer::{Offer, OfferError, OfferStatus, RefusedOffer};
 

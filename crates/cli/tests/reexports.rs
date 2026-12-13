@@ -85,7 +85,7 @@ pins!(
 
 pins!(
     #[cfg(all(feature = "client", feature = "vpn", target_os = "linux"))]
-    chisel_rs_client_vpn_tun_keeps_its_names: chisel_rs::client::vpn => Tun, TunError, TunTasks
+    chisel_rs_client_vpn_tun_keeps_its_names: chisel_rs::client::vpn => Tun, TunError, TunHelper, TunTasks
 );
 
 pin_fns!(

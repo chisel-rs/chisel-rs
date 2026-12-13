@@ -5,8 +5,7 @@
 //! between the device and the network is the operator's.
 
 use std::collections::HashMap;
-use std::collections::hash_map::Entry;
-use std::net::{IpAddr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
@@ -28,19 +27,22 @@ use crate::vpn::LivePolicy;
 const SESSION_QUEUE: usize = 1024;
 
 /// Where the device's packets go, by the address a session holds.
-type Peers = Arc<Mutex<HashMap<Ipv6Addr, mpsc::Sender<Vec<u8>>>>>;
+type Peers = Arc<Mutex<HashMap<IpAddr, mpsc::Sender<Vec<u8>>>>>;
 
 /// A session's hold on its address: the device's packets for it queue here until its lane
 /// serves them.
 pub(crate) struct Claim {
-    address: Ipv6Addr,
+    addresses: Vec<IpAddr>,
     queued: mpsc::Receiver<Vec<u8>>,
     peers: Peers,
 }
 
 impl Drop for Claim {
     fn drop(&mut self) {
-        self.peers.lock().unwrap().remove(&self.address);
+        let mut peers = self.peers.lock().unwrap();
+        for address in &self.addresses {
+            peers.remove(address);
+        }
     }
 }
 
@@ -240,10 +242,19 @@ impl Hub {
         self.own.read().unwrap().all.clone()
     }
 
-    /// Whether the server's own addresses of a family (`v6`, else IPv4) could not be read, so
-    /// a session of that family must not be granted L3 (0019 §6.4: fail closed).
-    pub(crate) fn own_unreadable(&self, v6: bool) -> bool {
+    /// Whether the server's own addresses of a family (`v6`, else IPv4) could not be read; the
+    /// grant asks [`Hub::unreadable_family`].
+    fn own_unreadable(&self, v6: bool) -> bool {
         self.own.read().unwrap().state.unknown(v6)
+    }
+
+    /// The family of the first of `addresses` whose server's own addresses could not be read,
+    /// so the session holding them must not be granted L3 (0019 §6.4: fail closed).
+    pub(crate) fn unreadable_family(&self, addresses: &[IpAddr]) -> Option<&'static str> {
+        addresses
+            .iter()
+            .find(|a| self.own_unreadable(a.is_ipv6()))
+            .map(|a| if a.is_ipv6() { "IPv6" } else { "IPv4" })
     }
 
     /// The device's own MTU, when it has said one.
@@ -251,15 +262,18 @@ impl Hub {
         Some(self.device.mtu()).filter(|mtu| *mtu > 0)
     }
 
-    /// Claim `address` for one session; `None` while another holds it.
-    pub(crate) fn claim(&self, address: Ipv6Addr) -> Option<Claim> {
+    /// Claim `addresses` for one session, all or none; `None` while another holds any of them.
+    pub(crate) fn claim(&self, addresses: &[IpAddr]) -> Option<Claim> {
         let (packets, queued) = mpsc::channel(SESSION_QUEUE);
-        match self.peers.lock().unwrap().entry(address) {
-            Entry::Occupied(_) => return None,
-            Entry::Vacant(free) => free.insert(packets),
-        };
+        let mut peers = self.peers.lock().unwrap();
+        if addresses.iter().any(|a| peers.contains_key(a)) {
+            return None;
+        }
+        for address in addresses {
+            peers.insert(*address, packets.clone());
+        }
         Some(Claim {
-            address,
+            addresses: addresses.to_vec(),
             queued,
             peers: self.peers.clone(),
         })
@@ -280,14 +294,15 @@ impl Hub {
         log: &Logger,
         prefix: &str,
     ) {
-        let sources = Sources::new(vec![Prefix::host(IpAddr::V6(claim.address))]);
+        let sources = Sources::new(claim.addresses.iter().map(|a| Prefix::host(*a)).collect());
         let mut engine = Engine::new(sources, Protocols::default(), Limits::default());
         let (mut sent, mut received, mut dropped) = (0u64, 0u64, 0u64);
         let mut narrowing = Narrowing::default();
         let mut drops = DropLog::default();
         let mut seen = None;
         info!(log, "{prefix}: L3 lane open");
-        while policy.l3() {
+        // A reload that moves an address ends the lane: it may now be another identity's.
+        while policy.l3_at(&claim.addresses) {
             let mut refused = |reason: DropReason, now: Instant| {
                 if let Some(line) = drops.notice(reason, now) {
                     info!(log, "{prefix}: {line}");
@@ -297,7 +312,7 @@ impl Hub {
                 packet = lane.recv() => {
                     let Some(packet) = packet else { break };
                     // A reload that takes the mode away applies to the next packet too.
-                    if !policy.l3() {
+                    if !policy.l3_at(&claim.addresses) {
                         break;
                     }
                     let now = Instant::now();
@@ -313,7 +328,7 @@ impl Hub {
                 }
                 packet = claim.queued.recv() => {
                     let Some(packet) = packet else { break };
-                    if !policy.l3() {
+                    if !policy.l3_at(&claim.addresses) {
                         break;
                     }
                     let now = Instant::now();
@@ -416,10 +431,19 @@ async fn route(device: PacketDevice, peers: Peers) {
     }
 }
 
-/// The destination of an IPv6 packet.
-fn destination(packet: &[u8]) -> Option<Ipv6Addr> {
-    let bytes: [u8; 16] = packet.get(24..40)?.try_into().ok()?;
-    (packet[0] >> 4 == 6).then(|| Ipv6Addr::from(bytes))
+/// The destination of an IPv4 or IPv6 packet.
+fn destination(packet: &[u8]) -> Option<IpAddr> {
+    match packet.first()? >> 4 {
+        4 => {
+            let bytes: [u8; 4] = packet.get(16..20)?.try_into().ok()?;
+            Some(IpAddr::V4(Ipv4Addr::from(bytes)))
+        }
+        6 => {
+            let bytes: [u8; 16] = packet.get(24..40)?.try_into().ok()?;
+            Some(IpAddr::V6(Ipv6Addr::from(bytes)))
+        }
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -429,16 +453,56 @@ mod tests {
     use super::*;
     use crate::packet_device;
 
-    fn address() -> Ipv6Addr {
+    fn address() -> IpAddr {
         "fd00::2".parse().unwrap()
     }
 
+    fn address4() -> IpAddr {
+        "100.64.0.2".parse().unwrap()
+    }
+
     /// An IPv6 header alone, to `dst`: all the device's reader looks at.
-    fn ipv6_to(dst: Ipv6Addr) -> Vec<u8> {
+    fn ipv6_to(dst: IpAddr) -> Vec<u8> {
+        let IpAddr::V6(dst) = dst else { panic!("IPv6") };
         let mut packet = vec![0u8; 40];
         packet[0] = 0x60;
         packet[24..].copy_from_slice(&dst.octets());
         packet
+    }
+
+    /// An IPv4 header alone, to `dst`.
+    fn ipv4_to(dst: IpAddr) -> Vec<u8> {
+        let IpAddr::V4(dst) = dst else { panic!("IPv4") };
+        let mut packet = vec![0u8; 20];
+        packet[0] = 0x45;
+        packet[16..].copy_from_slice(&dst.octets());
+        packet
+    }
+
+    /// Slice L4: a session holds its IPv4 and its IPv6 address together, the device's packets for
+    /// either reach it, and while it holds them no other session can claim either.
+    #[tokio::test]
+    async fn a_claim_holds_both_addresses_of_a_session() {
+        let (device, end) = packet_device(4);
+        let hub = Hub::start(device, OwnSource::Fixed(Vec::new()));
+        let mut both = hub.claim(&[address4(), address()]).expect("free");
+        assert!(
+            hub.claim(&[address4()]).is_none(),
+            "its IPv4 address is taken"
+        );
+        let other: IpAddr = "100.64.0.3".parse().unwrap();
+        assert!(hub.claim(&[other, address()]).is_none(), "its IPv6 one too");
+        assert!(
+            hub.claim(&[other]).is_some(),
+            "a claim that fails takes nothing"
+        );
+        for packet in [ipv4_to(address4()), ipv6_to(address())] {
+            end.to_tunnel.send(packet.clone()).await.unwrap();
+            let got = tokio::time::timeout(Duration::from_secs(5), both.queued.recv()).await;
+            assert_eq!(got.expect("in time"), Some(packet));
+        }
+        drop(both);
+        assert!(hub.claim(&[address4(), address()]).is_some(), "free again");
     }
 
     /// Two sessions of one identity have the same address: the second gets no claim, and the
@@ -447,14 +511,14 @@ mod tests {
     async fn an_address_has_one_claim_at_a_time() {
         let (device, end) = packet_device(4);
         let hub = Hub::start(device, OwnSource::Fixed(Vec::new()));
-        let mut first = hub.claim(address()).expect("free");
-        assert!(hub.claim(address()).is_none(), "taken");
+        let mut first = hub.claim(&[address()]).expect("free");
+        assert!(hub.claim(&[address()]).is_none(), "taken");
         let packet = ipv6_to(address());
         end.to_tunnel.send(packet.clone()).await.unwrap();
         let got = tokio::time::timeout(Duration::from_secs(5), first.queued.recv()).await;
         assert_eq!(got.expect("in time"), Some(packet));
         drop(first);
-        assert!(hub.claim(address()).is_some(), "free again");
+        assert!(hub.claim(&[address()]).is_some(), "free again");
     }
 
     /// A session has one lane: once it is taken, no setup may grant another.
@@ -464,9 +528,9 @@ mod tests {
         let hub = Hub::start(device, OwnSource::Fixed(Vec::new()));
         let session = SessionL3::default();
         assert!(session.renew());
-        session.hold(hub.claim(address()).expect("free"));
+        session.hold(hub.claim(&[address()]).expect("free"));
         assert!(session.renew(), "set up again before its lane");
-        session.hold(hub.claim(address()).expect("the old claim was let go"));
+        session.hold(hub.claim(&[address()]).expect("the old claim was let go"));
         let _lane = session.take().expect("held");
         assert!(session.take().is_none(), "one lane");
         assert!(!session.renew(), "no second grant");
@@ -503,6 +567,39 @@ mod tests {
         );
     }
 
+    /// Slice L4 with 0019 §6.4: a session is refused L3 when the server's own addresses of the
+    /// family of any of its addresses cannot be read, IPv4 as well as IPv6.
+    #[tokio::test]
+    async fn a_session_with_an_address_of_an_unreadable_family_gets_no_l3() {
+        let (device, _end) = packet_device(4);
+        let hub = Hub::start(
+            device,
+            reader(LocalRead {
+                v4: None,
+                v6: Some(vec![p("fd00::1/128")]),
+            }),
+        );
+        assert_eq!(hub.unreadable_family(&[address()]), None);
+        assert_eq!(
+            hub.unreadable_family(&[address4(), address()]),
+            Some("IPv4")
+        );
+        assert_eq!(hub.unreadable_family(&[address4()]), Some("IPv4"));
+        let (device, _end) = packet_device(4);
+        let hub = Hub::start(
+            device,
+            reader(LocalRead {
+                v4: Some(Vec::new()),
+                v6: None,
+            }),
+        );
+        assert_eq!(hub.unreadable_family(&[address4()]), None);
+        assert_eq!(
+            hub.unreadable_family(&[address4(), address()]),
+            Some("IPv6")
+        );
+    }
+
     /// A later read that fails for a family keeps that family's last addresses.
     #[test]
     fn a_failed_read_keeps_the_last_addresses_of_its_family() {
@@ -527,9 +624,9 @@ mod tests {
         let hub = Hub::start(device, OwnSource::Fixed(Vec::new()));
         let session = SessionL3::default();
         let owner = Owned(session.clone());
-        session.hold(hub.claim(address()).expect("free"));
+        session.hold(hub.claim(&[address()]).expect("free"));
         drop(owner);
-        assert!(hub.claim(address()).is_some(), "freed");
+        assert!(hub.claim(&[address()]).is_some(), "freed");
         assert!(session.take().is_none());
     }
 }

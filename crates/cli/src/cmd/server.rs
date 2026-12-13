@@ -130,6 +130,16 @@ pub struct ServerArgs {
     /// feature. Its addresses and routes are yours to set. Requires --vpn-l3.
     #[arg(long)]
     pub vpn_tun_fd: Option<i32>,
+    /// The TUN helper's socket: the server opens the L3 mode's TUN through it and routes the
+    /// VPN pool into it. Linux, built with the `vpn` feature. Requires --vpn-l3; not with
+    /// --vpn-tun-fd.
+    #[arg(long, value_name = "SOCKET")]
+    pub vpn_helper: Option<String>,
+    /// Have the TUN helper forward the L3 mode's TUN and masquerade the pool's IPv4 prefix out
+    /// of this interface; the helper must allow it (--allow-nat, --nat-out). Requires
+    /// --vpn-helper.
+    #[arg(long, value_name = "IFACE")]
+    pub vpn_l3_nat: Option<String>,
     /// Serve a SOCKS5 proxy into the offered networks on `[ADDR:]PORT`; requires --vpn-offer.
     #[arg(long)]
     pub vpn_offer_socks: Option<String>,
@@ -223,6 +233,8 @@ impl ServerArgs {
             (self.vpn_policy.is_some(), "--vpn-policy"),
             (self.vpn_l3, "--vpn-l3"),
             (self.vpn_tun_fd.is_some(), "--vpn-tun-fd"),
+            (self.vpn_helper.is_some(), "--vpn-helper"),
+            (self.vpn_l3_nat.is_some(), "--vpn-l3-nat"),
             (self.admin, "--admin"),
             (self.admin_name.is_some(), "--admin-name"),
             (self.admin_max_grant.is_some(), "--admin-max-grant"),
@@ -311,6 +323,24 @@ impl ServerArgs {
         if self.vpn_tun_fd.is_some() && !self.vpn_l3 {
             return Err("flag --vpn-tun-fd requires --vpn-l3".into());
         }
+        if self.vpn_helper.is_some() {
+            if !self.vpn_l3 {
+                return Err("flag --vpn-helper requires --vpn-l3".into());
+            }
+            if self.vpn_tun_fd.is_some() {
+                return Err("flags --vpn-helper and --vpn-tun-fd cannot be used together".into());
+            }
+        }
+        if let Some(oif) = &self.vpn_l3_nat {
+            if self.vpn_helper.is_none() {
+                return Err("flag --vpn-l3-nat requires --vpn-helper".into());
+            }
+            if !plain_interface(oif) {
+                return Err(format!(
+                    "flag --vpn-l3-nat: invalid interface {oif:?}: at most 15 letters, digits, - _ ."
+                ));
+            }
+        }
         let given = [
             (!self.vpn_pool.is_empty(), "--vpn-pool"),
             (!self.vpn_dns.is_empty(), "--vpn-dns"),
@@ -322,6 +352,15 @@ impl ServerArgs {
             _ => Ok(()),
         }
     }
+}
+
+/// Whether `name` is a plain interface name, as the TUN helper takes one: at most 15 letters,
+/// digits, `-`, `_` and `.`, and not `.` or `..`.
+fn plain_interface(name: &str) -> bool {
+    let plain = name
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
+    plain && !name.is_empty() && name.len() <= 15 && name != "." && name != ".."
 }
 
 /// Go's defaults: `--host`/`$HOST` else 0.0.0.0, `--port`/`$PORT` else 8080.
@@ -455,7 +494,15 @@ pub fn run(args: ServerArgs) -> Result<(), String> {
     block_on(async {
         // Held while the server runs: the tasks that carry the TUN's packets.
         let _tun = tun_device(args.vpn_tun_fd, &mut config)?;
+        // Held while the server runs: the helper removes its routes and rules when it goes.
+        let mut l3 = l3_helper(args.vpn_helper.as_deref(), &mut config)?;
         let server = Server::new(config).map_err(|e| e.to_string())?;
+        if let Some(l3) = l3.as_mut() {
+            let pool = server
+                .vpn_pool()
+                .ok_or("flag --vpn-helper needs the VPN pool of --vpn")?;
+            l3.egress(&pool, args.vpn_l3_nat.as_deref())?;
+        }
         if args.pid {
             chisel_core::pid::write_pid_file()?;
         }
@@ -464,10 +511,156 @@ pub fn run(args: ServerArgs) -> Result<(), String> {
             .await
             .map_err(|e| e.to_string())?;
         let interrupt = chisel_core::signal::install();
-        wait_or_interrupt(interrupt, || server.wait(), || server.shutdown())
-            .await
-            .map_err(|e| e.to_string())
+        // The helper guards the device's forwarding only while its connection lives: if it goes,
+        // the server stops, and the device goes with its descriptor.
+        let helper_lost = async {
+            match l3.as_ref() {
+                Some(l3) => l3.lost().await,
+                None => std::future::pending().await,
+            }
+        };
+        tokio::select! {
+            served = wait_or_interrupt(interrupt, || server.wait(), || server.shutdown()) => {
+                served.map_err(|e| e.to_string())
+            }
+            why = helper_lost => {
+                server.shutdown();
+                let _ = server.wait().await;
+                Err(why)
+            }
+        }
     })
+}
+
+/// The L3 device's name when the server opens it through the TUN helper (`--vpn-helper`).
+#[cfg(all(feature = "vpn", target_os = "linux"))]
+const L3_TUN: &str = "chisel-l3";
+/// Its MTU: each session's lane narrows its own to its datagram budget.
+#[cfg(all(feature = "vpn", target_os = "linux"))]
+const L3_TUN_MTU: usize = 1500;
+
+/// `--vpn-helper`: the L3 device the TUN helper opened, the connection that holds its routes
+/// and rules (they go when it closes), and the tasks that carry its packets.
+#[cfg(all(feature = "vpn", target_os = "linux"))]
+pub struct L3Helper<T = chisel_rs::client::vpn::TunTasks> {
+    helper: chisel_rs::client::vpn::TunHelper,
+    _tasks: T,
+}
+
+#[cfg(all(feature = "vpn", target_os = "linux"))]
+impl L3Helper {
+    /// Open the L3 device through `helper`; its packet device, for the server's config.
+    fn open(
+        helper: chisel_rs::client::vpn::TunHelper,
+    ) -> Result<(L3Helper, chisel_rs::server::PacketDevice), String> {
+        L3Helper::open_with(helper, |fd| {
+            chisel_rs::client::vpn::Tun::from_fd(L3_TUN, L3_TUN_MTU, fd)?.into_device(1024)
+        })
+    }
+}
+
+#[cfg(all(feature = "vpn", target_os = "linux"))]
+impl<T> L3Helper<T> {
+    /// Open the L3 device through `helper`, and `adopt` the descriptor it hands over: the
+    /// packet device, and what carries its packets for as long as the server runs.
+    fn open_with(
+        mut helper: chisel_rs::client::vpn::TunHelper,
+        adopt: impl FnOnce(
+            std::os::fd::OwnedFd,
+        ) -> std::io::Result<(chisel_rs::server::PacketDevice, T)>,
+    ) -> Result<(L3Helper<T>, chisel_rs::server::PacketDevice), String> {
+        let fd = helper.open_tun(L3_TUN, L3_TUN_MTU).map_err(helper_failed)?;
+        let (device, tasks) = adopt(fd).map_err(helper_failed)?;
+        let l3 = L3Helper {
+            helper,
+            _tasks: tasks,
+        };
+        Ok((l3, device))
+    }
+
+    /// Resolves, with the server's error, once the helper's connection closes (start it after
+    /// [`L3Helper::egress`]).
+    fn lost(&self) -> impl std::future::Future<Output = String> + use<T> {
+        let closed = self.helper.closed();
+        async move {
+            match closed {
+                Ok(closed) => closed.await,
+                Err(e) => {
+                    return helper_failed(format!("cannot watch the helper's connection: {e}"));
+                }
+            }
+            helper_failed(
+                "the TUN helper's connection closed: stopping, since the helper no longer guards \
+                 the L3 device's forwarding",
+            )
+        }
+    }
+
+    /// Route the pool into the device and, with `--vpn-l3-nat`, have the helper forward the
+    /// device and masquerade the pool's IPv4 prefix out of `nat` (decision 0019 §4).
+    fn egress(
+        &mut self,
+        pool: &chisel_core::vpn::pool::Pool,
+        nat: Option<&str>,
+    ) -> Result<(), String> {
+        let helper = &mut self.helper;
+        helper.add_route(L3_TUN, pool.v4).map_err(helper_failed)?;
+        helper.add_route(L3_TUN, pool.v6).map_err(helper_failed)?;
+        if let Some(oif) = nat {
+            helper.forward(L3_TUN, true).map_err(helper_failed)?;
+            helper.nat(L3_TUN, pool.v4, oif).map_err(helper_failed)?;
+        }
+        Ok(())
+    }
+}
+
+/// A `--vpn-helper` step's failure, as the server reports it.
+#[cfg(all(feature = "vpn", target_os = "linux"))]
+fn helper_failed(e: impl std::fmt::Display) -> String {
+    format!("--vpn-helper: {e}")
+}
+
+/// `--vpn-helper` needs Linux and a build with the `vpn` feature: without them there is never
+/// one.
+#[cfg(not(all(feature = "vpn", target_os = "linux")))]
+pub enum L3Helper {}
+
+#[cfg(not(all(feature = "vpn", target_os = "linux")))]
+impl L3Helper {
+    fn egress(
+        &mut self,
+        _pool: &chisel_core::vpn::pool::Pool,
+        _nat: Option<&str>,
+    ) -> Result<(), String> {
+        match *self {}
+    }
+
+    fn lost(&self) -> std::future::Ready<String> {
+        match *self {}
+    }
+}
+
+/// `--vpn-helper SOCKET`: the L3 device, opened through the TUN helper, becomes the config's.
+#[cfg(all(feature = "vpn", target_os = "linux"))]
+fn l3_helper(socket: Option<&str>, config: &mut Config) -> Result<Option<L3Helper>, String> {
+    let Some(socket) = socket else {
+        return Ok(None);
+    };
+    let helper = chisel_rs::client::vpn::TunHelper::connect(socket)
+        .map_err(|e| format!("--vpn-helper {socket}: {e}"))?;
+    let (l3, device) = L3Helper::open(helper)?;
+    config.vpn_device = Some(device);
+    Ok(Some(l3))
+}
+
+#[cfg(not(all(feature = "vpn", target_os = "linux")))]
+fn l3_helper(socket: Option<&str>, _config: &mut Config) -> Result<Option<L3Helper>, String> {
+    match socket {
+        Some(_) => {
+            Err("flag --vpn-helper needs Linux and a chisel built with the vpn feature".into())
+        }
+        None => Ok(None),
+    }
 }
 
 /// `--vpn-tun-fd`: the TUN as the server's L3 device, and the tasks that carry its packets.
@@ -495,6 +688,206 @@ fn tun_device(fd: Option<i32>, _config: &mut Config) -> Result<Option<()>, Strin
             Err("flag --vpn-tun-fd needs Linux and a chisel built with the vpn feature".into())
         }
         None => Ok(None),
+    }
+}
+
+#[cfg(all(test, feature = "vpn", target_os = "linux"))]
+mod helper_tests {
+    use super::*;
+    use chisel_core::vpn::pool::Pool;
+    use chisel_rs::client::vpn::TunHelper;
+    use chisel_rs::server::{DeviceEnd, PacketDevice, packet_device};
+    use chisel_tun_helper::nat::{Host, Rules};
+    use chisel_tun_helper::protocol::{Cidr, Frames};
+    use chisel_tun_helper::server::{Backend, Policy, serve_connection};
+    use std::io;
+    use std::net::IpAddr;
+    use std::os::fd::OwnedFd;
+    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::net::{UnixDatagram, UnixStream};
+    use std::sync::{Arc, Mutex};
+    use std::thread;
+
+    /// A helper backend that records what it is asked, and hands out one end of a socketpair
+    /// as the TUN.
+    #[derive(Clone, Default)]
+    struct Recorded {
+        calls: Arc<Mutex<Vec<String>>>,
+        tuns: Arc<Mutex<Vec<UnixDatagram>>>,
+    }
+
+    impl Recorded {
+        fn push(&self, call: String) -> io::Result<()> {
+            self.calls.lock().unwrap().push(call);
+            Ok(())
+        }
+        fn calls(&self) -> Vec<String> {
+            self.calls.lock().unwrap().clone()
+        }
+    }
+
+    impl Backend for Recorded {
+        fn open_tun(&mut self, name: &str, mtu: u32, _frames: Frames) -> io::Result<OwnedFd> {
+            self.push(format!("open-tun {name} {mtu}"))?;
+            let (kernel, ours) = UnixDatagram::pair()?;
+            self.tuns.lock().unwrap().push(kernel);
+            Ok(ours.into())
+        }
+        fn add_addr(&mut self, name: &str, addr: IpAddr, len: u8) -> io::Result<()> {
+            self.push(format!("addr {name} {addr}/{len}"))
+        }
+        fn add_route(&mut self, name: &str, prefix: Cidr) -> io::Result<()> {
+            self.push(format!("route-add {name} {prefix}"))
+        }
+        fn del_route(&mut self, name: &str, prefix: Cidr) -> io::Result<()> {
+            self.push(format!("route-del {name} {prefix}"))
+        }
+        fn forwarding(&mut self, _name: &str) -> io::Result<bool> {
+            Ok(false)
+        }
+        fn set_forwarding(&mut self, name: &str, on: bool) -> io::Result<()> {
+            self.push(format!(
+                "forwarding {name} {}",
+                if on { "on" } else { "off" }
+            ))
+        }
+        fn apply_nat(&mut self, rules: &Rules) -> io::Result<()> {
+            let entries: Vec<String> = rules
+                .entries
+                .iter()
+                .map(|e| format!("nat {} {} {}", e.tun, e.prefix, e.oif))
+                .chain(rules.forwarded.iter().map(|tun| format!("hold {tun}")))
+                .collect();
+            match entries.is_empty() {
+                true => self.push("nat none".into()),
+                false => self.push(entries.join(", ")),
+            }
+        }
+    }
+
+    /// A helper connection served under a policy that allows NAT or not.
+    fn served(allow_nat: bool) -> (TunHelper, Recorded, thread::JoinHandle<()>) {
+        let (client, server) = UnixStream::pair().unwrap();
+        let me = std::fs::metadata("/proc/self").unwrap().uid();
+        let mut policy = Policy::new(vec![me]);
+        if allow_nat {
+            policy.allow_nat = vec!["100.64.0.0/10".parse().unwrap()];
+            policy.nat_out = vec!["eth0".into()];
+        }
+        let recorded = Recorded::default();
+        let mut backend = recorded.clone();
+        let done = thread::spawn(move || {
+            let _ = serve_connection(server, &policy, &Host::default(), &mut backend);
+        });
+        (TunHelper::from_stream(client), recorded, done)
+    }
+
+    /// Open through `helper`, adopting its descriptor as a stand-in device: the test's
+    /// descriptor is no TUN, which `Tun::from_fd` would refuse.
+    fn opened(helper: TunHelper) -> (L3Helper<(OwnedFd, DeviceEnd)>, PacketDevice) {
+        L3Helper::open_with(helper, |fd| {
+            let (device, end) = packet_device(16);
+            Ok((device, (fd, end)))
+        })
+        .unwrap()
+    }
+
+    fn pool() -> Pool {
+        Pool {
+            v4: "100.64.0.0/16".parse().unwrap(),
+            v6: "fd00:1::/48".parse().unwrap(),
+        }
+    }
+
+    const OPENED_AND_ROUTED: [&str; 3] = [
+        "open-tun chisel-l3 1500",
+        "route-add chisel-l3 100.64.0.0/16",
+        "route-add chisel-l3 fd00:1::/48",
+    ];
+
+    /// Decision 0019 §4 (slice L4): `--vpn-helper` opens the L3 device through the helper and
+    /// routes the pool into it; forwarding and the masquerade are asked for only with
+    /// `--vpn-l3-nat`, and they go when the server lets go of the helper.
+    #[tokio::test]
+    async fn the_helper_opens_the_device_routes_the_pool_and_nats_only_when_asked() {
+        let (helper, recorded, done) = served(true);
+        let (mut l3, _device) = opened(helper);
+        l3.egress(&pool(), None).unwrap();
+        assert_eq!(recorded.calls(), OPENED_AND_ROUTED);
+        drop(l3);
+        done.join().unwrap();
+
+        let (helper, recorded, done) = served(true);
+        let (mut l3, _device) = opened(helper);
+        l3.egress(&pool(), Some("eth0")).unwrap();
+        let mut expected: Vec<&str> = OPENED_AND_ROUTED.to_vec();
+        // The table holds the device to its masquerades before it forwards, and has the
+        // masquerade before eth0 is switched on (T-L3-5).
+        expected.extend([
+            "hold chisel-l3",
+            "forwarding chisel-l3 on",
+            "nat chisel-l3 100.64.0.0/16 eth0, hold chisel-l3",
+            "forwarding eth0 on",
+        ]);
+        assert_eq!(recorded.calls(), expected);
+        drop(l3);
+        done.join().unwrap();
+        let after = recorded.calls();
+        for undone in [
+            "forwarding chisel-l3 off",
+            "forwarding eth0 off",
+            "nat none",
+        ] {
+            assert!(after.iter().any(|c| c == undone), "{undone}: {after:?}");
+        }
+    }
+
+    /// crs-rqvn review: the helper guards the device's forwarding only while its connection
+    /// lives. The server hears when it goes (so it can stop, closing the device), and hears
+    /// nothing while it stays.
+    #[tokio::test]
+    async fn the_server_hears_when_the_helper_goes() {
+        use std::io::Read;
+        use std::os::fd::AsRawFd;
+        use std::time::Duration;
+
+        let (helper, _recorded, done) = served(true);
+        let (l3, _device) = opened(helper);
+        let quiet = tokio::time::timeout(Duration::from_millis(200), l3.lost()).await;
+        assert!(quiet.is_err(), "a live helper is not lost: {quiet:?}");
+        drop(l3);
+        done.join().unwrap();
+
+        // A helper that hands over the device, then dies.
+        let (client, mut server) = UnixStream::pair().unwrap();
+        let dies = thread::spawn(move || {
+            let mut line = [0u8; 64];
+            let n = server.read(&mut line).unwrap();
+            assert!(line[..n].starts_with(b"open-tun "));
+            let (tun, _kernel) = UnixDatagram::pair().unwrap();
+            chisel_tun_helper::fdpass::send_with_fd(&server, b"ok\n", tun.as_raw_fd()).unwrap();
+        });
+        let (l3, _device) = opened(TunHelper::from_stream(client));
+        dies.join().unwrap();
+        let why = tokio::time::timeout(Duration::from_secs(5), l3.lost())
+            .await
+            .expect("the server hears the helper go");
+        assert!(
+            why.contains("--vpn-helper") && why.contains("closed"),
+            "{why}"
+        );
+    }
+
+    /// A helper started without `--allow-nat` refuses the masquerade, and the server's error
+    /// says why.
+    #[tokio::test]
+    async fn a_helper_without_allow_nat_refuses_and_the_server_says_why() {
+        let (helper, _recorded, done) = served(false);
+        let (mut l3, _device) = opened(helper);
+        let error = l3.egress(&pool(), Some("eth0")).unwrap_err();
+        assert!(error.contains("--allow-nat"), "{error}");
+        drop(l3);
+        done.join().unwrap();
     }
 }
 
@@ -569,6 +962,45 @@ mod tests {
             alone.vpn_flags_need_vpn(),
             Err("flag --vpn-tun-fd requires --vpn-l3".into())
         );
+    }
+
+    /// Decision 0019 §4 (slice L4): `--vpn-helper` and `--vpn-l3-nat` are extension flags; the
+    /// first needs --vpn-l3 and not --vpn-tun-fd, the second --vpn-helper and a plain
+    /// interface name.
+    #[test]
+    fn vpn_helper_and_vpn_l3_nat_are_extension_flags_with_their_needs() {
+        let args = ServerArgs {
+            extended: true,
+            vpn: true,
+            vpn_l3: true,
+            vpn_helper: Some("/run/chisel-tun-helper/helper.sock".into()),
+            vpn_l3_nat: Some("eth0".into()),
+            ..ServerArgs::default()
+        };
+        assert_eq!(
+            args.extension_flags(),
+            ["--vpn", "--vpn-l3", "--vpn-helper", "--vpn-l3-nat"]
+        );
+        assert_eq!(args.vpn_flags_need_vpn(), Ok(()));
+        let with = |change: fn(&mut ServerArgs)| {
+            let mut changed = args.clone();
+            change(&mut changed);
+            changed.vpn_flags_need_vpn()
+        };
+        assert_eq!(
+            with(|a| a.vpn_l3 = false),
+            Err("flag --vpn-helper requires --vpn-l3".into())
+        );
+        assert_eq!(
+            with(|a| a.vpn_tun_fd = Some(3)),
+            Err("flags --vpn-helper and --vpn-tun-fd cannot be used together".into())
+        );
+        assert_eq!(
+            with(|a| a.vpn_helper = None),
+            Err("flag --vpn-l3-nat requires --vpn-helper".into())
+        );
+        let bad = with(|a| a.vpn_l3_nat = Some("eth*".into())).unwrap_err();
+        assert!(bad.contains("interface"), "{bad}");
     }
 
     /// Decision 0007 §2.4: `--vpn` is an extension flag and reaches `Config.vpn`.

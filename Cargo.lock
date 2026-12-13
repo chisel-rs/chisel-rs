@@ -385,6 +385,7 @@ dependencies = [
  "chisel-rs-client",
  "chisel-rs-core",
  "chisel-rs-server",
+ "chisel-rs-tun-helper",
  "chisel-test-keys",
  "clap",
  "rcgen",

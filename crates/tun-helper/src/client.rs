@@ -142,6 +142,24 @@ impl Helper {
         self.simple(Command::Close { name: name.into() })
     }
 
+    /// Switch the TUN's own IPv4 forwarding on or off (needs the helper's `--allow-nat`).
+    pub fn forward(&self, name: &str, on: bool) -> io::Result<()> {
+        self.simple(Command::Forward {
+            name: name.into(),
+            on,
+        })
+    }
+
+    /// Masquerade traffic from `prefix` that came in on the TUN as it leaves through `oif`
+    /// (needs the helper's `--allow-nat` and `--nat-out`).
+    pub fn nat(&self, name: &str, prefix: Cidr, oif: &str) -> io::Result<()> {
+        self.simple(Command::Nat {
+            name: name.into(),
+            prefix,
+            oif: oif.into(),
+        })
+    }
+
     fn simple(&self, command: Command) -> io::Result<()> {
         self.raw(&command.encode()).map(drop)
     }

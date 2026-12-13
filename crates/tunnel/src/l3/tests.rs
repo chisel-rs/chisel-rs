@@ -792,16 +792,88 @@ fn a_packet_over_the_budget_is_answered_with_packet_too_big() {
 }
 
 /// RFC 4443 §2.4(e): no error about an ICMPv6 error, nor to a source that is not one host;
-/// and IPv4 is not answered yet (slice L4).
+/// nor about a packet that does not parse.
 #[test]
 fn packet_too_big_is_not_sent_about_errors_or_to_no_host() {
     let reply = too_big(&udp6("fd00::2", "2001:db8::1", 1400), 1300).unwrap();
     assert_eq!(too_big(&reply, 1280), None, "about an error");
     assert_eq!(too_big(&udp6("::", "2001:db8::1", 1400), 1300), None);
     assert_eq!(too_big(&udp6("fd00::2", "ff02::1", 1400), 1300), None);
-    let mut v4 = vec![0x45u8; 1500];
-    v4[9] = 17;
-    assert_eq!(too_big(&v4, 1300), None);
+    let mut malformed = vec![0x45u8; 1500];
+    malformed[9] = 17;
+    assert_eq!(too_big(&malformed, 1300), None);
+}
+
+/// A UDP packet from `src` to `dst` with `len` payload bytes (IPv4, don't fragment).
+fn udp4_sized(src: Ipv4Addr, dst: Ipv4Addr, len: usize) -> Vec<u8> {
+    let mut u = Vec::new();
+    u.extend(1000u16.to_be_bytes());
+    u.extend(53u16.to_be_bytes());
+    u.extend(((8 + len) as u16).to_be_bytes());
+    u.extend([0, 0]);
+    u.resize(8 + len, 0xab);
+    v4(UDP, src, dst, &u)
+}
+
+/// The Internet checksum over `bytes`: zero when the checksum in them is right.
+fn sum(bytes: &[u8]) -> u16 {
+    let mut total: u32 = bytes
+        .chunks(2)
+        .map(|w| u32::from(u16::from_be_bytes([w[0], *w.get(1).unwrap_or(&0)])))
+        .sum();
+    while total > 0xffff {
+        total = (total & 0xffff) + (total >> 16);
+    }
+    !(total as u16)
+}
+
+/// Decision 0019 §2, §7 (slice L4): an IPv4 packet over the budget is answered with ICMP
+/// "fragmentation needed" (type 3, code 4) and the next-hop MTU (RFC 1191), from its destination
+/// to its source, quoting as much of it as 576 bytes hold, every checksum right.
+#[test]
+fn an_ipv4_packet_over_the_budget_is_answered_with_fragmentation_needed() {
+    let big = udp4_sized(CLIENT4, REMOTE4, 1400);
+    let reply = too_big(&big, 1300).expect("an answer");
+    let parsed = parse(&reply).expect("a valid packet");
+    assert_eq!(parsed.src, IpAddr::V4(REMOTE4));
+    assert_eq!(parsed.dst, IpAddr::V4(CLIENT4));
+    assert_eq!(parsed.icmp, Some((3, 4)));
+    assert_eq!(reply.len(), 576);
+    assert_eq!(&reply[26..28], &1300u16.to_be_bytes());
+    assert_eq!(&reply[28..], &big[..576 - 28]);
+    assert_eq!(sum(&reply[..20]), 0, "the header checksum");
+    assert_eq!(sum(&reply[20..]), 0, "the ICMP checksum");
+}
+
+/// RFC 1191 (crs-rqvn review): "fragmentation needed" answers only a packet that asked not to
+/// be fragmented. One without DF is dropped unanswered: decision 0019 never fragments an inner
+/// packet across datagrams (§2), and an error would tell its sender nothing it asked about.
+#[test]
+fn an_ipv4_packet_without_dont_fragment_is_dropped_unanswered() {
+    let mut big = udp4_sized(CLIENT4, REMOTE4, 1400);
+    big[6..8].copy_from_slice(&0u16.to_be_bytes());
+    assert_eq!(too_big(&big, 1300), None);
+}
+
+/// RFC 1122 §3.2.2: no ICMP error about an ICMP error, nor to or from an address that is not
+/// one host.
+#[test]
+fn fragmentation_needed_is_not_sent_about_errors_or_to_no_host() {
+    let reply = too_big(&udp4_sized(CLIENT4, REMOTE4, 1400), 1300).unwrap();
+    assert_eq!(too_big(&reply, 1280), None, "about an error");
+    for (src, dst) in [
+        (Ipv4Addr::UNSPECIFIED, REMOTE4),
+        (Ipv4Addr::BROADCAST, REMOTE4),
+        (Ipv4Addr::new(224, 0, 0, 1), REMOTE4),
+        (CLIENT4, Ipv4Addr::BROADCAST),
+        (CLIENT4, Ipv4Addr::new(239, 1, 1, 1)),
+    ] {
+        assert_eq!(
+            too_big(&udp4_sized(src, dst, 1400), 1300),
+            None,
+            "{src} -> {dst}"
+        );
+    }
 }
 
 /// RFC 8201 §4: a host ignores an MTU under 1280, so none is announced: the packet is dropped.

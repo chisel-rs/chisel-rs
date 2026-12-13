@@ -15,9 +15,6 @@ use super::{PacketDevice, VpnSetup};
 use crate::connect::QuicSlot;
 use crate::log::info;
 
-/// ICMPv6 types below this are errors, which routers on the way send from their own address.
-const ICMPV6_INFORMATIONAL: u8 = 128;
-
 /// Opens the session's lane on its attached QUIC connection.
 pub(super) async fn open(quic: Option<QuicSlot>) -> Result<Lane, String> {
     let path = quic.and_then(|q| q.borrow().path());
@@ -28,12 +25,16 @@ pub(super) async fn open(quic: Option<QuicSlot>) -> Result<Lane, String> {
     })
 }
 
-/// Whether a packet from the server is one `setup` lets reach the device: for the client's
-/// own address, from a granted route or an ICMPv6 error about one.
+/// Whether a packet from the server is one `setup` lets reach the device: for one of the
+/// client's own addresses, from a granted route or an ICMP error (which routers on the way send
+/// from their own address).
 fn admits(packet: &Parsed, setup: &VpnSetup) -> bool {
-    let error = matches!(packet.icmp, Some((kind, _)) if kind < ICMPV6_INFORMATIONAL);
-    setup.address6.map(IpAddr::V6) == Some(packet.dst)
-        && (error || setup.routes.iter().any(|r| r.0.contains(packet.src)))
+    let ours = [
+        setup.address4.map(IpAddr::V4),
+        setup.address6.map(IpAddr::V6),
+    ];
+    ours.contains(&Some(packet.dst))
+        && (packet.is_icmp_error() || setup.routes.iter().any(|r| r.0.contains(packet.src)))
         && Protocols::default().check(packet).is_ok()
 }
 
@@ -41,7 +42,7 @@ fn admits(packet: &Parsed, setup: &VpnSetup) -> bool {
 pub(super) async fn run(mut lane: Lane, device: &PacketDevice, setup: &VpnSetup, log: &Logger) {
     info!(
         log,
-        "VPN: L3 VPN: carrying IPv6 packets over a QUIC datagram lane (mtu {})", setup.mtu
+        "VPN: L3 VPN: carrying IP packets over a QUIC datagram lane (mtu {})", setup.mtu
     );
     let mut outgoing = device.outgoing().lock().await;
     let mut open = true;

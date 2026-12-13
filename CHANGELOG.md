@@ -8,11 +8,13 @@ This is the changelog of chisel-rs, the Rust port. The history of the upstream G
 
 - **Breaking:** the `ServerExtension` trait is now the role-neutral `Extension`, with `on_request` and `on_channel` in place of `global_request` and `channel`, and `API_LEVEL` is 2. A client can register extensions too. The workspace is `0.5.0-dev`, because the rename is a breaking change for `chisel-rs-core`.
 
-### L3 VPN mode (IPv6, routing only, off by default)
+### L3 VPN mode (off by default)
 
 - `--vpn-l3` on the server and `--vpn-l3 off|auto|strict` on the client, with `"l3": true` in an identity's `vpn` entry, negotiate decision 0019's L3 packet mode through a new `vpn-l3` capability and an optional `Mode` in the `vpn-setup` request and reply. `auto` falls back to the stream mode when QUIC is not attached; `strict` fails the VPN setup instead. A Go peer, or a chisel-rs peer without the flags, sees nothing new.
 - With a TUN at each end (`--vpn-tun-fd` on `server` too, `vpn` feature, Linux), the L3 mode carries **IPv6 packets** between them in QUIC datagrams, with the source, protocol, flow and `allow` checks per packet and ICMPv6 packet-too-big for oversize ones. Routing and firewalling behind the server's TUN are yours. [Numbers](docs/bench/vpn-l3.md) on `lan`, `wan` and `lossy`: not yet faster than stream mode (below it on `wan`, level with it on `lan` upload), with a slower connect; no collapse under loss.
 - The L3 mode's policy per packet in full: every address of the server (its local routes, multicast and broadcast) is reached only through an `allow` entry that names it exactly; the server's network starts a flow toward a client only through the new `"inbound"` list in that client's entry (empty by default; `reach` never opens a client); an address family whose own addresses cannot be read gets no L3 session; a reload of `allow` applies to the next packet of a live flow, both ways. New per identity: `"inbound"`, `"protocols"` (numbers, or `gre`, `esp`, `ah`, `sctp`) and `"rate"` (`packets` and `bytes` a second, in each direction), all reloaded live.
+- The L3 mode carries **IPv4** too, from the session's own IPv4 address, with ICMP fragmentation-needed for oversize packets; a reload that moves a session's address closes its lane.
+- `chisel server --vpn-helper SOCKET` opens the server's L3 TUN through `chisel-tun-helper` and routes the pool into it, and `--vpn-l3-nat IFACE` has the helper masquerade the pool's IPv4 out of that interface. The helper gains `forward` and `nat`, off unless it starts with `--allow-nat PREFIX` and `--nat-out IFACE`; its rules live in one nftables table, which lets a forwarded TUN send only its masqueraded prefixes out of their interfaces, and a helper that starts after a crash removes what the last run left. The server stops if the helper's connection closes, so the device it holds never forwards unguarded ([vpn-helper.md](docs/vpn-helper.md)).
 
 ## [0.4.1] - unreleased
 

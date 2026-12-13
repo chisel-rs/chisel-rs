@@ -54,6 +54,9 @@ required-features = ["cli"]
 [dev-dependencies]
 # Unpublished, and with no version, so `cargo package` drops it (crs-3cx5).
 chisel-test-keys = { path = "../test-keys" }
+# Unpublished, and with no version, so `cargo package` drops it (crs-3cx5): the server's
+# `--vpn-helper` is tested against the real helper's connection handling.
+chisel-rs-tun-helper = { path = "../tun-helper" }
 rcgen = "0.14.10"
 tokio.workspace = true
 serde_json.workspace = true

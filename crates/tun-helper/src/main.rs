@@ -2,6 +2,7 @@
 //!
 //! ```text
 //! chisel-tun-helper --allow-user alice [--allow-uid N]... [--socket PATH] [--tun-prefix chisel]
+//!     [--allow-nat PREFIX... --nat-out IFACE...] [--state PATH]
 //! ```
 
 #![deny(unsafe_code)]
@@ -24,6 +25,8 @@ fn main() {
 #[allow(unsafe_code)]
 mod linux {
     use chisel_tun_helper::linux::Linux;
+    use chisel_tun_helper::nat::Host;
+    use chisel_tun_helper::protocol::{parse_cidr, valid_iface};
     use chisel_tun_helper::server::{Policy, serve_connection};
     use std::ffi::CString;
     use std::os::unix::fs::{FileTypeExt, PermissionsExt};
@@ -36,8 +39,10 @@ mod linux {
     /// Connections served at once; more wait in the listen backlog.
     const MAX_CONNECTIONS: usize = 16;
 
+    const DEFAULT_STATE: &str = "/run/chisel-tun-helper/nat-state";
+
     const USAGE: &str = "usage: chisel-tun-helper (--allow-user NAME | --allow-uid UID)... \
-[--socket PATH] [--tun-prefix PREFIX]";
+[--socket PATH] [--tun-prefix PREFIX] [--allow-nat PREFIX... --nat-out IFACE...] [--state PATH]";
 
     fn uid_of(user: &str) -> Result<u32, String> {
         let name = CString::new(user).map_err(|_| format!("bad user name {user:?}"))?;
@@ -54,6 +59,8 @@ mod linux {
         let mut socket = PathBuf::from(DEFAULT_SOCKET);
         let mut uids = Vec::new();
         let mut prefix = String::from("chisel");
+        let (mut allow_nat, mut nat_out) = (Vec::new(), Vec::new());
+        let mut state = PathBuf::from(DEFAULT_STATE);
         let mut args = args.into_iter();
         while let Some(flag) = args.next() {
             let mut value = || {
@@ -68,6 +75,19 @@ mod linux {
                 }
                 "--allow-user" => uids.push(uid_of(&value()?)?),
                 "--tun-prefix" => prefix = value()?,
+                "--allow-nat" => {
+                    let cidr = parse_cidr(&value()?).map_err(|e| e.to_string())?;
+                    if !cidr.addr.is_ipv4() {
+                        return Err(format!("--allow-nat takes IPv4 prefixes, not {cidr}"));
+                    }
+                    allow_nat.push(cidr);
+                }
+                "--nat-out" => {
+                    let iface = value()?;
+                    valid_iface(&iface).map_err(|e| format!("--nat-out: {e}"))?;
+                    nat_out.push(iface);
+                }
+                "--state" => state = value()?.into(),
                 "-h" | "--help" => {
                     println!("{USAGE}");
                     return Ok(());
@@ -80,10 +100,29 @@ mod linux {
                 "name at least one allowed user: the helper serves nobody by default\n{USAGE}"
             ));
         }
+        match (allow_nat.is_empty(), nat_out.is_empty()) {
+            (false, true) => {
+                return Err(format!("--allow-nat needs at least one --nat-out\n{USAGE}"));
+            }
+            (true, false) => return Err(format!("--nat-out needs --allow-nat\n{USAGE}")),
+            _ => {}
+        }
         let mut policy = Policy::new(uids);
+        policy.allow_nat = allow_nat;
+        policy.nat_out = nat_out;
         chisel_tun_helper::protocol::valid_name(&format!("{prefix}0"), &prefix)
             .map_err(|e| e.to_string())?;
         policy.name_prefix = prefix;
+
+        // Undo what an earlier run that did not end cleanly left: the forwarding it switched on
+        // and its table.
+        let host = Arc::new(Host::new(Some(state)));
+        let skipped = host
+            .cleanup(&policy, &mut Linux)
+            .map_err(|e| format!("undoing an earlier run's NAT: {e}"))?;
+        for note in skipped {
+            eprintln!("chisel-tun-helper: undoing an earlier run's NAT: {note}");
+        }
 
         // Replace a stale socket of an earlier run, and only a socket.
         if let Ok(meta) = std::fs::symlink_metadata(&socket) {
@@ -108,9 +147,9 @@ mod linux {
                 live.fetch_sub(1, Ordering::SeqCst);
                 continue; // dropped: the client sees the connection close
             }
-            let (policy, live) = (policy.clone(), live.clone());
+            let (policy, live, host) = (policy.clone(), live.clone(), host.clone());
             std::thread::spawn(move || {
-                if let Err(e) = serve_connection(stream, &policy, &mut Linux) {
+                if let Err(e) = serve_connection(stream, &policy, &host, &mut Linux) {
                     eprintln!("chisel-tun-helper: connection ended: {e}");
                 }
                 live.fetch_sub(1, Ordering::SeqCst);
@@ -120,7 +159,31 @@ mod linux {
     }
     #[cfg(test)]
     mod tests {
-        use super::uid_of;
+        use super::{run, uid_of};
+
+        fn refused(args: &[&str]) -> String {
+            run(args.iter().map(|a| a.to_string()).collect()).unwrap_err()
+        }
+
+        /// Decision 0019 §4: NAT is off unless started with `--allow-nat`, which needs at least
+        /// one `--nat-out`; both take only plain values.
+        #[test]
+        fn allow_nat_takes_ipv4_prefixes_and_needs_an_outgoing_interface() {
+            let base = ["--allow-uid", "0", "--socket", "/nonexistent/helper.sock"];
+            let with = |extra: &[&str]| {
+                let mut args = base.to_vec();
+                args.extend_from_slice(extra);
+                refused(&args)
+            };
+            let alone = with(&["--allow-nat", "100.64.0.0/10"]);
+            assert!(alone.contains("--nat-out"), "{alone}");
+            let v6 = with(&["--allow-nat", "fd00::/8", "--nat-out", "eth0"]);
+            assert!(v6.contains("IPv4"), "{v6}");
+            let bad = with(&["--allow-nat", "100.64.0.0/10", "--nat-out", "eth*"]);
+            assert!(bad.contains("interface"), "{bad}");
+            let out_alone = with(&["--nat-out", "eth0"]);
+            assert!(out_alone.contains("--allow-nat"), "{out_alone}");
+        }
 
         #[test]
         fn a_user_name_is_its_uid_and_an_unknown_one_is_an_error() {

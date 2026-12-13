@@ -971,6 +971,12 @@ impl Server {
             .collect()
     }
 
+    /// The VPN address pool (decision 0007 §3), with `vpn`: what the L3 device routes
+    /// (decision 0019 §4).
+    pub fn vpn_pool(&self) -> Option<chisel_core::vpn::pool::Pool> {
+        self.vpn.as_ref().map(|v| v.pool)
+    }
+
     /// The host key's SHA256 fingerprint, for clients' `--fingerprint` (Go `GetFingerprint`).
     pub fn fingerprint(&self) -> &str {
         &self.fingerprint
@@ -2199,6 +2205,17 @@ mod tests {
                 .0
                 .starts_with("vpn_offer_consumers: ")
         );
+    }
+
+    /// Slice L4: the pool addresses come from, which `--vpn-helper` routes into the L3 device;
+    /// none without `vpn`.
+    #[test]
+    fn vpn_pool_is_the_pool_addresses_come_from() {
+        let server = Server::new(vpn_config(&["100.70.0.0/16", "fd00:70::/48"], &[])).unwrap();
+        let pool = server.vpn_pool().expect("a pool");
+        assert_eq!(pool.v4.to_string(), "100.70.0.0/16");
+        assert_eq!(pool.v6.to_string(), "fd00:70::/48");
+        assert!(Server::new(Config::default()).unwrap().vpn_pool().is_none());
     }
 
     fn vpn_config(pool: &[&str], dns: &[&str]) -> Config {

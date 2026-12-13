@@ -387,6 +387,13 @@ request.
    below 1280 drops the packets over it, unanswered. `--quic-mtu-ceiling` and MSS clamping are not built.*
 4. **L4: IPv4, the pool and NAT** (§4): the helper's `forward` and `nat` commands with `--allow-nat`,
    `--vpn-l3-nat`, masquerade, operator documentation.
+   *Built (crs-rqvn, B-511 to B-513). Narrower than §4 in three places: `nat`'s interface is
+   required, and must be one the helper's start names (`--nat-out`); `forward` is IPv4 only (a
+   per-interface IPv6 switch does not make the kernel forward, and a routed IPv6 pool needs no NAT);
+   and the question of §4 is settled: IPv4 forwards by the incoming interface, so the masquerade's
+   replies need forwarding on the outgoing one too. The helper switches it on only if it was off,
+   with a guard that lets forwarded traffic from it reach only the TUNs masquerading through it.
+   Server only: a client that serves an offer (§5) gets the same when offers are built.*
 5. **L5: Policy per packet in full** (§6): `allow`, internal addresses including the server's own, reach
    and the stateful inbound rule, limits, reload.
    *Built (crs-z84y, B-510). The server's own addresses are the kernel's local and anycast routes,
@@ -400,7 +407,8 @@ request.
    flow the network started passes only toward that flow's remote end, while the `inbound` rule holds,
    and an ICMP error toward the client about its reply in such a flow (a router's packet-too-big)
    passes on the same condition, so path-MTU discovery works for it. The server's IPv4 own addresses
-   include fib_trie's anycast entries, ahead of L4.
+   include fib_trie's anycast entries; with L4 (crs-rqvn) an IPv4 session fails closed on them
+   as an IPv6 one does on its own.
    `protocols`, `rate` and `l3: false` reload to the next packet. The flows the network
    starts have their own table with the same cap; `vpn.rate` has a full bucket in each direction, so a session moves up to twice the rate in all. The client
    end still screens what it is sent by its routes alone.*
