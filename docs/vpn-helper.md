@@ -99,8 +99,10 @@ unprivileged side can ask for.
 - **One table.** Every rule lives in the nftables table `ip chisel_tun_helper`, rebuilt whole in one
   `nft -f` transaction on each change, so the kernel holds exactly what live connections asked for:
   a masquerade per entry (chain `postrouting`) of what came in on its TUN (`iifname`), and, in chain
-  `forward`, traffic from `<oif>` to the TUN only as replies (`ct state established,related`).
-  `nft` runs by absolute path, like `ip`.
+  `forward`, traffic to a TUN the helper masquerades or forwards, from any interface, only as
+  replies (`ct state established,related`), so no destination (a LAN host, a container on a bridge
+  that already forwards) can reach the clients unasked (decision 0007). `nft` runs by absolute
+  path, like `ip`.
 - **What a forwarded TUN may send.** From a TUN whose forwarding the helper switched on, chain
   `forward` accepts only a source inside one of its masquerades' prefixes leaving through that
   masquerade's interface, and drops everything else from it: another interface, another TUN, a
@@ -111,19 +113,29 @@ unprivileged side can ask for.
   in on, so the replies arriving on `<oif>` need forwarding on `<oif>` too. If `<oif>` does not
   forward already, the helper switches it on and adds a guard: forwarded traffic arriving on
   `<oif>` may go only to the TUNs that masquerade through it, and everything else is dropped, so no
-  other path through the host opens. It switches it back when its last masquerade goes. An interface
-  that already forwarded is left as it was, without a guard: that routing is the operator's.
+  other path through the host opens. It switches it back when its last masquerade goes; if that
+  fails, it logs it and keeps the interface guarded, and with no masquerade left the guard drops
+  everything forwarded from it. An interface that already forwarded is left as it was, without a
+  guard: that routing is the operator's.
 - **Teardown, also after a crash.** Closing the TUN or dropping the connection removes its entries
-  and switches back what was switched for it. The outgoing interfaces and the TUNs the helper
+  and switches back what was switched for it. A TUN whose forwarding will not switch off (other than
+  because it is gone) keeps its drop in the table, logged, and stays noted for the next start. The outgoing interfaces and the TUNs the helper
   switched on are written to a state file (`--state PATH`, default
   `/run/chisel-tun-helper/nat-state`; `out <name>` and `tun <name>` lines) before they are
   switched. A helper that starts switches back what the file lists, then removes its table, before
   it serves anyone. An interface that is gone (`ENOENT`, `ENODEV`: a `ppp0` or `wg0` that went with
   its link) is logged and passed over; another failure leaves the table and the names left in the
-  file, and the helper refuses to start. The file is written to a fresh file, created new with
-  `O_NOFOLLOW`, then renamed over, and read with `O_NOFOLLOW`; a name read back is used only if it
-  is a `--nat-out` interface or a TUN of the helper's prefix; and a state directory others can write
-  is refused at start.
+  file, and the helper refuses to start. Without `--allow-nat` none of this runs unless an earlier
+  run left a state file: a missing state directory is nothing to clean, and the helper creates it
+  (0700) only with `--allow-nat`, so a helper run by hand with its own `--socket` needs no
+  `/run/chisel-tun-helper`.
+- **The state file's directory.** It is opened once (not through a link) and must be owned by the
+  helper's effective uid and writable by no one else; every later open, write, rename and removal of
+  the file goes through that directory's descriptor (`openat`, `renameat`, `unlinkat`). The file is
+  written to a fresh file, created new (0600), then renamed over; it is read with `O_NOFOLLOW` and
+  `O_NONBLOCK`, only if it is a regular file of at most 64 KiB, so a planted link, FIFO or huge file
+  is refused rather than followed, waited on or read whole. A name read back is used only if it is a
+  `--nat-out` interface or a TUN of the helper's prefix.
 - **When the helper goes first.** The server holds the TUN's descriptor, so a helper that crashes
   while the server runs would leave the device, its routes and its forwarding in place, unguarded
   once a restarted helper removed its table. So the server watches its connection to the helper,
@@ -131,9 +143,12 @@ unprivileged side can ask for.
   closing the device, which takes its routes and forwarding with it. The restarted helper switches
   back whatever the state file still names. A killed helper therefore leaves nothing forwarding:
   not past the server noticing, and not past the helper's next start.
-- **IPv6.** `forward` is IPv4 only: per-interface IPv6 forwarding does not make the kernel forward
-  (`net.ipv6.conf.all.forwarding` does), and a routed IPv6 pool needs no NAT, so IPv6 forwarding
-  stays the operator's.
+- **IPv6 is not covered.** The table is family `ip`: every rule above, the TUN's egress limit, the
+  replies-only rule into the TUN and the guard, applies to IPv4 alone. `forward` is IPv4 only:
+  per-interface IPv6 forwarding does not make the kernel forward (`net.ipv6.conf.all.forwarding`
+  does), and a routed IPv6 pool needs no NAT, so IPv6 forwarding, and any firewall for the IPv6 pool
+  the server routes into its device, stay the operator's. A host with IPv6 forwarding on forwards
+  the IPv6 pool as its own rules say.
 
 The unit keeps `/proc/sys` read-only (`ProtectKernelTunables=yes`), so NAT needs a drop-in that
 opens the per-interface IPv4 switches and keeps the state file across restarts:
