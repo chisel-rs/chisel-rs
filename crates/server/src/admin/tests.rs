@@ -1656,8 +1656,7 @@ async fn local_approval_holds_an_unchanged_release_too() {
     .await;
     let entry = audit_entries(&node)
         .into_iter()
-        .filter(|e| e["op"] == "accept" && e["result"] == "ok")
-        .last()
+        .rfind(|e| e["op"] == "accept" && e["result"] == "ok")
         .unwrap();
     assert_eq!(entry["bundle"]["verdict"], "unchanged", "{entry}");
     assert_eq!(entry["bundle"]["release"], 129, "{entry}");
