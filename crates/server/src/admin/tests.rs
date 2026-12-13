@@ -1532,3 +1532,18 @@ async fn local_approval_holds_a_release_part_until_the_operator_accepts_it() {
     );
     watching.abort();
 }
+
+/// A node whose generations reached the last number refuses a release part with `limit`; it
+/// never overflows the number or panics.
+#[tokio::test]
+async fn a_node_out_of_generation_numbers_refuses_a_release_part() {
+    let node = node("release-last", &fleet());
+    let (handle, _, _stop) = login(options(&node, true), alice()).await;
+    let mut admin = Admin::open(&handle).await.unwrap();
+    let last = chained(mappings(2), u64::MAX, None, &[alice()]);
+    assert_eq!(admin.apply(&last, None).await["ok"]["generation"], u64::MAX);
+    let (part, _) = release_parts(128, &mappings(3), &[alice()]);
+    let reply = admin.apply(&part, None).await;
+    assert_eq!(reply["error"]["Code"], "limit", "{reply}");
+    assert_eq!(bob_max(&node.ids), Some(2));
+}
