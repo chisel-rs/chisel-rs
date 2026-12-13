@@ -147,12 +147,16 @@ impl StateDir {
         Ok(Some(text))
     }
 
-    /// Replace the state file with `text`: a fresh file, created new (0600), renamed over.
+    /// Replace the state file with `text`: a fresh file, created new (0600), synced, renamed over,
+    /// and the directory synced.
     pub fn write(&self, text: &str) -> io::Result<()> {
         self.unlink_at(&self.fresh)?;
         let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL;
-        self.open_at(&self.fresh, flags, 0o600)?
-            .write_all(text.as_bytes())?;
+        let mut file = self.open_at(&self.fresh, flags, 0o600)?;
+        file.write_all(text.as_bytes())?;
+        // On disk before it replaces the old one, and the rename on disk after: a power loss
+        // leaves the old file or the new one, never an empty one.
+        file.sync_all()?;
         let dir = self.dir.as_raw_fd();
         // SAFETY: the directory descriptor is open for as long as `self`, and both names are
         // NUL-terminated strings.
@@ -160,7 +164,7 @@ impl StateDir {
         if rc != 0 {
             return Err(io::Error::last_os_error());
         }
-        Ok(())
+        self.dir.sync_all()
     }
 
     /// Remove the state file, if it is there.
