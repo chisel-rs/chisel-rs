@@ -1686,7 +1686,7 @@ async fn adopt_refuses_a_config_no_bundle_could_carry_or_past_the_ceiling() {
         ),
         (json!({"limits": {}}), "not pushable"),
         (
-            json!({"identities": {"ops": {"mappings": {"max": 500}}}}),
+            json!({"identities": {"ops": {"mappings": {"max": 6}}}}),
             "ceiling",
         ),
         (
