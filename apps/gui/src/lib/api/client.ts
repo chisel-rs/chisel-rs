@@ -107,10 +107,15 @@ export interface ControlApiOptions {
   random?: () => number;
 }
 
-/** Close codes the control plane sends (B-519), and the one for a message over a bound. */
+/**
+ * Close codes the control plane sends (B-519). A refused upgrade is an accepted socket closed at
+ * once, since a browser sees no HTTP status: policy for a session that is not live, 4029 for one
+ * over its socket limit. A message over the bound closes with 1009.
+ */
 const CLOSE_POLICY = 1008;
 const CLOSE_TOO_BIG = 1009;
 const CLOSE_AGAIN = 1013;
+const CLOSE_TOO_MANY_SOCKETS = 4029;
 
 type Decoded = { id: number; ok: Record<string, unknown> & { cmd: string } } | { id: number; error: Refusal };
 
@@ -194,7 +199,6 @@ export class ControlApi {
   #socket: Socket | null = null;
   /** Bumped whenever the socket is replaced or given up, so late callbacks are ignored. */
   #generation = 0;
-  #opened = false;
   #failures = 0;
   #timer: ReturnType<typeof setTimeout> | null = null;
   #watched: string[] | null = null;
@@ -334,19 +338,16 @@ export class ControlApi {
   #connect() {
     const generation = ++this.#generation;
     this.#timer = null;
-    this.#opened = false;
     this.#setState({ state: "connecting", attempt: this.#failures + 1 });
     const current = () => generation === this.#generation;
     this.#socket = this.#openSocket({
       open: () => current() && this.#onOpen(),
       message: (text) => current() && this.#onMessage(text),
-      close: (code) => current() && this.#onClose(code, generation),
+      close: (code) => current() && this.#onClose(code),
     });
   }
 
   #onOpen() {
-    this.#opened = true;
-    this.#failures = 0;
     this.#setState({ state: "open" });
     if (this.#watched === null) return;
     try {
@@ -359,7 +360,12 @@ export class ControlApi {
   }
 
   #answerWatch(outcome: Error | null) {
-    if (outcome === null) this.#watchAnswered = true;
+    // A socket the control plane refuses opens too, then closes: only an answered watch shows
+    // it was accepted, so only that resets the back-off.
+    if (outcome === null) {
+      this.#watchAnswered = true;
+      this.#failures = 0;
+    }
     if (this.#waiters.settle(outcome) === 0 && outcome !== null) this.#problems.emit(outcome);
   }
 
@@ -386,19 +392,14 @@ export class ControlApi {
     this.#events.get(message.event as string)?.emit(message as Event);
   }
 
-  #onClose(code: number, generation: number) {
+  #onClose(code: number) {
     this.#socket = null;
     this.#watchAnswered = false;
     if (code === CLOSE_POLICY) return this.#endSession();
     if (code === CLOSE_AGAIN) return this.#retry("fell-behind", 0);
     if (code === CLOSE_TOO_BIG) return this.#retry("message-too-big");
-    if (this.#opened) return this.#retry("lost");
-    // A browser sees no status for a refused upgrade: ask the endpoint whether the session is
-    // live. A live one was refused for holding too many sockets (B-519: 429).
-    this.#post({ cmd: "hello" }).then(
-      () => generation === this.#generation && this.#retry("too-many-sockets"),
-      () => generation === this.#generation && this.#retry("lost"),
-    );
+    if (code === CLOSE_TOO_MANY_SOCKETS) return this.#retry("too-many-sockets");
+    this.#retry("lost");
   }
 
   #retry(why: RetryReason, delay?: number) {

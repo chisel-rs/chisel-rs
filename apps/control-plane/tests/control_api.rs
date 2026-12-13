@@ -569,7 +569,10 @@ async fn a_session_holds_at_most_four_websockets() {
     for _ in 0..50 {
         let mut socket = open(addr, As::Cli(&cli)).await;
         let probe = json!({"v": 1, "id": 2, "cmd": "hello"});
-        socket.send(Message::Text(probe.to_string().into())).await.unwrap();
+        socket
+            .send(Message::Text(probe.to_string().into()))
+            .await
+            .unwrap();
         if next_or_close(&mut socket).await.is_some() {
             reopened = Some(socket);
             break;
@@ -601,7 +604,10 @@ async fn signing_out_closes_the_sessions_websockets() {
         .call(Method::POST, "/api/v1/logout", As::Cli(&cli), None)
         .await;
     assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
-    assert_eq!(close_code(&mut ours, Duration::from_secs(3)).await, Some(1008));
+    assert_eq!(
+        close_code(&mut ours, Duration::from_secs(3)).await,
+        Some(1008)
+    );
     // Another session's socket stays open.
     let hello = ask(&mut theirs, json!({"v": 1, "id": 1, "cmd": "hello"})).await;
     assert_eq!(hello["ok"]["cmd"], "hello");
@@ -614,7 +620,10 @@ async fn an_expired_session_loses_its_websocket() {
     let mut socket = open(addr, As::Cli(&cli)).await;
     // A CLI session lasts 12 hours.
     h.clock.advance(12 * 3600 + 1);
-    assert_eq!(close_code(&mut socket, Duration::from_secs(8)).await, Some(1008));
+    assert_eq!(
+        close_code(&mut socket, Duration::from_secs(8)).await,
+        Some(1008)
+    );
 }
 
 #[tokio::test]
@@ -624,7 +633,10 @@ async fn a_message_over_the_size_bound_closes_the_websocket() {
     let mut socket = open(addr, As::Cli(&cli)).await;
     let _ = socket.send(Message::Text(oversized().into())).await;
     // Message too big (1009), not a bare drop a browser reads as a lost connection.
-    assert_eq!(close_code(&mut socket, Duration::from_secs(3)).await, Some(1009));
+    assert_eq!(
+        close_code(&mut socket, Duration::from_secs(3)).await,
+        Some(1009)
+    );
 }
 
 #[tokio::test]

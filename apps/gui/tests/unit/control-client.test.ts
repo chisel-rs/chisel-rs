@@ -9,7 +9,6 @@ import {
   ControlApi,
   MAX_MESSAGE,
   Refusal,
-  TransportError,
   type Command,
   type CommandTransport,
   type OpenSocket,
