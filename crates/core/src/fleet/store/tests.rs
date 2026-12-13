@@ -279,7 +279,7 @@ fn a_held_bundle_survives_a_restart_until_released() {
     drop(store);
     let (store, _) = dir.open();
     assert_eq!(store.pending().unwrap(), Some(pending));
-    store.release().unwrap();
+    store.forget_pending().unwrap();
     assert_eq!(store.pending().unwrap(), None);
 }
 

@@ -11,13 +11,14 @@ use std::time::Duration;
 use chisel_core::admin::{AdminGrant, Code, Refusal, Request};
 use chisel_core::fleet::bundle::Bundle;
 use chisel_core::fleet::canonical;
-use chisel_core::fleet::limits::Apply;
+use chisel_core::fleet::limits::{Apply, Limits};
 use chisel_core::fleet::plan::{self as planner, Plan};
-use chisel_core::fleet::store::{Generation, Kind, Pending, RolledBack, Store};
+use chisel_core::fleet::release::{self, Change, Digest, Form, Part};
+use chisel_core::fleet::store::{self, Generation, Kind, Pending, RolledBack, Store};
 use chisel_core::log::Logger;
 use serde_json::{Map, Value, json};
 
-use super::{Context, Hub, audited, refusal};
+use super::{Context, Hub, admit, audited, refusal};
 use crate::log::info;
 use crate::watch::watch_file;
 
@@ -30,6 +31,20 @@ const MIN_CUTTING_CONFIRM_SECS: u64 = 60;
 struct Prepared {
     generation: Generation,
     plan: Plan,
+    /// A release part's record, kept once it is in force (decision 0021 §4).
+    release: Option<store::Release>,
+}
+
+/// What a verified document asks of the node.
+enum Outcome {
+    Apply(Box<Prepared>),
+    /// A release part that changes nothing: the release accepted last (`current`), or a newer
+    /// one whose view of this node is the one in force (`unchanged`), recorded and not applied.
+    Current {
+        verdict: &'static str,
+        record: store::Release,
+        signers: Vec<String>,
+    },
 }
 
 /// The one apply running; dropping it lets the next one in.
@@ -116,16 +131,28 @@ impl Hub {
         Ok(applying)
     }
 
-    /// 0015 §8 steps 1 to 3 short of writing: `document`, sent by `login` holding `grant`,
-    /// verified with every approval it needs, planned whole, and its result loadable.
-    fn prepare(
+    /// 0015 §8 steps 1 to 3 short of writing: `document`, sent by `login` holding `grant`, in a
+    /// form the node takes, verified with every approval it needs, planned whole, and its result
+    /// loadable.
+    fn prepare(&self, document: &str, grant: &AdminGrant, login: &str) -> Result<Outcome, Refusal> {
+        let limits = self.limits();
+        match admit(document.as_bytes(), &limits)? {
+            Form::Bundle => self
+                .prepare_bundle(document, grant, login, &limits)
+                .map(|prepared| Outcome::Apply(Box::new(prepared))),
+            Form::Release => self.prepare_release(document, grant, login, &limits),
+        }
+    }
+
+    fn prepare_bundle(
         &self,
         document: &str,
         grant: &AdminGrant,
         login: &str,
+        limits: &Limits,
     ) -> Result<Prepared, Refusal> {
         let bundle = Bundle::parse(document.as_bytes()).map_err(refusal)?;
-        let need = self.limits().approvals_for(grant.approvals);
+        let need = limits.approvals_for(grant.approvals);
         let verified = self.verify(&bundle, grant, need, false)?;
         let desired = planner::merge_patch(
             &bundle.body.config,
@@ -142,7 +169,107 @@ impl Hub {
             config: plan.fleet.clone(),
             bundle: Some(document.to_owned()),
         };
-        Ok(Prepared { generation, plan })
+        Ok(Prepared {
+            generation,
+            plan,
+            release: None,
+        })
+    }
+
+    /// Decision 0021 §4: a release part, checked against the release the node accepted last,
+    /// then planned like a bundle's config. A view already in force is recorded, not applied.
+    fn prepare_release(
+        &self,
+        document: &str,
+        grant: &AdminGrant,
+        login: &str,
+        limits: &Limits,
+    ) -> Result<Outcome, Refusal> {
+        let part = Part::parse(document.as_bytes(), limits.max_bundle_bytes).map_err(refusal)?;
+        let accepted = self.store().release().map_err(store_refusal)?;
+        let held = accepted.as_ref().map(read_accepted).transpose()?;
+        let expect = release::Expect {
+            node: &self.node,
+            domain: &self.domain,
+            signers: &grant.signers,
+            approvals: limits.approvals_for(grant.approvals),
+            accepted: held,
+            max_release_days: limits.max_release_days,
+            now: jiff::Timestamp::now(),
+        };
+        let verified = part.verify(&expect).map_err(refusal)?;
+        let record = |view: String| store::Release {
+            fleet: part.header.fleet.clone(),
+            release: verified.release,
+            root: verified.root.to_string(),
+            leaf: verified.leaf.to_string(),
+            view,
+        };
+        let current = |verdict, record| Outcome::Current {
+            verdict,
+            record,
+            signers: verified.signers.clone(),
+        };
+        let in_force = self.chain()?.1;
+        let view = match verified.change {
+            Change::View(view) => view,
+            Change::Current | Change::Unchanged => {
+                let Some(last) = accepted.clone() else {
+                    return Err(Refusal::new(Code::Invalid, "the node accepted no release"));
+                };
+                if matches!(verified.change, Change::Current) {
+                    return Ok(current("current", last));
+                }
+                if in_force.as_deref() != Some(last.view.as_str()) {
+                    let why = format!(
+                        "the node does not run its view of release {}: send its whole part",
+                        last.release
+                    );
+                    return Err(Refusal::new(Code::Conflict, why));
+                }
+                return Ok(current("unchanged", record(last.view)));
+            }
+        };
+        let hash = view.hash().map_err(refusal)?;
+        if in_force.as_deref() == Some(hash.as_str()) {
+            return Ok(current("unchanged", record(hash)));
+        }
+        let plan = self.plan_whole(&view.config, grant, login)?;
+        let generation = Generation {
+            seq: self.store().state().high + 1,
+            hash: hash.clone(),
+            kind: Kind::Apply,
+            by: login.to_owned(),
+            signers: verified.signers.clone(),
+            applied: jiff::Timestamp::now(),
+            config: plan.fleet.clone(),
+            bundle: Some(document.to_owned()),
+        };
+        Ok(Outcome::Apply(Box::new(Prepared {
+            generation,
+            plan,
+            release: Some(record(hash)),
+        })))
+    }
+
+    /// [`Hub::commit`], and for a release part its record, written first so a release in force
+    /// is never below the one recorded; a commit that fails puts the earlier record back.
+    fn commit_part(
+        self: &Arc<Self>,
+        generation: &Generation,
+        confirm_secs: u64,
+        release: Option<&store::Release>,
+    ) -> Result<(), Refusal> {
+        let Some(record) = release else {
+            return self.commit(generation, confirm_secs);
+        };
+        let before = self.store().release().map_err(store_refusal)?;
+        self.store().set_release(record).map_err(store_refusal)?;
+        self.commit(generation, confirm_secs).inspect_err(|_| {
+            if let Err(e) = self.store().restore_release(before.as_ref()) {
+                info!(self.log, "admin: cannot put back the accepted release: {e}");
+            }
+        })
     }
 
     /// [`Hub::plan_of`], refusing the whole push for any refused path, and what is planned but
@@ -353,10 +480,23 @@ impl Hub {
             .grant_of(&pending.by)
             .map_err(|why| Refusal::new(Code::Denied, why))?;
         let _applying = self.begin()?;
-        let Prepared { generation, plan } = self.prepare(&pending.bundle, &grant, &pending.by)?;
+        let Prepared {
+            generation,
+            plan,
+            release,
+        } = match self.prepare(&pending.bundle, &grant, &pending.by)? {
+            Outcome::Apply(prepared) => *prepared,
+            Outcome::Current {
+                verdict, record, ..
+            } => {
+                self.store().set_release(&record).map_err(store_refusal)?;
+                self.store().forget_pending().map_err(store_refusal)?;
+                return Ok(json!({"release": record.release, "verdict": verdict}));
+            }
+        };
         let confirm_secs = confirm_secs(Some(pending.confirm_secs), plan.confirm)?;
-        self.commit(&generation, confirm_secs)?;
-        self.store().release().map_err(store_refusal)?;
+        self.commit_part(&generation, confirm_secs, release.as_ref())?;
+        self.store().forget_pending().map_err(store_refusal)?;
         Ok(json!({"seq": generation.seq, "hash": generation.hash, "generation": generation.seq}))
     }
 
@@ -398,9 +538,48 @@ impl Context {
         let hub = &self.hub;
         let _applying = hub.begin()?;
         let login = &self.peer.principal.name;
-        let Prepared { generation, plan } = hub.prepare(document, &grant, login)?;
+        let Prepared {
+            generation,
+            plan,
+            release,
+        } = match hub.prepare(document, &grant, login)? {
+            Outcome::Apply(prepared) => *prepared,
+            Outcome::Current {
+                verdict,
+                record,
+                signers,
+            } => {
+                hub.store().set_release(&record).map_err(store_refusal)?;
+                *detail = Some(json!({
+                    "form": "release",
+                    "release": record.release,
+                    "root": record.root,
+                    "leaf": record.leaf,
+                    "signers": signers,
+                    "verdict": verdict,
+                }));
+                return Ok(json!({"release": record.release, "current": true}));
+            }
+        };
         let (seq, hash) = (generation.seq, generation.hash.as_str());
         let mut audited = audited(seq, hash, &generation.signers, &plan);
+        // The answer and the audit name a release by its number, a bundle by its `seq`.
+        let named = match &release {
+            Some(record) => {
+                audited["form"] = "release".into();
+                audited["release"] = record.release.into();
+                audited["root"] = record.root.as_str().into();
+                audited["leaf"] = record.leaf.as_str().into();
+                if let Some(fields) = audited.as_object_mut() {
+                    fields.remove("seq");
+                }
+                json!({"release": record.release, "hash": hash})
+            }
+            None => {
+                audited["form"] = "bundle".into();
+                json!({"seq": seq, "hash": hash})
+            }
+        };
         if hub.limits().apply == Apply::LocalApproval {
             let pending = Pending {
                 seq,
@@ -413,17 +592,19 @@ impl Context {
             hub.emit("pending", json!({"seq": seq, "hash": hash}));
             audited["verdict"] = "pending".into();
             *detail = Some(audited);
-            return Ok(json!({"pending": true, "seq": seq, "hash": hash}));
+            let mut answer = named;
+            answer["pending"] = true.into();
+            return Ok(answer);
         }
         let confirm_secs = confirm_secs(request.confirm_secs, plan.confirm)?;
-        hub.commit(&generation, confirm_secs)?;
+        hub.commit_part(&generation, confirm_secs, release.as_ref())?;
         audited["verdict"] = "applied".into();
         audited["generation"] = seq.into();
         *detail = Some(audited);
-        Ok(applied(
-            &plan,
-            json!({"seq": seq, "hash": hash, "generation": seq, "confirm_secs": confirm_secs}),
-        ))
+        let mut answer = named;
+        answer["generation"] = seq.into();
+        answer["confirm_secs"] = confirm_secs.into();
+        Ok(applied(&plan, answer))
     }
 
     /// `confirm` (0015 §8 step 5): keep the generation waiting for one, on a session of the
@@ -522,6 +703,20 @@ pub(super) fn confirm_secs(asked: Option<u64>, cutting: bool) -> Result<u64, Ref
         asked.max(MIN_CUTTING_CONFIRM_SECS)
     } else {
         asked
+    })
+}
+
+/// The accepted release as a part is checked against it; a record whose digests do not read
+/// fails closed.
+fn read_accepted(record: &store::Release) -> Result<release::Accepted<'_>, Refusal> {
+    let digest = |text: &str| {
+        Digest::parse(text).ok_or_else(|| store_refusal("the accepted release is damaged".into()))
+    };
+    Ok(release::Accepted {
+        fleet: &record.fleet,
+        release: record.release,
+        root: digest(&record.root)?,
+        leaf: digest(&record.leaf)?,
     })
 }
 

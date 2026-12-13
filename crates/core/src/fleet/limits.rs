@@ -6,6 +6,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::admin::{DEFAULT_SCOPES, SCOPES};
+use crate::fleet::release::{MAX_PART_BYTES, MIN_PART_BYTES};
 use crate::prefix::Prefix;
 
 /// What `--admin-limits` says, or the defaults of a node without the file.
@@ -20,7 +21,53 @@ pub struct Limits {
     pub apply: Apply,
     /// The longest `not_after` the node accepts on a grant, in days; `None`: the flag's.
     pub max_grant_days: Option<u32>,
+    /// The forms of push the node takes (decision 0021 §4).
+    pub accept: Accept,
+    /// The longest a release may live, from `issued` to `not_after`, in days (0021 §4).
+    pub max_release_days: u32,
+    /// The largest release part the node reads (0021 §3).
+    pub max_bundle_bytes: usize,
 }
+
+/// Which forms of push a node takes: under `accept: ["release"]` one stolen key cannot change
+/// the node outside the release history with a single bundle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Accept {
+    pub bundle: bool,
+    pub release: bool,
+}
+
+impl Accept {
+    pub const BOTH: Accept = Accept {
+        bundle: true,
+        release: true,
+    };
+
+    fn read(forms: &[String]) -> Result<Accept, String> {
+        let mut accept = Accept {
+            bundle: false,
+            release: false,
+        };
+        if forms.is_empty() {
+            return Err("accept names no form".into());
+        }
+        for form in forms {
+            let taken = match form.as_str() {
+                "bundle" => &mut accept.bundle,
+                "release" => &mut accept.release,
+                other => return Err(format!("accept names an unknown form {other:?}")),
+            };
+            if std::mem::replace(taken, true) {
+                return Err(format!("accept names {form:?} twice"));
+            }
+        }
+        Ok(accept)
+    }
+}
+
+/// What a node without `max_release_days` takes (0021, question 6).
+const DEFAULT_MAX_RELEASE_DAYS: u32 = 7;
 
 /// Bounds on what a pushed config may grant, checked on the result.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -56,6 +103,9 @@ impl Default for Limits {
             approvals: 1,
             apply: Apply::Auto,
             max_grant_days: None,
+            accept: Accept::BOTH,
+            max_release_days: DEFAULT_MAX_RELEASE_DAYS,
+            max_bundle_bytes: crate::fleet::bundle::MAX_BYTES,
         }
     }
 }
@@ -84,6 +134,9 @@ struct RawLimits {
     approvals: Option<u32>,
     apply: Option<String>,
     max_grant_days: Option<u32>,
+    accept: Option<Vec<String>>,
+    max_release_days: Option<u32>,
+    max_bundle_bytes: Option<usize>,
 }
 
 #[derive(Default, Deserialize)]
@@ -123,12 +176,27 @@ impl Limits {
         if raw.max_grant_days == Some(0) {
             return Err("max_grant_days must be at least 1".into());
         }
+        if raw.max_release_days == Some(0) {
+            return Err("max_release_days must be at least 1".into());
+        }
+        let max_bundle_bytes = raw.max_bundle_bytes.unwrap_or(defaults.max_bundle_bytes);
+        if !(MIN_PART_BYTES..=MAX_PART_BYTES).contains(&max_bundle_bytes) {
+            return Err(format!(
+                "max_bundle_bytes must be from {MIN_PART_BYTES} to {MAX_PART_BYTES}"
+            ));
+        }
         Ok(Limits {
             scopes,
             ceiling: raw.ceiling.read()?,
             approvals,
             apply,
             max_grant_days: raw.max_grant_days,
+            accept: match raw.accept {
+                Some(forms) => Accept::read(&forms)?,
+                None => Accept::BOTH,
+            },
+            max_release_days: raw.max_release_days.unwrap_or(DEFAULT_MAX_RELEASE_DAYS),
+            max_bundle_bytes,
         })
     }
 
@@ -391,9 +459,15 @@ mod tests {
         let cases = [
             (json!({"accept": []}), "accept names no form"),
             (json!({"accept": ["single"]}), "unknown form \"single\""),
-            (json!({"accept": ["release", "release"]}), "names \"release\" twice"),
+            (
+                json!({"accept": ["release", "release"]}),
+                "names \"release\" twice",
+            ),
             (json!({"accept": "release"}), "invalid type"),
-            (json!({"max_release_days": 0}), "max_release_days must be at least 1"),
+            (
+                json!({"max_release_days": 0}),
+                "max_release_days must be at least 1",
+            ),
             (json!({"max_bundle_bytes": 4095}), "max_bundle_bytes"),
             (json!({"max_bundle_bytes": 67108865}), "max_bundle_bytes"),
         ];

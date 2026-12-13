@@ -69,6 +69,20 @@ pub struct RolledBack {
     pub to: u64,
 }
 
+/// The release a node accepted last (decision 0021 §4), kept beside its generations: a newer
+/// release must be above it, and an unchanged node proves the leaf it names. A rollback leaves
+/// it, as it leaves `high`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Release {
+    pub fleet: String,
+    pub release: u64,
+    /// The release's Merkle root, and the node's leaf in it.
+    pub root: String,
+    pub leaf: String,
+    /// The hash of the node's view in it: the generation it put in force.
+    pub view: String,
+}
+
 /// A verified bundle held for the local operator (`apply: "local-approval"`, 0015 §7).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Pending {
@@ -261,8 +275,32 @@ impl Store {
         }
     }
 
+    /// The release accepted last; `None` before any. A record that does not parse is an error.
+    pub fn release(&self) -> Result<Option<Release>, String> {
+        match std::fs::read(self.dir.join(RELEASE)) {
+            Ok(bytes) => Release::parse(&bytes)
+                .map(Some)
+                .map_err(|e| format!("the accepted release does not parse: {e}")),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(self.failed(e)),
+        }
+    }
+
+    /// Record `release` as the one accepted last.
+    pub fn set_release(&self, release: &Release) -> Result<(), String> {
+        self.write(RELEASE, &release.to_json())
+    }
+
+    /// Put back what [`Store::release`] answered before: a record, or none.
+    pub fn restore_release(&self, release: Option<&Release>) -> Result<(), String> {
+        match release {
+            Some(release) => self.set_release(release),
+            None => remove(&self.dir.join(RELEASE)).map_err(|e| self.failed(e)),
+        }
+    }
+
     /// Forget what is held.
-    pub fn release(&self) -> Result<(), String> {
+    pub fn forget_pending(&self) -> Result<(), String> {
         remove(&self.dir.join(PENDING)).map_err(|e| self.failed(e))
     }
 
@@ -339,6 +377,7 @@ impl Store {
 
 const CURRENT: &str = "current";
 const PENDING: &str = "pending.json";
+const RELEASE: &str = "release.json";
 const GENERATION: &str = "generation.json";
 /// The suffix of what a step writes before its rename; an open removes what it finds.
 const TMP: &str = ".tmp";
@@ -529,6 +568,29 @@ impl Generation {
                 .get("bundle")
                 .and_then(Value::as_str)
                 .map(str::to_owned),
+        })
+    }
+}
+
+impl Release {
+    fn to_json(&self) -> Value {
+        json!({
+            "fleet": self.fleet,
+            "release": self.release,
+            "root": self.root,
+            "leaf": self.leaf,
+            "view": self.view,
+        })
+    }
+
+    fn parse(bytes: &[u8]) -> Result<Release, String> {
+        let object = object(bytes)?;
+        Ok(Release {
+            fleet: text(&object, "fleet")?,
+            release: number(&object, "release")?,
+            root: text(&object, "root")?,
+            leaf: text(&object, "leaf")?,
+            view: text(&object, "view")?,
         })
     }
 }

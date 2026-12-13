@@ -248,21 +248,15 @@ impl Bundle {
 
     /// Add `key`'s signature.
     pub fn sign(&mut self, key: &PrivateKey, domain: &str) -> Result<(), Error> {
-        let signature = key
-            .sign(&namespace(domain), HashAlg::Sha512, &self.signed_bytes()?)
-            .and_then(|s| s.to_pem(LineEnding::LF))
-            .map_err(|e| Error::Invalid(format!("cannot sign: {e}")))?;
-        self.add_signature(&signature)
+        let signature = sign(key, &namespace(domain), &self.signed_bytes()?)?;
+        self.signatures.push(signature);
+        Ok(())
     }
 
     /// Add a signature made elsewhere over [`Bundle::signed_bytes`] (`ssh-keygen -Y sign`, an
     /// agent, a hardware token).
     pub fn add_signature(&mut self, armored: &str) -> Result<(), Error> {
-        let (_, key) = read_signature(armored)?;
-        self.signatures.push(Signature {
-            key: fingerprint(&key),
-            sig: armored.to_owned(),
-        });
+        self.signatures.push(Signature::read(armored)?);
         Ok(())
     }
 
@@ -286,30 +280,65 @@ impl Bundle {
     /// Who signed `message`, distinct and sorted: every signature must be a listed signer's
     /// and hold, and there must be enough of them.
     fn signers(&self, message: &[u8], expect: &Expect<'_>) -> Result<Vec<String>, Error> {
-        if self.signatures.len() > MAX_SIGNATURES {
-            return Err(Error::Limit(format!(
-                "more than {MAX_SIGNATURES} signatures"
-            )));
-        }
         if message.len() > MAX_BYTES {
             return Err(too_large());
         }
-        let namespace = namespace(expect.domain);
-        let signers = self
-            .signatures
-            .iter()
-            .map(|entry| entry.signer(&namespace, message, expect.signers))
-            .collect::<Result<BTreeSet<_>, _>>()?;
-        let need = expect.approvals.max(1);
-        let have = u32::try_from(signers.len()).unwrap_or(u32::MAX);
-        if have < need {
-            return Err(Error::NeedApprovals { need, have });
-        }
-        Ok(signers.into_iter().collect())
+        signers(
+            &self.signatures,
+            &namespace(expect.domain),
+            message,
+            expect.signers,
+            expect.approvals,
+        )
     }
 }
 
+/// Who signed `message` in `namespace`, distinct and sorted: at most [`MAX_SIGNATURES`]
+/// signatures, every one a `listed` signer's that holds, and at least `approvals` (and 1) of
+/// them. A release header is checked by the same rules as a bundle (decision 0021 §4).
+pub(crate) fn signers(
+    signatures: &[Signature],
+    namespace: &str,
+    message: &[u8],
+    listed: &[String],
+    approvals: u32,
+) -> Result<Vec<String>, Error> {
+    if signatures.len() > MAX_SIGNATURES {
+        return Err(Error::Limit(format!(
+            "more than {MAX_SIGNATURES} signatures"
+        )));
+    }
+    let signers = signatures
+        .iter()
+        .map(|entry| entry.signer(namespace, message, listed))
+        .collect::<Result<BTreeSet<_>, _>>()?;
+    let need = approvals.max(1);
+    let have = u32::try_from(signers.len()).unwrap_or(u32::MAX);
+    if have < need {
+        return Err(Error::NeedApprovals { need, have });
+    }
+    Ok(signers.into_iter().collect())
+}
+
+/// `key`'s armoured SSHSIG over `message` in `namespace`.
+pub(crate) fn sign(key: &PrivateKey, namespace: &str, message: &[u8]) -> Result<Signature, Error> {
+    let armored = key
+        .sign(namespace, HashAlg::Sha512, message)
+        .and_then(|s| s.to_pem(LineEnding::LF))
+        .map_err(|e| Error::Invalid(format!("cannot sign: {e}")))?;
+    Signature::read(&armored)
+}
+
 impl Signature {
+    /// The entry of an armoured SSHSIG made elsewhere, named by the key it carries.
+    pub(crate) fn read(armored: &str) -> Result<Signature, Error> {
+        let (_, key) = read_signature(armored)?;
+        Ok(Signature {
+            key: fingerprint(&key),
+            sig: armored.to_owned(),
+        })
+    }
+
     /// The fingerprint of the key that made this signature over `message`, if it is `listed`
     /// and the signature holds.
     fn signer(&self, namespace: &str, message: &[u8], listed: &[String]) -> Result<String, Error> {
@@ -367,18 +396,18 @@ fn too_large() -> Error {
     Error::Limit(format!("a bundle over {MAX_BYTES} bytes"))
 }
 
-fn invalid(why: &str) -> Error {
+pub(crate) fn invalid(why: &str) -> Error {
     Error::Invalid(why.into())
 }
 
-fn string(name: &str, value: Value) -> Result<String, Error> {
+pub(crate) fn string(name: &str, value: Value) -> Result<String, Error> {
     match value {
         Value::String(s) => Ok(s),
         _ => Err(invalid(&format!("\"{name}\" is not a string"))),
     }
 }
 
-fn object(name: &str, value: Value) -> Result<Map<String, Value>, Error> {
+pub(crate) fn object(name: &str, value: Value) -> Result<Map<String, Value>, Error> {
     match value {
         Value::Object(map) => Ok(map),
         _ => Err(invalid(&format!("\"{name}\" is not an object"))),
@@ -386,7 +415,7 @@ fn object(name: &str, value: Value) -> Result<Map<String, Value>, Error> {
 }
 
 /// A time in the one spelling that re-encodes to the same bytes: RFC 3339 in UTC, with `Z`.
-fn time(name: &str, value: Value) -> Result<Timestamp, Error> {
+pub(crate) fn time(name: &str, value: Value) -> Result<Timestamp, Error> {
     let text = string(name, value)?;
     text.parse::<Timestamp>()
         .ok()
@@ -398,7 +427,7 @@ fn time(name: &str, value: Value) -> Result<Timestamp, Error> {
         })
 }
 
-fn signature(value: Value) -> Result<Signature, Error> {
+pub(crate) fn signature(value: Value) -> Result<Signature, Error> {
     let mut fields = object("signatures", value)?;
     let mut take = |name: &str| string(name, fields.remove(name).unwrap_or_default());
     let signature = Signature {
