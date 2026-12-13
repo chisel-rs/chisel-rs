@@ -71,6 +71,13 @@ pub fn check(
     if matches!(*method, Method::GET | Method::HEAD | Method::OPTIONS) {
         return Ok(());
     }
+    check_origin(headers, origin)
+}
+
+/// Checks `Origin` as a state-changing request needs it: the service's, or none from a request
+/// without the service's cookies. A WebSocket upgrade is a GET that browsers send from any page,
+/// with `Origin`, so it is checked this way too (cross-site WebSocket hijacking).
+pub fn check_origin(headers: &HeaderMap, origin: &str) -> Result<(), Refused> {
     match headers.get(header::ORIGIN) {
         Some(o) if o.as_bytes() == origin.as_bytes() => Ok(()),
         Some(_) => Err(Refused::Origin),

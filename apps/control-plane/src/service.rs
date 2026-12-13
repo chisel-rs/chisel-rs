@@ -1,5 +1,6 @@
 //! The service: its configuration, its storage and its router.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -13,9 +14,10 @@ use axum::routing::{get, post};
 
 use crate::api::{self, ApiError};
 use crate::clock::Clock;
+use crate::control::{self, Published};
 use crate::data::{Sqlite, Storage};
 use crate::guards;
-use crate::ids::{secret, sha256_hex};
+use crate::ids::{SessionId, TenantId, secret, sha256_hex};
 use crate::pending::Pending;
 
 /// How a service runs.
@@ -53,6 +55,12 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
+/// The guard of `mutex`, even if a thread panicked holding it: every lock here guards a map or
+/// a token that a panic leaves whole.
+pub(crate) fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|p| p.into_inner())
+}
+
 /// What every request shares.
 pub(crate) struct Inner {
     pub config: Config,
@@ -62,6 +70,14 @@ pub(crate) struct Inner {
     pub pending: Mutex<Pending>,
     /// The hash of the live set-up token, if one was issued and not yet used.
     pub setup: Mutex<Option<String>>,
+    /// Each tenant's events, for its sockets that watch; a tenant's channel lives while one of
+    /// its sockets watches, so one tenant's burst never puts another's sockets behind.
+    pub events: Mutex<HashMap<TenantId, tokio::sync::broadcast::Sender<Arc<Published>>>>,
+    /// Moves on when sessions may have ended (a sign-out, a member removed, a CA removed or a
+    /// key id revoked), so open sockets check that theirs is still live.
+    pub changes: tokio::sync::watch::Sender<u64>,
+    /// The open event sockets of each session.
+    pub sockets: Mutex<HashMap<SessionId, usize>>,
 }
 
 impl Inner {
@@ -69,8 +85,14 @@ impl Inner {
         self.config.clock.now()
     }
 
+    /// Wakes the open sockets to check their sessions: called after a change that may have
+    /// ended some, and after nothing else, so no other request costs the sockets a query.
+    pub fn sessions_ended(&self) {
+        self.changes.send_modify(|n| *n = n.wrapping_add(1));
+    }
+
     pub fn pending(&self) -> MutexGuard<'_, Pending> {
-        self.pending.lock().unwrap_or_else(|p| p.into_inner())
+        locked(&self.pending)
     }
 
     /// Runs `set_up` if `token` is the set-up token, and uses the token up only if it succeeds;
@@ -81,7 +103,7 @@ impl Inner {
         token: &str,
         set_up: impl FnOnce() -> Result<T, E>,
     ) -> Option<Result<T, E>> {
-        let mut setup = self.setup.lock().unwrap_or_else(|p| p.into_inner());
+        let mut setup = locked(&self.setup);
         if setup.as_deref() != Some(sha256_hex(token.as_bytes()).as_str()) {
             return None;
         }
@@ -134,6 +156,9 @@ impl Service {
             store: Box::new(store),
             pending: Mutex::default(),
             setup: Mutex::default(),
+            events: Mutex::default(),
+            changes: tokio::sync::watch::channel(0).0,
+            sockets: Mutex::default(),
         };
         Ok(Service {
             inner: Arc::new(inner),
@@ -149,9 +174,16 @@ impl Service {
     /// it names a new tenant and registers its first owner (0023 §3, bootstrap).
     pub fn issue_setup_token(&self) -> String {
         let token = secret();
-        *self.inner.setup.lock().unwrap_or_else(|p| p.into_inner()) =
-            Some(sha256_hex(token.as_bytes()));
+        *locked(&self.inner.setup) = Some(sha256_hex(token.as_bytes()));
         token
+    }
+
+    /// Delivers a fleet's event (`node.report`, `rollout` or `release`) to the sockets watching
+    /// that fleet; an event of no fleet, or of no fleet's id, goes nowhere.
+    pub fn publish(&self, event: chisel_app::api::EventKind) {
+        if let Some(published) = Published::new(event) {
+            control::publish(&self.inner, published);
+        }
     }
 
     /// The HTTP routes: the control API under `/api/v1`, and the frontend.
@@ -186,6 +218,8 @@ impl Service {
             .route("/api/v1/fleets", get(api::fleets).post(api::create_fleet))
             .route("/api/v1/fleets/{id}", get(api::fleet))
             .route("/api/v1/audit", get(api::audit))
+            .route("/api/v1/control", post(control::post))
+            .route("/api/v1/control/events", get(control::events))
             .fallback(api::fallback)
             .layer(middleware::from_fn_with_state(inner.clone(), guard))
             .with_state(inner)

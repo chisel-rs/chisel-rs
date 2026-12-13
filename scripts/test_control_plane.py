@@ -59,8 +59,11 @@ class Ci(unittest.TestCase):
 
     def test_its_own_filter_job_and_gate(self):
         filt = job(self.text, "control-plane-changes")
+        # It builds crates/app (the control API's types, crs-jnep.31) and tests against its
+        # fixture, so a change to either runs it too.
         self.assertEqual(json.loads(filter_env(filt)["PATHS"]),
-                         ["apps/control-plane/**", ".github/workflows/rust.yml"])
+                         ["apps/control-plane/**", "crates/app/**", "fixtures/control_api.json",
+                          ".github/workflows/rust.yml"])
         self.assertIn("BEFORE: ${{ github.event.before || github.event.merge_group.base_sha }}", filt,
                       "a push and a merge group are filtered too")
         body = job(self.text, "control-plane")

@@ -252,6 +252,14 @@ pub trait Storage: Send + Sync {
     /// `None` when there is none, or it is revoked, past its end or idle too long.
     fn session(&self, token_hash: &str, now: u64) -> Result<Option<(TenantScope, Session)>>;
 
+    /// The tenant a fleet belongs to, for routing the service's own events to that tenant's
+    /// sockets. Never a caller's lookup: it makes no scope.
+    fn fleet_tenant(&self, fleet: FleetId) -> Result<Option<TenantId>>;
+
+    /// Whether the session whose token hashes to `token_hash` is still live, without marking it
+    /// used: how an open event socket learns that its session ended.
+    fn session_live(&self, token_hash: &str, now: u64) -> Result<bool>;
+
     // Scoped: everything else.
 
     /// The tenant's name.

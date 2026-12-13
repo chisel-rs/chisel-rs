@@ -66,7 +66,7 @@ impl ApiError {
         ApiError::new(StatusCode::NOT_FOUND, "not-found", "not found")
     }
 
-    fn sign_in_required() -> ApiError {
+    pub(crate) fn sign_in_required() -> ApiError {
         ApiError::new(
             StatusCode::UNAUTHORIZED,
             "sign-in-required",
@@ -95,6 +95,14 @@ impl ApiError {
             StatusCode::BAD_REQUEST,
             "bad-host",
             "this is not the service's host",
+        )
+    }
+
+    pub(crate) fn too_many_sockets(most: usize) -> ApiError {
+        ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too-many-sockets",
+            format!("a session holds at most {most} event sockets"),
         )
     }
 
@@ -198,29 +206,51 @@ pub(crate) struct Authed {
     client: Client,
 }
 
+/// How a request presents its session: the hash of its token, and its kind.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Credential {
+    pub token_hash: String,
+    pub kind: SessionKind,
+}
+
+impl Credential {
+    /// The credential a request carries: a CLI's bearer token, else a browser's cookie.
+    pub fn of(headers: &HeaderMap) -> Option<Credential> {
+        let (token, kind) = match guards::bearer(headers) {
+            Some(token) => (token, SessionKind::Cli),
+            None => (
+                guards::cookie(headers, SESSION_COOKIE)?,
+                SessionKind::Browser,
+            ),
+        };
+        Some(Credential {
+            token_hash: sha256_hex(token.as_bytes()),
+            kind,
+        })
+    }
+
+    /// Its live session, if it has one of its own kind; a use, which keeps a browser session
+    /// from going idle.
+    pub fn session(&self, inner: &Inner) -> Result<(TenantScope, Session), ApiError> {
+        match inner.store.session(&self.token_hash, inner.now())? {
+            Some((scope, session)) if session.kind == self.kind => Ok((scope, session)),
+            _ => Err(ApiError::sign_in_required()),
+        }
+    }
+}
+
 impl FromRequestParts<Arc<Inner>> for Authed {
     type Rejection = ApiError;
 
     async fn from_request_parts(parts: &mut Parts, inner: &Arc<Inner>) -> Result<Self, ApiError> {
         let client = Client::from_request_parts(parts, inner).await?;
-        let (token, kind) = match guards::bearer(&parts.headers) {
-            Some(token) => (token, SessionKind::Cli),
-            None => match guards::cookie(&parts.headers, SESSION_COOKIE) {
-                Some(token) => (token, SessionKind::Browser),
-                None => return Err(ApiError::sign_in_required()),
-            },
-        };
-        let found = inner
-            .store
-            .session(&sha256_hex(token.as_bytes()), inner.now())?;
-        match found {
-            Some((scope, session)) if session.kind == kind => Ok(Authed {
-                scope,
-                session,
-                client,
-            }),
-            _ => Err(ApiError::sign_in_required()),
-        }
+        let credential = Credential::of(&parts.headers).ok_or_else(ApiError::sign_in_required)?;
+        let (scope, session) = credential.session(inner)?;
+        Ok(Authed {
+            scope,
+            session,
+            client,
+        })
     }
 }
 
@@ -472,6 +502,7 @@ pub(crate) async fn login(
 /// Signs this session out.
 pub(crate) async fn logout(State(inner): Shared, auth: Authed) -> Result<Response, ApiError> {
     inner.store.revoke_session(auth.scope, auth.session.id)?;
+    inner.sessions_ended();
     auth.audit(&inner, "sign-out", auth.session.id.to_string())?;
     Ok(with_cookies(
         json!({"ok": true}),
@@ -485,6 +516,7 @@ pub(crate) async fn logout_all(State(inner): Shared, auth: Authed) -> Result<Res
     inner
         .store
         .revoke_sessions_of(auth.scope, auth.session.operator.id)?;
+    inner.sessions_ended();
     auth.audit(&inner, "sign-out.all", auth.session.operator.id.to_string())?;
     Ok(with_cookies(
         json!({"ok": true}),
@@ -777,6 +809,7 @@ pub(crate) async fn remove_member(
     auth.require_fresh(Permission::ManageMembers, inner.now())?;
     let id = parse_id(&id, OperatorId::parse)?;
     inner.store.remove_member(auth.scope, id)?;
+    inner.sessions_ended();
     auth.audit(&inner, "member.remove", id.to_string())?;
     Ok(Json(json!({"ok": true})))
 }
@@ -808,6 +841,7 @@ pub(crate) async fn remove_ca(
     auth.require_fresh(Permission::ManageMembers, inner.now())?;
     let id = parse_id(&id, CaId::parse)?;
     inner.store.remove_ca(auth.scope, id)?;
+    inner.sessions_ended();
     auth.audit(&inner, "ca.remove", id.to_string())?;
     Ok(Json(json!({"ok": true})))
 }
@@ -836,6 +870,7 @@ pub(crate) async fn revoke_key_id(
         return Err(ApiError::bad_request("key_id: 1 to 256 bytes"));
     }
     inner.store.revoke_key_id(auth.scope, &r.key_id, now)?;
+    inner.sessions_ended();
     auth.audit(&inner, "key-id.revoke", r.key_id)?;
     Ok(Json(json!({"ok": true})))
 }
