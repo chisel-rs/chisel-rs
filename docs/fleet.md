@@ -347,6 +347,42 @@ never adds trust:
 
 The admin's client that asks the nodes (with `chisel admin`) comes with config push (crs-rdqf.6).
 
+## The fleet model
+
+For more than a handful of nodes, the fleet file grows into the **fleet model**
+([decision 0021](decisions/0021-fleet-config-distribution.md) §3, §12): a directory of JSON files, meant for
+version control, from which `chisel_core::fleet::compile::compile` builds each node's own **view**, the
+pushable config that node needs and nothing more. A fleet file alone is still a valid model.
+
+```text
+fleet.json                {"fleet": "acme"}                (inline "nodes" still allowed)
+nodes/edge-p1.json        {"fingerprint", "url", "via", "group": "emea/paris/edge", "labels": ["edge"], "override"}
+groups/emea.json          {"policy": {"deny": ["10.66.0.0/16"]}}      the group "emea"
+groups/emea/paris/edge.json {"share": "members"}
+networks/paris-lan.json   {"cidr": "10.10.0.0/16", "owner": "hub-paris"}
+relations/paris-edges.json {"kind": "link", "from": ["group:emea/paris/edge"], "to": ["node:hub-paris"], "remotes": ["^R:0.0.0.0:80$"]}
+relations/paris-lan.json  {"kind": "reach", "from": ["group:emea/paris/edge"], "networks": ["paris-lan"]}
+rollout.json              {"waves": "1,3,rest"}
+```
+
+A selector is `node:NAME`, `group:PATH` (the group and every group under it) or `label:A+B` (nodes with
+every label named). What a view holds:
+
+- a `link` gives each node of `to` an identity entry for each node of `from`, with the relation's
+  `remotes`; a `reach` gives a network's owner an entry for each node of `from`, with the network in
+  `vpn.allow`;
+- `share: "members"` gives each member of that group every other member's name: the one way to tell
+  nodes more, chosen in the model and bounded to the group;
+- `policy` comes from the node's nearest group that sets one, and a node's `override` is merged last.
+
+A node never learns the group tree, its own group or labels, or how many nodes there are. A selector
+that covers no node is an error. The files are read strictly and boundedly, a symlink or a path out of
+the directory is refused, `.git` and other hidden entries are skipped, and no file may hold a secret.
+`Model::files` writes the model one field per line with sorted keys (merges stay small), and
+`Model::hash` names a revision by its content, whatever tool keeps the history. `Workspace::watch`
+reloads the model when a file changes. Signing views into a release comes with the release tooling
+(crs-rdqf.13).
+
 ## Reaching a node behind a firewall
 
 Admin runs on the node's own SSH server, so whatever reaches that server reaches admin. A node that
