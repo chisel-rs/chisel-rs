@@ -1154,10 +1154,15 @@ pub(crate) mod tests {
         assert_eq!(err, OpenError::Refused("not a flow".into()));
     }
 
-    /// An exit side that accepts every lane and echoes its packets.
+    /// An exit side that accepts the lane `echo` and echoes its packets, never answers the
+    /// lane `silent`, and refuses any other.
     fn lane_handler() -> TunnelHandler {
         Arc::new(|_, incoming: Incoming| {
             tokio::spawn(async move {
+                if incoming.lane_name() == Some("silent") {
+                    let _held = incoming;
+                    return std::future::pending().await;
+                }
                 if incoming.lane_name() != Some("echo") {
                     return incoming.refuse("no such lane").await;
                 }
@@ -1256,6 +1261,16 @@ pub(crate) mod tests {
         assert_eq!(lane.send(&vec![1u8; budget + 1]), Sent::TooBig);
         assert_eq!(lane.send(&vec![1u8; budget]), Sent::Sent);
         assert_eq!(lane.recv().await.unwrap().len(), budget);
+    }
+
+    /// A lane the exit side never answers fails by itself, as a transport error, so that its
+    /// caller moves on (a refusal would be final).
+    #[tokio::test]
+    async fn an_unanswered_lane_gives_up_in_time() {
+        let (_listener, path) = lane_path().await;
+        let opened = tokio::time::timeout(Duration::from_secs(10), path.open_lane("silent")).await;
+        let opened = opened.expect("the open gives up by itself");
+        assert_eq!(opened.err(), Some(OpenError::Transport("timed out".into())));
     }
 
     #[tokio::test]
