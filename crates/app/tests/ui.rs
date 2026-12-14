@@ -378,6 +378,18 @@ async fn closed_with(socket: &mut Socket) -> Option<CloseCode> {
     }
 }
 
+/// Whether a new connection is served within [`LONG`]: one over the connection limit is closed
+/// at once, so this waits for a place to be freed.
+async fn served_again(ui: &Ui) -> bool {
+    timeout(LONG, async {
+        while http(ui.addr, "GET", "/", &ui.own(), b"").await.status != 200 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .is_ok()
+}
+
 /// A server address that nothing answers on.
 fn nowhere() -> String {
     format!("http://127.0.0.1:{}", free_port())
@@ -1061,16 +1073,10 @@ async fn connections_over_the_limit_are_closed_at_once() {
     assert!(matches!(read, Ok(0) | Err(_)), "{read:?}");
     assert!(ui.logged().contains("connection"), "{}", ui.logged());
     drop(held);
-    timeout(LONG, async {
-        loop {
-            if http(ui.addr, "GET", "/", &ui.own(), b"").await.status == 200 {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await
-    .expect("a place again once the others closed");
+    assert!(
+        served_again(&ui).await,
+        "a place again once the others closed"
+    );
 }
 
 #[tokio::test]
@@ -1155,19 +1161,11 @@ async fn a_websocket_whose_client_stops_reading_is_closed_and_its_place_freed() 
             .is_ok()
         {}
     });
-    let freed = timeout(LONG, async {
-        loop {
-            if http(ui.addr, "GET", "/", &ui.own(), b"").await.status == 200 {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await;
+    let freed = served_again(&ui).await;
     asking.abort();
     drop(answers);
     assert!(
-        freed.is_ok(),
+        freed,
         "the stalled socket was closed and its place taken by the next connection"
     );
 }
