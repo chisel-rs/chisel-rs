@@ -25,7 +25,7 @@ describe("the launch credential", () => {
   it("is read from the fragment, kept in sessionStorage, and the fragment is cleared", () => {
     history.replaceState(null, "", `/?view=links#token=${TOKEN}`);
     expect(isToken(launchCredential()), "the credential is the launch token").toBe(true);
-    expect(location.hash).toBe("");
+    expect(location.hash === "", "the fragment was not cleared").toBe(true);
     expect(location.pathname + location.search).toBe("/?view=links");
     expect(holdsToken(location.href), "the URL still holds the token").toBe(false);
     // A reload of the page, with the fragment gone, finds it again; nothing is in a cookie.
@@ -41,7 +41,7 @@ describe("the launch credential", () => {
     expect(location.hash).toBe("#/links/office");
     history.replaceState(null, "", `/#view=links&token=${TOKEN}`);
     expect(isToken(launchCredential()), "the credential is the launch token").toBe(true);
-    expect(location.hash).toBe("#view=links");
+    expect(location.hash === "#view=links", "the fragment lost more than its token").toBe(true);
     expect(holdsToken(location.href), "the URL still holds the token").toBe(false);
   });
 
@@ -50,7 +50,7 @@ describe("the launch credential", () => {
     for (const bad of ["abc", TOKEN.toUpperCase(), `${TOKEN}0`, `${TOKEN}, evil`]) {
       history.replaceState(null, "", `/#token=${encodeURIComponent(bad)}`);
       expect(launchCredential() === null, "a malformed token was taken").toBe(true);
-      expect(location.hash).toBe("");
+      expect(location.hash === "", "a malformed token stayed in the fragment").toBe(true);
     }
     expect(sessionStorage.length).toBe(0);
   });

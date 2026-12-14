@@ -5,7 +5,7 @@ import { render, screen } from "@testing-library/svelte";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import App from "../../src/app/App.svelte";
 import type { Booted } from "../../src/app/boot.ts";
-import { TOKEN, holdsToken } from "./credential.ts";
+import { TOKEN, holdsToken, isToken } from "./credential.ts";
 
 afterEach(() => {
   sessionStorage.clear();
@@ -49,9 +49,17 @@ describe("main", () => {
     page();
     vi.stubEnv("MODE", "node");
     history.replaceState(null, "", `/#token=${TOKEN}`);
+    const fetch = vi.fn();
+    const socket = vi.fn();
+    vi.stubGlobal("fetch", fetch);
+    vi.stubGlobal("WebSocket", socket);
     await import("../../src/app/main.ts");
     expect(holdsToken(location.href), "the URL still holds the token").toBe(false);
+    expect(isToken(sessionStorage.getItem("chisel-ui-credential")), "sessionStorage keeps the token").toBe(true);
     expect(screen.getAllByRole("navigation").length).toBeGreaterThan(0);
+    // Booting calls nothing: the API is built, and the views call it when they need it.
+    expect(fetch).not.toHaveBeenCalled();
+    expect(socket).not.toHaveBeenCalled();
   });
 
   it("built for a node and opened without a credential, shows the way back", async () => {

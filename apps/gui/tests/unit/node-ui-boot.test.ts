@@ -40,7 +40,7 @@ describe("the node UI's boot", () => {
     expect(booted.shell).toBe("node");
     expect(booted.shell === "node" && booted.api !== null, "a launched page has an API").toBe(true);
     expect(holdsToken(location.href), "the URL still holds the token").toBe(false);
-    expect(location.hash).toBe("");
+    expect(location.hash === "", "the fragment was not cleared").toBe(true);
     expect(location.pathname + location.search).toBe("/?theme=dark");
     expect(isToken(sessionStorage.getItem("chisel-ui-credential")), "sessionStorage keeps the token").toBe(true);
     expect(fetch).not.toHaveBeenCalled();
