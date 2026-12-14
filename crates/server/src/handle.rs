@@ -2232,6 +2232,9 @@ mod tests {
             "::1:0",
             "127.0.0.1:0 ",
             "a b:1",
+            "localhost:0",
+            "admin.example.org:9443",
+            "[localhost]:0",
         ] {
             match Server::new(listening(&file, bad)) {
                 Err(super::Error::Extension(e)) => {
@@ -2241,14 +2244,7 @@ mod tests {
                 Ok(_) => panic!("{bad:?} accepted"),
             }
         }
-        for good in [
-            "0",
-            "9443",
-            "127.0.0.1:0",
-            "[::1]:0",
-            "localhost:0",
-            "0.0.0.0:0",
-        ] {
+        for good in ["0", "9443", "127.0.0.1:0", "[::1]:0", "0.0.0.0:0", "[::]:0"] {
             if let Err(e) = Server::new(listening(&file, good)) {
                 panic!("{good:?}: {e}");
             }
@@ -2273,6 +2269,34 @@ mod tests {
         assert_ne!(own, addr);
         let hub = server.admin.as_ref().expect("admin is on");
         assert_eq!(hub.listening(), [addr.to_string(), own.to_string()]);
+        server.close();
+        let _ = std::fs::remove_file(format!("{}.admin-audit.jsonl", file.path()));
+    }
+
+    /// Every address, `0.0.0.0` or `[::]`, is an operator's choice the node takes, and says
+    /// loudly at start that it took.
+    #[tokio::test]
+    async fn an_admin_listener_on_every_address_is_warned_about() {
+        let key = crate::identities::test_keys::alice();
+        let file = crate::identities::tests::File::new(
+            "admin-listen-any",
+            &serde_json::json!({"alice": {"keys": [key.line], "admin": {"role": "reader"}}}),
+        );
+        let lines = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let to = lines.clone();
+        let server = Server::new(Config {
+            log: Some(chisel_core::log::LogSink::new(move |r| {
+                to.lock().unwrap().push(r.line())
+            })),
+            ..listening(&file, "0.0.0.0:0")
+        })
+        .unwrap();
+        server.start("127.0.0.1", "0").await.unwrap();
+        let warned = lines.lock().unwrap().iter().any(|l| {
+            l.contains("Warning: the admin listener is on every address")
+                && l.contains("reachable from the network")
+        });
+        assert!(warned, "{:?}", lines.lock().unwrap());
         server.close();
         let _ = std::fs::remove_file(format!("{}.admin-audit.jsonl", file.path()));
     }

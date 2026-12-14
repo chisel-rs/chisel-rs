@@ -124,36 +124,85 @@ async fn the_admin_api_answers_on_the_nodes_own_listener_and_is_audited() {
         .await
         .expect("config.get");
     assert!(config["seq"].is_u64(), "{config}");
-    let ops: Vec<Value> = gw.audit().iter().map(|e| e["op"].clone()).collect();
-    assert!(ops.contains(&json!("config.get")), "{ops:?}");
+    admin
+        .call(&route(&file, "served"), Call::ConfigGet)
+        .await
+        .expect("config.get on the main listener");
+    let gets: Vec<Value> = gw
+        .audit()
+        .into_iter()
+        .filter(|e| e["op"] == "config.get")
+        .map(|e| e["listener"].clone())
+        .collect();
+    assert_eq!(
+        gets,
+        [json!("admin"), json!("main")],
+        "each names its listener"
+    );
 }
 
-/// Parity: the two routes to one node meet the same grant check, the same pin and the same
-/// role, so each refusal reads the same on both.
+/// Parity: for an admin, the two routes to one node meet the same pin, grant check and role,
+/// so each refusal reads the same on both.
 #[tokio::test]
-async fn the_own_listener_refuses_exactly_what_the_served_path_refuses() {
+async fn the_own_listener_refuses_an_admin_exactly_what_the_served_path_refuses() {
     let key = ed25519();
-    let expired = json!({"admin": {"role": "operator", "not_after": "2020-01-01T00:00:00Z"}});
     let wrong_pin = format!("SHA256:{}", "A".repeat(43));
-    for (case, fields, pin) in [
-        ("no-grant", json!({}), None),
-        ("expired", expired, None),
-        ("reader", reader(), None),
-        ("wrong-pin", reader(), Some(wrong_pin)),
-    ] {
-        let gw = node(case, &key, fields, |_| {}).await;
+    for (case, pin) in [("reader", None), ("wrong-pin", Some(wrong_pin))] {
+        let gw = node(case, &key, reader(), |_| {}).await;
         let file = routes(&gw, pin.as_deref().unwrap_or(&gw.pin()));
         let admin = transport(&key);
         let served = outcome(&gw, &admin, &file, "served").await;
         let own = outcome(&gw, &admin, &file, "own").await;
         assert_eq!(own, served, "{case}");
         match case {
-            "no-grant" | "expired" => assert!(served.contains("admin"), "{case}: {served}"),
             "reader" => assert!(served.contains("plan refused: Denied"), "{served}"),
             _ => {
                 assert!(served.contains("fingerprint"), "{served}");
                 assert!(gw.audit().is_empty(), "never reached: {:?}", gw.audit());
             }
+        }
+    }
+}
+
+/// A key with no live admin grant may sign in on the main listener (and is told there that
+/// the node does not agree `admin`), but the admin listener refuses it at sign-in and audits
+/// the refusal, so it can never hold a session there.
+#[tokio::test]
+async fn the_own_listener_refuses_a_key_with_no_live_grant_at_sign_in() {
+    let key = ed25519();
+    let expired = json!({"admin": {"role": "operator", "not_after": "2020-01-01T00:00:00Z"}});
+    for (case, fields, why) in [
+        (
+            "no-grant",
+            json!({"remotes": ["*"]}),
+            "the identity has no admin grant",
+        ),
+        ("expired", expired, "the grant has expired"),
+    ] {
+        let gw = node(case, &key, fields, |_| {}).await;
+        let file = routes(&gw, &gw.pin());
+        let admin = transport(&key);
+        let served = outcome(&gw, &admin, &file, "served").await;
+        assert!(served.contains("did not agree admin"), "{case}: {served}");
+        assert!(
+            gw.audit().is_empty(),
+            "{case}: no admin session: {:?}",
+            gw.audit()
+        );
+        let own = outcome(&gw, &admin, &file, "own").await;
+        assert!(!own.contains("did not agree admin"), "{case}: {own}");
+        assert_eq!(gw.server.sessions().len(), 0, "{case}");
+        let logins: Vec<Value> = gw
+            .audit()
+            .into_iter()
+            .filter(|e| e["op"] == "login")
+            .collect();
+        assert!(!logins.is_empty(), "{case}: the refusal is audited");
+        for login in &logins {
+            assert_eq!(login["identity"], "ops", "{login}");
+            assert_eq!(login["listener"], "admin", "{login}");
+            assert_eq!(login["result"], "denied", "{login}");
+            assert_eq!(login["reason"], why, "{login}");
         }
     }
 }
@@ -189,19 +238,22 @@ async fn the_per_source_cap_on_unauthenticated_connections_spans_both_listeners(
     let gw = node("cap", &key, reader(), |c| c.max_unauthenticated = 1).await;
     let file = routes(&gw, &gw.pin());
     let admin = transport(&key).timeout(Duration::from_secs(3));
-    for (held_on, call_on) in [
-        (gw.server.local_addr().unwrap(), "own"),
-        (gw.server.admin_local_addr().unwrap(), "served"),
-    ] {
-        let held = hold(held_on).await;
+    // Hold the one slot on one listener, then call through the other.
+    let main = gw.server.local_addr().unwrap();
+    let own = gw.server.admin_local_addr().unwrap();
+    for (hold_at, held, call_through) in [(main, "main", "own"), (own, "admin", "served")] {
+        let holding = hold(hold_at).await;
         assert!(
-            admin.describe(&route(&file, call_on)).await.is_err(),
-            "over the cap through {call_on} while {held_on} holds the one slot"
+            admin.describe(&route(&file, call_through)).await.is_err(),
+            "over the cap through {call_through} while the {held} listener holds the one slot"
         );
-        drop(held);
+        drop(holding);
         let answered =
-            within(|| async { admin.describe(&route(&file, call_on)).await.is_ok() }).await;
-        assert!(answered, "the slot is free again once {held_on} closes");
+            within(|| async { admin.describe(&route(&file, call_through)).await.is_ok() }).await;
+        assert!(
+            answered,
+            "the slot is free again once the {held} listener's closes"
+        );
     }
 }
 
