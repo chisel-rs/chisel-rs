@@ -836,8 +836,7 @@ impl<T> L3Helper<T> {
         Ok((L3Helper { tun }, device))
     }
 
-    /// Resolves, with the server's error, once the helper's connection closes (start it after
-    /// [`L3Helper::egress`]).
+    /// Resolves, with the server's error, once the helper's connection closes.
     fn lost(&self) -> impl std::future::Future<Output = String> + use<T> {
         self.tun
             .lost("stopping, since the helper no longer guards the L3 device's forwarding")

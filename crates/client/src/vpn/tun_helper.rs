@@ -163,20 +163,15 @@ impl Read for HangUp {
     }
 }
 
+/// Returns once `stream` (a [`HangUp`]) says the connection closed or failed.
 fn until_closed(stream: &mut impl Read) {
     let mut buf = [0u8; 64];
     loop {
         match stream.read(&mut buf) {
             Ok(0) => return,
             Ok(_) => {}
-            // Interrupted, or the command deadline the duplicate shares: not a close.
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::Interrupted
-                        | io::ErrorKind::WouldBlock
-                        | io::ErrorKind::TimedOut
-                ) => {}
+            // A signal, not a close.
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
             Err(_) => return,
         }
     }
