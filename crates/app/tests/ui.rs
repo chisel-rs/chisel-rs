@@ -62,13 +62,19 @@ impl Ui {
         format!("Bearer {}", self.launch.bearer())
     }
 
+    /// What a browser sends of its own accord to this listener: its Host, no credential.
+    fn browser(&self) -> Vec<(String, String)> {
+        vec![("Host".into(), self.host())]
+    }
+
+    /// The headers of a request from the listener's own page, before its credential.
+    fn page(&self) -> Vec<(String, String)> {
+        with(&self.browser(), "Origin", &self.origin())
+    }
+
     /// The headers of a request from the app's own frontend, holding the token.
     fn own(&self) -> Vec<(String, String)> {
-        vec![
-            ("Host".into(), self.host()),
-            ("Origin".into(), self.origin()),
-            ("Authorization".into(), self.bearer()),
-        ]
+        with(&self.page(), "Authorization", &self.bearer())
     }
 
     fn logged(&self) -> String {
@@ -305,11 +311,11 @@ fn offer(secret: &str) -> String {
 
 /// The headers of the frontend's socket upgrade: its origin and its credential, no header.
 fn frontend_socket(ui: &Ui) -> Vec<(String, String)> {
-    vec![
-        ("Host".into(), ui.host()),
-        ("Origin".into(), ui.origin()),
-        ("Sec-WebSocket-Protocol".into(), offer(ui.launch.bearer())),
-    ]
+    with(
+        &ui.page(),
+        "Sec-WebSocket-Protocol",
+        &offer(ui.launch.bearer()),
+    )
 }
 
 fn refused_upgrade(result: Result<Socket, Box<tungstenite::Error>>) -> u16 {
@@ -495,7 +501,7 @@ async fn the_launch_url_carries_the_token_in_its_fragment_only() {
         "the fragment is token=<the bearer token>"
     );
     // Opening it asks for `/` alone: the page is served, and nothing is set in the browser.
-    let browser = vec![("Host".to_string(), ui.host())];
+    let browser = ui.browser();
     let opened = http(ui.addr, "GET", &launch_target(&ui), &browser, b"").await;
     assert_eq!(opened.status, 200, "{}", opened.all());
     assert_eq!(opened.body.as_bytes(), PAGE);
@@ -507,7 +513,7 @@ async fn what_a_browser_sends_to_another_loopback_port_cannot_drive_or_read_the_
     let ui = full().await;
     // The user opens the launch URL, and the browser keeps any cookie it is given; browsers
     // send a cookie to every port of a host, so a server on another loopback port learns them.
-    let browser = vec![("Host".to_string(), ui.host())];
+    let browser = ui.browser();
     let opened = http(ui.addr, "GET", &launch_target(&ui), &browser, b"").await;
     let mut jar: Vec<String> = opened
         .headers
@@ -519,11 +525,7 @@ async fn what_a_browser_sends_to_another_loopback_port_cannot_drive_or_read_the_
     jar.push(format!("chisel_ui_{}={}", ui.port(), "a".repeat(64)));
     // It replays them as a non-browser client, with this listener's Host and Origin and
     // without the header only this listener's own page can send.
-    let replay = vec![
-        ("Host".to_string(), ui.host()),
-        ("Origin".to_string(), ui.origin()),
-        ("Cookie".to_string(), jar.join("; ")),
-    ];
+    let replay = with(&ui.page(), "Cookie", &jar.join("; "));
     for cmd in ["status.get", "profiles.list", "link.disconnect"] {
         let body = json!({"v": 1, "id": 1, "cmd": cmd}).to_string();
         let answer = http(
@@ -598,7 +600,7 @@ async fn the_socket_takes_the_credential_as_a_subprotocol_and_never_echoes_it() 
 async fn the_static_files_need_no_credential_and_the_api_always_does() {
     let ui = full().await;
     // Public build output with no state: the page must load before it can read its fragment.
-    let browser = vec![("Host".to_string(), ui.host())];
+    let browser = ui.browser();
     let page = http(ui.addr, "GET", "/", &browser, b"").await;
     assert_eq!(page.status, 200, "{}", page.all());
     assert_eq!(page.body.as_bytes(), PAGE);
@@ -627,7 +629,7 @@ async fn a_token_in_a_query_opens_nothing() {
     let ui = full().await;
     let token = ui.launch.bearer();
     // The old launch form, `/?token=`, is gone: it sets no cookie and sends nowhere.
-    let browser = vec![("Host".to_string(), ui.host())];
+    let browser = ui.browser();
     let old = http(ui.addr, "GET", &format!("/?token={token}"), &browser, b"").await;
     assert!(
         old.header("set-cookie").is_none(),
@@ -1217,7 +1219,7 @@ async fn the_token_never_shows_in_a_log_an_error_a_debug_or_an_answer() {
         ui.addr,
         "GET",
         &format!("/?token={token}"),
-        &[("Host".into(), ui.host())],
+        &ui.browser(),
         b"",
     )
     .await;
