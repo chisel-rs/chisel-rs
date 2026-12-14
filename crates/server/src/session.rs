@@ -1408,7 +1408,7 @@ impl ChiselHandler {
                 .unwrap_or_default();
             let offerers: Vec<(&str, &vpn::VpnPolicy)> =
                 offerers.iter().map(|(n, p)| (n.as_str(), p)).collect();
-            g.policy.split_dns(&offerers, &g.global)
+            g.policy.split_dns(&g.consumer(name), &offerers, &g.global)
         };
         let requested = serde_json::from_slice::<vpn::SetupRequest>(payload)
             .ok()

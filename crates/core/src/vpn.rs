@@ -552,27 +552,23 @@ impl VpnPolicy {
         policy::screen_host(&self.deny, global, *consumer, ip).is_ok()
     }
 
-    /// The per-suffix resolvers this client is granted (0013 §15.3, §15.4), from the identities
-    /// file: for each of `offerers` (name and policy) that a `reach` rule names, the `domains`
-    /// of its `offer` rules that are bound to `resolvers`, when this client's `reach` covers
-    /// each resolver on udp and tcp 53 and no deny stops it.
-    pub fn split_dns(&self, offerers: &[(&str, &VpnPolicy)], global: &Lists) -> Vec<SplitEntry> {
+    /// The per-suffix resolvers this client, `consumer`, is granted (0013 §15.3, §15.4), from
+    /// the identities file: for each of `offerers` (name and policy) that a `reach` rule names,
+    /// the `domains` of its `offer` rules that are bound to `resolvers`, when a hub flow to each
+    /// resolver on udp and tcp 53 would pass [`decide_reach`](Self::decide_reach), so the
+    /// grant and the flow cannot disagree.
+    pub fn split_dns(
+        &self,
+        consumer: &Consumer<'_>,
+        offerers: &[(&str, &VpnPolicy)],
+        global: &Lists,
+    ) -> Vec<SplitEntry> {
         let mut granted: Vec<SplitEntry> = Vec::new();
         for (offerer, policy) in offerers {
-            let consumer = Consumer::Identity {
-                name: offerer,
-                address: None,
-            };
-            // Reaching a resolver is a `reach` rule's call, as for any flow (0013 §6).
             let reaches = |ip: IpAddr| {
                 [Proto::Udp, Proto::Tcp].into_iter().all(|proto| {
-                    let flow = Flow {
-                        consumer,
-                        dst: SocketAddr::new(ip, 53),
-                        proto,
-                        host: None,
-                    };
-                    policy::evaluate(&self.reach, &self.deny, global, &flow).is_ok()
+                    self.decide_reach(consumer, global, offerer, SocketAddr::new(ip, 53), proto)
+                        .is_ok()
                 })
             };
             for rule in &policy.offer {
@@ -1761,9 +1757,15 @@ mod tests {
         }]}))
     }
 
+    /// `me`, the consumer of [`split`], as the global lists see it.
+    const ME: Consumer<'static> = Consumer::Identity {
+        name: "me",
+        address: None,
+    };
+
     fn split(consumer: &VpnPolicy, offerers: &[(&str, &VpnPolicy)]) -> Vec<(String, Vec<String>)> {
         consumer
-            .split_dns(offerers, &Lists::default())
+            .split_dns(&ME, offerers, &Lists::default())
             .into_iter()
             .map(|e| {
                 (
@@ -1842,14 +1844,15 @@ mod tests {
             allow: None,
             deny: vec!["192.168.1.0/24".parse().unwrap()],
         };
-        assert_eq!(me.split_dns(&[("lab", &lab)], &global), []);
+        assert_eq!(me.split_dns(&ME, &[("lab", &lab)], &global), []);
     }
 
     /// Crs-fu28, 0013 §10, §15.4: a global rule's `from` names the consumer, as for the hub
     /// flow to the resolver itself, never the offerer: a global deny that names only the
-    /// offerer leaves the resolver granted.
+    /// offerer leaves the resolver granted, one that names the consumer strips it, and so
+    /// does a global allow list that does not cover it.
     #[test]
-    fn a_global_deny_that_names_only_the_offerer_leaves_the_resolver_granted() {
+    fn the_global_lists_judge_a_split_dns_resolver_by_the_consumer() {
         let lab = offerer(&["home.lan"], &["192.168.1.1"]);
         let me = policy(serde_json::json!({"reach": [{"from": "lab", "to": "192.168.0.0/16"}]}));
         let global = Lists {
@@ -1857,9 +1860,27 @@ mod tests {
             deny: vec!["lab -> 192.168.1.0/24".parse().unwrap()],
         };
         assert_eq!(
-            me.split_dns(&[("lab", &lab)], &global).len(),
+            me.split_dns(&ME, &[("lab", &lab)], &global).len(),
             1,
             "the offerer's name stripped the consumer's resolver"
+        );
+        let global = Lists {
+            allow: None,
+            deny: vec!["me -> 192.168.1.0/24".parse().unwrap()],
+        };
+        assert_eq!(
+            me.split_dns(&ME, &[("lab", &lab)], &global),
+            [],
+            "a global deny that names the consumer strips the resolver"
+        );
+        let global = Lists {
+            allow: Some(vec!["me -> 10.0.0.0/8".parse().unwrap()]),
+            deny: vec![],
+        };
+        assert_eq!(
+            me.split_dns(&ME, &[("lab", &lab)], &global),
+            [],
+            "a global allow list that does not cover the resolver strips it"
         );
     }
 
