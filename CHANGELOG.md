@@ -8,6 +8,8 @@ This is the changelog of chisel-rs, the Rust port. The history of the upstream G
 
 - `chisel ui` serves the GUI to a browser on the same machine, on `127.0.0.1` only, and prints a launch URL whose fragment holds this run's key (`--port`, `--read-only` for a wall display, `--profiles`). The UI is a separate binary, `chisel-ui`, in every release archive beside `chisel`; `chisel ui` runs only the one beside the real `chisel`, never one on your `PATH`. The page states a strict Content Security Policy of its own, and serves only the build embedded in the binary. See `chisel help ui`. (B-565, B-566)
 
+- The node's UI has **VPN** and **Networks** screens. A saved link's VPN can be turned on and off, its mode chosen (Packets or Streams) and its routes limited. The UI's engine runs the VPN in userspace and says when it carries streams instead of packets. The node's own offered networks and your exclusions are never routed, and the screen lists each one. Networks shows what the node can reach and what it offers, a translated offer with both its ranges. The VPN settings live in the profile, off unless set (the profiles file is schema 3). (B-569, B-570)
+
 ### Fixes
 
 - Dropping a TUN's tasks (`TunTasks`) releases the device only once no read or write is still in the kernel on it, so the device can be opened again at once; before, a call in flight could keep it attached and a reopen answered busy, about once in 45.
