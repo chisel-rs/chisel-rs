@@ -44,7 +44,7 @@ pub const MAX_TOKEN_BYTES: usize = 8 * 1024;
 /// The largest joined file the node reads.
 pub const MAX_JOINED_BYTES: usize = 64 * 1024;
 /// The largest trust anchor file the node reads.
-pub const MAX_ANCHOR_BYTES: usize = 16 * 1024;
+pub const MAX_ANCHOR_BYTES: usize = super::cert::MAX_CERTIFICATE_BYTES;
 /// The joined grant's file, in the node's admin store (0015 §15).
 pub const JOINED_FILE: &str = "joined.fleet.json";
 /// The most tokens and nodes one store holds: bounds the work of every check.
@@ -363,19 +363,15 @@ impl JoinAnswer {
     }
 }
 
-/// The node's trust anchor (`--fleet-trust`): one public key line, nothing else.
+/// The node's trust anchor (`--fleet-trust`) for a token join: the admin's public key line,
+/// read as [`super::cert::read_trust`] reads every anchor. A fleet CA signs no token.
 pub fn read_anchor(text: &str) -> Result<PublicKey, String> {
-    if text.len() > MAX_ANCHOR_BYTES {
-        return Err(format!(
-            "a trust anchor is at most {MAX_ANCHOR_BYTES} bytes"
-        ));
+    match super::cert::read_trust(text)? {
+        super::cert::Trust::Key(key) => Ok(key),
+        super::cert::Trust::Ca(_) => {
+            Err("the trust anchor is a fleet CA, which signs no enrolment token".into())
+        }
     }
-    let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
-    let line = lines.next().ok_or("the trust anchor file holds no key")?;
-    if lines.next().is_some() {
-        return Err("the trust anchor file holds more than one line".into());
-    }
-    PublicKey::from_openssh(line).map_err(|e| format!("the trust anchor is not a public key: {e}"))
 }
 
 /// Why the store refused a secret (audited by its [`Refused::code`]).
