@@ -3099,13 +3099,14 @@ async fn serve_lane(exit: QuicExit, incoming: chisel_tunnel::quic::Incoming, lan
 /// datagram flow's. It goes to the channel's slot, whose policy judges what it carries as it
 /// does the channel's; without one, the lane is refused.
 async fn serve_slot_lane(exit: QuicExit, incoming: chisel_tunnel::quic::Incoming, lane: &str) {
-    let Some(to_channel) = exit.lanes.sender(lane) else {
+    let Some(room) = exit.lanes.room(lane).await else {
         return incoming.refuse("no such lane for this session").await;
     };
     let Ok(accepted) = incoming.accept_lane().await else {
         return;
     };
-    if to_channel.send(accepted).await.is_ok() {
+    // The slot's receiver may have gone while the lane was accepted; the lane goes with it.
+    if !room.send(accepted).is_closed() {
         let id = exit.id;
         if lane == vpn::PACKETS {
             debug!(

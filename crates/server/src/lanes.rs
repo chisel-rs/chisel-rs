@@ -44,6 +44,13 @@ impl<T> Lanes<T> {
         let slots = self.0.lock().unwrap();
         slots.get(name).filter(|tx| !tx.is_closed()).cloned()
     }
+
+    /// Room in the slot `name` for one lane, once it has taken the one before; `None` if the
+    /// slot is not open or closes first. Reserved before a lane is accepted, so a peer cannot
+    /// stack accepted lanes on a channel that is not taking them.
+    pub async fn room(&self, name: &str) -> Option<mpsc::OwnedPermit<T>> {
+        self.sender(name)?.reserve_owned().await.ok()
+    }
 }
 
 #[cfg(test)]
@@ -60,10 +67,15 @@ mod tests {
         let mut slot = lanes.open("flow/1".into());
         lanes.room("flow/1").await.unwrap().send(1);
         let next = tokio::time::timeout(Duration::from_millis(100), lanes.room("flow/1")).await;
-        assert!(next.is_err(), "room for a second lane while the first waits");
+        assert!(
+            next.is_err(),
+            "room for a second lane while the first waits"
+        );
         assert_eq!(slot.recv().await, Some(1));
         let next = tokio::time::timeout(Duration::from_secs(5), lanes.room("flow/1")).await;
-        next.expect("room once the slot took the first").unwrap().send(2);
+        next.expect("room once the slot took the first")
+            .unwrap()
+            .send(2);
         assert_eq!(slot.recv().await, Some(2));
     }
 
