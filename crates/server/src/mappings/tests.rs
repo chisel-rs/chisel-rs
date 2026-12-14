@@ -18,7 +18,10 @@ use crate::identities::Identities;
 use crate::identities::test_keys::*;
 use crate::identities::tests::File;
 use crate::session::Options;
-use crate::session::tests::{captured, connect_ssh, connect_ssh_with};
+use crate::session::tests::{
+    PAST_NOT_AFTER, captured, connect_in_memory_cert, connect_ssh, connect_ssh_with,
+    hour_long_cert, stepped,
+};
 
 pub(super) const DOMAIN: &str = "jlcodesource.github.io";
 
@@ -1446,4 +1449,78 @@ async fn connections_racing_a_remove_are_closed_or_refused() {
         .await
         .unwrap();
     }
+}
+
+// --- a certificate session's notAfter (decision 0006 §11.3.2, B-544) -----------------------
+
+/// alice signs in by a client certificate with this DNS SAN, and holds mappings.
+const CERT_DNS: &str = "alice.example.org";
+
+/// §11.3.2: past `notAfter` a reverse mapping drops each connection it accepts and opens no
+/// `mapping-conn@D` channel to the client, though the session's expiry timer (asleep, as
+/// after a forward clock step) has not closed it.
+#[tokio::test]
+async fn a_reverse_mapping_opens_nothing_after_not_after() {
+    let file = File::new(
+        "mappings-cert-expiry",
+        &serde_json::json!({"alice": {"certs": [{"dns": CERT_DNS}], "mappings": policy()}}),
+    );
+    let ids = file.load();
+    let (clock, step) = stepped();
+    let (log, lines) = captured();
+    let options = Options {
+        log,
+        clock,
+        ..options(&ids, Some(Arc::new(Hub::new(settings()))))
+    };
+    let mapper = Mapper::default();
+    *mapper.target.lock().unwrap() = Some(echo().await);
+    let (mut handle, _stop) =
+        connect_in_memory_cert(options, hour_long_cert(CERT_DNS), mapper.clone()).await;
+    assert!(handle.authenticate_none("").await.unwrap().success());
+    let config = br#"{"Version":"v","Remotes":null,"ChiselRsExtensions":{"V":1,"Offer":{"identity":[2],"mappings":[1]}}}"#;
+    match handle.global_request("config", config).await.unwrap() {
+        GlobalRequestReply::Success(p) => {
+            let v: serde_json::Value = serde_json::from_slice(&p).unwrap();
+            assert_eq!(v["ChiselRsExtensions"]["Accept"]["mappings"], 1, "{v}");
+        }
+        other => panic!("config refused: {other:?}"),
+    }
+    let port = free_port();
+    let remote = format!("R:127.0.0.1:{port}:localhost:3000");
+    request(
+        &handle,
+        wire::ADD,
+        serde_json::json!({"Id": "web", "Remote": remote}),
+    )
+    .await
+    .unwrap();
+    let addr = format!("127.0.0.1:{port}");
+    let before = addr.clone();
+    let _conn = tokio::task::spawn_blocking(move || round_trip(&before))
+        .await
+        .unwrap();
+    step.store(PAST_NOT_AFTER, std::sync::atomic::Ordering::Relaxed);
+    tokio::task::spawn_blocking(move || {
+        let mut conn = std::net::TcpStream::connect(addr).unwrap();
+        conn.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        assert_closed(&mut conn);
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        mapper.opened.lock().unwrap().len(),
+        1,
+        "a channel opened past notAfter"
+    );
+    assert!(!handle.is_closed());
+    assert!(
+        lines
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|l| l.contains("the client certificate has expired")),
+        "{:?}",
+        lines.lock().unwrap()
+    );
 }

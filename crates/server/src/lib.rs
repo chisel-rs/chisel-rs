@@ -32,6 +32,7 @@ mod sessions;
 mod stamp;
 mod status;
 mod throttle;
+mod to_client;
 mod users;
 mod vpn;
 

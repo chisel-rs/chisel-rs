@@ -70,7 +70,7 @@ pub struct Origin {
 /// A session's channels towards its client: `vpn-tcp@D` and `vpn-udp@D`, opened with the
 /// destination as their data (0013 §2, 0007 §2.3).
 pub struct HandleOpener {
-    pub handle: russh::server::Handle,
+    pub handle: crate::to_client::ToClient,
     /// The extension domain the session agreed.
     pub domain: String,
 }

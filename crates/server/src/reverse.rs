@@ -3,10 +3,10 @@
 use chisel_core::remote::Remote;
 use chisel_tunnel::udp::Limits;
 use russh::Disconnect;
-use russh::server;
 use std::sync::Arc;
 
 use crate::log::{debug, info};
+use crate::to_client::ToClient;
 use chisel_core::log::Logger;
 use chisel_tunnel::quic::{Duplex, Path, open_over};
 use chisel_tunnel::stats::{Traffic, Unopened, pipe_remote};
@@ -20,10 +20,13 @@ pub type QuicPath = watch::Receiver<Option<Path>>;
 /// A stream to `dest` at the client: on the attached QUIC connection when there is one, else a
 /// server-opened `chisel` channel.
 async fn open(
-    handle: &server::Handle,
+    handle: &ToClient,
     quic: &QuicPath,
     dest: &str,
 ) -> Result<Box<dyn Duplex>, chisel_tunnel::OpenFailure> {
+    handle
+        .admit(&format!("stream to {dest}"))
+        .map_err(chisel_tunnel::OpenFailure::from)?;
     let path = quic.borrow().clone();
     if let Some(opened) = open_over(path, dest).await {
         return opened.map_err(|text| chisel_tunnel::OpenFailure {
@@ -46,7 +49,7 @@ async fn open(
 /// tunnel (`session#N: tun`). Its TCP connections count on the session's `traffic`.
 pub async fn bind_reverse(
     log: Logger,
-    handle: server::Handle,
+    handle: ToClient,
     remote: Remote,
     limits: Limits,
     prefix: String,
@@ -66,6 +69,7 @@ pub async fn bind_reverse(
                 remote.local()
             );
             let _ = handle
+                .handle()
                 .disconnect(Disconnect::ByApplication, e.to_string(), String::new())
                 .await;
             return;
@@ -119,7 +123,7 @@ pub async fn bind_reverse(
 /// keeps TCP SOCKS available.
 async fn serve_udpsocks(
     log: Logger,
-    handle: server::Handle,
+    handle: ToClient,
     listener: TcpListener,
     name: String,
     quic: QuicPath,
@@ -136,7 +140,7 @@ async fn serve_udpsocks(
 /// client (`dest/udp`), which talks to the target. A bind failure closes the session like TCP.
 async fn bind_reverse_udp(
     log: Logger,
-    handle: server::Handle,
+    handle: ToClient,
     remote: Remote,
     limits: Limits,
     quic: QuicPath,
@@ -150,6 +154,7 @@ async fn bind_reverse_udp(
                 remote.local()
             );
             let _ = handle
+                .handle()
                 .disconnect(Disconnect::ByApplication, e.to_string(), String::new())
                 .await;
             return;

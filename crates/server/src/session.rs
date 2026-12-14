@@ -870,7 +870,7 @@ impl ChiselHandler {
         for remote in cfg.remotes.into_iter().filter(|r| r.reverse) {
             self.spawn(bind_reverse(
                 self.options.log.clone(),
-                handle.clone(),
+                self.to_client(handle.clone()),
                 remote,
                 self.options.udp,
                 format!("session#{id}: tun"),
@@ -926,7 +926,7 @@ impl ChiselHandler {
             crate::mappings::Link {
                 session: self.id,
                 log: self.options.log.clone(),
-                handle,
+                handle: self.to_client(handle),
                 domain,
                 dial_timeout: self.options.dial_timeout,
                 traffic: self.traffic.clone(),
@@ -1044,7 +1044,7 @@ impl ChiselHandler {
                 offer,
                 domain,
                 answer,
-                crate::ext::link(handle),
+                crate::ext::link(self.to_client(handle.clone())),
                 &self.options.log,
             )
             .await,
@@ -1228,7 +1228,7 @@ impl ChiselHandler {
         if self.offering.is_none() {
             offers.connect(&principal.name);
             let opener = crate::offer_flows::HandleOpener {
-                handle,
+                handle: self.to_client(handle),
                 domain: self.agreed.domain().unwrap_or_default().to_owned(),
             };
             self.offering = Some(OfferingSession {
@@ -1300,7 +1300,7 @@ impl ChiselHandler {
         let exit = QuicExit {
             options: self.options.clone(),
             id: self.id,
-            held: self.held(),
+            deadline: self.deadline(),
             identity: self.identity.clone(),
             user: self.user.clone(),
             conns: self.conns.clone(),
@@ -2078,20 +2078,20 @@ impl ChiselHandler {
     /// TLS handshake checked validity only once. The deadline is the certificate's own, so a
     /// trust reload does not move it; a reload that unbinds it first closes it as revoked.
     fn watch_expiry(&mut self, session: &Session) {
-        let Some(held) = self.held().filter(|h| h.peer.is_some()) else {
+        let Some(deadline) = self.deadline() else {
             return;
         };
         let (handle, log, id) = (session.handle(), self.options.log.clone(), self.id);
-        let clock = self.options.clock.clone();
         self.spawn(async move {
             loop {
-                let now = clock.now();
-                if let Some(line) = held.expired(now) {
-                    info!(log, "session#{id}: {line}");
-                    hang_up(&handle).await;
-                    return;
+                match deadline.check() {
+                    Ok(wait) => tokio::time::sleep(wait).await,
+                    Err(line) => {
+                        info!(log, "session#{id}: {line}");
+                        hang_up(&handle).await;
+                        return;
+                    }
                 }
-                tokio::time::sleep(held.until_expiry(now)).await;
             }
         });
     }
@@ -2155,8 +2155,10 @@ impl Held {
 }
 
 /// The longest the expiry timer sleeps before it reads the wall clock again: a `notAfter`
-/// years away arms no timer that long, and a clock step is noticed within it.
-const EXPIRY_RECHECK: Duration = Duration::from_secs(60);
+/// years away arms no timer that long, and a forward clock step is noticed within it. New opens
+/// check the deadline themselves, so this bounds only how long what is already open outlives
+/// `notAfter` after such a step; a wake every 10 s is one clock read per certificate session.
+const EXPIRY_RECHECK: Duration = Duration::from_secs(10);
 
 impl Held {
     /// The log line that closes the session if its certificate's `notAfter` is `now` or past;
@@ -2181,7 +2183,48 @@ impl Held {
     }
 }
 
+/// Why anything is refused a session past its certificate's `notAfter`.
+pub(crate) const CERT_EXPIRED: &str = "the client certificate has expired";
+
+/// A certificate session's `notAfter`, read against the session's clock (decision 0006 §11.3.2).
+#[derive(Clone)]
+pub(crate) struct Deadline {
+    held: Held,
+    clock: Clock,
+}
+
+impl Deadline {
+    /// The certificate's `notAfter` is now or past.
+    pub(crate) fn passed(&self) -> bool {
+        self.held.expired(self.clock.now()).is_some()
+    }
+
+    /// How long to wait before checking again, or the log line that closes the session once
+    /// `notAfter` is now or past.
+    fn check(&self) -> Result<Duration, String> {
+        let now = self.clock.now();
+        match self.held.expired(now) {
+            Some(line) => Err(line),
+            None => Ok(self.held.until_expiry(now)),
+        }
+    }
+}
+
 impl ChiselHandler {
+    /// The deadline of a session that signed in by certificate; `None` for any other.
+    fn deadline(&self) -> Option<Deadline> {
+        let held = self.held().filter(|h| h.peer.is_some())?;
+        Some(Deadline {
+            held,
+            clock: self.options.clock.clone(),
+        })
+    }
+
+    /// The session's opens towards its client, refused past its certificate's `notAfter`.
+    fn to_client(&self, handle: server::Handle) -> crate::to_client::ToClient {
+        crate::to_client::ToClient::new(handle, self.deadline(), self.options.log.clone(), self.id)
+    }
+
     /// What this session signed in with, if it has an identity.
     fn held(&self) -> Option<Held> {
         Some(Held {
@@ -2193,8 +2236,7 @@ impl ChiselHandler {
     /// The certificate this session signed in by is past its `notAfter` (decision 0006
     /// §11.3.2): it may open nothing more, though its timer may not have closed it yet.
     fn cert_expired(&self) -> bool {
-        self.held()
-            .is_some_and(|h| h.expired(self.options.clock.now()).is_some())
+        self.deadline().is_some_and(|d| d.passed())
     }
 }
 
@@ -2429,7 +2471,7 @@ impl Handler for ChiselHandler {
         if name != "ping" && self.cert_expired() {
             debug!(
                 self.options.log,
-                "session#{}: Denied {name:?} request: the client certificate has expired", self.id
+                "session#{}: Denied {name:?} request: {CERT_EXPIRED}", self.id
             );
             return Ok(GlobalRequestReply::Failure(Vec::new()));
         }
@@ -2509,7 +2551,7 @@ impl Handler for ChiselHandler {
         if self.cert_expired() {
             debug!(
                 self.options.log,
-                "session#{}: Denied {typ:?} channel: the client certificate has expired", self.id
+                "session#{}: Denied {typ:?} channel: {CERT_EXPIRED}", self.id
             );
             reply
                 .reject(ChannelOpenFailure::AdministrativelyProhibited)
@@ -2693,13 +2735,12 @@ async fn serve_quic_stream(exit: QuicExit, incoming: chisel_tunnel::quic::Incomi
     let dest = incoming.dest.clone();
     debug!(options.log, "session#{id}: QUIC stream to {dest}");
     // A stream is not a channel, so it checks the certificate's deadline itself (0006 §11.3.2).
-    let now = options.clock.now();
-    if exit.held.as_ref().is_some_and(|h| h.expired(now).is_some()) {
+    if exit.deadline.as_ref().is_some_and(Deadline::passed) {
         debug!(
             options.log,
-            "session#{id}: Denied QUIC stream to {dest}: the client certificate has expired"
+            "session#{id}: Denied QUIC stream to {dest}: {CERT_EXPIRED}"
         );
-        return incoming.refuse("the client certificate has expired").await;
+        return incoming.refuse(CERT_EXPIRED).await;
     }
     if let Some(lane) = incoming.lane_name() {
         let lane = lane.to_owned();
@@ -2771,8 +2812,8 @@ async fn serve_lane(exit: QuicExit, incoming: chisel_tunnel::quic::Incoming, lan
 struct QuicExit {
     options: Options,
     id: u32,
-    /// What the session signed in with: a certificate's `notAfter` ends its streams too.
-    held: Option<Held>,
+    /// The session's certificate deadline: its `notAfter` ends its streams too.
+    deadline: Option<Deadline>,
     identity: Option<Principal>,
     user: Option<User>,
     conns: Arc<ConnCount>,
@@ -3129,6 +3170,25 @@ pub(crate) mod tests {
         options: Options,
         ip: Option<std::net::IpAddr>,
     ) -> (client::Handle<Client>, tokio::sync::watch::Sender<bool>) {
+        connect_in_memory_origin(options, ip, None, Client).await
+    }
+
+    /// [`connect_in_memory`] for a client whose TLS layer verified `peer`, with `handler` as
+    /// the client's handler: a certificate session without the TLS (decision 0006 §11.2).
+    pub(crate) async fn connect_in_memory_cert<H: client::Handler + Send + 'static>(
+        options: Options,
+        peer: PeerCert,
+        handler: H,
+    ) -> (client::Handle<H>, tokio::sync::watch::Sender<bool>) {
+        connect_in_memory_origin(options, None, Some(peer), handler).await
+    }
+
+    async fn connect_in_memory_origin<H: client::Handler + Send + 'static>(
+        options: Options,
+        ip: Option<std::net::IpAddr>,
+        peer_cert: Option<PeerCert>,
+        handler: H,
+    ) -> (client::Handle<H>, tokio::sync::watch::Sender<bool>) {
         let key = chisel_core::keys::PrivateKey::from_seed(b"in-memory").host_key();
         let config = Arc::new(ssh_config(&key, false).unwrap());
         let (server_io, client_io) = tokio::io::duplex(64 * 1024);
@@ -3140,7 +3200,7 @@ pub(crate) mod tests {
             pending: None,
             stop,
             tls_group: None,
-            peer_cert: None,
+            peer_cert,
         };
         tokio::spawn(async move {
             let _ = session(config, server_io, options, origin).await;
@@ -3148,11 +3208,33 @@ pub(crate) mod tests {
         let ws = chisel_tunnel::ws_upgrade(client_io, "in-memory", "/", &[], 0)
             .await
             .unwrap();
-        let handle = client::connect_stream(Arc::new(client::Config::default()), ws, Client)
+        let handle = client::connect_stream(Arc::new(client::Config::default()), ws, handler)
             .await
             .unwrap();
         (handle, stop_tx)
     }
+
+    /// A certificate the TLS layer verified, with the DNS SAN `dns`, valid for another hour:
+    /// a test steps the [`stepped`] clock past it.
+    pub(crate) fn hour_long_cert(dns: &str) -> PeerCert {
+        PeerCert {
+            fingerprint: format!("SHA256:test-{dns}"),
+            spki: format!("SHA256:test-spki-{dns}"),
+            uris: Vec::new(),
+            dns: vec![dns.into()],
+            not_after: jiff::Timestamp::now() + jiff::SignedDuration::from_hours(1),
+        }
+    }
+
+    /// A clock the test steps forward, and its step in seconds.
+    pub(crate) fn stepped() -> (Clock, Arc<AtomicI64>) {
+        let step = Arc::new(AtomicI64::new(0));
+        (Clock(Some(step.clone())), step)
+    }
+
+    /// Two hours: past the hour-long certificates of the tests, and before the expiry timer,
+    /// which sleeps at most [`EXPIRY_RECHECK`], wakes.
+    pub(crate) const PAST_NOT_AFTER: i64 = 7200;
 
     /// A client that records the channels the server opens, and takes them.
     struct ChannelLog(tokio::sync::mpsc::UnboundedSender<String>);
@@ -3869,8 +3951,8 @@ pub(crate) mod tests {
             }
         }
 
-        pub(super) async fn with_key(
-            handle: &mut client::Handle<Client>,
+        pub(super) async fn with_key<H: client::Handler>(
+            handle: &mut client::Handle<H>,
             user: &str,
             key: &TestKey,
         ) -> russh::client::AuthResult {
@@ -4669,6 +4751,27 @@ pub(crate) mod tests {
             assert_eq!(key.expired(jiff::Timestamp::MAX), None);
         }
 
+        /// The timer sleeps until `notAfter` when that is near, and otherwise re-reads the
+        /// wall clock every ten seconds: after a forward clock step, what the session already
+        /// has open outlives `notAfter` by at most that.
+        #[test]
+        fn the_expiry_timer_rereads_the_clock_every_ten_seconds() {
+            let peer = hour_long_cert(DNS);
+            let held = Held {
+                principal: Principal {
+                    name: "alice".into(),
+                    fingerprint: String::new(),
+                },
+                peer: Some(peer.clone()),
+            };
+            assert_eq!(
+                held.until_expiry(jiff::Timestamp::now()),
+                Duration::from_secs(10)
+            );
+            let near = peer.not_after - jiff::SignedDuration::from_secs(3);
+            assert_eq!(held.until_expiry(near), Duration::from_secs(3));
+        }
+
         /// A certificate already past `notAfter` fails the TLS handshake, as it always did:
         /// no session starts to be closed.
         #[tokio::test]
@@ -4717,16 +4820,6 @@ pub(crate) mod tests {
                 lines.lock().unwrap()
             );
         }
-
-        /// A clock the test steps forward, and its step in seconds.
-        fn stepped() -> (Clock, Arc<AtomicI64>) {
-            let step = Arc::new(AtomicI64::new(0));
-            (Clock(Some(step.clone())), step)
-        }
-
-        /// Two hours: past the hour-long certificates below, and before the timer, which
-        /// sleeps at most a minute, wakes.
-        const PAST_NOT_AFTER: i64 = 7200;
 
         /// `"require": "any"` signed in by key over a connection whose certificate binds the
         /// same identity: the certificate is one of its factors, so the deadline holds too.
@@ -4886,6 +4979,188 @@ pub(crate) mod tests {
                 }
                 other => panic!("a QUIC stream past notAfter: {:?}", other.map(|_| ())),
             }
+        }
+
+        /// A reverse remote `R:127.0.0.1:<port>:127.0.0.1:9` offering `identity` `version`,
+        /// and the port, free when chosen.
+        fn reverse_config(version: u32) -> (Vec<u8>, u16) {
+            let local = std::net::TcpListener::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port();
+            let config = format!(
+                r#"{{"Version":"v","Remotes":[{{"LocalHost":"127.0.0.1","LocalPort":"{local}","LocalProto":"tcp","RemoteHost":"127.0.0.1","RemotePort":"9","RemoteProto":"tcp","Reverse":true}}],"ChiselRsExtensions":{{"V":1,"Offer":{{"identity":[{version}]}}}}}}"#
+            );
+            (config.into_bytes(), local)
+        }
+
+        /// §11.3.2: past `notAfter` a reverse listener the session holds drops each
+        /// connection it accepts and opens no channel to the client, though the timer (asleep,
+        /// as after a forward clock step) has not closed the session.
+        #[tokio::test]
+        async fn a_reverse_listener_opens_nothing_after_not_after() {
+            let (_f, ids) = ids("reverse-expiry", cert_only());
+            let (clock, step) = stepped();
+            let (log, lines) = captured();
+            let options = Options {
+                identities: Some(ids.clone()),
+                extensions: Some(Negotiation {
+                    capabilities: vec![chisel_core::identities::CAPABILITY],
+                    domain: None,
+                }),
+                reverse: true,
+                log,
+                clock,
+                ..Options::default()
+            };
+            let (opened_tx, mut opened) = tokio::sync::mpsc::unbounded_channel();
+            let (mut handle, _stop) =
+                connect_in_memory_cert(options, hour_long_cert(DNS), ChannelLog(opened_tx)).await;
+            assert!(handle.authenticate_none("").await.unwrap().success());
+            let (config, local) = reverse_config(2);
+            answer(handle.global_request("config", &config).await.unwrap());
+            let _before = TcpStream::connect(("127.0.0.1", local)).await.unwrap();
+            let dest = tokio::time::timeout(Duration::from_secs(5), opened.recv())
+                .await
+                .expect("a channel before notAfter");
+            assert_eq!(dest.as_deref(), Some("127.0.0.1:9"));
+            step.store(PAST_NOT_AFTER, Ordering::Relaxed);
+            let mut after = TcpStream::connect(("127.0.0.1", local)).await.unwrap();
+            let mut byte = [0u8; 1];
+            let read = tokio::time::timeout(Duration::from_secs(5), after.read(&mut byte)).await;
+            assert!(
+                matches!(read, Ok(Ok(0) | Err(_))),
+                "the connection was not dropped: {read:?}"
+            );
+            assert!(opened.try_recv().is_err(), "a channel opened past notAfter");
+            assert!(!handle.is_closed());
+            assert!(
+                lines
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|l| l.contains("the client certificate has expired")),
+                "{:?}",
+                lines.lock().unwrap()
+            );
+        }
+
+        /// A key session has no `notAfter`: however far the clock steps, its reverse listener
+        /// still opens a channel for each connection.
+        #[tokio::test]
+        async fn a_key_sessions_reverse_listener_ignores_the_clock() {
+            let (_f, ids) = ids(
+                "reverse-key",
+                serde_json::json!({"alice": {"keys": [alice().line], "remotes": ["*"]}}),
+            );
+            let (clock, step) = stepped();
+            let options = Options {
+                identities: Some(ids.clone()),
+                extensions: Some(Negotiation {
+                    capabilities: vec![chisel_core::identities::CAPABILITY],
+                    domain: None,
+                }),
+                reverse: true,
+                clock,
+                ..Options::default()
+            };
+            let (opened_tx, mut opened) = tokio::sync::mpsc::unbounded_channel();
+            let (mut handle, _stop) = connect_ssh_with(options, ChannelLog(opened_tx)).await;
+            assert!(with_key(&mut handle, "", alice()).await.success());
+            let (config, local) = reverse_config(1);
+            answer(handle.global_request("config", &config).await.unwrap());
+            step.store(PAST_NOT_AFTER, Ordering::Relaxed);
+            let _conn = TcpStream::connect(("127.0.0.1", local)).await.unwrap();
+            let dest = tokio::time::timeout(Duration::from_secs(5), opened.recv())
+                .await
+                .expect("a key session's channel");
+            assert_eq!(dest.as_deref(), Some("127.0.0.1:9"));
+        }
+
+        /// An extension that keeps the context of the session that agreed it, so a test can
+        /// open its `probe-stream` channels to the client.
+        #[cfg(feature = "ext")]
+        #[derive(Default)]
+        struct Probe(Mutex<Option<chisel_core::ext::SessionCtx>>);
+
+        #[cfg(feature = "ext")]
+        impl chisel_core::ext::Extension for Probe {
+            fn capability(&self) -> chisel_core::ext::Capability {
+                chisel_core::ext::Capability::new("probe", &[1]).with_wire_names(["probe-stream"])
+            }
+
+            fn init(&self, _: &serde_json::Value) -> Result<(), chisel_core::ext::Error> {
+                Ok(())
+            }
+
+            fn accept<'a>(
+                &'a self,
+                ctx: &'a chisel_core::ext::SessionCtx,
+                _offered: &'a [u32],
+            ) -> chisel_core::ext::BoxFuture<'a, chisel_core::ext::Decision> {
+                *self.0.lock().unwrap() = Some(ctx.clone());
+                Box::pin(async { chisel_core::ext::Decision::accept(1) })
+            }
+        }
+
+        /// §11.3.2: past `notAfter` an extension opens no channel to the client, though the
+        /// session's timer (asleep, as after a forward clock step) has not closed it.
+        #[cfg(feature = "ext")]
+        #[tokio::test]
+        async fn an_extension_opens_nothing_after_not_after() {
+            let probe = Arc::new(Probe::default());
+            let enabled: Vec<Arc<dyn chisel_core::ext::Extension>> = vec![probe.clone()];
+            let host = chisel_core::ext::Host::new(
+                &enabled,
+                Duration::from_secs(30),
+                8,
+                Duration::ZERO,
+                Options::default().log,
+            );
+            let (_f, ids) = ids("ext-expiry", cert_only());
+            let (clock, step) = stepped();
+            let (log, lines) = captured();
+            let options = Options {
+                identities: Some(ids.clone()),
+                extensions: Some(Negotiation {
+                    capabilities: vec![chisel_core::identities::CAPABILITY],
+                    domain: Some("chisel.test".into()),
+                }),
+                ext: Some(Arc::new(host)),
+                log,
+                clock,
+                ..Options::default()
+            };
+            let (opened_tx, mut opened) = tokio::sync::mpsc::unbounded_channel();
+            let (mut handle, _stop) =
+                connect_in_memory_cert(options, hour_long_cert(DNS), ChannelLog(opened_tx)).await;
+            assert!(handle.authenticate_none("").await.unwrap().success());
+            let reply = handle
+                .global_request("config", &offering(r#"{"identity":[2],"probe":[1]}"#))
+                .await
+                .unwrap();
+            assert_eq!(answer(reply)["Accept"]["probe"], 1);
+            let ctx = probe.0.lock().unwrap().clone().expect("the probe agreed");
+            let before = ctx.open_channel("probe-stream", b"").await;
+            assert!(before.is_ok(), "{:?}", before.err());
+            tokio::time::timeout(Duration::from_secs(5), opened.recv())
+                .await
+                .expect("a channel before notAfter");
+            step.store(PAST_NOT_AFTER, Ordering::Relaxed);
+            let after = ctx.open_channel("probe-stream", b"").await;
+            assert!(after.is_err(), "an extension channel opened past notAfter");
+            assert!(opened.try_recv().is_err(), "a channel opened past notAfter");
+            assert!(!handle.is_closed());
+            assert!(
+                lines
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|l| l.contains("the client certificate has expired")),
+                "{:?}",
+                lines.lock().unwrap()
+            );
         }
 
         /// A reload that unbinds the certificate before `notAfter` still closes the session at
@@ -5661,6 +5936,76 @@ pub(crate) mod tests {
                     && l.contains("alice")
                     && l.contains("lab")),
                 "{lines:#?}"
+            );
+        }
+
+        /// `lab` signs in by a client certificate with this DNS SAN, and offers 10.8.0.0/16.
+        const LAB_DNS: &str = "lab.example.org";
+
+        /// 0006 §11.3.2 (B-544): past the offering certificate session's `notAfter` the server
+        /// routes no flow into its offers: it opens no channel to it, though the session's
+        /// timer (asleep, as after a forward clock step) has not closed it.
+        #[tokio::test]
+        async fn an_offer_gets_no_flow_after_its_certificate_session_expires() {
+            let file = File::new(
+                "session-vpn-offer-expiry",
+                &serde_json::json!({
+                    "lab": {"certs": [{"dns": LAB_DNS}], "vpn": {"offer": [{"to": "10.8.0.0/16"}]}},
+                    "alice": {"keys": [alice().line], "vpn": {
+                        "allow": ["10.0.0.0/8"],
+                        "reach": [{"from": "lab", "to": "10.8.0.0/16"}]}},
+                }),
+            );
+            let ids = file.load();
+            let (clock, step) = stepped();
+            let (log, lines) = captured();
+            let lab_options = Options {
+                clock,
+                ..offer_server(&ids, log.clone())
+            };
+            let offers = lab_options.vpn_offers.clone().unwrap();
+            let (opened_tx, mut opened) = tokio::sync::mpsc::unbounded_channel();
+            let (mut lab, _lab_stop) =
+                connect_in_memory_cert(lab_options, hour_long_cert(LAB_DNS), ChannelLog(opened_tx))
+                    .await;
+            assert!(lab.authenticate_none("").await.unwrap().success());
+            let offer = r#"{"identity":[2],"vpn":[1],"vpn-offer":[1]}"#;
+            answer(
+                lab.global_request("config", &offering(offer))
+                    .await
+                    .unwrap(),
+            );
+            let body = serde_json::json!({"Offers": [{"Net": "10.8.0.0/16"}]}).to_string();
+            let reply = lab
+                .global_request(&offer_request(), body.as_bytes())
+                .await
+                .unwrap();
+            assert!(matches!(reply, GlobalRequestReply::Success(_)), "{reply:?}");
+            let (mut options, _egress) = vpn_server(&ids, log);
+            options.vpn_offers = Some(offers);
+            let (alice, _stop) = set_up(options).await;
+            let first = alice
+                .channel_open_custom(tcp_channel(), &flow("10.8.1.5:22"))
+                .await;
+            assert!(first.is_ok(), "{first:?}");
+            tokio::time::timeout(Duration::from_secs(5), opened.recv())
+                .await
+                .expect("a flow before notAfter");
+            step.store(PAST_NOT_AFTER, Ordering::Relaxed);
+            let _second = alice
+                .channel_open_custom(tcp_channel(), &flow("10.8.1.5:22"))
+                .await;
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            assert!(opened.try_recv().is_err(), "a flow opened past notAfter");
+            assert!(!lab.is_closed());
+            assert!(
+                lines
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|l| l.contains("the client certificate has expired")),
+                "{:?}",
+                lines.lock().unwrap()
             );
         }
 
