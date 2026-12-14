@@ -229,3 +229,108 @@ fn settings_reach_the_library() {
     }
     let _ = std::fs::remove_file(path);
 }
+
+/// `chisel <args>`, killed if still running after `secs`: a hang shows as a failed assertion.
+#[cfg(all(feature = "ext", unix))]
+fn chisel_within(args: &[&str], secs: u64) -> Output {
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+    let mut child = Command::new(env!("CARGO_BIN_EXE_chisel"))
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("run chisel");
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    while child.try_wait().expect("poll chisel").is_none() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let _ = child.kill();
+    child.wait_with_output().expect("collect chisel output")
+}
+
+// A settings path that is not a regular file is refused at once: a FIFO would block the
+// open for good, and with it the start (review of PR 481).
+#[cfg(all(feature = "ext", unix))]
+#[test]
+fn a_settings_path_that_is_not_a_regular_file_is_refused_without_blocking() {
+    let fifo = std::env::temp_dir().join(format!("chisel-ext-cli-{}-fifo", std::process::id()));
+    let _ = std::fs::remove_file(&fifo);
+    let made = Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .expect("run mkfifo");
+    assert!(made.success(), "mkfifo");
+    let fifo = fifo.to_string_lossy().into_owned();
+    let port = common::free_port().to_string();
+    for args in [
+        &["server", "--extended", "--extension-settings", &fifo][..],
+        &[
+            "client",
+            "--max-retry-count",
+            "0",
+            "--extended",
+            "--extension-settings",
+            &fifo,
+            "http://127.0.0.1:1",
+            &port,
+        ],
+    ] {
+        let o = chisel_within(args, 10);
+        assert_eq!(o.status.code(), Some(1), "{args:?}: {o:?}");
+        let e = err(&o);
+        assert!(
+            e.contains(&format!(
+                "flag --extension-settings {fifo:?} is not a regular file"
+            )),
+            "{args:?}: {e}"
+        );
+    }
+    let _ = std::fs::remove_file(&fifo);
+}
+
+// Every key of the settings file must be an extension name, checked before the library sees
+// it; the refusal does not quote the key, so a control character in it cannot reach the
+// terminal (review of PR 481).
+#[cfg(feature = "ext")]
+#[test]
+fn a_settings_key_that_is_not_an_extension_name_is_refused_without_quoting_it() {
+    let path = temp_file(
+        "bad-key.json",
+        "{\"ok\": {}, \"a\\u001b[31mb\": {}}".as_bytes(),
+    );
+    for (cmd, o) in both(&["--extended", "--extension-settings", &path]) {
+        assert_eq!(o.status.code(), Some(1), "{cmd}: {o:?}");
+        let e = err(&o);
+        assert!(
+            e.contains(&format!(
+                "flag --extension-settings {path:?} holds a key that is not an extension name"
+            )),
+            "{cmd}: {e}"
+        );
+        assert!(!e.contains('\u{1b}') && !e.contains("31mb"), "{cmd}: {e:?}");
+    }
+    let _ = std::fs::remove_file(path);
+}
+
+// A settings file everyone can write is warned about in its own words: it changes what the
+// extensions do, not who may connect (review of PR 481).
+#[cfg(all(feature = "ext", unix))]
+#[test]
+fn a_world_writable_settings_file_is_warned_about_in_its_own_words() {
+    use std::os::unix::fs::PermissionsExt;
+    // Not an object, so the command stops after the warnings.
+    let path = temp_file("open.json", b"[]");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o666)).unwrap();
+    let o = chisel(&["server", "--extended", "--extension-settings", &path]);
+    let e = err(&o);
+    assert!(
+        e.contains(&format!(
+            "extension settings file {path} is writable by everyone (mode 666); anyone could \
+             change what the extensions do: chmod o-w {path}"
+        )),
+        "{e}"
+    );
+    assert!(!e.contains("who may connect"), "{e}");
+    let _ = std::fs::remove_file(path);
+}

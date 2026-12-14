@@ -213,6 +213,25 @@ mod tests {
         }
     }
 
+    /// A path is shown escaped when it holds a control or format character (a bidi override,
+    /// say), so a warning cannot be made to read as something else; a plain one as it is
+    /// (review of PR 481).
+    #[test]
+    fn a_path_with_a_control_or_format_character_is_shown_escaped() {
+        let f = Temp::new("key\u{202e}txt.\u{1b}[0m", 0o644);
+        let path = f.path();
+        let shown = format!("{path:?}");
+        for warning in [
+            key_file_warning(path),
+            secret_file_warning(path, "chain file", "it can hold passwords"),
+            require_private_key(path).err(),
+        ] {
+            let warning = warning.expect("a warning");
+            assert!(warning.contains(&shown), "{warning}");
+            assert!(!warning.contains(['\u{202e}', '\u{1b}']), "{warning:?}");
+        }
+    }
+
     /// The client's `--identity` key is ours, not Go's: loose permissions are an error.
     #[test]
     fn a_client_key_open_to_group_or_others_is_refused() {
