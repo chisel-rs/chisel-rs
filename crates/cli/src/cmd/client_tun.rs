@@ -5,6 +5,7 @@
 //!
 //! [`tun_plan`]: chisel_rs::client::vpn::tun_plan
 
+use super::helper_tun::{HelperTun, helper_failed};
 use chisel_core::prefix::Prefix;
 use chisel_rs::client::Client;
 use chisel_rs::client::vpn::{PacketDevice, TunHelper, TunTasks, tun_plan};
@@ -22,12 +23,11 @@ pub(super) const CLIENT_TUN_MTU: usize = 1400;
 /// addresses and routes (the routes go when it closes), what it was given, and the tasks that
 /// carry its packets.
 pub(super) struct ClientTun<T = TunTasks> {
-    helper: TunHelper,
+    tun: HelperTun<T>,
     /// The addresses given, once the first grant gave them: the helper cannot take one back.
     addresses: Option<Vec<IpAddr>>,
     /// The routes the helper holds for the device.
     routes: Vec<Prefix>,
-    _tasks: T,
 }
 
 impl ClientTun {
@@ -43,18 +43,14 @@ impl<T> ClientTun<T> {
     /// Open the client's TUN through `helper`, and `adopt` the descriptor it hands over: the
     /// packet device, and what carries its packets for as long as the client runs.
     fn open_with(
-        mut helper: TunHelper,
+        helper: TunHelper,
         adopt: impl FnOnce(OwnedFd) -> std::io::Result<(PacketDevice, T)>,
     ) -> Result<(ClientTun<T>, PacketDevice), String> {
-        let fd = helper
-            .open_tun(CLIENT_TUN, CLIENT_TUN_MTU)
-            .map_err(helper_failed)?;
-        let (device, tasks) = adopt(fd).map_err(helper_failed)?;
+        let (tun, device) = HelperTun::open_with(helper, CLIENT_TUN, CLIENT_TUN_MTU, adopt)?;
         let tun = ClientTun {
-            helper,
+            tun,
             addresses: None,
             routes: Vec::new(),
-            _tasks: tasks,
         };
         Ok((tun, device))
     }
@@ -62,16 +58,7 @@ impl<T> ClientTun<T> {
     /// Resolves, with the client's error, once the helper's connection closes: the helper
     /// takes the device's routes with it.
     fn lost(&self) -> impl std::future::Future<Output = String> + use<T> {
-        let closed = self.helper.closed();
-        async move {
-            match closed {
-                Ok(closed) => closed.await,
-                Err(e) => {
-                    return helper_failed(format!("cannot watch the helper's connection: {e}"));
-                }
-            }
-            helper_failed("the TUN helper's connection closed, and the client's TUN with it")
-        }
+        self.tun.lost("the client's TUN went with it")
     }
 
     /// Give the device `addresses` (the first time) and exactly `routes`: the routes it no
@@ -90,7 +77,8 @@ impl<T> ClientTun<T> {
             Some(_) => {}
             None => {
                 for &addr in addresses {
-                    self.helper
+                    self.tun
+                        .helper()
                         .add_addr(CLIENT_TUN, addr)
                         .map_err(helper_failed)?;
                 }
@@ -104,14 +92,16 @@ impl<T> ClientTun<T> {
             .copied()
             .collect();
         for route in dropped {
-            self.helper
+            self.tun
+                .helper()
                 .del_route(CLIENT_TUN, route)
                 .map_err(helper_failed)?;
             self.routes.retain(|r| *r != route);
         }
         for &route in routes {
             if !self.routes.contains(&route) {
-                self.helper
+                self.tun
+                    .helper()
                     .add_route(CLIENT_TUN, route)
                     .map_err(helper_failed)?;
                 self.routes.push(route);
@@ -171,11 +161,6 @@ fn list(addresses: &[IpAddr]) -> String {
             .collect::<Vec<_>>()
             .join(", "),
     }
-}
-
-/// A `--vpn-helper` step's failure, as the client reports it.
-fn helper_failed(e: impl std::fmt::Display) -> String {
-    format!("--vpn-helper: {e}")
 }
 
 #[cfg(test)]

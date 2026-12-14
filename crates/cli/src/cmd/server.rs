@@ -806,8 +806,7 @@ const L3_TUN_MTU: usize = 1500;
 /// and rules (they go when it closes), and the tasks that carry its packets.
 #[cfg(all(feature = "vpn", target_os = "linux"))]
 pub struct L3Helper<T = chisel_rs::client::vpn::TunTasks> {
-    helper: chisel_rs::client::vpn::TunHelper,
-    _tasks: T,
+    tun: super::helper_tun::HelperTun<T>,
 }
 
 #[cfg(all(feature = "vpn", target_os = "linux"))]
@@ -827,36 +826,21 @@ impl<T> L3Helper<T> {
     /// Open the L3 device through `helper`, and `adopt` the descriptor it hands over: the
     /// packet device, and what carries its packets for as long as the server runs.
     fn open_with(
-        mut helper: chisel_rs::client::vpn::TunHelper,
+        helper: chisel_rs::client::vpn::TunHelper,
         adopt: impl FnOnce(
             std::os::fd::OwnedFd,
         ) -> std::io::Result<(chisel_rs::server::PacketDevice, T)>,
     ) -> Result<(L3Helper<T>, chisel_rs::server::PacketDevice), String> {
-        let fd = helper.open_tun(L3_TUN, L3_TUN_MTU).map_err(helper_failed)?;
-        let (device, tasks) = adopt(fd).map_err(helper_failed)?;
-        let l3 = L3Helper {
-            helper,
-            _tasks: tasks,
-        };
-        Ok((l3, device))
+        let (tun, device) =
+            super::helper_tun::HelperTun::open_with(helper, L3_TUN, L3_TUN_MTU, adopt)?;
+        Ok((L3Helper { tun }, device))
     }
 
     /// Resolves, with the server's error, once the helper's connection closes (start it after
     /// [`L3Helper::egress`]).
     fn lost(&self) -> impl std::future::Future<Output = String> + use<T> {
-        let closed = self.helper.closed();
-        async move {
-            match closed {
-                Ok(closed) => closed.await,
-                Err(e) => {
-                    return helper_failed(format!("cannot watch the helper's connection: {e}"));
-                }
-            }
-            helper_failed(
-                "the TUN helper's connection closed: stopping, since the helper no longer guards \
-                 the L3 device's forwarding",
-            )
-        }
+        self.tun
+            .lost("stopping, since the helper no longer guards the L3 device's forwarding")
     }
 
     /// Route the pool into the device and, with `--vpn-l3-nat`, have the helper forward the
@@ -866,7 +850,7 @@ impl<T> L3Helper<T> {
         pool: &chisel_core::vpn::pool::Pool,
         nat: Option<&str>,
     ) -> Result<(), String> {
-        let helper = &mut self.helper;
+        let helper = self.tun.helper();
         helper.add_route(L3_TUN, pool.v4).map_err(helper_failed)?;
         helper.add_route(L3_TUN, pool.v6).map_err(helper_failed)?;
         if let Some(oif) = nat {
@@ -877,11 +861,8 @@ impl<T> L3Helper<T> {
     }
 }
 
-/// A `--vpn-helper` step's failure, as the server reports it.
 #[cfg(all(feature = "vpn", target_os = "linux"))]
-fn helper_failed(e: impl std::fmt::Display) -> String {
-    format!("--vpn-helper: {e}")
-}
+use super::helper_tun::helper_failed;
 
 /// `--vpn-helper` needs Linux and a build with the `vpn` feature: without them there is never
 /// one.
