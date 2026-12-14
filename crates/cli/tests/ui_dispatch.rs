@@ -8,33 +8,8 @@ use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-/// A directory of its own, removed when dropped.
-struct Dir(PathBuf);
-
-impl Dir {
-    fn new(tag: &str) -> Dir {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        static N: AtomicUsize = AtomicUsize::new(0);
-        let n = N.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "chisel-ui-dispatch-{tag}-{}-{n}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        Dir(dir.canonicalize().unwrap())
-    }
-
-    fn path(&self, name: &str) -> PathBuf {
-        self.0.join(name)
-    }
-}
-
-impl Drop for Dir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
+mod common;
+use common::TempDir as Dir;
 
 /// Held while a test has an executable open for writing, and while it starts a process (until
 /// that process has exec'd, which `Command::spawn` waits for). A child forked while a file is
@@ -58,7 +33,7 @@ fn write_executable(path: &Path, write: impl FnOnce(&Path), mode: u32) {
 
 /// A copy of the `chisel` binary in `dir`, with no `chisel-ui` beside it unless a test puts one.
 fn chisel_in(dir: &Dir) -> PathBuf {
-    let copy = dir.path("chisel");
+    let copy = dir.join("chisel");
     write_executable(
         &copy,
         |to| {
@@ -115,8 +90,8 @@ fn stderr(output: &Output) -> String {
 fn the_sibling_gets_the_arguments_unchanged_and_its_exit_code_comes_back() {
     let dir = Dir::new("sibling");
     let chisel = chisel_in(&dir);
-    let record = dir.path("args");
-    fake_ui(&dir.path("chisel-ui"), &record, 7, 0o755);
+    let record = dir.join("args");
+    fake_ui(&dir.join("chisel-ui"), &record, 7, 0o755);
     let args = [
         "--port",
         "8080",
@@ -148,7 +123,7 @@ fn a_missing_sibling_says_where_to_get_it() {
     let message = stderr(&output);
     assert!(message.contains("chisel-ui"), "{message}");
     assert!(
-        message.contains(&dir.path("chisel-ui").display().to_string()),
+        message.contains(&dir.join("chisel-ui").display().to_string()),
         "names where it looked: {message}"
     );
     assert!(
@@ -162,9 +137,9 @@ fn a_chisel_ui_on_path_is_never_run() {
     let dir = Dir::new("path");
     let chisel = chisel_in(&dir);
     let planted = Dir::new("planted");
-    let record = planted.path("ran");
-    fake_ui(&planted.path("chisel-ui"), &record, 0, 0o755);
-    let output = run(&chisel, &["ui"], Some(&planted.0));
+    let record = planted.join("ran");
+    fake_ui(&planted.join("chisel-ui"), &record, 0, 0o755);
+    let output = run(&chisel, &["ui"], Some(&planted));
     assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
     assert!(!record.exists(), "the chisel-ui on PATH ran");
 }
@@ -174,10 +149,10 @@ fn a_chisel_ui_beside_a_symlink_to_chisel_is_never_run() {
     let real = Dir::new("real");
     let chisel = chisel_in(&real);
     let linked = Dir::new("linked");
-    symlink(&chisel, linked.path("chisel")).unwrap();
-    let record = linked.path("ran");
-    fake_ui(&linked.path("chisel-ui"), &record, 0, 0o755);
-    let output = run(&linked.path("chisel"), &["ui"], None);
+    symlink(&chisel, linked.join("chisel")).unwrap();
+    let record = linked.join("ran");
+    fake_ui(&linked.join("chisel-ui"), &record, 0, 0o755);
+    let output = run(&linked.join("chisel"), &["ui"], None);
     assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
     assert!(!record.exists(), "the chisel-ui beside the symlink ran");
 }
@@ -186,8 +161,8 @@ fn a_chisel_ui_beside_a_symlink_to_chisel_is_never_run() {
 fn a_sibling_that_is_not_executable_is_refused() {
     let dir = Dir::new("mode");
     let chisel = chisel_in(&dir);
-    let record = dir.path("ran");
-    fake_ui(&dir.path("chisel-ui"), &record, 0, 0o644);
+    let record = dir.join("ran");
+    fake_ui(&dir.join("chisel-ui"), &record, 0, 0o644);
     let output = run(&chisel, &["ui"], None);
     assert_eq!(output.status.code(), Some(1));
     assert!(
@@ -202,7 +177,7 @@ fn a_sibling_that_is_not_executable_is_refused() {
 fn a_sibling_that_is_a_directory_is_refused() {
     let dir = Dir::new("dir");
     let chisel = chisel_in(&dir);
-    std::fs::create_dir(dir.path("chisel-ui")).unwrap();
+    std::fs::create_dir(dir.join("chisel-ui")).unwrap();
     let output = run(&chisel, &["ui"], None);
     assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
 }
@@ -236,8 +211,8 @@ fn executables_written_and_run_in_parallel_all_run() {
             std::thread::spawn(move || {
                 let dir = Dir::new(&format!("stress-{t}"));
                 for i in 0..40 {
-                    let script = dir.path(&format!("run-{i}"));
-                    let record = dir.path(&format!("args-{i}"));
+                    let script = dir.join(format!("run-{i}"));
+                    let record = dir.join(format!("args-{i}"));
                     fake_ui(&script, &record, 3, 0o755);
                     let output = run(&script, &["x"], None);
                     assert_eq!(output.status.code(), Some(3), "{}", stderr(&output));
