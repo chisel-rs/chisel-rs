@@ -80,7 +80,7 @@ mod tests {
                 "--",
                 "-y",
             ]),
-            &<crate::Cli as clap::CommandFactory>::command(),
+            &<crate::cli::Cli as clap::CommandFactory>::command(),
         );
         assert_eq!(
             n,

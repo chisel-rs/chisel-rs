@@ -256,6 +256,9 @@ pub struct ServerArgs {
     /// --extended.
     #[arg(long)]
     pub tls_client_roots: Option<String>,
+    /// `--extension` and `--extension-settings` (decision 0016 §8).
+    #[command(flatten)]
+    pub ext: super::ext::ExtArgs,
 }
 
 impl ServerArgs {
@@ -271,6 +274,7 @@ impl ServerArgs {
     /// 0005 §1), a VPN or offer flag without what it needs, a wire-named one without a domain.
     pub fn usage_errors(&self) -> Result<(), String> {
         super::require_extended(self.extended, &self.extension_flags())
+            .and_then(|()| self.ext.usage_errors())
             .and_then(|()| self.vpn_flags_need_vpn())
             .and_then(|()| self.offer_flags_need_offer())
             .and_then(|()| self.flags_need_domain())
@@ -337,6 +341,7 @@ impl ServerArgs {
             "--tls-client-roots",
         )]));
         used.extend(self.offer_flags());
+        used.extend(given(&self.ext.flags()));
         used
     }
 
@@ -584,7 +589,7 @@ fn warn_key_deprecated(args: &ServerArgs) {
 }
 
 /// Run the server: resolve the host key, listen, and serve until SIGINT/SIGTERM.
-pub fn run(args: ServerArgs) -> Result<(), String> {
+pub fn run(args: ServerArgs, registry: &super::ext::Registry) -> Result<(), String> {
     // Like Go, --keygen runs before env fallbacks, so $CHISEL_KEY never seeds it.
     if let Some(path) = args.keygen.as_deref().filter(|p| !p.is_empty()) {
         let seed = args.key.as_deref().unwrap_or_default();
@@ -595,6 +600,7 @@ pub fn run(args: ServerArgs) -> Result<(), String> {
     let keepalive = chisel_core::duration::parse_duration(&args.keepalive)
         .map_err(|e| format!("invalid value for flag --keepalive: {e}"))?;
     let mut config = config(&args, keepalive, &|k| std::env::var(k).ok());
+    args.ext.apply(registry, &mut config)?;
     if let Some(hold) = args.offer_hold()? {
         config.vpn_offer_hold = hold;
     }

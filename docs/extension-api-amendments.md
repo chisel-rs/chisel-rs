@@ -141,3 +141,24 @@ certificate, after it. As built:
   certificate, its subject or its SANs (attacker-chosen text).
 - **Client:** a dialer builds no principal yet; the peers file (crs-0cfq) will, from pinned host keys, so a
   dialer has no certificate peer today.
+
+## A9. The CLI: what step 8 settled (crs-rzpq)
+
+- **The command line is a library module, `chisel_rs::cli`** (feature `cli`). `cli::run()` is the stock
+  `chisel`, whose `main` is now that one call; `cli::run_with(Registry)` (features `cli` and `ext`) is the same
+  command line with the binary's extensions registered. `Registry::new().register(Arc<dyn Extension>)` adds
+  one; `names()` lists them. The CLI's internals stay private: only `run`, `run_with` and `Registry` are API.
+- **The flags exist in every build**, so the help is one text and a config file means the same everywhere.
+  Without `ext` a given flag is refused at start (`flag --extension needs a chisel built with the ext
+  feature`), as `--vpn-tun-fd` is without `vpn`. Changing that to "no such flag" is a matter of `cfg`-gating the
+  flattened `ExtArgs`, at the cost of a help text per build.
+- **One `ExtArgs` for both commands** (0017): `server` and `client` flatten the same struct, which checks
+  names and paths and fills the same three config fields on either.
+- **Names are checked by the CLI as well** (a usage error, the value escaped) so a bad one never reaches the
+  library or the log; the library's own checks (unregistered, settings for an unregistered name, `init`)
+  still decide the rest.
+- **The settings file:** one JSON object keyed by extension name, at most 1 MiB (`MAX_SETTINGS_BYTES`), read
+  once at start, **not reloaded** (an extension's settings are start-time, like `init`); errors give a line and
+  column, never content. The permission warnings are the identities file's.
+- **Not built here:** an extension's own flags through the registry (0016 §8, `--vpn-l2-taps`); until then an
+  extension takes everything from its settings object. A follow-on bead.

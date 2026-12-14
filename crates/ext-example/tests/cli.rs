@@ -20,7 +20,8 @@ fn err(o: &Output) -> String {
 
 /// A file under the temp dir, unique to this test process and `name`.
 fn temp_file(name: &str, content: &str) -> String {
-    let path = std::env::temp_dir().join(format!("chisel-ext-example-{}-{name}", std::process::id()));
+    let path =
+        std::env::temp_dir().join(format!("chisel-ext-example-{}-{name}", std::process::id()));
     std::fs::write(&path, content).expect("write the temp file");
     path.to_string_lossy().into_owned()
 }
@@ -116,9 +117,6 @@ fn the_server_starts_with_the_example_enabled() {
     let _ = child.kill();
     let _ = child.wait();
     let _ = std::fs::remove_file(path);
-    assert!(
-        seen.iter().any(|l| l.contains("Listening on")),
-        "{seen:#?}"
-    );
+    assert!(seen.iter().any(|l| l.contains("Listening on")), "{seen:#?}");
     assert!(!seen.iter().any(|l| l.contains("not today")), "{seen:#?}");
 }

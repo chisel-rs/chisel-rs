@@ -38,6 +38,7 @@ fn both(flags: &[&str]) -> [(String, Output); 2] {
 }
 
 /// A file under the temp dir, unique to this test process and `name`.
+#[cfg(feature = "ext")]
 fn temp_file(name: &str, content: &[u8]) -> String {
     let path = std::env::temp_dir().join(format!("chisel-ext-cli-{}-{name}", std::process::id()));
     std::fs::write(&path, content).expect("write the temp file");
@@ -50,14 +51,19 @@ fn temp_file(name: &str, content: &[u8]) -> String {
 fn the_extension_flags_need_extended() {
     for (flags, flag) in [
         (&["--extension", "example"][..], "--extension"),
-        (&["--extension-settings", "ext.json"][..], "--extension-settings"),
+        (
+            &["--extension-settings", "ext.json"][..],
+            "--extension-settings",
+        ),
     ] {
         for (cmd, o) in both(flags) {
             assert_eq!(o.status.code(), Some(1), "{cmd} {flags:?}: {o:?}");
             assert_eq!(out(&o), "", "{cmd} {flags:?}");
             let e = err(&o);
             assert!(
-                e.ends_with(&format!("  Error:\n    flag {flag} requires --extended\n\n")),
+                e.ends_with(&format!(
+                    "  Error:\n    flag {flag} requires --extended\n\n"
+                )),
                 "{cmd} {flags:?}: {e}"
             );
         }
@@ -106,7 +112,10 @@ fn the_help_lists_the_extension_flags_and_has_a_topic() {
             .nth(1)
             .unwrap_or_else(|| panic!("{cmd}: no extensions block"));
         assert!(block.contains("--extension NAME"), "{cmd}: {block}");
-        assert!(block.contains("--extension-settings FILE"), "{cmd}: {block}");
+        assert!(
+            block.contains("--extension-settings FILE"),
+            "{cmd}: {block}"
+        );
     }
     let o = chisel(&["help", "extensions"]);
     assert!(o.status.success(), "{o:?}");
@@ -165,7 +174,10 @@ fn a_bad_settings_file_is_refused_without_quoting_it() {
     let content = "not-a-real-value-xyz";
     let cases = [
         (
-            temp_file("syntax.json", format!("{{\"example\": {content}}}").as_bytes()),
+            temp_file(
+                "syntax.json",
+                format!("{{\"example\": {content}}}").as_bytes(),
+            ),
             "is not valid JSON",
         ),
         (

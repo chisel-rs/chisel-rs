@@ -135,6 +135,9 @@ pub struct ClientArgs {
     /// until a client can be an admin target (crs-099z).
     #[arg(long)]
     pub admin_listen: Option<String>,
+    /// `--extension` and `--extension-settings` (decision 0016 §8).
+    #[command(flatten)]
+    pub ext: super::ext::ExtArgs,
 }
 
 impl ClientArgs {
@@ -142,6 +145,7 @@ impl ClientArgs {
     /// 0005 §1), a VPN flag without what it needs, or `--admin-listen`.
     pub fn usage_errors(&self) -> Result<(), String> {
         super::require_extended(self.extended, &self.extension_flags())
+            .and_then(|()| self.ext.usage_errors())
             .and_then(|()| self.vpn_flags_need_vpn_socks())
             .and_then(|()| self.admin_listen_needs_an_admin_target())
     }
@@ -166,6 +170,7 @@ impl ClientArgs {
             (self.admin_listen.is_some(), "--admin-listen"),
         ]
         .into_iter()
+        .chain(self.ext.flags())
         .filter_map(|(given, flag)| given.then_some(flag))
         .collect()
     }
@@ -299,7 +304,7 @@ fn vpn_config(args: &ClientArgs) -> Result<Option<VpnConfig>, String> {
 }
 
 /// Run the client, reconnecting per `--max-retry-count`, until SIGINT/SIGTERM.
-pub fn run(args: ClientArgs) -> Result<(), String> {
+pub fn run(args: ClientArgs, registry: &super::ext::Registry) -> Result<(), String> {
     // Go parses the durations while parsing flags, so a bad value fails first.
     let keepalive = parse_duration(&args.keepalive)
         .map_err(|e| format!("invalid value for flag --keepalive: {e}"))?;
@@ -354,6 +359,7 @@ pub fn run(args: ClientArgs) -> Result<(), String> {
     config.vpn = vpn;
     config.require_pq = args.require_pq;
     config.quic = args.quic;
+    args.ext.apply(registry, &mut config)?;
     let client = std::sync::Arc::new(Client::new(config).map_err(|e| e.to_string())?);
     // Go writes it after building the client, before connecting (main.go:356).
     if args.pid {
