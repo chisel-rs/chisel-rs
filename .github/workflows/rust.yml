@@ -3,9 +3,9 @@ name: Rust
 # toolchain checks, rustdoc, the vendored russh, the other operating systems and the real TUN
 # (`rust`, `test-build`, `test`, `doctest`, `features`, `doc`, `russh`, `os`, `tun`, Rust
 # gate); the CI build (CI gate); the semver check against crates.io (Semver gate); the TUN
-# helper under sudo (TUN helper gate); the crates.io
-# dry run (Crates gate; the publish job stays in crates.yml); and the fuzz replay with its
-# short advisory run (Fuzz gate; the weekly long run is in nightly.yml).
+# helper under sudo (TUN helper gate); the crates.io dry run (Crates gate; the publish job stays
+# in crates.yml); and the fuzz replay with its short advisory run (Fuzz gate; the weekly long run
+# is in nightly.yml).
 #
 # Each part keeps its own path filter, in a `<part>-changes` job, so the workflow always
 # starts and every gate always reports (crs-rgax). A push is filtered by the same job, from the
@@ -169,19 +169,19 @@ jobs:
           cache: false
       - name: Install Pebble
         run: scripts/install-pebble
-      # The additive `vpn` feature (smoltcp, the packet-device engine) is off above: build and
-      # test it on too (decision 0007 §8).
+      # The additive `vpn` feature (smoltcp, the packet-device engine) is off in the workspace
+      # builds of `rust`, `test-build` and `doctest`: build and test it on here (decision 0007 §8).
       - run: cargo clippy -p chisel-rs-client --all-targets --features vpn -- -D warnings
       - run: cargo test -p chisel-rs-client --features vpn
       - run: cargo clippy -p chisel-rs --all-targets --features vpn -- -D warnings
       - run: cargo test -p chisel-rs --features vpn --test tun_fd
-      # The additive, experimental `ext` feature (decision 0016) is off above: build and test it on too.
+      # The additive, experimental `ext` feature (decision 0016), off in those builds too.
       - run: cargo clippy -p chisel-rs --all-targets --features ext -- -D warnings
       - run: cargo test -p chisel-rs --features ext
       - run: cargo clippy -p chisel-rs-core -p chisel-rs-server -p chisel-rs-client -p chisel-rs-ext-example --all-targets --features chisel-rs-ext-example/ext -- -D warnings
       - run: cargo test -p chisel-rs-core -p chisel-rs-server -p chisel-rs-client -p chisel-rs-ext-example --features chisel-rs-ext-example/ext
-      # The app's opt-in `ui` feature (the node-served UI's guarded transport, crs-9ukk) is off
-      # above: build and test it on too.
+      # The app's opt-in `ui` feature (the node-served UI's guarded transport, crs-9ukk), off
+      # in those builds too.
       - run: cargo clippy -p chisel-rs-app --all-targets --features ui -- -D warnings
       - run: cargo test -p chisel-rs-app --features ui
       # The embedding example (decision 0004) must keep running, not just compiling.
