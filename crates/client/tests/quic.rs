@@ -407,7 +407,9 @@ async fn a_forward_port_taken_before_the_client_binds_it_is_tried_again() {
     let target = udp_echo().await;
     let held = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
     let taken = held.local_addr().unwrap().port();
-    let mut ports = [taken].into_iter().chain(std::iter::repeat_with(free_udp_port));
+    let mut ports = [taken]
+        .into_iter()
+        .chain(std::iter::repeat_with(free_udp_port));
     let to = format!("127.0.0.1:{target}/udp");
     let (p, local) = forwarded_on(|| ports.next().unwrap(), &to, Setup::default()).await;
     assert_ne!(local, taken);
@@ -567,37 +569,58 @@ async fn a_server_without_socks_refuses_an_association_over_quic_as_over_ssh() {
     );
 }
 
-/// A connected pair with `--reverse` and one `R:` remote listening on the server at `local`.
-/// A pair whose client has the reverse remote `R:127.0.0.1:<local>:<to>`, and its `local`: a
-/// port from `pick`, and another if the server finds it taken when it binds it (crs-gna0).
-async fn reversed_on(mut pick: impl FnMut() -> u16, to: &str, setup: Setup) -> (Pair, u16) {
+/// The pair `setup_for(port)` gives, with `port` from `pick`, and the port: another one if the
+/// client stopped because the port was taken before it or the server bound it (by a parallel
+/// test's socket, say: `free_port` and its kin release what they pick). Any other stop fails,
+/// with both ends' word on it (crs-gna0).
+async fn connected_on(
+    mut pick: impl FnMut() -> u16,
+    setup_for: impl Fn(u16) -> Setup,
+) -> (Pair, u16) {
     const TRIES: usize = 5;
     for _ in 0..TRIES {
-        let local = pick();
-        let (pair, ready) = started(Setup {
-            reverse: true,
-            remotes: vec![format!("R:127.0.0.1:{local}:{to}")],
-            ..setup.clone()
-        })
-        .await;
+        let port = pick();
+        let (pair, ready) = started(setup_for(port)).await;
         if ready {
-            return (pair, local);
+            return (pair, port);
         }
-        // The server finds the port taken when it checks the config (Go's text), or when it
-        // binds the port just after.
-        let taken = [
-            format!("Server cannot listen on R:127.0.0.1:{local}=>"),
-            format!("reverse listen on 127.0.0.1:{local} failed"),
-        ];
+        // The client finds a forward remote's port taken when it binds its listener (its one
+        // remote, so the error needn't name the port); the server, a reverse remote's when it
+        // checks the config (Go's text) or binds it after.
+        let stopped = pair.client.wait().await.err().map(|e| e.to_string());
+        let stopped = stopped.unwrap_or_default();
         let log = pair.server_log.lock().unwrap().clone();
-        assert!(
-            taken
-                .iter()
-                .any(|t| log.iter().any(|l| l.contains(t.as_str()))),
-            "the client stopped: {log:?}"
-        );
+        let taken = stopped.contains("Address already in use")
+            || [
+                format!("Server cannot listen on R:127.0.0.1:{port}=>"),
+                format!("reverse listen on 127.0.0.1:{port} failed"),
+            ]
+            .iter()
+            .any(|t| log.iter().any(|l| l.contains(t.as_str())));
+        assert!(taken, "the client stopped: {stopped}; server: {log:?}");
     }
-    panic!("every one of {TRIES} reverse ports was taken");
+    panic!("every one of {TRIES} ports was taken");
+}
+
+/// A pair whose client has the reverse remote `R:127.0.0.1:<local>:<to>`, and its `local`,
+/// from `pick` ([`connected_on`]).
+async fn reversed_on(pick: impl FnMut() -> u16, to: &str, setup: Setup) -> (Pair, u16) {
+    let setup_for = |local| Setup {
+        reverse: true,
+        remotes: vec![format!("R:127.0.0.1:{local}:{to}")],
+        ..setup.clone()
+    };
+    connected_on(pick, setup_for).await
+}
+
+/// A pair whose client has the forward remote `127.0.0.1:<local>:<to>`, and its `local`, from
+/// `pick` ([`connected_on`]).
+async fn forwarded_on(pick: impl FnMut() -> u16, to: &str, setup: Setup) -> (Pair, u16) {
+    let setup_for = |local| Setup {
+        remotes: vec![format!("127.0.0.1:{local}:{to}")],
+        ..setup.clone()
+    };
+    connected_on(pick, setup_for).await
 }
 
 /// [`reversed_on`] a free TCP port.
