@@ -1316,7 +1316,7 @@ async fn release_show_and_prove_answer_what_a_node_was_told() {
     assert!(reply.ok, "{reply:?}");
     let bytes = super::release::part_bytes(reply.result.as_ref().unwrap()).unwrap();
     let part = chisel_core::fleet::release::Part::parse(&bytes, 1 << 20).unwrap();
-    chisel_core::fleet::releases::check_proof(&part, DOMAIN, &[print(&a)]).unwrap();
+    chisel_core::fleet::releases::check_proof(&part, DOMAIN, &[print(&a)], &fp(1)).unwrap();
     let text = String::from_utf8(bytes).unwrap();
     for other in [0u8, 2, 3, 10] {
         assert!(

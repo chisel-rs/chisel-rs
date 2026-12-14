@@ -150,7 +150,7 @@ async fn a_50000_node_release_is_built_signed_kept_and_proved_within_budget() {
     assert_eq!(read.header.signatures.len(), 1, "one signature");
     phase("archive read", &mut at);
     let part = read.prove(&model, &id(4242)).unwrap();
-    check_proof(&part, "chisel.test", &[print(&admin)]).unwrap();
+    check_proof(&part, "chisel.test", &[print(&admin)], &id(4242)).unwrap();
     assert_eq!(part.proof.len(), 16, "16 hashes for 50 001 nodes");
     phase("prove", &mut at);
 

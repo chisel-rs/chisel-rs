@@ -474,15 +474,17 @@ async fn the_archive_answers_what_a_node_was_told_and_proves_it_alone() {
     }
     let shown = Part::parse(bytes.as_bytes(), 1 << 20).unwrap();
     assert_eq!(
-        check_proof(&shown, DOMAIN, &[print(&a)]).unwrap(),
+        check_proof(&shown, DOMAIN, &[print(&a)], &id(2)).unwrap(),
         vec![print(&a)]
     );
 
     // Another node's view under this proof, or a key nobody trusts, proves nothing.
     let mut wrong = shown.clone();
     wrong.own.as_mut().unwrap().view = read.prove(&model, &id(3)).unwrap().own.unwrap().view;
-    assert!(check_proof(&wrong, DOMAIN, &[print(&a)]).is_err());
-    assert!(check_proof(&shown, DOMAIN, &[print(&key())]).is_err());
+    assert!(check_proof(&wrong, DOMAIN, &[print(&a)], &id(2)).is_err());
+    assert!(check_proof(&shown, DOMAIN, &[print(&key())], &id(2)).is_err());
+    // A valid proof of node 2 proves nothing about node 3.
+    assert!(check_proof(&shown, DOMAIN, &[print(&a)], &id(3)).is_err());
 
     // A model at another revision is not what the node was told.
     let mut moved = files.clone();
@@ -591,4 +593,250 @@ async fn signers_in_the_model_are_checked() {
     );
     let refused = Model::from_files(&bytes(&files), &Bounds::default()).unwrap_err();
     assert!(refused.contains("approvals"), "{refused}");
+}
+
+/// Release `files` on `base` as release `n`, planned for `planned`, signed by `signers`, and kept.
+async fn release(
+    archive: &Archive,
+    files: &BTreeMap<String, Value>,
+    n: u64,
+    planned: &[&PrivateKey],
+    signers: &[&PrivateKey],
+) -> Record {
+    let model = model(files);
+    let base = archive.base().unwrap();
+    let mut record = build(&model, base.as_ref(), n, &options(usize::MAX, planned)).unwrap();
+    for k in signers {
+        sign(
+            &mut record,
+            &model,
+            base.as_ref(),
+            usize::MAX,
+            &KeySigner::new((*k).clone()),
+            DOMAIN,
+        )
+        .await
+        .unwrap();
+    }
+    archive.write(&record).unwrap();
+    record
+}
+
+#[tokio::test]
+async fn a_partly_approved_release_is_not_a_base() {
+    // Review of PR 462: A builds R2 changing X (which needs two approvals) and signs it alone,
+    // then builds R3 with a small change to Y. Were R2 the base, X would look unchanged in R3,
+    // and B's signature on R3 would complete X's change without B ever seeing it.
+    let (a, b) = (key(), key());
+    let mut files = files(4, &print(&a), &print(&b));
+    let both = json!({"signers": [print(&a), print(&b)], "approvals": 2});
+    files.insert("groups/site/a.json".into(), both);
+    files.insert("groups/site/b.json".into(), json!({"signers": [print(&a)]}));
+    files.insert("groups/core.json".into(), json!({"signers": [print(&a)]}));
+    let dir = Scratch::new("releases-partial");
+    let archive = Archive::open(&dir.0);
+    release(&archive, &files, 1, &[&a, &b], &[&a, &b]).await;
+
+    change(&mut files, 0, 1); // X = n0, in site/a
+    release(&archive, &files, 2, &[&a, &b], &[&a]).await;
+    assert_eq!(
+        archive.base().unwrap().unwrap().header.release,
+        1,
+        "R2 lacks X's approvals"
+    );
+
+    change(&mut files, 1, 2); // Y = n1, in site/b
+    let next = model(&files);
+    let base = archive.base().unwrap();
+    let mut record = build(&next, base.as_ref(), 3, &options(usize::MAX, &[&a, &b])).unwrap();
+    let summary = sign(
+        &mut record,
+        &next,
+        base.as_ref(),
+        usize::MAX,
+        &KeySigner::new(b.clone()),
+        DOMAIN,
+    )
+    .await
+    .unwrap();
+    assert!(
+        summary.changed.contains(&"n0".to_owned()),
+        "{:?}",
+        summary.changed
+    );
+    assert!(
+        summary
+            .waiting
+            .iter()
+            .any(|w| w.node == "n0" && w.have == 1 && w.need == 2),
+        "{:?}",
+        summary.waiting
+    );
+    // And the guard counts it: one change confirmed is too few.
+    let refused = build(&next, base.as_ref(), 3, &options(1, &[&a, &b]));
+    assert!(matches!(refused, Err(Error::TooWide { .. })), "{refused:?}");
+}
+
+#[tokio::test]
+async fn a_change_to_who_signs_needs_the_signers_it_replaces() {
+    let (a, b) = (key(), key());
+    let mut files = files(4, &print(&a), &print(&b));
+    let dir = Scratch::new("releases-authority");
+    let archive = Archive::open(&dir.0);
+    release(&archive, &files, 1, &[&a, &b], &[&a, &b]).await;
+
+    // A adds their own key to site/b, which only b signed for, in the same change as n1's.
+    files.insert(
+        "groups/site/b.json".into(),
+        json!({"signers": [print(&a), print(&b)]}),
+    );
+    change(&mut files, 1, 1);
+    let next = model(&files);
+    let base = archive.base().unwrap();
+    let refused = build(&next, base.as_ref(), 2, &options(usize::MAX, &[&a]));
+    match refused {
+        Err(Error::Unsignable { node, why }) => {
+            assert_eq!(node, "n1");
+            assert!(why.contains("signers"), "{why}");
+        }
+        other => panic!("expected Unsignable, got {other:?}"),
+    }
+    // Every node of site/b changes hands, view or not, and the summary says so.
+    let mut record = build(&next, base.as_ref(), 2, &options(usize::MAX, &[&a, &b])).unwrap();
+    let summary = sign(
+        &mut record,
+        &next,
+        base.as_ref(),
+        usize::MAX,
+        &KeySigner::new(a.clone()),
+        DOMAIN,
+    )
+    .await
+    .unwrap();
+    assert_eq!(summary.authority, vec!["n1", "n3"], "{summary:?}");
+    assert!(
+        summary.waiting.iter().any(|w| w.node == "n3"),
+        "{:?}",
+        summary.waiting
+    );
+    let summary = sign(
+        &mut record,
+        &next,
+        base.as_ref(),
+        usize::MAX,
+        &KeySigner::new(b.clone()),
+        DOMAIN,
+    )
+    .await
+    .unwrap();
+    assert!(summary.waiting.is_empty(), "{:?}", summary.waiting);
+
+    // Lowering approvals needs the approvals it lowers.
+    archive.write(&record).unwrap();
+    let mut files = files.clone();
+    files.insert(
+        "groups/site/a.json".into(),
+        json!({"signers": [print(&a), print(&b)], "approvals": 2}),
+    );
+    let raised = model(&files);
+    let base = archive.base().unwrap();
+    let mut r3 = build(&raised, base.as_ref(), 3, &options(usize::MAX, &[&a, &b])).unwrap();
+    for k in [&a, &b] {
+        sign(
+            &mut r3,
+            &raised,
+            base.as_ref(),
+            usize::MAX,
+            &KeySigner::new(k.clone()),
+            DOMAIN,
+        )
+        .await
+        .unwrap();
+    }
+    archive.write(&r3).unwrap();
+    files.insert(
+        "groups/site/a.json".into(),
+        json!({"signers": [print(&a), print(&b)]}),
+    );
+    let lowered = model(&files);
+    let base = archive.base().unwrap();
+    let refused = build(&lowered, base.as_ref(), 4, &options(usize::MAX, &[&a]));
+    assert!(
+        matches!(refused, Err(Error::Unsignable { .. })),
+        "{refused:?}"
+    );
+}
+
+#[tokio::test]
+async fn two_signers_at_once_lose_no_signature() {
+    let (a, b) = (key(), key());
+    let files = files(4, &print(&a), &print(&b));
+    let model = model(&files);
+    let dir = Scratch::new("releases-race");
+    let archive = Archive::open(&dir.0);
+    let record = build(&model, None, 1, &options(usize::MAX, &[&a, &b])).unwrap();
+    archive.write(&record).unwrap();
+
+    // Both read the release before either writes.
+    let (mut first, mut second) = (archive.read(1).unwrap(), archive.read(1).unwrap());
+    sign(
+        &mut first,
+        &model,
+        None,
+        usize::MAX,
+        &KeySigner::new(a.clone()),
+        DOMAIN,
+    )
+    .await
+    .unwrap();
+    sign(
+        &mut second,
+        &model,
+        None,
+        usize::MAX,
+        &KeySigner::new(b.clone()),
+        DOMAIN,
+    )
+    .await
+    .unwrap();
+    archive.write(&first).unwrap();
+    let refused = archive.write(&second);
+    match refused {
+        Err(Error::Archive(why)) => assert!(why.contains("read it again"), "{why}"),
+        other => panic!("expected the second write refused, got {other:?}"),
+    }
+    assert_eq!(archive.read(1).unwrap().signed(), vec![print(&a)]);
+
+    // Signed again on what is kept, both stay.
+    let mut again = archive.read(1).unwrap();
+    sign(
+        &mut again,
+        &model,
+        None,
+        usize::MAX,
+        &KeySigner::new(b.clone()),
+        DOMAIN,
+    )
+    .await
+    .unwrap();
+    archive.write(&again).unwrap();
+    assert_eq!(archive.read(1).unwrap().signed().len(), 2);
+
+    // Nothing but signatures may change in a kept release: not its base, nor what it removes.
+    let mut moved = archive.read(1).unwrap();
+    moved.removed = vec![id(9)];
+    assert!(archive.write(&moved).is_err(), "another removed list");
+}
+
+#[test]
+fn the_archive_takes_one_writer_at_a_time() {
+    let dir = Scratch::new("releases-lock");
+    let archive = Archive::open(&dir.0);
+    let held = archive.lock().unwrap();
+    assert!(
+        archive.try_lock().unwrap().is_none(),
+        "a second writer waits"
+    );
+    drop(held);
+    assert!(archive.try_lock().unwrap().is_some());
 }
