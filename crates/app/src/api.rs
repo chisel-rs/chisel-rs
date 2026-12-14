@@ -19,6 +19,7 @@
 mod fleet;
 mod node;
 mod profiles;
+mod vpn;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -40,6 +41,7 @@ pub use profiles::{
     ExportReply, ImportReply, Keep, ProfileDeleted, ProfileEntry, ProfilesReply, SecretRef,
     SecretState, SecretText,
 };
+pub use vpn::{SkipReason, SkippedRoute};
 
 /// The version this crate writes.
 pub const VERSION: u32 = 1;

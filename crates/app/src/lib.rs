@@ -15,3 +15,5 @@ pub mod secrets;
 pub mod typescript;
 #[cfg(feature = "ui")]
 pub mod ui;
+#[cfg(feature = "engine")]
+pub mod vpn;
