@@ -406,7 +406,12 @@ v: number,
 /**
  * Chosen by the caller, and echoed in the response.
  */
-id: number, } & ({ "cmd": "hello" } | { "cmd": "status.get" } | { "cmd": "mappings.list" } | { "cmd": "sessions.list" } | { "cmd": "watch", fleets: Array<string>, } | { "cmd": "fleets.list" } | { "cmd": "nodes.list", fleet: string, } | { "cmd": "node.get", fleet: string, node: string, } | { "cmd": "releases.list", fleet: string, } | { "cmd": "release.get", fleet: string, release: number, } | { "cmd": "rollout.get", fleet: string, release: number, } | { "cmd": "rollout.pause", fleet: string, release: number, } | { "cmd": "rollout.resume", fleet: string, release: number, } | { "cmd": "halt.request", fleet: string, release: number, action: HaltAction, } | { "cmd": "profiles.list" } | { "cmd": "profile.save", profile: Profile, } | { "cmd": "profile.delete", profile: string, } | { "cmd": "profile.import", profile: string, name: string, config: string, } | { "cmd": "profile.export", profile: string, } | { "cmd": "profile.pin", profile: string, fingerprint: string, } | { "cmd": "secret.set", profile: string, secret: SecretRef, value: string, keep: Keep, } | { "cmd": "secret.forget", profile: string, secret: SecretRef, } | { "cmd": "link.connect", profile: string, } | { "cmd": "link.disconnect" });
+id: number, } & ({ "cmd": "hello" } | { "cmd": "status.get" } | { "cmd": "mappings.list" } | { "cmd": "sessions.list" } | { "cmd": "watch", fleets: Array<string>, } | { "cmd": "fleets.list" } | { "cmd": "nodes.list", fleet: string, } | { "cmd": "node.get", fleet: string, node: string, } | { "cmd": "releases.list", fleet: string, } | { "cmd": "release.get", fleet: string, release: number, } | { "cmd": "rollout.get", fleet: string, release: number, } | { "cmd": "rollout.pause", fleet: string, release: number, } | { "cmd": "rollout.resume", fleet: string, release: number, } | { "cmd": "halt.request", fleet: string, release: number, action: HaltAction, } | { "cmd": "profiles.list" } | { "cmd": "profile.save", profile: Profile, } | { "cmd": "profile.delete", profile: string, } | { "cmd": "profile.import", profile: string, name: string, config: string, } | { "cmd": "profile.export", profile: string, } | { "cmd": "profile.pin", profile: string, fingerprint: string, 
+/**
+ * The user checked this key another way (out of band): it may differ from the one
+ * the server last presented.
+ */
+verified?: boolean, } | { "cmd": "secret.set", profile: string, secret: SecretRef, value: string, keep: Keep, } | { "cmd": "secret.forget", profile: string, secret: SecretRef, } | { "cmd": "link.connect", profile: string, } | { "cmd": "link.disconnect" });
 
 /**
  * A response: the request's `id`, and `{"ok": …}` or `{"error": …}`.

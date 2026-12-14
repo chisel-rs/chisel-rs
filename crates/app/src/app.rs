@@ -13,6 +13,7 @@ use crate::api::{
 use crate::engine::{Engine, EngineError};
 use crate::profile::{
     ImportError, Profile, ProfileError, Profiles, SecretId, export_node_config, import_node_config,
+    is_sha256_fingerprint,
 };
 use crate::secrets::{SecretError, Secrets};
 
@@ -103,10 +104,15 @@ impl App {
                 })
             }
             Command::ProfileSave { profile } => {
-                let old = self.change(|file| {
+                let mut profile = *profile;
+                let (old, new_server) = self.change(|file| {
                     let old = file.get(&profile.id).cloned();
-                    file.upsert((*profile).clone())
-                        .map(|()| old)
+                    let new_server = match &old {
+                        Some(old) => retrust(old, &mut profile)?,
+                        None => false,
+                    };
+                    file.upsert(profile.clone())
+                        .map(|()| (old, new_server))
                         .map_err(Into::into)
                 })?;
                 // Secrets the profile no longer refers to go with the reference.
@@ -115,8 +121,17 @@ impl App {
                         let _ = self.secrets.forget(&id);
                     }
                 }
-                self.reapply(&profile).await;
-                Reply::ProfileSave(Box::new(self.entry(*profile)))
+                if new_server {
+                    // Another server is trusted with nothing yet: the link and every secret
+                    // typed for the old one go, and nothing reconnects until it is pinned.
+                    if self.engine.connected_profile().as_deref() == Some(profile.id.as_str()) {
+                        self.engine.disconnect().await;
+                    }
+                    drop(self.secrets.take_session(&profile));
+                } else {
+                    self.reapply(&profile).await;
+                }
+                Reply::ProfileSave(Box::new(self.entry(profile)))
             }
             Command::ProfileDelete { profile } => {
                 let removed = self.change(|file| {
@@ -168,8 +183,23 @@ impl App {
             Command::ProfilePin {
                 profile,
                 fingerprint,
+                verified,
             } => {
                 let mut pinned = self.profile(&profile)?;
+                if !is_sha256_fingerprint(&fingerprint) {
+                    return Err(refuse(
+                        ErrorCode::BadRequest,
+                        "a fingerprint is a key's SHA-256 in base64, as the server prints it",
+                    ));
+                }
+                let presented = self.engine.presented(&profile);
+                if presented.as_deref() != Some(fingerprint.as_str()) && verified != Some(true) {
+                    return Err(refuse(
+                        ErrorCode::BadRequest,
+                        "that is not the key the server presented: connect to see it, or pin \
+                         one you verified another way with verified",
+                    ));
+                }
                 pinned.fingerprint = fingerprint;
                 self.change(|file| file.upsert(pinned.clone()).map_err(Into::into))?;
                 self.reapply(&pinned).await;
@@ -195,6 +225,15 @@ impl App {
             }
             Command::LinkConnect { profile } => {
                 let found = self.profile(&profile)?;
+                if found.fingerprint.is_empty() {
+                    // Unpinned: the link only learns the server's key, for the user to confirm,
+                    // and needs no secret, since it sends none.
+                    self.engine
+                        .connect(&found, &[])
+                        .await
+                        .map_err(engine_refusal)?;
+                    return Ok(Reply::LinkConnect(self.engine.status()));
+                }
                 let secrets = self.secrets.resolve(&found).map_err(|missing| {
                     ApiError::secret_required(
                         missing
@@ -320,6 +359,29 @@ impl Changed {
             Changed::Refused(r) => r,
         }
     }
+}
+
+/// Checks a save of `old` as `new` against its trust: the pin changes only through
+/// `profile.pin`, and a new server drops it. Whether the server changed.
+fn retrust(old: &Profile, new: &mut Profile) -> Result<bool, Changed> {
+    if new.server != old.server {
+        if !new.fingerprint.is_empty() && new.fingerprint != old.fingerprint {
+            return Err(pin_through_pin());
+        }
+        new.fingerprint.clear();
+        return Ok(true);
+    }
+    if new.fingerprint != old.fingerprint {
+        return Err(pin_through_pin());
+    }
+    Ok(false)
+}
+
+fn pin_through_pin() -> Changed {
+    Changed::Refused(refuse(
+        ErrorCode::BadRequest,
+        "a profile's pin changes only through profile.pin",
+    ))
 }
 
 fn not_found(profile: &str) -> Refusal {

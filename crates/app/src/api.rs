@@ -134,6 +134,11 @@ pub enum Command {
     ProfilePin {
         profile: String,
         fingerprint: String,
+        /// The user checked this key another way (out of band): it may differ from the one
+        /// the server last presented.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        verified: Option<bool>,
     },
     /// Sets one of a profile's secrets, kept in the keychain or for the session. Write only.
     #[serde(rename = "secret.set")]

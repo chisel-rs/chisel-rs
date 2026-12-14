@@ -20,7 +20,7 @@ mod store;
 #[cfg(feature = "engine")]
 pub use node_config::{ImportError, Imported, export_node_config, import_node_config};
 #[cfg(feature = "engine")]
-pub use rules::ProfileError;
+pub use rules::{ProfileError, is_sha256_fingerprint};
 #[cfg(feature = "engine")]
 pub use store::Profiles;
 

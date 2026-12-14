@@ -119,6 +119,8 @@ struct Inner {
     link: Mutex<Option<Arc<Link>>>,
     /// The client's status once its link is gone.
     last_client: Mutex<Option<ClientStatus>>,
+    /// The last host key a server presented that was not taken: the profile and the key.
+    presented: Mutex<Option<(String, String)>>,
     served: Mutex<Option<Arc<Served>>>,
 }
 
@@ -130,6 +132,8 @@ struct Link {
     refused: Mutex<Option<String>>,
     /// The secrets it was started with, to reconnect with; wiped when it ends.
     secrets: Mutex<Vec<(SecretId, Secret)>>,
+    /// It only learns an unpinned server's key, and stops.
+    probe: bool,
     watcher: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -148,6 +152,7 @@ impl Engine {
             events,
             link: Mutex::new(None),
             last_client: Mutex::new(None),
+            presented: Mutex::new(None),
             served: Mutex::new(None),
         });
         let sampler = tokio::spawn(sample(Arc::downgrade(&inner), options.sample_every));
@@ -168,9 +173,15 @@ impl Engine {
         profile: &Profile,
         secrets: &[(SecretId, Secret)],
     ) -> Result<(), EngineError> {
-        let config = profile
-            .to_client_config(secrets)
-            .map_err(EngineError::Profile)?;
+        // Unpinned, the link only learns the server's key: nothing is sent past it.
+        let probe = profile.fingerprint.is_empty();
+        let secrets = if probe { &[][..] } else { secrets };
+        let config = if probe {
+            profile.to_probe_config()
+        } else {
+            profile.to_client_config(secrets)
+        }
+        .map_err(EngineError::Profile)?;
         self.disconnect().await;
         let client = client::Client::new(config).map_err(|e| EngineError::Client(e.to_string()))?;
         // Subscribed before the start, so no status is missed.
@@ -184,6 +195,7 @@ impl Engine {
             client,
             refused: Mutex::new(None),
             secrets: Mutex::new(secrets.to_vec()),
+            probe,
             watcher: Mutex::new(None),
         });
         let watcher = tokio::spawn(watch_link(
@@ -244,6 +256,16 @@ impl Engine {
             Some(l) if l.profile.id == profile => l.secrets.lock().unwrap().clone(),
             _ => Vec::new(),
         }
+    }
+
+    /// The last key the server of `profile` presented that was not taken (a probe's, or one
+    /// that did not match the pin): the one a user may confirm and pin.
+    pub fn presented(&self, profile: &str) -> Option<String> {
+        let presented = self.inner.presented.lock().unwrap();
+        presented
+            .as_ref()
+            .filter(|(p, _)| p == profile)
+            .map(|(_, key)| key.clone())
     }
 
     /// The id of the profile whose link is up or being tried.
@@ -392,10 +414,9 @@ impl Inner {
     }
 }
 
-/// Follows a link's status: sends each change, stops the link at a refused host key, and
-/// shows an unpinned server's key once.
+/// Follows a link's status: sends each change, and stops the link at a host key it did not
+/// take, sending it as `fingerprint.unpinned` (a probe) or `fingerprint.mismatch`.
 async fn watch_link(weak: Weak<Inner>, link: Arc<Link>, mut changes: client::StatusChanges) {
-    let mut shown = false;
     while let Some(status) = changes.next().await {
         let Some(inner) = weak.upgrade() else { return };
         let key = link.client.host_key();
@@ -410,19 +431,27 @@ async fn watch_link(weak: Weak<Inner>, link: Arc<Link>, mut changes: client::Sta
             (client::Status::Retrying { .. } | client::Status::Stopped { .. }, Some(key))
                 if !key.accepted && link.refused.lock().unwrap().is_none() =>
             {
-                let why = format!(
-                    "the server presented fingerprint {}, not the pinned {}: refused",
-                    key.fingerprint, link.profile.fingerprint
-                );
+                let why = if link.probe {
+                    format!(
+                        "the server's fingerprint {} is not pinned: confirm it and pin it to connect",
+                        key.fingerprint
+                    )
+                } else {
+                    format!(
+                        "the server presented fingerprint {}, not the pinned {}: refused",
+                        key.fingerprint, link.profile.fingerprint
+                    )
+                };
                 *link.refused.lock().unwrap() = Some(why);
                 link.client.close();
-                inner.emit(EventKind::FingerprintMismatch(fingerprint(key.fingerprint)));
-            }
-            (client::Status::Connected { .. }, Some(key))
-                if link.profile.fingerprint.is_empty() && !shown =>
-            {
-                shown = true;
-                inner.emit(EventKind::FingerprintUnpinned(fingerprint(key.fingerprint)));
+                *inner.presented.lock().unwrap() =
+                    Some((link.profile.id.clone(), key.fingerprint.clone()));
+                let event = fingerprint(key.fingerprint);
+                inner.emit(if link.probe {
+                    EventKind::FingerprintUnpinned(event)
+                } else {
+                    EventKind::FingerprintMismatch(event)
+                });
             }
             _ => {}
         }

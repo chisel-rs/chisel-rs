@@ -233,6 +233,17 @@ export const requests: { name: string; json: Request }[] = [
   },
   {
     "json": {
+      "cmd": "profile.pin",
+      "fingerprint": "6Cs6lU7uGNeSAnIcBMsVJrL5IkoL3FzE5fWFUSqT6vE=",
+      "id": 30,
+      "profile": "office",
+      "v": 1,
+      "verified": true
+    },
+    "name": "pin a fingerprint verified out of band, not presented"
+  },
+  {
+    "json": {
       "cmd": "secret.set",
       "id": 26,
       "keep": "keychain",

@@ -169,6 +169,34 @@ impl Profile {
         Ok(config)
     }
 
+    /// The client's settings for learning an unpinned server's key, and nothing more: no
+    /// secret (no password, identity, proxy credentials or secret header), no mapping, and a
+    /// pin no key has, so the client stops at the host key, before it authenticates, and
+    /// [`client::Client::host_key`] holds the key the server presented.
+    pub fn to_probe_config(&self) -> Result<client::Config, ProfileError> {
+        self.check()?;
+        let mut config = client::Config::default();
+        config.server = self.server.clone();
+        config.fingerprint = PROBE_PIN.into();
+        config.proxy = self.proxy.clone();
+        for h in &self.headers {
+            if let (Some(v), false) = (&h.value, h.secret) {
+                config.headers.push((h.name.clone(), v.clone()));
+            }
+        }
+        config.tls.skip_verify = self.tls.skip_verify;
+        config.tls.ca = self.tls.ca.clone();
+        config.tls.cert = self.tls.cert.clone();
+        config.tls.key = self.tls.key.clone();
+        config.tls.server_name = self.tls.server_name.clone();
+        if let Some(keepalive) = self.keepalive() {
+            config.keepalive = keepalive;
+        }
+        config.extended = self.extended;
+        config.require_pq = self.require_pq;
+        Ok(config)
+    }
+
     fn keepalive(&self) -> Option<Duration> {
         self.keepalive
             .as_deref()
@@ -234,6 +262,23 @@ impl Profile {
         }
         Ok(())
     }
+}
+
+/// The SHA-256 of a key no server has (32 zero bytes, base64): the pin of a probe.
+const PROBE_PIN: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+
+/// A SHA-256 host key fingerprint as the client pins it and the server prints it: 32 bytes in
+/// padded standard base64 (43 characters, the last carrying no stray bits, then `=`).
+pub fn is_sha256_fingerprint(text: &str) -> bool {
+    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let b = text.as_bytes();
+    b.len() == 44
+        && b[43] == b'='
+        && b[..43].iter().all(|c| ALPHABET.contains(c))
+        && ALPHABET
+            .iter()
+            .position(|c| *c == b[42])
+            .is_some_and(|i| i % 4 == 0)
 }
 
 /// `[a-z0-9][a-z0-9-]*`, at most [`MAX_ID`] long: safe in a secret's name and a file name.
