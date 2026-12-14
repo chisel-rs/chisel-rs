@@ -633,7 +633,7 @@ async fn read_only_refuses_every_command_that_changes_anything() {
         json!({"cmd": "sessions.list"}),
         json!({"cmd": "profiles.list"}),
         json!({"cmd": "profile.export", "profile": "office"}),
-        json!({"cmd": "watch"}),
+        json!({"cmd": "watch", "fleets": []}),
     ] {
         let answer = api(&ui, request.clone()).await;
         assert!(answer.get("ok").is_some(), "every view is served, {request}: {answer}");
@@ -769,14 +769,16 @@ async fn no_command_reads_a_secret_back_over_the_transport() {
         answers.push_str(&api(&ui, request).await.to_string());
     }
     let mut socket = websocket(&ui, &ui.own(), None).await.unwrap();
-    answers.push_str(&ask(&mut socket, json!({"cmd": "watch"})).await.to_string());
+    let watching = ask(&mut socket, json!({"cmd": "watch", "fleets": []})).await;
+    assert!(watching.get("ok").is_some(), "{watching}");
+    answers.push_str(&watching.to_string());
     // Every command, with the secrets in place: the ones it answers and the ones it refuses.
     let every = [
         json!({"cmd": "hello"}),
         json!({"cmd": "status.get"}),
         json!({"cmd": "mappings.list"}),
         json!({"cmd": "sessions.list"}),
-        json!({"cmd": "watch"}),
+        json!({"cmd": "watch", "fleets": []}),
         json!({"cmd": "profiles.list"}),
         json!({"cmd": "profile.export", "profile": "office"}),
         json!({"cmd": "profile.pin", "profile": "office", "fingerprint": FP, "verified": true}),
@@ -836,7 +838,9 @@ async fn the_token_never_shows_in_a_log_an_error_a_debug_or_an_answer() {
     let replay = http(ui.addr, "GET", &format!("/?token={token}"), &[("Host".into(), ui.host())], b"").await;
     seen.push_str(&replay.all());
     let mut socket = websocket(&ui, &ui.own(), None).await.unwrap();
-    seen.push_str(&ask(&mut socket, json!({"cmd": "watch"})).await.to_string());
+    let watching = ask(&mut socket, json!({"cmd": "watch", "fleets": []})).await;
+    assert!(watching.get("ok").is_some(), "{watching}");
+    seen.push_str(&watching.to_string());
     seen.push_str(&ask(&mut socket, json!({"cmd": "hello"})).await.to_string());
     seen.push_str(&ask(&mut socket, json!({"cmd": "nonsense"})).await.to_string());
     while let Ok(Some(Ok(message))) = timeout(Duration::from_millis(200), socket.next()).await {
