@@ -16,18 +16,22 @@ afterEach(() => {
   document.body.innerHTML = "";
 });
 
+/** `message` without the keys that are not the VPN's own. */
+function without(message: object, keys: string[]): VpnReply {
+  const rest: Record<string, unknown> = { ...message };
+  for (const key of keys) delete rest[key];
+  return rest as VpnReply;
+}
+
 /** A golden response's reply, without its `cmd`. */
 function golden(name: string): VpnReply {
-  const response = responses.find((r) => r.name === name)!.json as unknown as { ok: VpnReply & { cmd?: string } };
-  const { cmd: _cmd, ...reply } = response.ok;
-  return reply;
+  const response = responses.find((r) => r.name === name)!.json as unknown as { ok: object };
+  return without(response.ok, ["cmd"]);
 }
 
 /** The golden `vpn` event's reply. */
 function goldenEvent(): VpnReply {
-  const event = events.find((e) => e.name === "the VPN changed")!.json as unknown as VpnReply & { v?: number; event?: string };
-  const { v: _v, event: _event, ...reply } = event;
-  return reply;
+  return without(events.find((e) => e.name === "the VPN changed")!.json, ["v", "event"]);
 }
 
 const OFF: VpnReply = {
