@@ -55,16 +55,25 @@ impl Node {
             .collect()
     }
 
-    /// A fleet file naming this node twice: `served` at its main listener and `own` at its
-    /// admin listener, both pinned to `pin`.
-    fn fleet(&self, pin: &str) -> FleetFile {
-        let file = json!({"fleet": "lab", "nodes": {
-            "served": {"url": self.url(), "fingerprint": pin},
-            "own": {"url": self.admin_url(), "fingerprint": pin},
-        }})
-        .to_string();
-        FleetFile::parse(file.as_bytes()).expect("the fleet file reads")
+    /// The two routes to this node, `served` at its main listener and `own` at its admin
+    /// listener, both pinned to `pin`.
+    fn fleet(&self, pin: &str) -> Routes {
+        let file = |url: String| {
+            let file = json!({"fleet": "lab", "nodes": {"gw": {"url": url, "fingerprint": pin}}});
+            FleetFile::parse(file.to_string().as_bytes()).expect("the fleet file reads")
+        };
+        Routes {
+            served: file(self.url()),
+            own: file(self.admin_url()),
+        }
     }
+}
+
+/// The two routes to one node, each in a fleet file of its own: a fleet file names a host key
+/// once.
+struct Routes {
+    served: FleetFile,
+    own: FleetFile,
 }
 
 fn public(key: &PrivateKey) -> String {
@@ -102,8 +111,13 @@ fn reader() -> Value {
     json!({"admin": {"role": "reader", "scopes": ["policy"]}})
 }
 
-fn route(file: &FleetFile, name: &str) -> Route {
-    file.route(name).expect("the node is pinned")
+/// The route `served` or `own`.
+fn route(routes: &Routes, name: &str) -> Route {
+    let file = match name {
+        "served" => &routes.served,
+        _ => &routes.own,
+    };
+    file.route("gw").expect("the node is pinned")
 }
 
 fn transport(key: &PrivateKey) -> FleetAdmin {
@@ -112,7 +126,7 @@ fn transport(key: &PrivateKey) -> FleetAdmin {
 
 /// What one admin call came to, with the url it dialled taken out, so the two routes to a
 /// node compare equal when the node answered them alike.
-async fn outcome(node: &Node, admin: &FleetAdmin, file: &FleetFile, name: &str) -> String {
+async fn outcome(node: &Node, admin: &FleetAdmin, file: &Routes, name: &str) -> String {
     let route = route(file, name);
     let described = match admin.describe(&route).await {
         Ok(info) => format!("described {}", info["node"]),
@@ -196,6 +210,28 @@ async fn the_own_listener_refuses_exactly_what_the_served_path_refuses() {
     }
 }
 
+/// Whether `check` comes true within five seconds, asked every 100 ms.
+async fn within<F: std::future::Future<Output = bool>>(mut check: impl FnMut() -> F) -> bool {
+    for _ in 0..50 {
+        if check().await {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    false
+}
+
+/// A connection to `addr` that sends nothing, once the node has taken it: it is still open a
+/// moment after it connected, where a refused one is closed at once.
+async fn hold(addr: std::net::SocketAddr) -> tokio::net::TcpStream {
+    use tokio::io::AsyncReadExt;
+    let mut held = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let mut byte = [0; 1];
+    let read = timeout(Duration::from_millis(300), held.read(&mut byte)).await;
+    assert!(read.is_err(), "the node holds the connection: {read:?}");
+    held
+}
+
 /// The listener limits are the node's, not the listener's: a source holding its one
 /// unauthenticated connection on either listener is refused another on the other, so a second
 /// listener never doubles what one address may hold.
@@ -209,20 +245,14 @@ async fn the_per_source_cap_on_unauthenticated_connections_spans_both_listeners(
         (gw.server.local_addr().unwrap(), "own"),
         (gw.server.admin_local_addr().unwrap(), "served"),
     ] {
-        let held = std::net::TcpStream::connect(held_on).unwrap();
+        let held = hold(held_on).await;
         assert!(
             admin.describe(&route(&file, call_on)).await.is_err(),
             "over the cap through {call_on} while {held_on} holds the one slot"
         );
         drop(held);
-        let mut answered = false;
-        for _ in 0..50 {
-            if admin.describe(&route(&file, call_on)).await.is_ok() {
-                answered = true;
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
+        let answered =
+            within(|| async { admin.describe(&route(&file, call_on)).await.is_ok() }).await;
         assert!(answered, "the slot is free again once {held_on} closes");
     }
 }
