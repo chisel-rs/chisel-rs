@@ -532,6 +532,12 @@ most approvals any of them asks for. They are what segments a fleet (0021 §4): 
 release the site's nodes alone, and the release tool refuses to change a node its planned signers
 cannot sign for. The node's own grant still decides; the model only lets the tool refuse early.
 
+Each release records who signs for every node. A release that changes a group's `signers` or
+`approvals` changes hands for every node under it, whether or not their views change: it needs the
+signers those nodes had in the base release as well as the new ones, so nobody can add their own key
+to a group, or lower its approvals, without the signers it had. `plan` and `sign` list those nodes
+under `WHO SIGNS CHANGES`. The first release takes who signs from the model.
+
 ## Building and signing releases
 
 `chisel admin release` makes [releases](#releases) from the model, offline, on the admin's machine
@@ -548,14 +554,18 @@ $A release prove 7 --node edge-p1 --out edge-p1.part.json
 $A release list
 ```
 
-- **plan** builds the next release in memory and shows it: its number and base (the latest release with
-  a signature), how many nodes changed, were removed or are unchanged, their names, and which changed
-  nodes do not yet have the signatures they need.
+- **plan** builds the next release in memory and shows it: its number and base, how many nodes
+  changed, were removed or are unchanged, their names, the nodes whose signers change, and which of
+  them do not yet have the signatures they need. The base is the latest **complete** release: every
+  node it changed, or that changed hands, has all the approvals it needs. A release some node is still
+  waiting on is never a base, so what it changed shows as changed again in the next one, and needs its
+  approvals there.
 - **build** keeps it in the archive, unsigned, but only if it changes no more nodes (removed ones count)
   than `--max-changed` confirms: an unexpectedly wide release, a typo in a group selector, is refused
   (`too_wide`) with the count to confirm. It plans who will sign (`--signer FINGERPRINT`, repeated, or
   `--key`'s key), and refuses a release that changes a node none of them can sign for, or that needs
-  more of its signers than are planned (`unsignable`). An unchanged node keeps its salt and leaf from
+  more of its signers than are planned, or whose signers change without enough of those it had
+  (`unsignable`). Nodes that change hands count towards `--max-changed`. An unchanged node keeps its salt and leaf from
   the base release; a changed one gets a fresh salt. `--valid-for` (default `7d`) sets `not_after`.
 - **sign** is the same for the proposer and every co-signer: it **recompiles the signer's own copy of
   the model**, rebuilds every leaf from its own views and the archive's salts, and signs only if its
@@ -567,14 +577,18 @@ $A release list
 - **show** answers from the archive alone; with the release's model revision at hand it also names
   the nodes and says who still has to sign. **prove** gives a node's whole part (what the node is sent),
   checked against the signed root; `--out` writes it, and it proves to anyone what that node was told
-  without showing any other node's view (`check_proof` in `chisel_core::fleet::releases`).
+  without showing any other node's view (`check_proof` in `chisel_core::fleet::releases`, which also
+  checks that the view is the named node's).
 
 The **archive** keeps one file per release, `<n>.json`, written private (`0600`, through a new file
 renamed over the old): the header and its signatures, the planned signers, the base, and for every node
-its salt, rollout entry, leaf and whether its view changed. It holds no view and no key; the model in
-version control is the other half. It is read at every operation, strictly: leaves that do not hash up
-to the root, a signature that does not hold, an unknown field or a file named for another release, and
-the read fails. A release kept already is only ever given more signatures, never another header.
+its salt, rollout entry, leaf, whether its view changed, and who signs for it (and who did, when that
+changed). It holds no view and no key; the model in version control is the other half. It is read at
+every operation, strictly: leaves that do not hash up to the root, a signature that does not hold, an
+unknown field or a file named for another release, and the read fails. A release kept already is only
+ever given more signatures, never anything else, and never loses one: a copy read before another signer
+wrote is refused, to be read again and signed. `build` and `sign` hold a lock on the archive
+(`<archive>/.lock`), so two admins running them at once take turns.
 
 Every `release` operation is also a control-socket request (`release.plan`, `release.build`,
 `release.sign`, `release.show`, `release.prove`, `release.list`) when `chisel admin serve` is given
