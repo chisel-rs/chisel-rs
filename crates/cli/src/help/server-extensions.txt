@@ -110,14 +110,22 @@
                  name an IP (IPv6 in brackets) to expose it. The same keys, grants,
                  limits and audit as --admin, which it implies.
   --fleet-join FLEET
-                 Consent to join FLEET by enrolment token; implies --admin
-                 ($CHISEL_FLEET_JOIN).
+                 Consent to join FLEET by enrolment token or certificate; implies
+                 --admin ($CHISEL_FLEET_JOIN).
   --fleet-trust FILE
-                 The fleet admin's public key: the only signer of a token. Requires
-                 --fleet-join ($CHISEL_FLEET_TRUST).
+                 The fleet admin's public key, the only signer of a token; or a
+                 cert-authority line, the fleet CA that signs node certificates.
+                 Requires --fleet-join ($CHISEL_FLEET_TRUST).
   --fleet-join-token FILE
                  Enrol at start with the token in FILE (- reads standard input),
                  never on the command line. Requires --fleet-join.
+  --fleet-join-cert FILE
+                 Enrol at start by this node's host certificate from the fleet CA
+                 (principal FLEET/NODE), instead of a token. Requires --fleet-join and
+                 --fleet-join-url ($CHISEL_FLEET_JOIN_CERT).
+  --fleet-join-url URL
+                 The accepting node a certificate enrolment dials. Requires
+                 --fleet-join-cert ($CHISEL_FLEET_JOIN_URL).
   --fleet-tokens FILE
                  The token store of a node that takes enrolments (chisel admin token).
                  Requires --extension-domain.
@@ -134,6 +142,17 @@
   --fleet-join-confirm
                  Hold each joined node until chisel admin token accept. Requires
                  --fleet-tokens.
+  --fleet-join-ca FILE
+                 The fleet CA public key node certificates must be signed by, for
+                 cert enrolments; never the bundle-signing key. Requires
+                 --fleet-tokens.
+  --fleet-join-host-cert FILE
+                 This node's own host certificate from the fleet CA (principal
+                 FLEET), sent to enrolling nodes. Requires --fleet-join-ca.
+  --fleet-krl FILE
+                 An OpenSSH KRL of revoked node certificates, reloaded when it
+                 changes; an unreadable one refuses every certificate. Requires
+                 --fleet-join-ca.
 
   --require-pq   Offer only hybrid post-quantum key exchange: in SSH
                  mlkem768x25519-sha256, in TLS (--tls-key, --tls-cert, --tls-domain)

@@ -54,6 +54,19 @@
       --identities identities.json --fleet-join home \
       --fleet-trust fleet_ed25519.pub --fleet-join-token edge-1.token
   token list, token revoke <node|id> and token accept <node> manage the store.
+  Or by certificate from a fleet CA (never the bundle key; no per-node state,
+  revoked by expiry or a KRL). The node that takes them has its own host
+  certificate for the fleet:
+    chisel server --extended --extension-domain example.org \
+      --fleet-tokens tokens.json --fleet-accept-auto-join \
+      --fleet-join-credentials cert --fleet-join-ca fleet_ca.pub \
+      --fleet-join-host-cert hub-cert.pub --fleet-krl fleet.krl
+  The node trusts the CA (a cert-authority line) and enrols by its host
+  certificate for home/edge-1:
+    chisel server --extended --extension-domain example.org \
+      --identities identities.json --fleet-join home \
+      --fleet-trust fleet_ca_anchor.pub --fleet-join-cert edge-1-cert.pub \
+      --fleet-join-url https://hub.example.org
 
   Exit codes: 0 done, 1 usage error or not run, 3 partial, 4 refused.
   --json prints the socket's lines; --no-drift tracks nothing.
