@@ -37,43 +37,11 @@ fn skipped(test: &str, with: bool) -> bool {
     true
 }
 
-/// Runs `chisel-ui args` to its end, within `LONG`.
+/// Runs `chisel-ui args` to its end, within `LONG` (killed after it, with what it wrote).
 fn finished(args: &[&str]) -> Output {
-    let mut child = Command::new(BIN)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let (tx, rx) = mpsc::channel();
-    let id = child.id();
-    std::thread::spawn(move || {
-        if rx.recv_timeout(LONG).is_err() {
-            let _ = Command::new("kill").arg(id.to_string()).status();
-        }
-    });
-    let mut stdout = Vec::new();
-    let mut stderr = Vec::new();
-    child
-        .stdout
-        .take()
-        .unwrap()
-        .read_to_end(&mut stdout)
-        .unwrap();
-    child
-        .stderr
-        .take()
-        .unwrap()
-        .read_to_end(&mut stderr)
-        .unwrap();
-    let status = child.wait().unwrap();
-    let _ = tx.send(());
-    Output {
-        status,
-        stdout,
-        stderr,
-    }
+    let mut command = Command::new(BIN);
+    command.args(args).stdin(Stdio::null());
+    chisel_test_keys::output_within(&mut command, None, LONG).unwrap_or_else(|killed| killed)
 }
 
 fn text(bytes: &[u8]) -> String {

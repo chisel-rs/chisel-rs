@@ -11,7 +11,7 @@ mod common;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Command, Output};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -365,32 +365,19 @@ fn write_key(dir: &Path, name: &str, key: &test_keys::PrivateKey) -> PathBuf {
 
 /// Runs the chisel binary with `dir` as its config directory and `stdin` as its input.
 fn chisel_in(dir: &Path, args: &[&str], stdin: &str) -> Output {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_chisel"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_chisel"));
+    command
         .args(args)
         .env("XDG_CONFIG_HOME", dir)
         .env("HOME", dir)
-        .env("APPDATA", dir)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("run chisel");
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(stdin.as_bytes())
-        .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while child.try_wait().unwrap().is_none() {
-        if Instant::now() > deadline {
-            let _ = child.kill();
-            // No arguments in the message: they name key and certificate files.
-            panic!("chisel did not finish within 30 s");
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    child.wait_with_output().unwrap()
+        .env("APPDATA", dir);
+    test_keys::output_within(
+        &mut command,
+        Some(stdin.as_bytes()),
+        Duration::from_secs(30),
+    )
+    // No arguments in the message: they name key and certificate files.
+    .unwrap_or_else(|_| panic!("chisel did not finish within 30 s"))
 }
 
 fn out(o: &Output) -> String {
