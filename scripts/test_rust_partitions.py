@@ -53,8 +53,9 @@ class TheRustTestsArePartitioned(unittest.TestCase):
         build = self.body("test-build")
         self.assertIn(f"cargo nextest list --archive-file {ARCHIVE}", build)
         self.assertIn("cargo test --workspace -- --list --format terse", build)
-        # Doctests are named `path - item (line N)`; they run in their own job.
-        self.assertIn("(line [0-9]+)", build)
+        # Doctests are named `path - item (line N)` and left out of the count; they run in
+        # their own job.
+        self.assertRegex(build, r"grep -Evc '.*line \[0-9\]\+.*: test\$'")
 
     def test_every_partition_runs_its_slice_of_the_one_archive(self):
         test = self.body("test")
