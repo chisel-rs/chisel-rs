@@ -336,11 +336,11 @@ A new trust boundary: **third-party code inside the chisel process.** An extensi
 builds the binary, enabled by the operator and granted per identity. It is trusted code with the process's full
 privileges; the API narrows what a well-behaved one can touch but does not sandbox a hostile one (0016 §9).
 The conformance lane drives it black-box through `chisel-ext-example`, the stock command line with the example
-extension registered (`conformance/ext/api_test.go`, B-567).
+extension registered (`conformance/ext/api_test.go`, B-568).
 
 | Id | Threat | Mitigation |
 |---|---|---|
-| T-API-1 | **E**: a hostile or compromised extension crate | accepted risk, stated in 0016 §9: in-process, no sandbox. Nothing loads at run time (no `dlopen`, plugin directory or auto-registration); the stock binary registers none; the binary's author, the operator (`--extension`), the identity grant and the peer's offer are four separate decisions; a registered extension that is not enabled is neither offered nor agreed (B-567, `TestExtApiOnlyAnEnabledExtensionIsAgreed`) |
+| T-API-1 | **E**: a hostile or compromised extension crate | accepted risk, stated in 0016 §9: in-process, no sandbox. Nothing loads at run time (no `dlopen`, plugin directory or auto-registration); the stock binary registers none; the binary's author, the operator (`--extension`), the identity grant and the peer's offer are four separate decisions; a registered extension that is not enabled is neither offered nor agreed (B-568, `TestExtApiOnlyAnEnabledExtensionIsAgreed`) |
 | T-API-2 | **I**: an extension reads keys, passwords or other identities | the API exposes the principal's name, the fingerprint of the key or client certificate it signed in by (both, for two factors; never the certificate, its subject or SANs, crs-tlev) and its own sections only; no host key, no passwords, no other extension's section, no raw SSH handle (0016 §4); `Debug` impls redact |
 | T-API-3 | **E**: an extension changes an authentication result or a built-in grant | no API for it; sections are opaque to the core's grants, and password users cannot hold one (0016 §6.4) |
 | T-API-4 | **S/R**: an extension forges another identity's audit line | identity and fingerprint are filled in by the core, never the extension; its `op`, `detail` and `remote` lose control characters and are cut, so none starts another line (0016 §7; B-423, `TestExtApiAuditNamesTheIdentityAndKey`) |
