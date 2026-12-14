@@ -1947,30 +1947,71 @@ async fn bind(host: &str, port: &str) -> std::io::Result<tokio::net::TcpListener
     chisel_tunnel::listen::tcp(&format!("{host}:{port}")).await
 }
 
-/// Listen on `host:port`, then bind the UDP side (QUIC) to the same port number with `udp`, which
-/// answers `Ok(None)` when there is none; the address it listens on comes with it. With port `0` the OS picks the TCP port, and the UDP
-/// port of that number can belong to someone else, so another port is picked (the busy one is
-/// held until the next is bound, so it is never picked twice). A port that was named is tried
-/// once.
-async fn bind_serving<Q>(
+/// What [`bind_serving`]'s UDP side bound: the port it got.
+trait UdpBound {
+    fn udp_port(&self) -> u16;
+}
+
+impl UdpBound for Arc<crate::quic::Quic> {
+    fn udp_port(&self) -> u16 {
+        self.local_addr().port()
+    }
+}
+
+#[cfg(test)]
+impl UdpBound for std::net::UdpSocket {
+    fn udp_port(&self) -> u16 {
+        self.local_addr().map_or(0, |a| a.port())
+    }
+}
+
+/// Listen on `host:port` and bind the UDP side (QUIC) to the same port number with `udp`, which
+/// answers `Ok(None)` when there is none; the address it listens on comes with it. A port that
+/// was named is tried once, TCP first. With port `0` the **UDP side picks** (it is handed port
+/// `0`) and TCP follows: Windows reserves port ranges per protocol, so the UDP twin of a
+/// TCP-chosen port can be forbidden (os error 10013) block after block, while a port the OS gave
+/// UDP is one UDP may use (crs-xr0u). When that port is taken on TCP another is picked, the busy
+/// UDP side held until one binds, so it is never picked twice (crs-ik9j).
+async fn bind_serving<Q: UdpBound>(
     host: &str,
     port: &str,
     mut udp: impl FnMut(SocketAddr) -> Result<Option<Q>, String>,
 ) -> Result<(tokio::net::TcpListener, SocketAddr, Option<Q>), Error> {
     const AUTOMATIC_ATTEMPTS: usize = 16;
-    let attempts = if port == "0" { AUTOMATIC_ATTEMPTS } else { 1 };
+    let listener = bind(host, port).await.map_err(Error::Listen)?;
+    let addr = listener.local_addr().map_err(Error::Listen)?;
+    if port != "0" {
+        let quic = udp(addr).map_err(|e| Error::Listen(std::io::Error::other(e)))?;
+        return Ok((listener, addr, quic));
+    }
+    // The automatic listener stands for the host's address, and serves when there is no UDP side.
     let mut busy = Vec::new();
-    loop {
-        let listener = bind(host, port).await.map_err(Error::Listen)?;
-        let addr = listener.local_addr().map_err(Error::Listen)?;
-        match udp(addr) {
-            Ok(quic) => return Ok((listener, addr, quic)),
-            Err(e) if busy.len() + 1 >= attempts => {
-                return Err(Error::Listen(std::io::Error::other(e)));
+    let mut last = std::io::Error::other("no port");
+    for _ in 0..AUTOMATIC_ATTEMPTS {
+        let side = match udp(SocketAddr::new(addr.ip(), 0)) {
+            Ok(None) => return Ok((listener, addr, None)),
+            Ok(Some(side)) => side,
+            Err(e) => {
+                last = std::io::Error::other(e);
+                continue;
             }
-            Err(_) => busy.push(listener),
+        };
+        let port = side.udp_port();
+        if port == addr.port() {
+            return Ok((listener, addr, Some(side)));
+        }
+        match bind(host, &port.to_string()).await {
+            Ok(follows) => {
+                let addr = follows.local_addr().map_err(Error::Listen)?;
+                return Ok((follows, addr, Some(side)));
+            }
+            Err(e) => {
+                last = e;
+                busy.push(side);
+            }
         }
     }
+    Err(Error::Listen(last))
 }
 
 /// Listen for an offer proxy on `[ADDR:]PORT`, by default on `127.0.0.1`. Anyone who can
@@ -2146,7 +2187,7 @@ mod tests {
         let port = named.local_addr().unwrap().port().to_string();
         drop(named);
         let mut tries = 0;
-        let result = bind_serving::<()>("127.0.0.1", &port, |_| {
+        let result = bind_serving::<std::net::UdpSocket>("127.0.0.1", &port, |_| {
             tries += 1;
             Err("Address already in use".to_owned())
         })
