@@ -36,6 +36,17 @@ describe("the launch credential", () => {
     expect(localStorage.length).toBe(0);
   });
 
+  it("leaves a fragment that carries no token alone, and keeps the rest of one that does", () => {
+    sessionStorage.setItem("chisel-ui-credential", TOKEN);
+    history.replaceState(null, "", "/#/links/office");
+    expect(launchCredential()).toBe(TOKEN);
+    expect(location.hash).toBe("#/links/office");
+    history.replaceState(null, "", `/#view=links&token=${TOKEN}`);
+    expect(launchCredential()).toBe(TOKEN);
+    expect(location.hash).toBe("#view=links");
+    expect(location.href).not.toContain(TOKEN);
+  });
+
   it("is none without a launch, and a malformed one is cleared and never kept", () => {
     expect(launchCredential()).toBeNull();
     for (const bad of ["abc", TOKEN.toUpperCase(), `${TOKEN}0`, `${TOKEN}, evil`]) {
