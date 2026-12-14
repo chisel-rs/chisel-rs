@@ -319,3 +319,35 @@ mod port_tests {
         }
     }
 }
+
+#[cfg(all(test, unix))]
+mod output_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    /// A child still running at the bound is killed, and what it wrote by then comes back.
+    #[test]
+    fn a_run_past_its_bound_is_killed_with_what_it_wrote() {
+        let started = Instant::now();
+        let mut command = std::process::Command::new("sh");
+        command.args(["-c", "echo before; exec sleep 30"]);
+        let killed = output_within(&mut command, None, Duration::from_millis(300))
+            .expect_err("it outlives its bound");
+        assert_eq!(killed.status.code(), None, "killed by a signal");
+        assert_eq!(killed.stdout, b"before\n");
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    /// Its input reaches the child, and its stdin is then closed.
+    #[test]
+    fn its_input_is_written_and_closed() {
+        let mut command = std::process::Command::new("cat");
+        let done = output_within(&mut command, Some(b"over stdin"), Duration::from_secs(10))
+            .expect("cat ends at end of input");
+        assert_eq!(done.stdout, b"over stdin");
+    }
+}
