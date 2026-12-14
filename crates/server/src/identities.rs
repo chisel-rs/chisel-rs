@@ -1189,6 +1189,27 @@ pub(crate) mod tests {
         );
     }
 
+    /// crs-cbd2: without the `ext` feature an `ext` object in the global policy file refuses the
+    /// start, and says why.
+    #[cfg(not(feature = "ext"))]
+    #[test]
+    fn an_ext_object_without_the_ext_feature_is_a_startup_error() {
+        let file = File::new("policy-ext-off", &two_identities());
+        let bad = File::policy("policy-ext-off-policy", r#"{"ext": {"fleet-x": {}}}"#);
+        let err = Identities::load_with(
+            file.path(),
+            Arc::default(),
+            crate::log::stderr(),
+            None,
+            Some(bad.path()),
+        )
+        .unwrap_err();
+        assert_eq!(
+            err,
+            "Invalid policy file: ext needs a chisel built with the ext feature"
+        );
+    }
+
     /// Without the flag there are no lists, and a bad file stops the server at startup.
     #[test]
     fn a_missing_global_policy_is_empty_and_a_bad_one_is_a_startup_error() {
@@ -1647,8 +1668,26 @@ pub(crate) mod tests {
                     _ => Err(format!("{owner} has no usable pool")),
                 }
             }
+            fn parse_global(&self, raw: &Value) -> Result<Section, String> {
+                match raw["pool"].as_str() {
+                    Some(p) if !p.starts_with('!') => Ok(Section::new(Pool(p.to_owned()))),
+                    _ => Err("no usable pool".into()),
+                }
+            }
             fn policy_changed(&self, view: &PolicyView) {
                 self.changed.lock().unwrap().push(view.generation());
+            }
+        }
+
+        /// An extension that takes no global section: `parse_global` is the default.
+        struct Quiet;
+
+        impl Extension for Quiet {
+            fn capability(&self) -> Capability {
+                Capability::new("quiet", &[1])
+            }
+            fn init(&self, _: &Value) -> Result<(), Error> {
+                Ok(())
             }
         }
 
@@ -1838,6 +1877,117 @@ pub(crate) mod tests {
                 ctx.section::<Pool>().unwrap().0,
                 "b",
                 "the same context, live"
+            );
+        }
+
+        /// Identities with the global policy file `global` and the extensions `registered`,
+        /// of which `enabled` run.
+        fn open_global(
+            file: &File,
+            global: &File,
+            registered: &[Arc<dyn Extension>],
+            enabled: &[Arc<dyn Extension>],
+        ) -> Result<(Arc<Identities>, ExtPolicy), String> {
+            let policy = ExtPolicy::new(registered, enabled);
+            let ids = Identities::load_ext(
+                file.path(),
+                Arc::default(),
+                crate::log::stderr(),
+                None,
+                Some(global.path()),
+                policy.clone(),
+                None,
+            )?;
+            Ok((Arc::new(ids), policy))
+        }
+
+        fn global_with(pool: &str) -> String {
+            json!({"deny": [], "ext": {"fleet-x": {"pool": pool}}}).to_string()
+        }
+
+        /// crs-cbd2 (0016 §6): the global policy file's `ext` object holds each extension's
+        /// global section, parsed by the extension and published with the lists of the same
+        /// load, so a reload moves it and `policy_changed` sees it.
+        #[test]
+        fn the_global_ext_object_is_published_with_the_lists_and_reloaded() {
+            let file = fleet_file("ext-gx", "a");
+            let global = File::policy("ext-gx-policy", &global_with("g1"));
+            let fleet = Arc::new(Fleet::default());
+            let on: Vec<Arc<dyn Extension>> = vec![fleet.clone()];
+            let (ids, policy) = open_global(&file, &global, &on, &on).unwrap();
+            let ctx = ctx(&policy, AuthMethod::Key);
+            assert_eq!(ctx.policy().global_section::<Pool>().unwrap().0, "g1");
+            global.rewrite(&global_with("g2"));
+            ids.reload().unwrap();
+            assert_eq!(ctx.policy().global_section::<Pool>().unwrap().0, "g2");
+            assert_eq!(*fleet.changed.lock().unwrap(), [1, 2]);
+            let other = SessionCtx::new(1, None, SessionFacts::new(None, 1))
+                .with_policy(policy.store().handle("quiet"))
+                .policy();
+            assert!(other.global_section::<Pool>().is_none(), "only its own");
+        }
+
+        /// A bad `ext` object fails the load like any bad policy file: the last good one stays.
+        /// Keys are checked and shown escaped, and each value is bounded.
+        #[test]
+        fn a_bad_global_ext_object_fails_the_reload_and_keeps_the_last_good_one() {
+            let file = fleet_file("ext-gx-bad", "a");
+            let global = File::policy("ext-gx-bad-policy", &global_with("g1"));
+            let on: Vec<Arc<dyn Extension>> = vec![Arc::new(Fleet::default()), Arc::new(Quiet)];
+            let (ids, policy) = open_global(&file, &global, &on, &on).unwrap();
+            let big = "x".repeat(70_000);
+            let escaped = format!("{:?}", "Bad\u{1b}");
+            for (body, want) in [
+                (
+                    r#"{"ext": [1]}"#.to_owned(),
+                    "ext must be an object keyed by extension name".to_owned(),
+                ),
+                (
+                    r#"{"ext": {"nope": {}}}"#.to_owned(),
+                    "ext \"nope\" belongs to no registered extension".to_owned(),
+                ),
+                (
+                    r#"{"ext": {"Bad\u001b": {}}}"#.to_owned(),
+                    format!("ext {escaped} is not an extension name"),
+                ),
+                (global_with("!x"), "ext \"fleet-x\": no usable pool".to_owned()),
+                (
+                    global_with(&big),
+                    "ext \"fleet-x\" is larger than 65536 bytes".to_owned(),
+                ),
+                (
+                    r#"{"ext": {"quiet": {}}}"#.to_owned(),
+                    "ext \"quiet\": the extension takes no global section".to_owned(),
+                ),
+                (
+                    r#"{"ext": {}, "permit": []}"#.to_owned(),
+                    "unknown field `permit`".to_owned(),
+                ),
+            ] {
+                global.rewrite(&body);
+                let err = ids.reload().unwrap_err();
+                assert!(
+                    err.starts_with("Invalid policy file: ") && err.contains(&want),
+                    "{body:.80}: {err}"
+                );
+                let ctx = ctx(&policy, AuthMethod::Key);
+                assert_eq!(ctx.policy().global_section::<Pool>().unwrap().0, "g1");
+                assert_eq!(ctx.generation(), 1);
+            }
+        }
+
+        /// An `ext` entry of an extension that is registered but not enabled refuses the start,
+        /// as a section of one does (0016 §6.2): a grant is never silently ignored.
+        #[test]
+        fn a_global_section_of_an_extension_that_is_not_enabled_refuses_the_start() {
+            let file = File::new("ext-gx-off", &json!({"alice": {"keys": [alice().line]}}));
+            let global = File::policy("ext-gx-off-policy", &global_with("g1"));
+            let registered: Vec<Arc<dyn Extension>> = vec![Arc::new(Fleet::default())];
+            let err = open_global(&file, &global, &registered, &[]).expect_err("refused");
+            assert_eq!(
+                err,
+                "Invalid policy file: ext \"fleet-x\" belongs to extension \"fleet-x\", which \
+                 is not enabled"
             );
         }
 
