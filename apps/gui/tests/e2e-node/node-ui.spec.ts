@@ -4,8 +4,8 @@
 // holds with nothing blocked; the page's origin reaches the API with its credential and nothing
 // else does; a reload keeps working; a page that was not launched calls nothing; read-only
 // refuses every change; and the shell's tasks work by pointer and by keyboard alone, axe-clean.
-import AxeBuilder from "@axe-core/playwright";
 import { expect, test, type Browser, type Page } from "@playwright/test";
+import { axe } from "../axe.ts";
 import { NODE_CSP } from "../../src/app/csp.ts";
 import { FULL, READ_ONLY, launchUrl, origin, tokenOf, type Harness } from "./harness.ts";
 
@@ -49,11 +49,6 @@ async function call(page: Page, request: object, credential = true): Promise<{ s
     },
     { request, credential },
   );
-}
-
-async function axe(page: Page) {
-  const results = await new AxeBuilder({ page }).withTags(["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"]).analyze();
-  return results.violations.map((v) => `${v.id}: ${v.nodes.map((n) => n.target.join(" ")).join(", ")}`);
 }
 
 test("the launch URL opens the shell and leaves the token in no address, request or Referer", async ({ browser }) => {

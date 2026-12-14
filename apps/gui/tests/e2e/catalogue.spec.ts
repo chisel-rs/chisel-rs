@@ -1,16 +1,11 @@
 // The living catalogue in a real browser (decision 0010 sections 10, 11 and 14): axe-core in
 // every theme and both densities, every component reachable by keyboard with a visible focus
 // ring, reduced motion and the OS text size honoured, and the shell reflowing at 320 pixels.
-import AxeBuilder from "@axe-core/playwright";
-import { expect, test, type Page } from "@playwright/test";
+import { expect, test } from "@playwright/test";
+import { axe } from "../axe.ts";
 
 const THEMES = ["light", "dark", "light-hc", "dark-hc"] as const;
 const DENSITIES = ["comfortable", "compact"] as const;
-
-async function axe(page: Page) {
-  const results = await new AxeBuilder({ page }).withTags(["wcag2a", "wcag2aa", "wcag21a", "wcag21aa", "wcag22aa"]).analyze();
-  return results.violations.map((v) => `${v.id}: ${v.nodes.map((n) => n.target.join(" ")).join(", ")}`);
-}
 
 for (const theme of THEMES) {
   for (const density of DENSITIES) {
