@@ -35,6 +35,10 @@ pub struct Imported {
     /// The settings that hold a secret (`auth`, `identity`), which an import never takes:
     /// the user enters them in the app.
     pub skipped_secrets: Vec<String>,
+    /// The settings an import never takes because they lower TLS (`tls-skip-verify` on) or
+    /// name a local file for the app to read (`tls-ca`, `tls-cert`, `tls-key`): the user sets
+    /// them in the app, deliberately.
+    pub skipped_settings: Vec<String>,
 }
 
 /// The `client` settings that hold a secret.
@@ -67,6 +71,7 @@ pub fn import_node_config(bytes: &[u8], id: &str, name: &str) -> Result<Imported
         .ok_or_else(|| bad("it has no client section".into()))?;
     let mut profile = Profile::new(id, &safe_text(name, MAX_NAME), "");
     let mut skipped = BTreeSet::new();
+    let mut skipped_settings = BTreeSet::new();
     for (key, value) in section {
         let key = key.replace('_', "-");
         let text = || {
@@ -118,10 +123,16 @@ pub fn import_node_config(bytes: &[u8], id: &str, name: &str) -> Result<Imported
                 }
             }
             "hostname" => profile.headers.push(Header::plain("Host", text()?)),
-            "tls-skip-verify" => profile.tls.skip_verify = switch()?,
-            "tls-ca" => profile.tls.ca = text()?,
-            "tls-cert" => profile.tls.cert = text()?,
-            "tls-key" => profile.tls.key = text()?,
+            "tls-skip-verify" => {
+                if switch()? {
+                    skipped_settings.insert(key.clone());
+                }
+            }
+            "tls-ca" | "tls-cert" | "tls-key" => {
+                if !text()?.is_empty() {
+                    skipped_settings.insert(key.clone());
+                }
+            }
             "sni" => profile.tls.server_name = text()?,
             "keepalive" => profile.keepalive = Some(text()?),
             "extended" => profile.extended = switch()?,
@@ -141,6 +152,7 @@ pub fn import_node_config(bytes: &[u8], id: &str, name: &str) -> Result<Imported
     Ok(Imported {
         profile,
         skipped_secrets: skipped.into_iter().collect(),
+        skipped_settings: skipped_settings.into_iter().collect(),
     })
 }
 

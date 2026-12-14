@@ -10,6 +10,7 @@ use chisel_core::remote::{Remote, decode_remote};
 use chisel_rs::client;
 use serde::Deserialize;
 use serde_json::Value;
+use zeroize::Zeroizing;
 
 use super::{
     MAX_FILE_BYTES, MAX_HEADERS, MAX_ID, MAX_NAME, MAX_REMOTES, MAX_TEXT, Mapping, Profile, SCHEMA,
@@ -139,7 +140,13 @@ impl Profile {
         config.fingerprint = self.fingerprint.clone();
         config.remotes = self.remotes.iter().map(Mapping::encode).collect();
         if let Some(user) = &self.user {
-            config.auth = format!("{user}:{}", get(SecretKind::Auth)?);
+            // Built in place, so no partial copy of the password is left behind.
+            let pass = get(SecretKind::Auth)?;
+            let mut auth = String::with_capacity(user.len() + 1 + pass.len());
+            auth.push_str(user);
+            auth.push(':');
+            auth.push_str(pass);
+            config.auth = auth;
         }
         if let Some(user) = &self.proxy_user {
             config.proxy = with_userinfo(&self.proxy, user, get(SecretKind::Proxy)?);
@@ -304,7 +311,7 @@ pub(super) fn check_text(what: &str, text: &str) -> Result<(), ProfileError> {
     if text.chars().any(hides_or_moves_text) {
         return Err(invalid(format!(
             "{what} {:?} holds a control or invisible character",
-            safe_text(text, MAX_NAME)
+            safe_text(&without_userinfo(text), MAX_NAME)
         )));
     }
     Ok(())
@@ -334,24 +341,48 @@ fn has_userinfo(url: &str) -> bool {
     authority.contains('@')
 }
 
-/// `url` with `user:pass@` before its host, both percent-encoded.
-fn with_userinfo(url: &str, user: &str, pass: &str) -> String {
-    let (scheme, rest) = url.split_once("://").unwrap_or(("http", url));
-    format!(
-        "{scheme}://{}:{}@{rest}",
-        encode_userinfo(user),
-        encode_userinfo(pass)
-    )
+/// `text` with the credentials of a URL in it shown as `[redacted]`, for a message.
+fn without_userinfo(text: &str) -> String {
+    let (scheme, rest) = match text.split_once("://") {
+        Some((scheme, rest)) => (format!("{scheme}://"), rest),
+        None => (String::new(), text),
+    };
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    match rest[..end].rfind('@') {
+        Some(at) => format!("{scheme}[redacted]@{}", &rest[at + 1..]),
+        None => text.to_owned(),
+    }
 }
 
-/// Percent-encodes all but RFC 3986's unreserved characters.
-fn encode_userinfo(text: &str) -> String {
-    text.bytes()
-        .map(|b| match b {
+/// `url` with `user:pass@` before its host, both percent-encoded. Built in buffers of the
+/// final size, and the encoded password in one wiped when dropped, so no partial copy of the
+/// password is left behind.
+fn with_userinfo(url: &str, user: &str, pass: &str) -> String {
+    let (scheme, rest) = url.split_once("://").unwrap_or(("http", url));
+    let user = encode_userinfo(user);
+    let pass = encode_userinfo(pass);
+    let mut out =
+        String::with_capacity(scheme.len() + 3 + user.len() + 1 + pass.len() + 1 + rest.len());
+    for part in [scheme, "://", &user, ":", &pass, "@", rest] {
+        out.push_str(part);
+    }
+    out
+}
+
+/// Percent-encodes all but RFC 3986's unreserved characters, into a buffer that is never
+/// reallocated (so never copied) and is wiped when dropped.
+fn encode_userinfo(text: &str) -> Zeroizing<String> {
+    use std::fmt::Write;
+    let mut out = Zeroizing::new(String::with_capacity(text.len() * 3));
+    for b in text.bytes() {
+        match b {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
-                (b as char).to_string()
+                out.push(b as char);
             }
-            _ => format!("%{b:02X}"),
-        })
-        .collect()
+            _ => {
+                let _ = write!(out, "%{b:02X}");
+            }
+        }
+    }
+    out
 }

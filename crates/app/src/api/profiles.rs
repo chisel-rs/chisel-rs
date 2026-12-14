@@ -77,8 +77,10 @@ pub struct SecretState {
     pub secret: SecretRef,
     /// Saved in the keychain.
     pub saved: bool,
-    /// Held in memory for this session.
+    /// Held in memory for the next connect.
     pub session: bool,
+    /// Held by the live link that uses it, until that link ends.
+    pub held: bool,
 }
 
 /// A profile and the state of each secret it refers to.
@@ -107,6 +109,9 @@ pub struct ImportReply {
     pub secrets: Vec<SecretState>,
     /// The node config's settings that hold a secret (`auth`, `identity`): never imported.
     pub skipped_secrets: Vec<String>,
+    /// Its settings that lower TLS or name a local file (`tls-skip-verify`, `tls-ca`,
+    /// `tls-cert`, `tls-key`): never imported, for the user to set deliberately.
+    pub skipped_settings: Vec<String>,
 }
 
 /// A profile as a node config file (decision 0015 §17), without secrets: its JSON text.

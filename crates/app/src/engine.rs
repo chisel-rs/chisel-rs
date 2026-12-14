@@ -249,6 +249,13 @@ impl Engine {
             .is_some_and(|l| !l.secrets.lock().unwrap().is_empty())
     }
 
+    /// Whether the link holds the secret `id`.
+    pub(crate) fn holds(&self, id: &SecretId) -> bool {
+        let link = self.inner.link.lock().unwrap();
+        link.as_ref()
+            .is_some_and(|l| l.secrets.lock().unwrap().iter().any(|(have, _)| have == id))
+    }
+
     /// The secrets the link for `profile` holds, to reconnect it with.
     pub(crate) fn held_secrets(&self, profile: &str) -> Vec<(SecretId, Secret)> {
         let link = self.inner.link.lock().unwrap();
@@ -400,6 +407,18 @@ impl Inner {
         }
     }
 
+    /// A link that stopped by itself is gone: its secrets wiped, its client dropped, and its
+    /// last status (the engine's refusal first) kept.
+    fn end_link(&self, link: &Arc<Link>, error: Option<String>) {
+        link.secrets.lock().unwrap().clear();
+        let error = link.refused.lock().unwrap().clone().or(error);
+        *self.last_client.lock().unwrap() = Some(ClientStatus::Stopped { error });
+        let mut current = self.link.lock().unwrap();
+        if current.as_ref().is_some_and(|l| Arc::ptr_eq(l, link)) {
+            *current = None;
+        }
+    }
+
     fn mappings(&self) -> Vec<Mapping> {
         let link = self.link.lock().unwrap().clone();
         link.map(|l| l.client.mappings().into_iter().map(mapping).collect())
@@ -455,14 +474,12 @@ async fn watch_link(weak: Weak<Inner>, link: Arc<Link>, mut changes: client::Sta
             }
             _ => {}
         }
-        let stopped = matches!(status, client::Status::Stopped { .. });
-        if stopped {
-            link.secrets.lock().unwrap().clear();
-        }
-        inner.emit_status(Some(client_status(status)));
-        if stopped {
+        if let client::Status::Stopped { error } = &status {
+            inner.end_link(&link, error.clone());
+            inner.emit_status(None);
             return;
         }
+        inner.emit_status(Some(client_status(status)));
     }
 }
 

@@ -157,7 +157,12 @@ export type ImportReply = { profile: Profile, secrets: Array<SecretState>,
 /**
  * The node config's settings that hold a secret (`auth`, `identity`): never imported.
  */
-skipped_secrets: Array<string>, };
+skipped_secrets: Array<string>, 
+/**
+ * Its settings that lower TLS or name a local file (`tls-skip-verify`, `tls-ca`,
+ * `tls-cert`, `tls-key`): never imported, for the user to set deliberately.
+ */
+skipped_settings: Array<string>, };
 
 /**
  * Where a secret the frontend sets is kept.
@@ -485,9 +490,13 @@ export type SecretState = { secret: SecretRef,
  */
 saved: boolean, 
 /**
- * Held in memory for this session.
+ * Held in memory for the next connect.
  */
-session: boolean, };
+session: boolean, 
+/**
+ * Held by the live link that uses it, until that link ends.
+ */
+held: boolean, };
 
 /**
  * A server's status, as `chisel_rs::server::Status`.

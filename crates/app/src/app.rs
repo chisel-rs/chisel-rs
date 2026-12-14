@@ -172,6 +172,7 @@ impl App {
                     profile: imported.profile,
                     secrets,
                     skipped_secrets: imported.skipped_secrets,
+                    skipped_settings: imported.skipped_settings,
                 }))
             }
             Command::ProfileExport { profile } => {
@@ -330,6 +331,7 @@ impl App {
             secret: SecretRef::from(id.kind()),
             saved: self.secrets.is_saved(id).unwrap_or(false),
             session: self.secrets.in_session(id),
+            held: self.engine.holds(id),
         }
     }
 }

@@ -918,6 +918,7 @@ export const responses: { name: string; json: Response }[] = [
             },
             "secrets": [
               {
+                "held": false,
                 "saved": true,
                 "secret": {
                   "kind": "auth"
@@ -925,6 +926,7 @@ export const responses: { name: string; json: Response }[] = [
                 "session": false
               },
               {
+                "held": false,
                 "saved": false,
                 "secret": {
                   "kind": "header",
@@ -990,6 +992,7 @@ export const responses: { name: string; json: Response }[] = [
         },
         "secrets": [
           {
+            "held": false,
             "saved": true,
             "secret": {
               "kind": "auth"
@@ -997,6 +1000,7 @@ export const responses: { name: string; json: Response }[] = [
             "session": false
           },
           {
+            "held": false,
             "saved": false,
             "secret": {
               "kind": "header",
@@ -1066,6 +1070,9 @@ export const responses: { name: string; json: Response }[] = [
         "secrets": [],
         "skipped_secrets": [
           "auth"
+        ],
+        "skipped_settings": [
+          "tls-skip-verify"
         ]
       },
       "v": 1
@@ -1133,6 +1140,7 @@ export const responses: { name: string; json: Response }[] = [
         },
         "secrets": [
           {
+            "held": false,
             "saved": true,
             "secret": {
               "kind": "auth"
@@ -1140,6 +1148,7 @@ export const responses: { name: string; json: Response }[] = [
             "session": false
           },
           {
+            "held": false,
             "saved": false,
             "secret": {
               "kind": "header",
@@ -1158,6 +1167,7 @@ export const responses: { name: string; json: Response }[] = [
       "id": 26,
       "ok": {
         "cmd": "secret.set",
+        "held": false,
         "saved": true,
         "secret": {
           "kind": "auth"
@@ -1173,6 +1183,7 @@ export const responses: { name: string; json: Response }[] = [
       "id": 27,
       "ok": {
         "cmd": "secret.forget",
+        "held": false,
         "saved": false,
         "secret": {
           "kind": "header",
