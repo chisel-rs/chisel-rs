@@ -213,14 +213,17 @@ fn no_debug_line_shows_a_secret() {
     let text = format!("{secrets:?} {:?}", secrets.resolve(&profile()));
     assert!(
         !text.contains("pa55word") && !text.contains("k3y-material"),
-        "{text}"
+        "the secret store's Debug output holds a saved or session secret"
     );
     let store = MemoryStore::default();
     store
         .set(&id(SecretKind::Auth), &Secret::new("pa55word"))
         .unwrap();
     let text = format!("{store:?}");
-    assert!(!text.contains("pa55word"), "{text}");
+    assert!(
+        !text.contains("pa55word"),
+        "the memory store's Debug output holds the saved secret"
+    );
 }
 
 #[test]

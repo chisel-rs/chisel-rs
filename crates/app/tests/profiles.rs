@@ -193,7 +193,10 @@ fn proxy_credentials_in_the_url_are_refused() {
     let mut file = GOLDEN["current"].clone();
     file["profiles"][0]["proxy"] = json!("http://me:secret@proxy.example.com:3128");
     let err = Profiles::parse(file.to_string().as_bytes()).unwrap_err();
-    assert!(!err.to_string().contains("secret"), "{err}");
+    assert!(
+        !err.to_string().contains("secret"),
+        "the refusal shows the proxy URL's password"
+    );
 }
 
 #[test]
@@ -281,7 +284,7 @@ fn a_profile_without_its_secrets_does_not_become_a_config() {
     let err = full().to_client_config(&[]).unwrap_err();
     assert!(
         matches!(err, ProfileError::MissingSecret(ref id) if id.to_string().ends_with("/auth")),
-        "{err:?}"
+        "the refusal is not the missing auth secret"
     );
 }
 
@@ -341,12 +344,12 @@ fn a_profile_shows_no_secret_in_debug() {
     let text = format!("{:?}", full().to_client_config(&office_secrets()).unwrap());
     assert!(
         !text.contains("pa55word") && !text.contains("t0ken"),
-        "{text}"
+        "the client config's Debug output holds the auth or header secret"
     );
     let text = format!("{:?}", office_secrets());
     assert!(
         !text.contains("pa55word") && !text.contains("t0ken"),
-        "{text}"
+        "the secrets' Debug output holds the auth or header secret"
     );
 }
 
@@ -357,7 +360,7 @@ fn a_profile_is_exported_to_a_node_config_without_its_secrets() {
     let text = exported.to_string();
     assert!(
         !text.contains("pa55word") && !text.contains("auth"),
-        "{text}"
+        "the exported node config holds the auth secret"
     );
 }
 
@@ -429,8 +432,11 @@ fn a_refusal_never_shows_the_credentials_in_a_url() {
     let mut profile = Profile::new("office", "Office", "https://chisel.example.com");
     profile.proxy = "http://bob:s3cret@proxy.example.com\u{7}:3128".into();
     let err = profile.to_client_config(&[]).unwrap_err().to_string();
-    assert!(err.contains("proxy"), "{err}");
-    assert!(!err.contains("s3cret") && !err.contains("bob"), "{err}");
+    assert!(err.contains("proxy"), "the refusal does not name the proxy");
+    assert!(
+        !err.contains("s3cret") && !err.contains("bob"),
+        "the refusal shows the proxy URL's credentials"
+    );
 }
 
 #[test]
