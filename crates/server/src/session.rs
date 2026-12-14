@@ -1,7 +1,7 @@
 //! One client connection: WebSocket upgrade, SSH server, `config` handshake, `chisel` channels.
 
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -189,6 +189,8 @@ pub struct Options {
     /// The last session number given, shared by every listener of a node (its clones), so
     /// `session#N` names one session in the log, the registry and the audit.
     pub session_ids: Arc<AtomicU32>,
+    /// What a client certificate's `notAfter` is read against: the system clock.
+    pub(crate) clock: Clock,
 }
 
 /// How a connection's TLS is terminated.
@@ -283,6 +285,22 @@ impl Default for Options {
             sessions: Arc::default(),
             admin_only: false,
             session_ids: Arc::default(),
+            clock: Clock::default(),
+        }
+    }
+}
+
+/// The wall clock a client certificate's `notAfter` is read against (decision 0006 §11.3.2):
+/// the system's, which a test may step forward by a number of seconds.
+#[derive(Clone, Default)]
+pub(crate) struct Clock(Option<Arc<AtomicI64>>);
+
+impl Clock {
+    pub(crate) fn now(&self) -> jiff::Timestamp {
+        let now = jiff::Timestamp::now();
+        match &self.0 {
+            Some(step) => now + jiff::SignedDuration::from_secs(step.load(Ordering::Relaxed)),
+            None => now,
         }
     }
 }
@@ -2046,9 +2064,10 @@ impl ChiselHandler {
             return;
         };
         let (handle, log, id) = (session.handle(), self.options.log.clone(), self.id);
+        let clock = self.options.clock.clone();
         self.spawn(async move {
             loop {
-                let now = jiff::Timestamp::now();
+                let now = clock.now();
                 if let Some(line) = held.expired(now) {
                     info!(log, "session#{id}: {line}");
                     hang_up(&handle).await;
@@ -2437,7 +2456,7 @@ impl Handler for ChiselHandler {
         // No channel from the certificate's `notAfter` on, even before the timer closes the
         // session (decision 0006 §11.3.2).
         if let Some(held) = self.held()
-            && held.expired(jiff::Timestamp::now()).is_some()
+            && held.expired(self.options.clock.now()).is_some()
         {
             debug!(
                 self.options.log,
