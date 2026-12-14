@@ -12,7 +12,7 @@ use chisel_core::admin::{AdminGrant, Code, Refusal, Request};
 use chisel_core::fleet::bundle::Bundle;
 use chisel_core::fleet::canonical;
 use chisel_core::fleet::limits::{Apply, Limits};
-use chisel_core::fleet::plan::{self as planner, Plan};
+use chisel_core::fleet::plan::Plan;
 use chisel_core::fleet::release::{self, Change, Digest, Form, Part};
 use chisel_core::fleet::store::{self, Generation, Kind, Pending, RolledBack, Store};
 use chisel_core::log::Logger;
@@ -217,11 +217,7 @@ impl Hub {
         let bundle = Bundle::parse(document.as_bytes()).map_err(refusal)?;
         let need = limits.approvals_for(grant.approvals);
         let verified = self.verify(&bundle, grant, need, false, fleet)?;
-        let desired = planner::merge_patch(
-            &bundle.body.config,
-            verified.node_override.unwrap_or(&Value::Null),
-        );
-        let plan = self.plan_whole(&desired, grant, login)?;
+        let plan = self.plan_whole(&verified.desired(), grant, login)?;
         let generation = Generation {
             seq: bundle.body.seq,
             hash: verified.hash,

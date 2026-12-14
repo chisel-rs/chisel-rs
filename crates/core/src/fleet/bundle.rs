@@ -10,6 +10,7 @@ use russh::keys::{Algorithm, HashAlg, PrivateKey, PublicKey};
 use serde_json::{Map, Value, json};
 
 use super::canonical;
+use super::topology::is_node_id;
 use crate::identities::fingerprint;
 
 /// The only bundle format there is.
@@ -18,6 +19,8 @@ pub const FORMAT: u64 = 1;
 pub const MAX_BYTES: usize = 1 << 20;
 /// The most signatures on one bundle: bounds the work an unauthenticated document can ask for.
 pub const MAX_SIGNATURES: usize = 16;
+/// The most entries `overrides` may hold (§5): bounds the per-node work one document asks for.
+pub const MAX_OVERRIDES: usize = 1024;
 
 /// The SSHSIG namespace of bundle signatures under the extension `domain` (§5).
 pub fn namespace(domain: &str) -> String {
@@ -134,8 +137,19 @@ pub struct Verified<'a> {
     pub signers: Vec<String>,
     /// The bundle's [`Bundle::hash`]: the next bundle's `prev`.
     pub hash: String,
-    /// This node's entry of `overrides`, which the applier must merge into `config`.
+    /// This node's entry of `overrides`, which [`Verified::desired`] merges into `config`.
     pub node_override: Option<&'a Value>,
+    /// The bundle's shared `config`.
+    config: &'a Map<String, Value>,
+}
+
+impl Verified<'_> {
+    /// The config this node plans and applies (§5): the bundle's `config` merged with the
+    /// node's own entry of `overrides`, if it has one. Every check of §8 runs on this, so what a
+    /// plan shows is what an apply checks, whichever role applies it (decision 0017).
+    pub fn desired(&self) -> Map<String, Value> {
+        super::plan::merge_patch(self.config, self.node_override.unwrap_or(&Value::Null))
+    }
 }
 
 /// A bundle: the signed body and its signatures.
@@ -193,10 +207,7 @@ impl Bundle {
                 .collect::<Result<Vec<_>, _>>()?,
             _ => return Err(invalid("\"signatures\" is not an array")),
         };
-        let overrides = fields
-            .remove("overrides")
-            .map(|v| object("overrides", v))
-            .transpose()?;
+        let overrides = fields.remove("overrides").map(overrides).transpose()?;
         if let Some(name) = fields.keys().next() {
             return Err(invalid(&format!("unknown field {name:?}")));
         }
@@ -228,8 +239,13 @@ impl Bundle {
         fields
     }
 
-    /// The canonical bytes every signature covers: the document without `signatures`.
+    /// The canonical bytes every signature covers: the document without `signatures`. Its
+    /// `overrides` must pass the check a node makes at [`Bundle::parse`], so nothing signs a
+    /// bundle every node would refuse.
     pub fn signed_bytes(&self) -> Result<Vec<u8>, Error> {
+        if let Some(overrides) = &self.body.overrides {
+            check_overrides(overrides)?;
+        }
         canonical::encode(&self.body_fields().into()).map_err(Error::Invalid)
     }
 
@@ -278,6 +294,7 @@ impl Bundle {
                 .overrides
                 .as_ref()
                 .and_then(|o| o.get(expect.node)),
+            config: &self.body.config,
         })
     }
 
@@ -394,6 +411,33 @@ impl Body {
         }
         Ok(())
     }
+}
+
+/// `overrides` (§5): at most [`MAX_OVERRIDES`] patch objects keyed by node ids. An entry the
+/// node could not use is refused, not skipped, so no node applies the shared config in place of
+/// what its signers meant. The refusal names no key: it is the sender's text.
+fn overrides(value: Value) -> Result<Map<String, Value>, Error> {
+    let overrides = object("overrides", value)?;
+    check_overrides(&overrides)?;
+    Ok(overrides)
+}
+
+/// What [`overrides`] holds `overrides` to, for a document read and for one about to be signed.
+fn check_overrides(overrides: &Map<String, Value>) -> Result<(), Error> {
+    if overrides.len() > MAX_OVERRIDES {
+        return Err(Error::Limit(format!(
+            "more than {MAX_OVERRIDES} \"overrides\""
+        )));
+    }
+    for (node, patch) in overrides {
+        if !is_node_id(node) {
+            return Err(invalid("an \"overrides\" key is not a node id"));
+        }
+        if !patch.is_object() {
+            return Err(invalid("an \"overrides\" entry is not an object"));
+        }
+    }
+    Ok(())
 }
 
 fn too_large() -> Error {

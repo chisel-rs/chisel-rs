@@ -767,10 +767,7 @@ impl Context {
         let need = limits.approvals_for(grant.approvals);
         let verified = self.hub.verify(&bundle, &grant, need, true, None)?;
         let have = u32::try_from(verified.signers.len()).unwrap_or(u32::MAX);
-        let desired = planner::merge_patch(
-            &bundle.body.config,
-            verified.node_override.unwrap_or(&Value::Null),
-        );
+        let desired = verified.desired();
         let plan = self
             .hub
             .plan_of(&desired, &grant, &self.peer.principal.name)?;

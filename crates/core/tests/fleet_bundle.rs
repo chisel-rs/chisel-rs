@@ -12,11 +12,13 @@ use chisel_core::fleet::canonical;
 use chisel_core::identities::fingerprint;
 use jiff::Timestamp;
 use russh::keys::PrivateKey;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use sshsig::{Scratch, key, print, ssh_keygen, ssh_keygen_verify};
 
 const DOMAIN: &str = "chisel.test";
-const NODE: &str = "SHA256:node";
+/// Node ids in the shape OpenSSH prints: `SHA256:` and 43 base64 characters.
+const NODE: &str = "SHA256:nodenodenodenodenodenodenodenodenodenodenod";
+const OTHER: &str = "SHA256:otherotherotherotherotherotherotherotheroth";
 const BASE: &str = "sha256:base";
 
 fn fixture() -> Value {
@@ -237,7 +239,7 @@ fn approvals_count_distinct_signers() {
 fn a_node_accepts_only_its_own_target() {
     let admin = key();
     let signers = [print(&admin)];
-    for target in ["SHA256:another", "*", "fleet", ""] {
+    for target in [OTHER, "*", "fleet", ""] {
         let mut b = body();
         b.target = target.into();
         refused(&signed(b, &[&admin]), &expect(&signers), "Invalid");
@@ -250,12 +252,141 @@ fn a_fleet_target_needs_overrides_and_returns_the_nodes_own() {
     let signers = [print(&admin)];
     let mut b = body();
     b.target = "fleet".into();
-    b.overrides = json!({NODE: {"vpn": {"allow": []}}, "SHA256:another": {}})
+    b.overrides = json!({NODE: {"vpn": {"allow": []}}, OTHER: {}})
         .as_object()
         .cloned();
     let bundle = signed(b, &[&admin]);
     let verified = bundle.verify(&expect(&signers)).unwrap();
     assert_eq!(verified.node_override, Some(&json!({"vpn": {"allow": []}})));
+}
+
+/// [`body`] for the whole fleet, carrying `overrides`.
+fn for_the_fleet(overrides: Value) -> Body {
+    let mut b = body();
+    b.target = "fleet".into();
+    b.overrides = overrides.as_object().cloned();
+    b
+}
+
+/// 0015 §5: the signatures cover every override, so changing, removing or adding another
+/// node's entry fails them, though this node's own entry is untouched.
+#[test]
+fn tampering_with_another_nodes_override_fails_the_signature() {
+    let admin = key();
+    let signers = [print(&admin)];
+    let overrides = json!({NODE: {"vpn": {"allow": []}}, OTHER: {"vpn": {"allow": []}}});
+    let good = signed(for_the_fleet(overrides), &[&admin]);
+    good.verify(&expect(&signers)).unwrap();
+    let as_signed = good.body.overrides.clone().unwrap();
+    let mut widened = as_signed.clone();
+    widened.insert(OTHER.into(), json!({"vpn": {"allow": ["0.0.0.0/0"]}}));
+    let mut removed = as_signed.clone();
+    removed.remove(OTHER);
+    let mut added = as_signed;
+    added.insert(OTHER.replace("other", "third"), json!({}));
+    for overrides in [widened, removed, added] {
+        let mut bundle = good.clone();
+        bundle.body.overrides = Some(overrides);
+        let error = refused(&bundle, &expect(&signers), "Invalid");
+        assert!(error.to_string().contains("does not verify"), "{error}");
+    }
+}
+
+/// 0015 §5: a node takes the entry under exactly its own id; one that differs only in case is
+/// another node's, and the node applies the shared config.
+#[test]
+fn only_the_nodes_exact_id_selects_its_override() {
+    let admin = key();
+    let signers = [print(&admin)];
+    let upper = format!("SHA256:{}", NODE["SHA256:".len()..].to_uppercase());
+    let bundle = signed(
+        for_the_fleet(json!({upper: {"vpn": {"allow": []}}})),
+        &[&admin],
+    );
+    assert_eq!(
+        bundle.verify(&expect(&signers)).unwrap().node_override,
+        None
+    );
+}
+
+/// 0015 §5: every key of `overrides` is a node id in the shape OpenSSH prints, and every entry
+/// a patch object. Anything else is refused whole, not skipped, so no node silently applies the
+/// shared config instead of the entry its signers meant; the refusal echoes no key.
+#[test]
+fn overrides_are_keyed_by_node_ids_and_hold_patch_objects() {
+    let admin = key();
+    let good = signed(for_the_fleet(json!({NODE: {}})), &[&admin]);
+    let good: Value = serde_json::from_slice(&good.to_json().unwrap()).unwrap();
+    Bundle::parse(good.to_string().as_bytes()).unwrap();
+    let tail = &NODE["SHA256:".len()..];
+    for (key, entry) in [
+        (NODE.to_owned(), json!([])),
+        (NODE.to_owned(), json!("x")),
+        (NODE.to_owned(), json!(null)),
+        (NODE.to_owned(), json!(1)),
+        (format!("sha256:{tail}"), json!({})),
+        (format!("{NODE}\u{200b}"), json!({})),
+        (format!("SHA256:\u{ff4e}{}", &tail[1..]), json!({})),
+        (format!("SHA256:{}=", &tail[1..]), json!({})),
+        (format!("{NODE}A"), json!({})),
+        ("SHA256:node".to_owned(), json!({})),
+        ("fleet".to_owned(), json!({})),
+        ("*".to_owned(), json!({})),
+        (String::new(), json!({})),
+    ] {
+        let mut bad = good.clone();
+        bad["overrides"] = json!({ key.clone(): entry.clone() });
+        let error = Bundle::parse(bad.to_string().as_bytes()).expect_err(&key);
+        assert_eq!(error.code(), "Invalid", "{key:?} = {entry}: {error}");
+        let text = error.to_string();
+        assert!(
+            text.chars().all(|c| c == ' ' || c.is_ascii_graphic()),
+            "{text:?}"
+        );
+        assert!(!text.contains(tail), "the key is not echoed: {text}");
+    }
+}
+
+/// 0015 §4: the overrides of one bundle are bounded in number as the document is in size: at
+/// most 1024 entries, more is `Limit`.
+#[test]
+fn the_overrides_are_capped_at_1024_entries() {
+    let entries = |n: usize| -> Value {
+        (0..n)
+            .map(|i| (format!("SHA256:{i:0>43}"), json!({})))
+            .collect::<Map<_, _>>()
+            .into()
+    };
+    let admin = key();
+    let at = signed(for_the_fleet(entries(1024)), &[&admin]);
+    Bundle::parse(&at.to_json().unwrap()).unwrap();
+    // Nothing signs one over the cap, so the document is written by hand.
+    let mut over: Value = serde_json::from_slice(&at.to_json().unwrap()).unwrap();
+    over["overrides"] = entries(1025);
+    let error = Bundle::parse(over.to_string().as_bytes()).unwrap_err();
+    assert_eq!(error.code(), "Limit", "{error}");
+}
+
+/// 0015 §5: signing checks `overrides` as a node will, so no library caller signs a bundle
+/// that every node then refuses: the signed bytes, and so every signature, need it.
+#[test]
+fn signing_checks_the_overrides_as_a_node_will() {
+    let admin = key();
+    let many: Value = (0..1025)
+        .map(|i| (format!("SHA256:{i:0>43}"), json!({})))
+        .collect::<Map<_, _>>()
+        .into();
+    for (overrides, code) in [
+        (json!({"SHA256:node": {}}), "Invalid"),
+        (json!({NODE: []}), "Invalid"),
+        (many, "Limit"),
+    ] {
+        let mut bundle = Bundle::new(for_the_fleet(overrides));
+        let error = bundle.sign(&admin, DOMAIN).unwrap_err();
+        assert_eq!(error.code(), code, "{error}");
+        assert_eq!(bundle.signed_bytes().unwrap_err().code(), code);
+        assert!(bundle.signatures.is_empty());
+    }
 }
 
 #[test]
