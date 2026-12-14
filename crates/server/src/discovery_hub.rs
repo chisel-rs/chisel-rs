@@ -133,9 +133,16 @@ impl Hub {
                     grant
                         .policy
                         .discovers(&consumer, global, identity, &offer.net)
-                        && hosts
-                            .iter()
-                            .all(|ip| grant.policy.sees(&consumer, global, identity, *ip))
+                        && if hosts.is_empty() {
+                            // An answer that names no host shows what all of the offer holds.
+                            grant
+                                .policy
+                                .sees_all(&consumer, global, identity, &offer.net)
+                        } else {
+                            hosts
+                                .iter()
+                                .all(|ip| grant.policy.sees(&consumer, global, identity, *ip))
+                        }
                 })
             })
             .filter(|(_, frames, _)| frames.try_send(body.to_vec()).is_ok())
