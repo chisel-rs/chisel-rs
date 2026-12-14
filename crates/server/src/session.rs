@@ -5089,7 +5089,8 @@ pub(crate) mod tests {
             #[tokio::test]
             async fn a_password_session_has_no_principal() {
                 let users = Arc::new(Users::default());
-                users.upsert(User::allow_all("bob", "secret"));
+                let pass = password();
+                users.upsert(User::allow_all("bob", &pass));
                 let (options, spy) = spied(Options {
                     users,
                     ..Options::default()
@@ -5097,7 +5098,7 @@ pub(crate) mod tests {
                 let (mut handle, _stop) = connect_ssh(options).await;
                 assert!(
                     handle
-                        .authenticate_password("bob", "secret")
+                        .authenticate_password("bob", pass)
                         .await
                         .unwrap()
                         .success()
