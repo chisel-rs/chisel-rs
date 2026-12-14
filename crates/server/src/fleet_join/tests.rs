@@ -90,6 +90,25 @@ fn mint(dir: &Dir, signer: &TestKey, node: &str, role: JoinRole, ttl: Duration) 
     .unwrap()
 }
 
+/// A token for node `node` of fleet `home`, signed by the anchor `alice`, that expired a
+/// second ago and is in no store.
+fn expired(node: &str) -> Token {
+    Token::mint(
+        &alice().private,
+        Claims {
+            url: "https://admin.example.com".into(),
+            fingerprint: "SHA256:UTXqlGzLMuawGSLz8jz6ubSy1JvHYqHJBQ5eXIixnC4".into(),
+            domain: DOMAIN.into(),
+            fleet: "home".into(),
+            node: node.into(),
+            role: JoinRole::Reader,
+            expires: now() - 1,
+        },
+        "an-expired-secret".into(),
+    )
+    .unwrap()
+}
+
 fn request(node: &str) -> Vec<u8> {
     json!({"fleet": "home", "node": node, "key": &phone().line})
         .to_string()
@@ -439,20 +458,7 @@ async fn a_used_or_expired_token_gives_nothing() {
     let admin_side = audit(&admin.path("fleet-join-audit.jsonl"));
     assert_eq!(admin_side.last().unwrap()["code"], "used");
 
-    let expired = Token::mint(
-        &alice().private,
-        Claims {
-            url: "https://admin.example.com".into(),
-            fingerprint: "SHA256:UTXqlGzLMuawGSLz8jz6ubSy1JvHYqHJBQ5eXIixnC4".into(),
-            domain: DOMAIN.into(),
-            fleet: "home".into(),
-            node: "gw-c".into(),
-            role: JoinRole::Reader,
-            expires: now() - 1,
-        },
-        "an-expired-secret".into(),
-    )
-    .unwrap();
+    let expired = expired("gw-c");
     let late = node("expired", alice(), &json!({}));
     let (refused, dialled) = enrol(&late, &accept, &expired).await;
     assert!(refused.unwrap_err().contains("expired"));
@@ -559,20 +565,7 @@ async fn a_joined_node_restarts_whatever_its_token() {
     let node = node("restart", alice(), &json!({}));
     let token = mint(&admin, alice(), "gw-b", JoinRole::Reader, MINUTE);
     let joined = enrol(&node, &accept, &token).await.0.unwrap();
-    let expired = Token::mint(
-        &alice().private,
-        Claims {
-            url: "https://admin.example.com".into(),
-            fingerprint: "SHA256:UTXqlGzLMuawGSLz8jz6ubSy1JvHYqHJBQ5eXIixnC4".into(),
-            domain: DOMAIN.into(),
-            fleet: "home".into(),
-            node: "gw-b".into(),
-            role: JoinRole::Reader,
-            expires: now() - 1,
-        },
-        "an-expired-secret".into(),
-    )
-    .unwrap();
+    let expired = expired("gw-b");
     for stale in [&expired, &token] {
         let (again, dialled) = enrol(&node, &accept, stale).await;
         assert_eq!(again.unwrap(), joined);

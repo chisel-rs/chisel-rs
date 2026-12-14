@@ -548,9 +548,7 @@ impl NodeJoin {
         .map_err(|e| format!("cannot write {}: {e}", self.joined_file()))?;
         Ok((joined, true))
     }
-}
 
-impl NodeJoin {
     /// The joined grant already written, if it is for this fleet and `anchor` and not yet
     /// expired.
     fn still_joined(&self, anchor: &russh::keys::PublicKey) -> Option<Joined> {
