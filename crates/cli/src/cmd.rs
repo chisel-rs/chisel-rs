@@ -15,6 +15,8 @@ pub mod follow;
 mod headers;
 #[cfg(all(test, feature = "vpn", target_os = "linux"))]
 mod helper_testing;
+#[cfg(all(feature = "vpn", target_os = "linux"))]
+mod client_tun;
 pub mod invite;
 pub mod join;
 pub mod server;
