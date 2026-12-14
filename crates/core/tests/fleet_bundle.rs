@@ -360,8 +360,10 @@ fn the_overrides_are_capped_at_1024_entries() {
     let admin = key();
     let at = signed(for_the_fleet(entries(1024)), &[&admin]);
     Bundle::parse(&at.to_json().unwrap()).unwrap();
-    let over = signed(for_the_fleet(entries(1025)), &[&admin]);
-    let error = Bundle::parse(&over.to_json().unwrap()).unwrap_err();
+    // Nothing signs one over the cap, so the document is written by hand.
+    let mut over: Value = serde_json::from_slice(&at.to_json().unwrap()).unwrap();
+    over["overrides"] = entries(1025);
+    let error = Bundle::parse(over.to_string().as_bytes()).unwrap_err();
     assert_eq!(error.code(), "Limit", "{error}");
 }
 

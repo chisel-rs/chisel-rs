@@ -862,12 +862,22 @@ async fn an_override_that_is_not_an_object_is_refused() {
     let node = node("plan-override-shape", &fleet());
     let (handle, _, _stop) = login(options(&node, true), alice()).await;
     let mut admin = Admin::open(&handle).await.unwrap();
+    // Nothing signs such a bundle, so the document is written by hand: it is refused for its
+    // shape, before its signature is looked at.
+    let signed = for_the_fleet(mappings(2), json!({node_id(): {}}), &[alice()]);
+    let signed: Value = serde_json::from_str(&signed).unwrap();
     for entry in [json!([]), json!("max 9"), Value::Null] {
-        let document = for_the_fleet(mappings(2), json!({node_id(): entry}), &[alice()]);
-        let reply = admin.plan(&document).await;
-        assert_eq!(reply["error"]["Code"], "invalid", "{entry}: {reply}");
-        let reply = admin.apply(&document, None).await;
-        assert_eq!(reply["error"]["Code"], "invalid", "{entry}: {reply}");
+        let mut document = signed.clone();
+        document["overrides"][node_id()] = entry.clone();
+        let document = document.to_string();
+        for reply in [
+            admin.plan(&document).await,
+            admin.apply(&document, None).await,
+        ] {
+            assert_eq!(reply["error"]["Code"], "invalid", "{entry}: {reply}");
+            let text = reply["error"]["Text"].as_str().unwrap();
+            assert!(text.contains("entry is not an object"), "{entry}: {reply}");
+        }
     }
     assert_eq!(bob_max(&node.ids), None);
 }
