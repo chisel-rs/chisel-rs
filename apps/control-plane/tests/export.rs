@@ -372,4 +372,12 @@ fn the_export_limits_have_defaults_and_names() {
         ..Limits::default()
     };
     assert!(instant.check().is_err());
+    // A timeout is at most an hour: a deadline past what the clock can hold would panic.
+    for (seconds, ok) in [(3600, true), (3601, false), (u64::MAX, false)] {
+        let limits = Limits {
+            export_timeout: seconds,
+            ..Limits::default()
+        };
+        assert_eq!(limits.check().is_ok(), ok, "{seconds} s");
+    }
 }
