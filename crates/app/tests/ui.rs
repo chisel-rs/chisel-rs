@@ -273,6 +273,18 @@ async fn websocket_answered(
     headers: &[(String, String)],
     limits: Option<usize>,
 ) -> Result<(Socket, tungstenite::http::Response<Option<Vec<u8>>>), Box<tungstenite::Error>> {
+    websocket_receiving(ui, headers, limits, None).await
+}
+
+/// Opens the WebSocket as [`websocket_answered`] does, over a connection whose receive buffer
+/// is `receive_buffer` bytes when given, so a client that stops reading stalls the listener's
+/// writes soon.
+async fn websocket_receiving(
+    ui: &Ui,
+    headers: &[(String, String)],
+    limits: Option<usize>,
+    receive_buffer: Option<u32>,
+) -> Result<(Socket, tungstenite::http::Response<Option<Vec<u8>>>), Box<tungstenite::Error>> {
     let mut request = tungstenite::http::Request::builder()
         .uri(format!("ws://{}/api/ws", ui.addr))
         .header("Connection", "Upgrade")
@@ -286,7 +298,14 @@ async fn websocket_answered(
         request = request.header(name.as_str(), value.as_str());
     }
     let request = request.body(()).unwrap();
-    let stream = TcpStream::connect(ui.addr).await.unwrap();
+    let stream = match receive_buffer {
+        None => TcpStream::connect(ui.addr).await.unwrap(),
+        Some(bytes) => {
+            let socket = tokio::net::TcpSocket::new_v4().unwrap();
+            socket.set_recv_buffer_size(bytes).unwrap();
+            socket.connect(ui.addr).await.unwrap()
+        }
+    };
     let config = limits.map(|n| {
         tungstenite::protocol::WebSocketConfig::default()
             .max_message_size(Some(n * 4))
@@ -357,6 +376,18 @@ async fn closed_with(socket: &mut Socket) -> Option<CloseCode> {
             Some(Err(_)) | None => return None,
         }
     }
+}
+
+/// Whether a new connection is served within [`LONG`]: one over the connection limit is closed
+/// at once, so this waits for a place to be freed.
+async fn served_again(ui: &Ui) -> bool {
+    timeout(LONG, async {
+        while http(ui.addr, "GET", "/", &ui.own(), b"").await.status != 200 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .is_ok()
 }
 
 /// A server address that nothing answers on.
@@ -1042,16 +1073,10 @@ async fn connections_over_the_limit_are_closed_at_once() {
     assert!(matches!(read, Ok(0) | Err(_)), "{read:?}");
     assert!(ui.logged().contains("connection"), "{}", ui.logged());
     drop(held);
-    timeout(LONG, async {
-        loop {
-            if http(ui.addr, "GET", "/", &ui.own(), b"").await.status == 200 {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await
-    .expect("a place again once the others closed");
+    assert!(
+        served_again(&ui).await,
+        "a place again once the others closed"
+    );
 }
 
 #[tokio::test]
@@ -1112,6 +1137,91 @@ async fn a_websocket_that_answers_pings_stays_open() {
     assert!(pings >= 2, "pinged {pings} times");
     let hello = ask(&mut socket, json!({"cmd": "hello"})).await;
     assert!(hello.get("ok").is_some(), "{hello}");
+}
+
+#[tokio::test]
+async fn a_websocket_whose_client_stops_reading_is_closed_and_its_place_freed() {
+    let limits = Limits {
+        max_connections: 1,
+        write_timeout: Duration::from_millis(300),
+        ..Limits::default()
+    };
+    let ui = serve(Access::Full, limits).await;
+    let (socket, _) = websocket_receiving(&ui, &ui.own(), None, Some(4096))
+        .await
+        .unwrap();
+    let (mut requests, answers) = socket.split();
+    // The client asks and asks and never reads an answer, so the listener's writes fill the
+    // buffers and wait.
+    let asking = tokio::spawn(async move {
+        let hello = json!({"v": 1, "id": 1, "cmd": "hello"}).to_string();
+        while requests
+            .send(Message::Text(hello.clone().into()))
+            .await
+            .is_ok()
+        {}
+    });
+    let freed = served_again(&ui).await;
+    asking.abort();
+    drop(answers);
+    assert!(
+        freed,
+        "the stalled socket was closed and its place taken by the next connection"
+    );
+}
+
+#[tokio::test]
+async fn a_get_or_head_body_left_unread_is_never_read_as_the_next_request() {
+    let ui = full().await;
+    let host = ui.host();
+    // The body is a whole request of its own, holding the token, one the listener answers
+    // `405`: were the body left on the connection and read as the next request, that answer
+    // would show.
+    let mut smuggled = "DELETE / HTTP/1.1\r\n".to_string();
+    for (name, value) in ui.own() {
+        smuggled.push_str(&format!("{name}: {value}\r\n"));
+    }
+    smuggled.push_str("\r\n");
+    let chunked = format!("{:x}\r\n{smuggled}\r\n0\r\n\r\n", smuggled.len());
+    let length = format!("Content-Length: {}", smuggled.len());
+    let cases = [
+        ("GET", "/", 200, length.as_str(), smuggled.as_str()),
+        ("HEAD", "/", 200, length.as_str(), smuggled.as_str()),
+        (
+            "GET",
+            "/",
+            200,
+            "Transfer-Encoding: chunked",
+            chunked.as_str(),
+        ),
+        ("GET", "/api", 403, length.as_str(), smuggled.as_str()),
+    ];
+    for (method, target, first, framing, body) in cases {
+        // Keep-alive, and a request of its own after the body.
+        let raw = format!(
+            "{method} {target} HTTP/1.1\r\nHost: {host}\r\n{framing}\r\n\r\n{body}\
+             GET /missing HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"
+        );
+        let mut stream = TcpStream::connect(ui.addr).await.unwrap();
+        stream.write_all(raw.as_bytes()).await.unwrap();
+        let mut answers = Vec::new();
+        timeout(LONG, stream.read_to_end(&mut answers))
+            .await
+            .expect("the connection closes")
+            .ok();
+        let statuses: Vec<u16> = String::from_utf8_lossy(&answers)
+            .split("HTTP/1.1 ")
+            .skip(1)
+            .filter_map(|answer| answer.get(..3)?.parse().ok())
+            .collect();
+        let case = format!("{method} {target} with {framing}: answered {statuses:?}");
+        assert_eq!(statuses.first(), Some(&first), "{case}");
+        assert!(
+            !statuses.contains(&405),
+            "the body was read as a request: {case}"
+        );
+        assert!(statuses.len() <= 2, "{case}");
+    }
 }
 
 #[tokio::test]

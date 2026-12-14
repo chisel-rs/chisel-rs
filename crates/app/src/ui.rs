@@ -23,8 +23,9 @@
 //!   about why. Wrong tokens are throttled per listener (`429` once the bucket is empty); the
 //!   right token is compared first and always passes, so no page can lock the user out.
 //! - **Bounds** on the request body, the WebSocket frame and message, the time a request's head
-//!   and body may take, a WebSocket's silence and the connections open at once ([`Limits`]),
-//!   so no connection holds its place for good.
+//!   and body may take, a WebSocket's silence and the time its client may take to accept what
+//!   it is sent, and the connections open at once ([`Limits`]), so no request or socket holds
+//!   its place for good.
 //! - **Read-only** ([`Access::ReadOnly`]) serves every view and refuses every command that
 //!   changes anything (`forbidden`).
 //!
@@ -109,6 +110,9 @@ pub struct Limits {
     /// How long a WebSocket may go without a word from its client; the listener pings it at half
     /// that, so a live client's pongs keep it open, and closes it with 1001 after.
     pub idle_timeout: Duration,
+    /// How long the listener waits to hand a WebSocket message to a client that is not reading;
+    /// past it the socket is closed, the message unsent, and its place freed.
+    pub write_timeout: Duration,
 }
 
 impl Default for Limits {
@@ -125,6 +129,7 @@ impl Default for Limits {
             header_timeout: Duration::from_secs(10),
             body_timeout: Duration::from_secs(10),
             idle_timeout: Duration::from_secs(60),
+            write_timeout: Duration::from_secs(10),
         }
     }
 }
