@@ -5526,9 +5526,22 @@ pub(crate) mod tests {
             use chisel_core::ext::{AuthMethod, BoxFuture, Decision, Error, Extension, SessionCtx};
 
             /// An extension that records the principal each session gave it, and agrees
-            /// unless told to decline.
+            /// unless told to decline; and the mTLS identity of each session's facts.
             #[derive(Default)]
-            struct Spy(Mutex<Vec<Option<chisel_core::ext::Principal>>>, bool);
+            struct Spy(
+                Mutex<Vec<Option<chisel_core::ext::Principal>>>,
+                bool,
+                Mutex<Vec<Option<String>>>,
+            );
+
+            impl Spy {
+                /// The mTLS identity the one session it saw had in its facts.
+                fn mtls(&self) -> Option<String> {
+                    let seen = self.2.lock().unwrap();
+                    assert_eq!(seen.len(), 1, "{seen:?}");
+                    seen[0].clone()
+                }
+            }
 
             impl Extension for Spy {
                 fn capability(&self) -> chisel_core::ext::Capability {
@@ -5543,6 +5556,8 @@ pub(crate) mod tests {
                     _: &'a [u32],
                 ) -> BoxFuture<'a, Decision> {
                     self.0.lock().unwrap().push(ctx.principal().cloned());
+                    let mtls = ctx.facts().mtls_identity().map(str::to_owned);
+                    self.2.lock().unwrap().push(mtls);
                     let decision = if self.1 {
                         Decision::decline("not today")
                     } else {
@@ -5613,6 +5628,7 @@ pub(crate) mod tests {
                 assert_eq!(p.fingerprint(), leaf.fingerprint());
                 assert_eq!(p.algorithm(), "x509");
                 assert_eq!(p.auth_method(), AuthMethod::Certificate);
+                assert_eq!(spy.mtls().as_deref(), Some("alice"), "the bound identity");
                 assert_eq!(
                     p.certificate_fingerprint(),
                     Some(leaf.fingerprint().as_str())
@@ -5641,6 +5657,23 @@ pub(crate) mod tests {
                     p.certificate_fingerprint(),
                     Some(leaf.fingerprint().as_str())
                 );
+                assert_eq!(spy.mtls().as_deref(), Some("alice"));
+            }
+
+            /// A key login of another identity over a certificate that binds alice: the
+            /// certificate is not this session's, so the facts name no mTLS identity (and
+            /// never the certificate's subject text).
+            #[tokio::test]
+            async fn another_identitys_certificate_is_not_the_sessions_mtls_identity() {
+                let rig = Rig::new();
+                let (_f, ids) = ids("ext-other", both());
+                let leaf = rig.leaf(DNS);
+                let (options, spy) = spied(rig.options(&ids));
+                let (mut handle, _stop) = rig.connect(options, &leaf).await;
+                assert!(with_key(&mut handle, "", ci()).await.success());
+                let p = principal_of(&handle, &spy, "[1]").await.unwrap();
+                assert_eq!(p.identity(), "ci");
+                assert_eq!(spy.mtls(), None);
             }
 
             /// Under `require` `any`, a key login over a connection whose certificate binds the
@@ -5676,7 +5709,8 @@ pub(crate) mod tests {
                     log,
                     ..rig.options(&ids)
                 };
-                let (options, _spy) = spied_with(options, Spy(Mutex::default(), true));
+                let (options, _spy) =
+                    spied_with(options, Spy(Mutex::default(), true, Mutex::default()));
                 let (mut handle, _stop) = rig.connect(options, &leaf).await;
                 assert!(handle.authenticate_none("").await.unwrap().success());
                 let reply = handle
@@ -5711,6 +5745,7 @@ pub(crate) mod tests {
                 assert_eq!(p.algorithm(), "ssh-ed25519");
                 assert_eq!(p.auth_method(), AuthMethod::Key);
                 assert_eq!(p.certificate_fingerprint(), None);
+                assert_eq!(spy.mtls(), None, "no certificate, no mTLS identity");
             }
 
             /// A password user is no identity, so an extension sees no principal, as before.
