@@ -229,26 +229,41 @@ an array and an empty environment, never through a shell.
 
 ## The client side
 
-The library `chisel_tun_helper::client::Helper` connects to the socket and returns the TUN as an
-`OwnedFd`:
+`chisel client --vpn-helper /run/chisel-tun-helper/helper.sock` is the client's VPN over a TUN the
+helper opens, symmetric with the server's `--vpn-helper` (above): one command, no launcher, and the
+client's user needs no privilege, only to be one the helper allows. The client opens `chisel-vpn`
+(its own name, so both ends can share a host) at MTU 1400, the packet channel's, and carries it as it
+would a `--vpn-tun-fd`, in the stream mode or, with `--vpn-l3 auto|strict` and `--quic`, the L3 mode.
+On every grant (after each connection) it gives the TUN exactly what the server granted:
 
-```rust,ignore
-let helper = chisel_tun_helper::client::Helper::connect("/run/chisel-tun-helper/helper.sock")?;
-let fd = helper.open_tun("chisel0", 1400)?;          // or open_tun_offloaded (vnet-hdr)
-helper.add_route("chisel0", "10.0.0.0/8".parse()?)?;
-// `fd` is the packet device: hand it to the VPN engine.
+- **its addresses**, each as a host address (`/32`, `/128`), once: the helper cannot take one back,
+  so a later grant that moves the address stops the client (`--vpn-helper: the server moved this
+  client's VPN address from … to …`), to be started again;
+- **its routes**, as granted, **less the client's own path to the server**: the address of every
+  hop's server and of the `--proxy` it dials, and of the QUIC peer once attached, is cut out of any
+  granted route that holds it (`0.0.0.0/0` becomes the 32 prefixes around the server's address), so
+  the session never carries itself. A later grant drops the routes it no longer has before adding
+  new ones. A plan of more than 256 routes, the helper's limit a connection, stops the client.
+
+The client logs `VPN: TUN chisel-vpn: addresses …, N routes, the path to the server (…) kept out`.
+A refusal from the helper, or its connection closing (which takes the routes with it), stops the
+client with the reason. Nothing is added to the client's routing beyond what the server granted;
+DNS and anything else stay yours.
+
+```sh
+chisel client --extended --extension-domain example.org --quic --vpn-l3 strict \
+  --identity ~/.chisel/id_ed25519 \
+  --vpn-helper /run/chisel-tun-helper/helper.sock server.example.com:8080
 ```
 
-Handing that descriptor to the client's packet-device engine is `Tun::from_fd(name, mtu, fd)`
-(the name and MTU asked of `open_tun`), then `into_device` for `VpnConfig::new`; `from_fd` sees
-from the descriptor whether it carries offloaded frames. `Helper::hello` says which protocol
-the helper speaks and whether it offers them. The `chisel`
-binary does it for a descriptor passed down by a launcher: `chisel client --extended
---vpn-tun-fd N` (Linux, a build with the `vpn` feature; see [vpn-tun.md](vpn-tun.md)). A
-launcher that asks this helper for the TUN and routes (`Helper::open_tun`, `add_route`) and then
-starts the client with the descriptor open is the unprivileged client with no `CAP_NET_ADMIN`.
-Whether to publish this crate so such launchers can depend on it is the maintainer's open
-question (it is `publish = false` today).
+`--vpn-tun-fd N` stays for a launcher of your own that opens the TUN and passes it down; then its
+addresses and routes are yours too. A program embedding the client does what `--vpn-helper` does
+with `chisel_rs::client::vpn::TunHelper` (`open_tun`, `add_addr`, `add_route`, `del_route`),
+`Tun::from_fd(name, mtu, fd)` and `into_device` for `VpnConfig::new`, `tun_plan` for the plan of a
+grant, and `Client::transport_addrs` and `Client::transport_changed` for the path to keep out.
+`from_fd` sees from the descriptor whether it carries offloaded frames. Every helper reply is
+checked: a descriptor is taken only with the reply to `open-tun`, at most one, and a truncated
+control message is refused. Each command has a 15 s deadline.
 
 ## Not yet
 
@@ -270,3 +285,9 @@ to a dummy interface and removes them, and skips the same way (it also needs `nf
 NAT are otherwise tested against the recording backend: the policy checks, the per-connection limit,
 teardown on close and on drop, a shared outgoing interface, and the startup cleanup of a crashed
 run's state.
+
+Both ends together: `crates/cli/tests/real_l3.rs` puts a server and a client in two network
+namespaces joined by a veth pair, each with this helper (the real binary, `CHISEL_TUN_HELPER_BIN`),
+runs both chisel ends with no capability at all, and pings through both TUNs in the L3 mode, checking
+that the route to the server stays off the client's TUN. It needs root as the tests above do
+(`unshare -rn` is enough) and runs under `sudo` in the same CI job, which fails if it skipped.
