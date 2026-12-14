@@ -28,4 +28,4 @@ pub use chisel_core::extensions::{Extensions, IdentityData};
 pub use handle::{Client, Config, Error, Hop, TlsConfig};
 pub use mappings::{Mapping, MappingError, MappingLimits, MappingState, MappingStats};
 pub use negotiated::Negotiated;
-pub use status::{Status, StatusChanges};
+pub use status::{HostKey, Status, StatusChanges};
