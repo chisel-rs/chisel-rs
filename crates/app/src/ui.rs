@@ -16,8 +16,8 @@
 //!   `SameSite=Strict` session cookie of its own 256 bits. A token in any other URL is
 //!   refused, so none is kept around in a history.
 //! - **One refusal,** a bare `403`, for a bad Host, Origin or token alike: it says nothing
-//!   about why. Failed tokens are throttled per listener (`429`, and then not even a right one
-//!   is tried until the bucket refills).
+//!   about why. Wrong tokens are throttled per listener (`429` once the bucket is empty); the
+//!   right token is compared first and always passes, so no page can lock the user out.
 //! - **Bounds** on the request body, the WebSocket frame and message, the header read time and
 //!   the connections open at once ([`Limits`]).
 //! - **Read-only** ([`Access::ReadOnly`]) serves every view and refuses every command that
@@ -92,7 +92,8 @@ pub struct Limits {
     pub max_frame_bytes: usize,
     /// The connections open at once, WebSockets included; one more is closed at once.
     pub max_connections: usize,
-    /// The failed tokens a listener takes before it refuses every token for a while.
+    /// The wrong tokens a listener refuses with `403` before it answers them `429` for a while;
+    /// the right token always passes.
     pub failed_tokens: u32,
     /// How often it takes one more failed token again.
     pub failed_token_refill: Duration,

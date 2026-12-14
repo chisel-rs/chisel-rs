@@ -106,9 +106,8 @@ impl Guard {
             // freely, with no cookie, and must not lock the user out.
             return Verdict::Forbidden(Why::NoToken);
         }
-        if let Some(wait) = self.throttle.wait() {
-            return Verdict::Throttled(wait);
-        }
+        // The right token always passes: it is compared first, in constant time, and only a
+        // wrong one meets the throttle, so no page can lock the user out by guessing.
         let passed = match bearer {
             Some(bearer) => self.token.matches(bearer),
             // Any one of them: another server on this loopback name may plant a cookie of the
@@ -123,20 +122,26 @@ impl Guard {
         if passed {
             Verdict::Pass
         } else {
-            self.throttle.failed();
-            Verdict::Forbidden(Why::WrongToken)
+            self.wrong()
+        }
+    }
+
+    /// A wrong token: `429` while the bucket is empty, else it takes one and is refused.
+    fn wrong(&self) -> Verdict {
+        match self.throttle.wait() {
+            Some(wait) => Verdict::Throttled(wait),
+            None => {
+                self.throttle.failed();
+                Verdict::Forbidden(Why::WrongToken)
+            }
         }
     }
 
     /// The launch URL: the token works there once, and mints the session cookie.
     fn swap(&self, presented: &str) -> Verdict {
-        if let Some(wait) = self.throttle.wait() {
-            return Verdict::Throttled(wait);
-        }
         let mut session = self.session.lock().unwrap();
         if !self.token.matches(presented) {
-            self.throttle.failed();
-            return Verdict::Forbidden(Why::WrongToken);
+            return self.wrong();
         }
         if session.is_some() {
             return Verdict::Forbidden(Why::TokenInUrl);
