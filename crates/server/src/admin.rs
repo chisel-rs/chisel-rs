@@ -76,6 +76,8 @@ pub(crate) struct Hub {
     /// `--admin-freeze-file`.
     freeze: Option<String>,
     fetch: Option<Arc<dyn Fetch>>,
+    /// What the pull audited last of a refusal it meets again every interval: audited once.
+    pull_refused: Mutex<Option<String>>,
     /// An apply, rollback or accept is running: one at a time (0015 §4).
     applying: AtomicBool,
     log: Logger,
@@ -125,6 +127,7 @@ impl Hub {
             store_path: settings.store,
             freeze: settings.freeze,
             fetch: settings.fetch,
+            pull_refused: Mutex::default(),
             applying: AtomicBool::new(false),
             log: settings.log,
             #[cfg(test)]

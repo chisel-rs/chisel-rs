@@ -109,6 +109,17 @@ pub struct Wanted<'a> {
     pub fingerprint: &'a str,
     /// The most bytes the node reads: a fetch stops there, and the node refuses more anyway.
     pub max_bytes: usize,
+    /// What the node has, so the endpoint can answer "nothing new" (0021 §5).
+    pub have: Have<'a>,
+}
+
+/// What a node has in force, as a pull reports it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Have<'a> {
+    /// The generation in force and its hash; `None` before any.
+    pub generation: Option<(u64, &'a str)>,
+    /// The release accepted last and the node's leaf in it, while its view is the one in force.
+    pub release: Option<(u64, &'a str)>,
 }
 
 /// A fetch in flight: `Some` document, `None` when the endpoint has nothing for the node, or

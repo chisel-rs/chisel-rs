@@ -9,12 +9,32 @@ use std::time::Duration;
 
 use chisel_core::admin::{AdminGrant, Code, Refusal};
 use chisel_core::control::safe_text;
-use chisel_core::fleet::pull::{MIN_EVERY, Pull, Wanted};
+use chisel_core::fleet::bundle::Bundle;
+use chisel_core::fleet::canonical;
+use chisel_core::fleet::pull::{Have, MIN_EVERY, Pull, Wanted};
+use chisel_core::fleet::release::{self, Form, Part};
+use chisel_core::fleet::store;
 use serde_json::{Value, json};
 
 use super::apply::Window;
 use super::{Hub, writer};
-use crate::log::info;
+use crate::log::{debug, info};
+
+/// What the node has in force: the generation and its hash, and the release record while it
+/// speaks for that generation.
+struct InForce {
+    generation: Option<(u64, String)>,
+    release: Option<store::Release>,
+}
+
+impl InForce {
+    fn have(&self) -> Have<'_> {
+        Have {
+            generation: self.generation.as_ref().map(|(n, h)| (*n, h.as_str())),
+            release: self.release.as_ref().map(|r| (r.release, r.leaf.as_str())),
+        }
+    }
+}
 
 /// The longest one fetch may take.
 const FETCH_TIMEOUT: Duration = Duration::from_secs(60);
@@ -47,17 +67,19 @@ impl Hub {
         let grant = match self.pull_grant(&pull) {
             Ok(grant) => grant,
             Err(refused) => {
-                self.record_pull(&pull, "pull", Some(&refused), None);
+                self.record_pull(&pull, "pull", Err((&refused, "")), None);
                 return Some(Err(refused));
             }
         };
         let largest = limits.largest_document();
+        let in_force = self.pull_in_force();
         let wanted = Wanted {
             node: &self.node,
             fleet: &pull.fleet,
             endpoint: &pull.endpoint,
             fingerprint: &pull.fingerprint,
             max_bytes: largest,
+            have: in_force.have(),
         };
         let document = match tokio::time::timeout(FETCH_TIMEOUT, fetch.fetch(wanted)).await {
             Ok(Ok(Some(document))) => document,
@@ -72,10 +94,35 @@ impl Hub {
                 return None;
             }
         };
+        if document.len() <= largest && in_force.holds(&document, limits.max_bundle_bytes) {
+            debug!(self.log, "admin: pull from {}: nothing new", pull.endpoint);
+            return None;
+        }
         let mut detail = None;
         let result = self.apply_pulled(&document, largest, &grant, &pull, &mut detail);
-        self.record_pull(&pull, "apply", result.as_ref().err(), detail);
+        let digest = canonical::digest(&document);
+        let outcome = result
+            .as_ref()
+            .map(|_| ())
+            .map_err(|r| (r, digest.as_str()));
+        self.record_pull(&pull, "apply", outcome, detail);
         Some(result)
+    }
+
+    /// What is in force now, for [`Wanted::have`] and to tell a document already applied.
+    fn pull_in_force(&self) -> InForce {
+        let store = self.store();
+        let current = store.current().ok().flatten();
+        let generation = current.as_ref().map(|g| (g.seq, g.hash.clone()));
+        let release = store.release().ok().flatten().filter(|r| {
+            current
+                .as_ref()
+                .is_some_and(|g| g.seq == r.generation && g.hash == r.view)
+        });
+        InForce {
+            generation,
+            release,
+        }
     }
 
     /// The live grant of the identity `pull` names, if it may apply: operator or owner.
@@ -114,8 +161,31 @@ impl Hub {
     }
 
     /// One audit entry of a pull, and its log line: the endpoint and its pin in place of a
-    /// session, and the identity whose grant it was checked under.
-    fn record_pull(&self, pull: &Pull, op: &str, refusal: Option<&Refusal>, detail: Option<Value>) {
+    /// session, and the identity whose grant it was checked under. A refusal the same as the
+    /// last one audited (the same op, code, reason and document, by its digest) is logged at
+    /// debug only, so a refusal met every interval is audited once; a success resets that.
+    fn record_pull(
+        &self,
+        pull: &Pull,
+        op: &str,
+        outcome: Result<(), (&Refusal, &str)>,
+        detail: Option<Value>,
+    ) {
+        let refusal = outcome.err().map(|(r, _)| r);
+        {
+            let mut last = self.pull_refused.lock().unwrap_or_else(|e| e.into_inner());
+            match outcome {
+                Ok(()) => *last = None,
+                Err((r, document)) => {
+                    let key = format!("{op}\0{}\0{}\0{document}", r.code.as_str(), r.text);
+                    if last.as_deref() == Some(key.as_str()) {
+                        debug!(self.log, "admin: pulled {op}: {} again", r.code.as_str());
+                        return;
+                    }
+                    *last = Some(key);
+                }
+            }
+        }
         match refusal {
             Some(r) => info!(
                 self.log,
@@ -138,6 +208,30 @@ impl Hub {
         });
         if let Err(e) = self.audit.record(who, op, refusal, detail) {
             info!(self.log, "admin: cannot write the admin audit file: {e}");
+        }
+    }
+}
+
+impl InForce {
+    /// Whether `document` is what is in force: the bundle of the generation in force, or the
+    /// release part of the release accepted last. Nothing it says is acted on: a document taken
+    /// for one in force is only not applied again.
+    fn holds(&self, document: &[u8], max_part_bytes: usize) -> bool {
+        match release::form(document) {
+            Some(Form::Bundle) => Bundle::parse(document).ok().is_some_and(|bundle| {
+                let hash = bundle.hash().ok();
+                self.generation
+                    .as_ref()
+                    .is_some_and(|(seq, h)| *seq == bundle.body.seq && hash.as_ref() == Some(h))
+            }),
+            Some(Form::Release) => Part::parse(document, max_part_bytes)
+                .ok()
+                .is_some_and(|part| {
+                    self.release.as_ref().is_some_and(|r| {
+                        r.release == part.header.release && r.root == part.header.root.to_string()
+                    })
+                }),
+            None => false,
         }
     }
 }
