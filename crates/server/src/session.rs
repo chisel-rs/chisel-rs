@@ -1637,6 +1637,33 @@ struct FlowAdmission {
 }
 
 impl FlowAdmission {
+    /// Before an egress flow acts on its decision by dialling `dst` (crs-93d9): if a reload's
+    /// sweep ran since its ticket, judge it again against the grant current now, and say why
+    /// if that refuses it; either way take a fresh ticket first, so its registration after the
+    /// dial looks only for sweeps from here on. A flow a reload has refused is never dialled.
+    async fn confirm(
+        &mut self,
+        proto: Proto,
+        dst: SocketAddr,
+    ) -> Result<(), Option<chisel_core::policy::Denial>> {
+        #[cfg(test)]
+        crate::vpn::gate::pass(dst, crate::vpn::gate::Stage::Dial).await;
+        let now = self.flows.ticket();
+        if now != self.ticket {
+            let grant = self.grant();
+            crate::vpn::judge(&self.name, grant.as_ref(), None, dst, proto)?;
+        }
+        self.ticket = now;
+        Ok(())
+    }
+
+    /// The grant of this flow's identity current now.
+    fn grant(&self) -> Option<VpnGrant> {
+        self.identities
+            .as_ref()
+            .and_then(|ids| ids.vpn_grant(&self.name))
+    }
+
     /// Register the flow to `dst` (into `owner`'s offer for a hub flow) that `stream`
     /// carries. If a reload's sweep ran after this flow read its policy, it may have missed
     /// it: judge the flow again, by the same decision, against the grant current now, and
@@ -1653,10 +1680,7 @@ impl FlowAdmission {
         crate::vpn::gate::pass(dst, crate::vpn::gate::Stage::Register).await;
         let admitted = self.flows.admit(self.ticket, proto, dst, owner, stream);
         if admitted.missed_sweep {
-            let grant = self
-                .identities
-                .as_ref()
-                .and_then(|ids| ids.vpn_grant(&self.name));
+            let grant = self.grant();
             if let Some(closed) = self
                 .flows
                 .recheck(&admitted.stream, &self.name, grant.as_ref())
@@ -1915,12 +1939,22 @@ impl ChiselHandler {
         reply: server::ChannelOpenHandle,
         dest: &str,
         what: &'static str,
-        flow: Option<(Proto, SocketAddr, FlowAdmission)>,
+        mut flow: Option<(Proto, SocketAddr, FlowAdmission)>,
     ) -> bool {
         let (id, log) = (self.id, self.options.log.clone());
-        #[cfg(test)]
-        if let Some((_, dst, _)) = &flow {
-            crate::vpn::gate::pass(*dst, crate::vpn::gate::Stage::Dial).await;
+        if let Some((proto, dst, admission)) = &mut flow
+            && let Err(why) = admission.confirm(*proto, *dst).await
+        {
+            let why = why.map_or("no vpn policy".into(), |d| d.to_string());
+            info!(
+                log,
+                "session#{id}: vpn: Denied {proto} flow to {dst} for {} (identities reload): {why}",
+                admission.who
+            );
+            reply
+                .reject(prohibited(&format!("vpn flow to {dst} not allowed")))
+                .await;
+            return false;
         }
         let conn = match chisel_tunnel::tcp::connect_within(dest, self.options.dial_timeout).await {
             Ok(conn) => conn,

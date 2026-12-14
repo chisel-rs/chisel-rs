@@ -54,8 +54,31 @@ struct Registry {
 
 /// Taken before a flow reads its policy: whether a reload's sweep ran between that read and
 /// the flow's registration, and so may have missed it (crs-93d9).
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Ticket(u64);
+
+/// Whether `grant` (`None`: no VPN access at all) of the identity `name` allows a `proto` flow
+/// to `dst`, by the function that admits it: an egress flow by `decide`, a hub flow into an
+/// offer that `owner` owns by `decide_reach`. The one judgement of a flow after its admission,
+/// by a reload's sweep or by the flow itself when it may have missed one; the rule that
+/// refuses it, if any.
+pub fn judge(
+    name: &str,
+    grant: Option<&VpnGrant>,
+    owner: Option<&str>,
+    dst: SocketAddr,
+    proto: Proto,
+) -> Result<(), Option<Denial>> {
+    let grant = grant.ok_or(None)?;
+    let consumer = grant.consumer(name);
+    match owner {
+        None => grant.policy.decide(&consumer, &grant.global, dst, proto),
+        Some(owner) => grant
+            .policy
+            .decide_reach(&consumer, &grant.global, owner, dst, proto),
+    }
+    .map_err(Some)
+}
 
 /// A flow just registered: its stream, and whether a sweep ran since its [`Ticket`], in which
 /// case the caller re-judges it with [`LiveFlows::recheck`] against the current grant.
@@ -77,20 +100,7 @@ impl Flow {
     /// allows it, by the function that admitted it: an egress flow by `decide`, a hub flow by
     /// `decide_reach`. Says what it closed, once.
     fn close_unless_allowed(&mut self, name: &str, grant: Option<&VpnGrant>) -> Option<Closed> {
-        let verdict = grant.map(|g| match &self.owner {
-            None => g
-                .policy
-                .decide(&g.consumer(name), &g.global, self.dst, self.proto),
-            Some(owner) => {
-                g.policy
-                    .decide_reach(&g.consumer(name), &g.global, owner, self.dst, self.proto)
-            }
-        });
-        let why = match verdict {
-            Some(Ok(())) => return None,
-            Some(Err(denial)) => Some(denial),
-            None => None,
-        };
+        let why = judge(name, grant, self.owner.as_deref(), self.dst, self.proto).err()?;
         let _ = self.kill.take()?.send(());
         Some(Closed {
             proto: self.proto,
