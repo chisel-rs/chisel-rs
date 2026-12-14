@@ -1037,11 +1037,13 @@ mod tests {
         let device = Arc::clone(&tasks.held);
         let (entered, in_call) = mpsc::channel();
         let (finish, go) = mpsc::channel::<()>();
+        // The held call borrows it from a task on another thread.
+        let go = std::sync::Mutex::new(go);
         let call = rt.spawn(async move {
             device
                 .ready(Interest::WRITABLE, |_| {
                     entered.send(()).unwrap();
-                    let _ = go.recv_timeout(Duration::from_secs(5));
+                    let _ = go.lock().unwrap().recv_timeout(Duration::from_secs(5));
                     Ok(())
                 })
                 .await
