@@ -812,6 +812,86 @@ async fn a_stolen_fleet_ca_is_bounded_by_the_node() {
     assert!(text.contains("not a listed signer"), "{reply}");
 }
 
+/// A certificate admin session does not outlive its certificate: once it is past
+/// `valid_before`, its open `admin@D` channel ends and a new one is refused, whatever the
+/// joined grant's own end.
+#[tokio::test]
+async fn a_certificate_admin_session_ends_with_its_certificate() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let admin = Dir::new("cert-admin-ends");
+    let accept = Accept::new(cert_settings(&admin, None)).unwrap();
+    let node = ca_node("cert-ends", &json!({}));
+    enrol_cert(&node, &accept, &acceptor_key()).await.0.unwrap();
+    node.ids.reload().unwrap();
+    let start = unix_now() - 60;
+    let end = unix_now() + 3;
+    let mut builder =
+        Builder::new([5u8; 16], alice().public().key_data().clone(), start, end).unwrap();
+    builder
+        .cert_type(CertType::User)
+        .unwrap()
+        .serial(55)
+        .unwrap();
+    builder.key_id("short").unwrap();
+    builder.valid_principal("home").unwrap();
+    let login = builder.sign(fleet_ca()).unwrap();
+    let options = crate::session::Options {
+        identities: Some(node.ids.clone()),
+        extensions: Some(chisel_core::extensions::Negotiation {
+            capabilities: vec![
+                chisel_core::identities::CAPABILITY,
+                chisel_core::admin::CAPABILITY,
+            ],
+            domain: Some(DOMAIN.into()),
+        }),
+        admin: Some(node.hub.clone()),
+        ..crate::session::Options::default()
+    };
+    let (mut handle, _stop) = connect_ssh(options).await;
+    let auth = handle
+        .authenticate_openssh_cert("", alice().private.clone(), login)
+        .await
+        .unwrap();
+    assert!(auth.success());
+    let offer = br#"{"Version":"v","Remotes":null,"ChiselRsExtensions":{"V":1,"Offer":{"identity":[1],"admin":[1]}}}"#;
+    assert!(matches!(
+        handle.global_request("config", offer).await.unwrap(),
+        GlobalRequestReply::Success(_)
+    ));
+    let channel = handle
+        .channel_open_custom(&format!("admin@{DOMAIN}"), &[])
+        .await
+        .unwrap();
+    let mut stream = channel.into_stream();
+    let ask = |id: u32| serde_json::to_vec(&json!({"id": id, "op": "describe"})).unwrap();
+    let body = ask(1);
+    stream.write_u32(body.len() as u32).await.unwrap();
+    stream.write_all(&body).await.unwrap();
+    stream.flush().await.unwrap();
+    let len = stream.read_u32().await.unwrap();
+    let mut reply = vec![0; len as usize];
+    stream.read_exact(&mut reply).await.unwrap();
+    let reply: Value = serde_json::from_slice(&reply).unwrap();
+    assert!(reply.get("error").is_none(), "{reply}");
+
+    tokio::time::sleep(std::time::Duration::from_secs(end + 1 - unix_now())).await;
+    let body = ask(2);
+    let _ = stream.write_u32(body.len() as u32).await;
+    let _ = stream.write_all(&body).await;
+    let _ = stream.flush().await;
+    let answered = tokio::time::timeout(std::time::Duration::from_secs(5), stream.read_u32())
+        .await
+        .expect("the channel ends rather than hangs");
+    assert!(answered.is_err(), "no answer after the certificate's end");
+    assert!(
+        handle
+            .channel_open_custom(&format!("admin@{DOMAIN}"), &[])
+            .await
+            .is_err(),
+        "no new admin channel after the certificate's end"
+    );
+}
+
 /// Sends `config` offering `identity` and `admin`, then one request on an `admin@D` channel.
 async fn admin_call(
     handle: &russh::client::Handle<crate::session::tests::Client>,
