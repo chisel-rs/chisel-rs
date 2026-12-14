@@ -340,13 +340,9 @@ impl Host {
     /// The context of `who`'s session for the extension `name` agreed at `version` (0 before
     /// then), reading `name`'s sections.
     pub fn context(&self, who: &Who, name: &str, version: u32) -> SessionCtx {
-        let ctx = SessionCtx::new(
-            who.id,
-            who.principal.clone(),
-            SessionFacts::new(who.peer, version).with_post_quantum(who.post_quantum),
-        )
-        .with_role(who.role)
-        .with_policy(self.policy.handle(name));
+        let ctx = SessionCtx::new(who.id, who.principal.clone(), facts(who, version))
+            .with_role(who.role)
+            .with_policy(self.policy.handle(name));
         let ctx = match self.entry(name) {
             Some(entry) => ctx.with_counters(entry.counters.clone()),
             None => ctx,
@@ -653,6 +649,18 @@ pub struct Who {
     pub principal: Option<Principal>,
     pub peer: Option<SocketAddr>,
     pub post_quantum: bool,
+    /// The identity a verified client certificate bound for this session, if any: an
+    /// identity's name the server gave it, never the certificate's own text.
+    pub mtls_identity: Option<String>,
+}
+
+/// The facts of `who`'s session, with the extension agreed at `version`.
+fn facts(who: &Who, version: u32) -> SessionFacts {
+    let facts = SessionFacts::new(who.peer, version).with_post_quantum(who.post_quantum);
+    match &who.mtls_identity {
+        Some(identity) => facts.with_mtls_identity(identity),
+        None => facts,
+    }
 }
 
 impl Who {

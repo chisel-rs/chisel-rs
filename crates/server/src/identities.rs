@@ -1892,6 +1892,7 @@ pub(crate) mod tests {
                 )),
                 peer: None,
                 post_quantum: false,
+                mtls_identity: None,
             };
             let ctx = host.context(&who, "fleet-x", 1);
             assert_eq!(ctx.section::<Pool>().unwrap().0, "a");

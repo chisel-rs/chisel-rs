@@ -1043,6 +1043,7 @@ impl ChiselHandler {
             principal: self.ext_principal(),
             peer: self.peer.parse().ok(),
             post_quantum: self.options.require_pq,
+            mtls_identity: self.cert_login.as_ref().map(|c| c.name.clone()),
         };
         self.ext = Some(
             host.negotiate(

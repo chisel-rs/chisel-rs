@@ -95,6 +95,8 @@ impl Offering {
             principal: None,
             peer: None,
             post_quantum: false,
+            // The client presents a certificate; it verifies none of the server's.
+            mtls_identity: None,
         };
         let link = Arc::new(ClientLink(session.clone()));
         Offering(host.dial(who, link, log))
