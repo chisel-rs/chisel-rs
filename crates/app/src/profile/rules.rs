@@ -135,17 +135,15 @@ impl Profile {
                 .map(|(_, s)| s.expose())
                 .ok_or(ProfileError::MissingSecret(id))
         };
-        let mut config = client::Config::default();
-        config.server = self.server.clone();
+        let mut config = self.common_config();
         config.fingerprint = self.fingerprint.clone();
         config.remotes = self.remotes.iter().map(Mapping::encode).collect();
         if let Some(user) = &self.user {
             config.auth = format!("{user}:{}", get(SecretKind::Auth)?);
         }
-        config.proxy = match &self.proxy_user {
-            Some(user) => with_userinfo(&self.proxy, user, get(SecretKind::Proxy)?),
-            None => self.proxy.clone(),
-        };
+        if let Some(user) = &self.proxy_user {
+            config.proxy = with_userinfo(&self.proxy, user, get(SecretKind::Proxy)?);
+        }
         for h in &self.headers {
             let value = match &h.value {
                 Some(v) if !h.secret => v.clone(),
@@ -156,16 +154,6 @@ impl Profile {
         if self.identity {
             config.identity = get(SecretKind::Identity)?.to_owned();
         }
-        config.tls.skip_verify = self.tls.skip_verify;
-        config.tls.ca = self.tls.ca.clone();
-        config.tls.cert = self.tls.cert.clone();
-        config.tls.key = self.tls.key.clone();
-        config.tls.server_name = self.tls.server_name.clone();
-        if let Some(keepalive) = self.keepalive() {
-            config.keepalive = keepalive;
-        }
-        config.extended = self.extended;
-        config.require_pq = self.require_pq;
         Ok(config)
     }
 
@@ -175,15 +163,22 @@ impl Profile {
     /// [`client::Client::host_key`] holds the key the server presented.
     pub fn to_probe_config(&self) -> Result<client::Config, ProfileError> {
         self.check()?;
-        let mut config = client::Config::default();
-        config.server = self.server.clone();
+        let mut config = self.common_config();
         config.fingerprint = PROBE_PIN.into();
-        config.proxy = self.proxy.clone();
         for h in &self.headers {
             if let (Some(v), false) = (&h.value, h.secret) {
                 config.headers.push((h.name.clone(), v.clone()));
             }
         }
+        Ok(config)
+    }
+
+    /// The settings every connection of the profile has, holding no secret: the server, the
+    /// proxy without credentials, TLS, keepalive and the extension switches.
+    fn common_config(&self) -> client::Config {
+        let mut config = client::Config::default();
+        config.server = self.server.clone();
+        config.proxy = self.proxy.clone();
         config.tls.skip_verify = self.tls.skip_verify;
         config.tls.ca = self.tls.ca.clone();
         config.tls.cert = self.tls.cert.clone();
@@ -194,7 +189,7 @@ impl Profile {
         }
         config.extended = self.extended;
         config.require_pq = self.require_pq;
-        Ok(config)
+        config
     }
 
     fn keepalive(&self) -> Option<Duration> {
