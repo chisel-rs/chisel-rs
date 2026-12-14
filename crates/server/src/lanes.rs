@@ -45,3 +45,38 @@ impl<T> Lanes<T> {
         slots.get(name).filter(|tx| !tx.is_closed()).cloned()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    /// A peer cannot stack lanes on a slot whose channel has not taken the last one: room for
+    /// the next is given only once the slot has taken it, so a lane is never accepted before
+    /// it has somewhere to go (review of crs-c9ye).
+    #[tokio::test]
+    async fn room_for_a_lane_waits_until_the_slot_has_taken_the_last() {
+        let lanes = Lanes::<u32>::default();
+        let mut slot = lanes.open("flow/1".into());
+        lanes.room("flow/1").await.unwrap().send(1);
+        let next = tokio::time::timeout(Duration::from_millis(100), lanes.room("flow/1")).await;
+        assert!(next.is_err(), "room for a second lane while the first waits");
+        assert_eq!(slot.recv().await, Some(1));
+        let next = tokio::time::timeout(Duration::from_secs(5), lanes.room("flow/1")).await;
+        next.expect("room once the slot took the first").unwrap().send(2);
+        assert_eq!(slot.recv().await, Some(2));
+    }
+
+    /// No room in a slot that is not open, or that closes while a lane waits for room.
+    #[tokio::test]
+    async fn there_is_no_room_in_a_closed_slot() {
+        let lanes = Lanes::<u32>::default();
+        assert!(lanes.room("flow/1").await.is_none());
+        let slot = lanes.open("flow/1".into());
+        lanes.room("flow/1").await.unwrap().send(1);
+        let waiting = lanes.room("flow/1");
+        drop(slot);
+        let room = tokio::time::timeout(Duration::from_secs(5), waiting).await;
+        assert!(room.expect("in time").is_none());
+    }
+}
