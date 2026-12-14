@@ -141,7 +141,128 @@ impl Drop for TunHelper {
 
 #[cfg(test)]
 mod tests {
+    use super::super::tun::send_with_fds;
     use super::*;
+    use std::os::fd::{AsRawFd, RawFd};
+    use std::time::{Duration, Instant};
+
+    /// A helper that reads one command line and answers with `reply`, the descriptors in
+    /// `fds` sent with its first byte (and, with `split`, the second descriptor with its last
+    /// byte); the command it read comes back from the thread.
+    fn helper(
+        reply: &'static [u8],
+        fds: Vec<OwnedFd>,
+        split: bool,
+    ) -> (TunHelper, std::thread::JoinHandle<String>) {
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        let thread = std::thread::spawn(move || {
+            let mut line = Vec::new();
+            let mut byte = [0u8; 1];
+            let mut theirs = theirs;
+            while theirs.read(&mut byte).unwrap() == 1 && byte[0] != b'\n' {
+                line.push(byte[0]);
+            }
+            let raw: Vec<RawFd> = fds.iter().map(|fd| fd.as_raw_fd()).collect();
+            if split && raw.len() == 2 && reply.len() > 1 {
+                send_with_fds(&theirs, &reply[..1], &raw[..1]).unwrap();
+                send_with_fds(&theirs, &reply[1..], &raw[1..]).unwrap();
+            } else {
+                send_with_fds(&theirs, reply, &raw).unwrap();
+            }
+            // Keep the connection open until the client has read the reply.
+            let _ = theirs.read(&mut byte);
+            String::from_utf8(line).unwrap()
+        });
+        (TunHelper::from_stream(ours), thread)
+    }
+
+    fn a_descriptor() -> OwnedFd {
+        let (a, _b) = UnixStream::pair().unwrap();
+        a.into()
+    }
+
+    /// crs-javd: the client end of an L3 session gives its TUN the address it was granted
+    /// (`addr`, a host address), and takes back a route it no longer holds (`route-del`).
+    #[test]
+    fn an_address_and_a_route_removal_are_one_command_each() {
+        let (mut h, said) = helper(b"ok\n", vec![], false);
+        h.add_addr("chisel-vpn", "100.64.0.7".parse().unwrap()).unwrap();
+        drop(h);
+        assert_eq!(said.join().unwrap(), "addr chisel-vpn 100.64.0.7/32");
+        let (mut h, said) = helper(b"ok\n", vec![], false);
+        h.add_addr("chisel-vpn", "fd64::7".parse().unwrap()).unwrap();
+        drop(h);
+        assert_eq!(said.join().unwrap(), "addr chisel-vpn fd64::7/128");
+        let (mut h, said) = helper(b"ok\n", vec![], false);
+        h.del_route("chisel-vpn", "10.0.0.0/8".parse().unwrap()).unwrap();
+        drop(h);
+        assert_eq!(said.join().unwrap(), "route-del chisel-vpn 10.0.0.0/8");
+    }
+
+    /// crs-javd: a descriptor is taken only with the reply to `open-tun`; one that comes with
+    /// any other reply is refused, never kept.
+    #[test]
+    fn a_descriptor_with_a_reply_that_carries_none_is_refused() {
+        let (mut h, said) = helper(b"ok\n", vec![a_descriptor()], false);
+        let e = h.add_route("chisel-vpn", "10.0.0.0/8".parse().unwrap()).unwrap_err();
+        drop(h);
+        said.join().unwrap();
+        assert!(e.to_string().contains("descriptor"), "{e}");
+    }
+
+    /// crs-javd: `SCM_RIGHTS` is taken once. Two descriptors with one reply, in one message
+    /// or two, are refused, and neither is kept.
+    #[test]
+    fn a_reply_with_two_descriptors_is_refused() {
+        for split in [false, true] {
+            let (mut h, said) = helper(b"ok\n", vec![a_descriptor(), a_descriptor()], split);
+            let e = h.open_tun("chisel-vpn", 1400).unwrap_err();
+            drop(h);
+            said.join().unwrap();
+            assert!(e.to_string().contains("descriptor"), "split {split}: {e}");
+        }
+    }
+
+    /// crs-javd: more descriptors than the control buffer holds (`MSG_CTRUNC`) are refused.
+    #[test]
+    fn truncated_descriptors_are_refused() {
+        let many: Vec<OwnedFd> = (0..64).map(|_| a_descriptor()).collect();
+        let (mut h, said) = helper(b"ok\n", many, false);
+        let e = h.open_tun("chisel-vpn", 1400).unwrap_err();
+        drop(h);
+        said.join().unwrap();
+        assert!(e.to_string().contains("truncated"), "{e}");
+    }
+
+    /// crs-javd: a helper that never answers fails the command within its deadline.
+    #[test]
+    fn a_helper_that_never_answers_fails_the_command_in_time() {
+        let (ours, _theirs) = UnixStream::pair().unwrap();
+        let mut h = TunHelper::from_stream(ours).with_deadline(Duration::from_millis(300));
+        let started = Instant::now();
+        let e = h.add_route("chisel-vpn", "10.0.0.0/8".parse().unwrap()).unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
+        assert!(
+            matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut),
+            "{e:?}"
+        );
+    }
+
+    /// crs-javd: the deadline on commands never reads as the helper going: the watcher waits
+    /// through it for the real close.
+    #[test]
+    fn the_watch_outlasts_the_command_deadline() {
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        let h = TunHelper::from_stream(ours).with_deadline(Duration::from_millis(100));
+        let closed = h.closed().unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        rt.block_on(async {
+            let early = tokio::time::timeout(Duration::from_millis(500), closed).await;
+            assert!(early.is_err(), "the watch ended at the deadline, not at the close");
+        });
+        drop(theirs);
+        drop(h);
+    }
 
     /// What a reader returns, one call each; then the end of the stream.
     struct Script(Vec<io::Result<usize>>);

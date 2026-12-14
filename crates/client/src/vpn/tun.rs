@@ -88,6 +88,40 @@ pub(super) fn recv_with_fd(
     }
     Ok((n, first))
 }
+/// Send `bytes` on `socket` with `fds` as one `SCM_RIGHTS` message: a test's stand-in for the
+/// TUN helper's side.
+#[cfg(test)]
+pub(super) fn send_with_fds(socket: &UnixStream, bytes: &[u8], fds: &[RawFd]) -> io::Result<()> {
+    let mut control = vec![0u64; 64 + fds.len()];
+    let mut iov = libc::iovec {
+        iov_base: bytes.as_ptr() as *mut libc::c_void,
+        iov_len: bytes.len(),
+    };
+    // SAFETY: an all-zero msghdr is valid (integers and null pointers).
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_iov = &mut iov;
+    msg.msg_iovlen = 1;
+    if !fds.is_empty() {
+        let len = std::mem::size_of_val(fds) as u32;
+        msg.msg_control = control.as_mut_ptr().cast();
+        // SAFETY: CMSG_SPACE only computes a size.
+        msg.msg_controllen = unsafe { libc::CMSG_SPACE(len) } as _;
+        // SAFETY: `control` is larger than CMSG_SPACE(len) and aligned for cmsghdr; the header
+        // and its data are written inside it.
+        unsafe {
+            let cmsg = libc::CMSG_FIRSTHDR(&msg);
+            (*cmsg).cmsg_level = libc::SOL_SOCKET;
+            (*cmsg).cmsg_type = libc::SCM_RIGHTS;
+            (*cmsg).cmsg_len = libc::CMSG_LEN(len) as _;
+            std::ptr::copy_nonoverlapping(fds.as_ptr(), libc::CMSG_DATA(cmsg).cast::<RawFd>(), fds.len());
+        }
+    }
+    // SAFETY: `msg` points at `iov` and `control`, both live through the call.
+    match unsafe { libc::sendmsg(socket.as_raw_fd(), &msg, 0) } {
+        n if n >= 0 => Ok(()),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
 use super::{DeviceEnd, PacketDevice, VpnSetup, packet_device};
 
 /// `IFF_VNET_HDR`: each frame leads with a `virtio_net_hdr`, so it may be a large TCP packet.
