@@ -676,29 +676,18 @@ async fn enrol(config: &Config, path: &str) -> Result<(), String> {
     let join = chisel_rs::server::NodeJoin::from_config(config)
         .map_err(|e| e.to_string())?
         .ok_or("flag --fleet-join-token requires --fleet-join")?;
-    let not_joined = |e: &str| {
-        chisel_core::log::print_stamped(&format!(
-            "Not joined to fleet {}: {e}; starting without the joined grant",
-            join.fleet
-        ));
-    };
     let text = match read_join_token(path) {
         Ok(text) => text,
         Err(e) => {
-            not_joined(&e);
+            chisel_core::log::print_stamped(&not_joined(&join.fleet, &e));
             return Ok(());
         }
     };
     let joined = join
         .enrol(&text, |dial| async move {
-            let mut client = chisel_rs::client::Config::default();
-            client.server = dial.url.clone();
+            let mut client = join_client(config, &dial);
             client.fingerprint = dial.fingerprint.clone();
             client.auth = format!("{}:{}", chisel_core::join::JOIN_USER, dial.secret());
-            client.extended = true;
-            client.extension_domain = dial.domain.clone();
-            client.tls.ca = config.tls.ca.clone();
-            client.require_pq = config.require_pq;
             chisel_rs::client::Client::new(client)
                 .map_err(|e| e.to_string())?
                 .join_fleet(&dial.payload)
@@ -706,16 +695,7 @@ async fn enrol(config: &Config, path: &str) -> Result<(), String> {
                 .map_err(|e| e.to_string())
         })
         .await;
-    match joined {
-        Ok(joined) => chisel_core::log::print_stamped(&format!(
-            "Joined fleet {} as {} ({}, until {})",
-            joined.fleet,
-            joined.node,
-            joined.role.as_str(),
-            joined.not_after
-        )),
-        Err(e) => not_joined(&e),
-    }
+    report(&join.fleet, joined);
     Ok(())
 }
 
@@ -767,33 +747,45 @@ async fn enrol_by_certificate(config: &Config) -> Result<(), String> {
                 .certificate
                 .as_deref()
                 .ok_or("no certificate to send")?;
-            let mut client = chisel_rs::client::Config::default();
-            client.server = dial.url.clone();
-            client.extended = true;
-            client.extension_domain = dial.domain.clone();
-            client.tls.ca = config.tls.ca.clone();
-            client.require_pq = config.require_pq;
-            chisel_rs::client::Client::new(client)
+            chisel_rs::client::Client::new(join_client(config, &dial))
                 .map_err(|e| e.to_string())?
                 .join_fleet_certified(&dial.payload, key, certificate)
                 .await
                 .map_err(|e| e.to_string())
         })
         .await;
-    match joined {
-        Ok(joined) => chisel_core::log::print_stamped(&format!(
+    report(&join.fleet, joined);
+    Ok(())
+}
+
+/// The client an enrolment dials `dial` with, under this server's TLS and PQ settings.
+fn join_client(config: &Config, dial: &chisel_rs::server::Dial) -> chisel_rs::client::Config {
+    let mut client = chisel_rs::client::Config::default();
+    client.server = dial.url.clone();
+    client.extended = true;
+    client.extension_domain = dial.domain.clone();
+    client.tls.ca = config.tls.ca.clone();
+    client.require_pq = config.require_pq;
+    client
+}
+
+/// Logs an enrolment's outcome: the grant this node starts with, or why it starts without one.
+fn report(fleet: &str, joined: Result<chisel_core::fleet::enrol::Joined, String>) {
+    chisel_core::log::print_stamped(&match joined {
+        Ok(joined) => format!(
             "Joined fleet {} as {} ({}, until {})",
             joined.fleet,
             joined.node,
             joined.role.as_str(),
             joined.not_after
-        )),
-        Err(e) => chisel_core::log::print_stamped(&format!(
-            "Not joined to fleet {}: {e}; starting without the joined grant",
-            join.fleet
-        )),
-    }
-    Ok(())
+        ),
+        Err(e) => not_joined(fleet, &e),
+    });
+}
+
+/// The log line of an enrolment that did not happen.
+fn not_joined(fleet: &str, why: &str) -> String {
+    format!("Not joined to fleet {fleet}: {why}; starting without the joined grant")
 }
 
 /// The L3 device's name when the server opens it through the TUN helper (`--vpn-helper`).
