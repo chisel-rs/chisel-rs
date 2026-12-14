@@ -37,9 +37,9 @@
   --vpn-dns      A resolver to offer VPN clients, repeatable. A client gets the ones its
                  identity's "allow" reaches, unless its "vpn" entry lists its own "dns".
   --vpn-l3       Offer the L3 packet mode to VPN clients (requires --vpn). An identity
-                 also needs "l3": true in its "vpn" entry. Raw IPv6 packets then travel
-                 in QUIC datagrams (needs --quic and --vpn-tun-fd or --vpn-helper). Nothing changes for a
-                 client that does not ask for it.
+                 also needs "l3": true in its "vpn" entry. Raw IPv6 and IPv4 packets
+                 then travel in QUIC datagrams (needs --quic, and --vpn-tun-fd or
+                 --vpn-helper). Nothing changes for a client that does not ask for it.
   --vpn-tun-fd   The L3 mode's TUN (requires --vpn-l3; Linux, a build with the vpn
                  feature): the number of an open file descriptor of a TUN created without
                  packet information. Its addresses, the route to the pool into it and

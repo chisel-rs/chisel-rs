@@ -120,9 +120,9 @@ pub struct ServerArgs {
     /// Accept network offers from VPN clients (decision 0013); requires --vpn.
     #[arg(long)]
     pub vpn_offer: bool,
-    /// Offer the L3 packet mode to VPN clients (decision 0019); an identity also needs
-    /// `"l3": true` in its `vpn` entry, and the client `--vpn-l3`. Negotiation only for now: no
-    /// packet is carried in the mode. Requires --vpn.
+    /// Offer the L3 packet mode to VPN clients (decision 0019): raw IPv6 and IPv4 packets in
+    /// QUIC datagrams. An identity also needs `"l3": true` in its `vpn` entry, and the client
+    /// `--vpn-l3`. Requires --vpn.
     #[arg(long)]
     pub vpn_l3: bool,
     /// The L3 mode's device: the descriptor of an open TUN (without packet information) that

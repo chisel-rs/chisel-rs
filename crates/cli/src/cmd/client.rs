@@ -123,7 +123,7 @@ pub struct ClientArgs {
     /// Ask for the L3 packet mode (decision 0019): `off` (the default) never asks, `auto` asks
     /// when QUIC is attached and otherwise keeps the stream mode, `strict` fails the VPN
     /// instead. Needs a VPN, `--quic`, and a server with `--vpn-l3` and `vpn.l3` for the
-    /// identity. Negotiation only for now: no packet is carried in the mode yet. Needs
+    /// identity. The mode carries IPv6 and IPv4 packets between TUNs. Needs
     /// `--extended`.
     #[arg(long, value_name = "off|auto|strict")]
     pub vpn_l3: Option<L3Preference>,

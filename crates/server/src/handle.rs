@@ -98,8 +98,8 @@ pub struct Config {
     /// Accept `vpn-offer@D` from VPN clients (decision 0013 §2): identities offer networks
     /// they may reach to the server. An extension setting that needs `vpn`.
     pub vpn_offer: bool,
-    /// Offer the L3 packet mode (decision 0019 §8, slice L1: negotiation only, no data path):
-    /// `vpn-l3` is agreed with clients that ask, and granted to those whose identity has
+    /// Offer the L3 packet mode (decision 0019 §8): raw IPv6 and IPv4 packets in QUIC
+    /// datagrams. `vpn-l3` is agreed with clients that ask, and granted to those whose identity has
     /// `vpn.l3`. An extension setting that needs `vpn`.
     pub vpn_l3: bool,
     /// The device the L3 mode's packets leave and enter the server by (decision 0019 §4):

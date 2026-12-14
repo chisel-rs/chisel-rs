@@ -146,7 +146,7 @@ pub struct VpnConfig {
     /// asks, so a Go-compatible server sees nothing new; `auto` asks when a QUIC connection is
     /// attached and falls back to the stream mode with a log line; `strict` fails the VPN
     /// setup instead of falling back. Needs a server started with `--vpn-l3` and an identity
-    /// with `vpn.l3`. Slice L1 negotiates the mode and carries no packets in it.
+    /// with `vpn.l3`. The mode carries IPv6 and IPv4 packets in QUIC datagrams.
     pub l3: L3Preference,
 }
 
