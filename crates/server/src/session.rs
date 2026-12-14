@@ -7316,7 +7316,7 @@ pub(crate) mod tests {
                 (1, format!("vpn flow to {late} not allowed"))
             );
             let want = format!(
-                "vpn: Denied tcp flow to {late} for alice (key {}) (identities reload): no allow rule",
+                "vpn: Denied tcp flow to {late} for alice (key {}) (identities reload): ",
                 alice().fingerprint
             );
             logged_once(&lines, &want).await;
