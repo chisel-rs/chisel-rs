@@ -8,7 +8,6 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chisel_app::app::{App, COMMANDS};
-use chisel_app::engine::{Engine, EngineOptions};
 use chisel_app::secrets::{MemoryStore, Secrets};
 use chisel_app::ui::{Access, Asset, Launch, Limits, Listener, Options};
 use futures_util::{SinkExt, StreamExt};
@@ -24,12 +23,9 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 #[allow(dead_code)]
 mod common;
-use common::TempDir;
+use common::{FP, TempDir, engine, free_port};
 
 const LONG: Duration = Duration::from_secs(10);
-
-/// A fingerprint no test server has.
-const FP: &str = "6Cs6lU7uGNeSAnIcBMsVJrL5IkoL3FzE5fWFUSqT6vE=";
 
 const PAGE: &[u8] = b"<!doctype html><title>chisel</title>";
 
@@ -81,12 +77,13 @@ impl Ui {
 }
 
 fn app(dir: &TempDir) -> App {
-    let engine = Engine::new(EngineOptions {
-        sample_every: Duration::from_millis(50),
-        ..EngineOptions::default()
-    });
     let secrets = Secrets::with_keychain(Arc::new(MemoryStore::default()));
-    App::open(dir.file(), secrets, engine).unwrap()
+    App::open(dir.file(), secrets, engine()).unwrap()
+}
+
+/// The profile `office` of `server`, pinned, signing in as alice with a secret header.
+fn profile(server: &str) -> Value {
+    common::profile(server, FP, free_port(), free_port())
 }
 
 async fn serve(access: Access, limits: Limits) -> Ui {
@@ -323,34 +320,6 @@ async fn closed_with(socket: &mut Socket) -> Option<CloseCode> {
             Some(Err(_)) | None => return None,
         }
     }
-}
-
-fn mapping(local: u16, target: u16) -> Value {
-    json!({
-        "local_host": "127.0.0.1", "local_port": local.to_string(), "local_proto": "tcp",
-        "remote_host": "127.0.0.1", "remote_port": target.to_string(), "remote_proto": "tcp",
-        "socks": false, "udpsocks": false, "reverse": false, "stdio": false
-    })
-}
-
-/// The profile `office` of `server`, pinned, signing in as alice with a secret header.
-fn profile(server: &str) -> Value {
-    json!({
-        "id": "office", "name": "Office", "server": server, "fingerprint": FP,
-        "user": "alice", "proxy": "", "proxy_user": null,
-        "headers": [{ "name": "X-Token", "value": null, "secret": true }],
-        "tls": { "skip_verify": false, "ca": "", "cert": "", "key": "", "server_name": "" },
-        "remotes": [mapping(free_port(), free_port())], "keepalive": null, "extended": false,
-        "require_pq": false, "identity": false, "auto_connect": false, "engine_host": "in-process"
-    })
-}
-
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
 }
 
 /// A server address that nothing answers on.
