@@ -197,3 +197,75 @@ async fn an_unbound_certificate_falls_back_to_the_password() {
     assert!(!said(&p.client_log, "Authenticated as identity"));
     p.client.close();
 }
+
+/// crs-rdqf.9.5 (0015 §2): a certificate-only identity signs in on the main listener, but the
+/// node's own admin listener takes only an identity with a live admin grant, and admins are
+/// keys: it refuses the certificate at sign-in and audits the refusal.
+#[tokio::test]
+async fn a_certificate_only_login_is_refused_on_the_admin_listener() {
+    let pki = Pki::new();
+    let leaf = pki.leaf("alice.example.org");
+    let ops = chisel_test_keys::ed25519();
+    let ids = TempFile::new(
+        "cl-identities.json",
+        &serde_json::json!({
+            "alice": {"certs": [{"dns": "alice.example.org"}], "remotes": ["*"]},
+            "ops": {"keys": [ops.public_key().to_openssh().unwrap()], "admin": {"role": "reader"}},
+        })
+        .to_string(),
+    );
+    let (server_sink, server_log) = capture();
+    let mut sconfig = chisel_server::Config::default();
+    sconfig.key_seed = "cert-login-admin-listen".into();
+    sconfig.extended = true;
+    sconfig.extension_domain = "jlcodesource.github.io".into();
+    sconfig.identities = ids.path().into();
+    sconfig.admin = true;
+    sconfig.admin_listen = "127.0.0.1:0".into();
+    sconfig.log = Some(server_sink);
+    sconfig.tls.cert = pki.server_cert.path().into();
+    sconfig.tls.key = pki.server_key.path().into();
+    sconfig.tls.ca = pki.ca.path().into();
+    let server = chisel_server::Server::new(sconfig).unwrap();
+    server.start("127.0.0.1", "0").await.unwrap();
+    let main = server.local_addr().unwrap().port();
+    let own = server.admin_local_addr().unwrap().port();
+    for (port, signs_in) in [(main, true), (own, false)] {
+        let mut config = Config::default();
+        config.server = format!("https://localhost:{port}");
+        config.extended = true;
+        config.max_retry_count = Some(0);
+        config.fingerprint = server.fingerprint().to_owned();
+        config.tls.ca = pki.server_cert.path().into();
+        config.tls.cert = leaf.pem.path().into();
+        config.tls.key = leaf.key.path().into();
+        let client = Client::new(config).unwrap();
+        client.start().await.unwrap();
+        assert_eq!(
+            timeout(LONG, client.ready()).await.unwrap(),
+            signs_in,
+            "{port}"
+        );
+        client.close();
+    }
+    assert!(
+        said(&server_log, "Login refused for identity \"alice\"")
+            && said(&server_log, "the admin listener takes admins only"),
+        "{:?}",
+        server_log.lock().unwrap()
+    );
+    let audit =
+        std::fs::read_to_string(format!("{}.admin-audit.jsonl", ids.path())).unwrap_or_default();
+    let login = audit
+        .lines()
+        .map(|l| serde_json::from_str::<serde_json::Value>(l).unwrap())
+        .find(|e| e["op"] == "login")
+        .expect("the refusal is audited");
+    assert_eq!(login["identity"], "alice", "{login}");
+    assert_eq!(login["listener"], "admin", "{login}");
+    assert_eq!(
+        login["reason"], "the session did not sign in by key",
+        "{login}"
+    );
+    server.close();
+}

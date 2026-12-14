@@ -1,7 +1,7 @@
 //! One client connection: WebSocket upgrade, SSH server, `config` handshake, `chisel` channels.
 
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -30,7 +30,7 @@ use crate::acme::Manager;
 
 use crate::env;
 use crate::handshake::{channel_allowed, check_config, version_mismatch};
-use crate::http::{Backend, Head, RequestLog, Route, reject, serve_plain};
+use crate::http::{Backend, Head, RequestLog, Route, not_found, reject, serve_plain};
 use crate::identities::{CertLookup, CertPrincipal, Identities, Principal, VpnGrant};
 use crate::log::{debug, info};
 use crate::offer_flows::{Flow as HubFlow, FlowError, Origin as HubOrigin};
@@ -54,7 +54,6 @@ pub async fn serve(
 ) -> Result<(), String> {
     let config = Arc::new(ssh_config(key, options.require_pq)?);
     let mut sessions = JoinSet::new();
-    let mut count = 0;
     let (stop, stopped) = tokio::sync::watch::channel(false);
     tokio::pin!(shutdown);
     loop {
@@ -68,8 +67,8 @@ pub async fn serve(
             }
             accepted = chisel_tunnel::tcp::accept(&listener) => {
                 let tcp = accepted.map_err(|e| e.to_string())?;
-                count += 1;
-                sessions.spawn(connection(config.clone(), tcp, options.clone(), count, stopped.clone()));
+                let id = options.session_ids.fetch_add(1, Ordering::Relaxed) + 1;
+                sessions.spawn(connection(config.clone(), tcp, options.clone(), id, stopped.clone()));
             }
             Some(_) = sessions.join_next() => {}
         }
@@ -184,6 +183,12 @@ pub struct Options {
     pub log: Logger,
     /// The configured sessions, as the embedding API lists them (decision 0010 §4).
     pub sessions: Arc<crate::sessions::Registry>,
+    /// The node's own admin listener (`admin_listen`, 0015 §2): its sessions log in by key and
+    /// may hold the admin API and nothing else. See [`Options::admin_only`].
+    pub admin_only: bool,
+    /// The last session number given, shared by every listener of a node (its clones), so
+    /// `session#N` names one session in the log, the registry and the audit.
+    pub session_ids: Arc<AtomicU32>,
 }
 
 /// How a connection's TLS is terminated.
@@ -196,6 +201,34 @@ pub enum Tls {
 }
 
 impl Options {
+    /// These options as the node's own admin listener serves them (0015 §2, 0017 §3.7 route
+    /// 3): the same host key, TLS, identities, admin hub, throttle, timeouts and log, so a
+    /// session there meets exactly the auth, grant check, limits and audit of the main
+    /// listener; but no tunnels, VPN, offers, mappings, invites, QUIC, extensions of the
+    /// extension API or decoy site, and `admin_only` refuses passwords, remotes, every
+    /// channel but `admin@D` and plain HTTP.
+    ///
+    /// The rest is copied (`..self.clone()`): a field added to [`Options`] must be checked
+    /// here for the admin listener, and switched off unless the admin API needs it.
+    pub(crate) fn admin_only(&self) -> Options {
+        Options {
+            admin_only: true,
+            reverse: false,
+            socks5: false,
+            mappings: None,
+            joins: None,
+            vpn: None,
+            vpn_offers: None,
+            vpn_l3: false,
+            vpn_l3_hub: None,
+            quic: None,
+            backend: None,
+            #[cfg(feature = "ext")]
+            ext: None,
+            ..self.clone()
+        }
+    }
+
     /// The environment-driven settings (`CHISEL_CONFIG_TIMEOUT`, `CHISEL_DIAL_TIMEOUT`,
     /// `CHISEL_WS_BUFF_SIZE`, `CHISEL_SHUTDOWN_GRACE`, `CHISEL_UDP_*`) read through `get`; the
     /// rest keep their defaults.
@@ -248,6 +281,8 @@ impl Default for Options {
             throttle: None,
             log: crate::log::stderr(),
             sessions: Arc::default(),
+            admin_only: false,
+            session_ids: Arc::default(),
         }
     }
 }
@@ -393,6 +428,10 @@ where
         Route::Rejected(rejection) => {
             drop(pending);
             return reject(&mut stream, rejection, request.as_ref()).await;
+        }
+        Route::Plain if options.admin_only => {
+            drop(pending);
+            return not_found(stream, &head, request.as_ref()).await;
         }
         Route::Plain => {
             drop(pending);
@@ -756,6 +795,9 @@ impl ChiselHandler {
             Ok(cfg) => cfg,
             Err(msg) => return self.refuse_config(msg),
         };
+        if self.options.admin_only && !cfg.remotes.is_empty() {
+            return self.refuse_config("the admin listener carries no tunnels".into());
+        }
         if let Some((cv, sv)) = version_mismatch(&cfg.version, BUILD_VERSION) {
             info!(
                 self.options.log,
@@ -905,6 +947,10 @@ impl ChiselHandler {
             .filter(|c| c.name != vpn::OFFER_CAPABILITY.name || self.options.vpn_offers.is_some())
             .filter(|c| c.name != chisel_core::quic::CAPABILITY.name || self.options.quic.is_some())
             .filter(|c| c.name != admin::CAPABILITY.name || self.admin_grant().is_ok())
+            .filter(|c| {
+                !self.options.admin_only
+                    || [identities::CAPABILITY.name, admin::CAPABILITY.name].contains(&c.name)
+            })
             // An extension of the extension API agrees through its own `accept`.
             .filter(|c| !self.is_extension(c.name))
             .collect()
@@ -1027,11 +1073,20 @@ impl ChiselHandler {
 impl ChiselHandler {
     /// Decision 0015 §4: the session's live admin grant, or why it may not have `admin`.
     fn admin_grant(&self) -> Result<admin::AdminGrant, &'static str> {
+        self.admin_grant_of(self.identity.as_ref())
+    }
+
+    /// `principal`'s live admin grant over this session, or why it has none: admin off, a
+    /// classical key exchange under `--require-pq`, no key login or no live grant.
+    fn admin_grant_of(
+        &self,
+        principal: Option<&Principal>,
+    ) -> Result<admin::AdminGrant, &'static str> {
         let hub = self.options.admin.as_ref().ok_or("admin is not enabled")?;
         if self.options.require_pq && !self.post_quantum_kex {
             return Err("the key exchange was not post-quantum");
         }
-        hub.grant(self.identity.as_ref())
+        hub.grant(principal)
     }
 
     /// 0015 §4: when `admin` was agreed, the answer carries the role and scopes; a refusal
@@ -1085,6 +1140,7 @@ impl ChiselHandler {
             extensions: offered
                 .map(|e| e.capabilities.iter().map(|c| c.name).collect())
                 .unwrap_or_default(),
+            listener: crate::admin::Listener::of(self.options.admin_only),
             log: self.options.log.clone(),
         };
         self.admin = Some(crate::admin::Session::new(hub, peer, &grant));
@@ -1914,6 +1970,26 @@ impl ChiselHandler {
         self.refusal()
     }
 
+    /// On the admin listener (0015 §2), the refusal of a login by `principal` that holds no
+    /// live admin grant, logged and audited; `None` elsewhere, or for an admin. Such a login
+    /// could do nothing there but hold a session, so it never gets one.
+    fn admin_listener_refuses(&self, principal: &Principal, user: &str) -> Option<Auth> {
+        if !self.options.admin_only {
+            return None;
+        }
+        let why = self.admin_grant_of(Some(principal)).err()?;
+        info!(
+            self.options.log,
+            "Login refused for identity {:?} ({}): the admin listener takes admins only: {why}",
+            principal.name,
+            self.peer
+        );
+        if let Some(hub) = &self.options.admin {
+            hub.refused_login(principal, &self.peer, why);
+        }
+        Some(self.login_refused(user))
+    }
+
     /// A login that succeeded clears its source and username (B-204).
     fn login_accepted(&self, user: &str) -> Auth {
         if let Some(throttle) = &self.options.throttle {
@@ -2116,16 +2192,29 @@ impl Handler for ChiselHandler {
                 partial_success: true,
             });
         }
-        self.identity = Some(Principal {
+        let principal = Principal {
             name: bound.name.clone(),
             fingerprint: String::new(),
-        });
+        };
+        if let Some(refused) = self.admin_listener_refuses(&principal, user) {
+            return Ok(refused);
+        }
+        self.identity = Some(principal);
         self.cert_login = Some(bound);
         Ok(self.login_accepted(user))
     }
 
     async fn auth_password(&mut self, user: &str, password: &str) -> Result<Auth, Self::Error> {
         self.throttle_wait(user).await;
+        if self.options.admin_only {
+            // Passwords are never admins (0015 §2), so the admin listener takes none.
+            info!(
+                self.options.log,
+                "Login refused for user {user:?} ({}): the admin listener takes keys only",
+                self.peer
+            );
+            return Ok(self.login_refused(user));
+        }
         // With `--invites` the reserved user is the invite check's alone (0015 §16).
         if user == chisel_core::join::JOIN_USER
             && let Some(joins) = &self.options.joins
@@ -2210,6 +2299,9 @@ impl Handler for ChiselHandler {
         if let Err(refusal) = self.cert_factor(user, &principal) {
             return Ok(refusal);
         }
+        if let Some(refused) = self.admin_listener_refuses(&principal, user) {
+            return Ok(refused);
+        }
         self.identity = Some(principal);
         Ok(self.login_accepted(user))
     }
@@ -2285,6 +2377,16 @@ impl Handler for ChiselHandler {
             debug!(
                 self.options.log,
                 "session#{}: Denied channel before config", self.id
+            );
+            reply
+                .reject(ChannelOpenFailure::AdministrativelyProhibited)
+                .await;
+            return Ok(());
+        }
+        if self.options.admin_only && self.admin_wire_name().as_deref() != Some(typ) {
+            debug!(
+                self.options.log,
+                "session#{}: Denied {typ:?} channel on the admin listener", self.id
             );
             reply
                 .reject(ChannelOpenFailure::AdministrativelyProhibited)

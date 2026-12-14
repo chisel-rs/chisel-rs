@@ -152,6 +152,30 @@ impl Hub {
         self.grant_of(&principal.name)
     }
 
+    /// Audit that the node's own admin listener stopped on `error` (0015 §2); the main
+    /// listener goes on.
+    pub(crate) fn listener_stopped(&self, error: &str) {
+        let who = json!({"listener": Listener::Admin.name(), "error": error});
+        if let Err(e) = self.audit.record(who, "listener.stopped", None, None) {
+            info!(self.log, "admin: cannot write the admin audit file: {e}");
+        }
+    }
+
+    /// Audit a login the admin listener refused (0015 §2): `principal` from `peer` holds no
+    /// live admin grant, `why`.
+    pub(crate) fn refused_login(&self, principal: &Principal, peer: &str, why: &str) {
+        let who = json!({
+            "identity": principal.name,
+            "fingerprint": principal.fingerprint,
+            "peer": peer,
+            "listener": Listener::Admin.name(),
+        });
+        let refusal = Refusal::new(Code::Denied, why);
+        if let Err(e) = self.audit.record(who, "login", Some(&refusal), None) {
+            info!(self.log, "admin: cannot write the admin audit file: {e}");
+        }
+    }
+
     /// Why identity `name` may not administer this node now; its live grant otherwise.
     pub(super) fn grant_of(&self, name: &str) -> Result<AdminGrant, &'static str> {
         let grant = self
@@ -405,7 +429,36 @@ pub(crate) struct Peer {
     pub pq: bool,
     /// The names of the extensions this node offers.
     pub extensions: Vec<&'static str>,
+    /// The listener the session came in on.
+    pub listener: Listener,
     pub log: Logger,
+}
+
+/// Which listener of the node an admin session came in on, as the audit names it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Listener {
+    /// The node's main listener.
+    Main,
+    /// The node's own admin listener (`--admin-listen`, 0015 §2).
+    Admin,
+}
+
+impl Listener {
+    /// The admin listener's when `admin_only`, else the main one.
+    pub(crate) fn of(admin_only: bool) -> Listener {
+        match admin_only {
+            true => Listener::Admin,
+            false => Listener::Main,
+        }
+    }
+
+    /// The audit's name for it.
+    pub(crate) fn name(self) -> &'static str {
+        match self {
+            Listener::Main => "main",
+            Listener::Admin => "admin",
+        }
+    }
 }
 
 /// A session that agreed `admin`. Dropping it audits the session's end.
@@ -788,6 +841,7 @@ impl Context {
             "role": self.role,
             "peer": peer.address,
             "pq": peer.pq,
+            "listener": peer.listener.name(),
         });
         if let Err(e) = self.hub.audit.record(who, op, refusal, detail) {
             info!(

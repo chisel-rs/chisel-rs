@@ -131,9 +131,21 @@ pub struct ClientArgs {
     /// Ask the server for a QUIC data path; needs `--extended`.
     #[arg(long)]
     pub quic: bool,
+    /// The node's own admin listener (decision 0015 §2): a server's flag for now, refused here
+    /// until a client can be an admin target (crs-099z).
+    #[arg(long)]
+    pub admin_listen: Option<String>,
 }
 
 impl ClientArgs {
+    /// The first usage error of these flags: an extension flag without `--extended` (decision
+    /// 0005 §1), a VPN flag without what it needs, or `--admin-listen`.
+    pub fn usage_errors(&self) -> Result<(), String> {
+        super::require_extended(self.extended, &self.extension_flags())
+            .and_then(|()| self.vpn_flags_need_vpn_socks())
+            .and_then(|()| self.admin_listen_needs_an_admin_target())
+    }
+
     /// The extension flags given, as `--name` (decision 0005 §1): each is valid only with
     /// `--extended`. Each extension adds its own.
     pub fn extension_flags(&self) -> Vec<&'static str> {
@@ -151,6 +163,7 @@ impl ClientArgs {
             (self.control.is_some(), "--control"),
             (self.require_pq, "--require-pq"),
             (self.quic, "--quic"),
+            (self.admin_listen.is_some(), "--admin-listen"),
         ]
         .into_iter()
         .filter_map(|(given, flag)| given.then_some(flag))
@@ -180,7 +193,20 @@ impl ClientArgs {
 
     /// `--vpn-route` without a way to carry the VPN (`--vpn-socks`, `--vpn-http` or
     /// `--vpn-tun-fd`), and `--vpn-tun-fd` beside the proxies: usage errors.
-    pub fn vpn_flags_need_vpn_socks(&self) -> Result<(), String> {
+    /// `--admin-listen` on a client (0017 §3.8: a node of either role): refused, with the
+    /// reason, while a client has no admin API to serve on it (crs-099z).
+    fn admin_listen_needs_an_admin_target(&self) -> Result<(), String> {
+        match self.admin_listen {
+            Some(_) => Err(
+                "flag --admin-listen is a chisel server flag for now: a client is not \
+                 an admin target yet (crs-099z)"
+                    .into(),
+            ),
+            None => Ok(()),
+        }
+    }
+
+    fn vpn_flags_need_vpn_socks(&self) -> Result<(), String> {
         let proxies = self.vpn_socks.is_some() || self.vpn_http.is_some();
         if self.vpn_tun_fd.is_some() && proxies {
             return Err("flag --vpn-tun-fd cannot be used with --vpn-socks or --vpn-http".into());
@@ -765,6 +791,21 @@ mod tests {
         let args = parse(&["http://x", "1"]).unwrap();
         assert!(!args.require_pq);
         assert!(args.extension_flags().is_empty());
+    }
+
+    /// crs-rdqf.9.5 (0015 §2, 0017 §3.8): `--admin-listen` is an extension flag on a client too,
+    /// and refused there with a reason that names the work that will let it, never taken and
+    /// ignored.
+    #[test]
+    fn admin_listen_on_a_client_is_refused_with_its_reason() {
+        let args = parse(&["--extended", "--admin-listen", "9443", "http://x", "1"]).unwrap();
+        assert_eq!(args.extension_flags(), ["--admin-listen"]);
+        let refused = args.admin_listen_needs_an_admin_target().unwrap_err();
+        assert!(refused.starts_with("flag --admin-listen "), "{refused}");
+        assert!(refused.contains("chisel server"), "{refused}");
+        assert!(refused.contains("crs-099z"), "{refused}");
+        let args = parse(&["http://x", "1"]).unwrap();
+        assert_eq!(args.admin_listen_needs_an_admin_target(), Ok(()));
     }
 
     /// crs-10g.10: `--quic` is an extension flag (decision 0008, amendment 1: off by default)

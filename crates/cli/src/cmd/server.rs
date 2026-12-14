@@ -187,6 +187,10 @@ pub struct ServerArgs {
     /// --admin.
     #[arg(long)]
     pub admin_freeze_file: Option<String>,
+    /// The node's own admin listener, `PORT` (loopback) or `IP:PORT`, serving only the admin
+    /// API, for when no server or direct path reaches the node; implies --admin.
+    #[arg(long)]
+    pub admin_listen: Option<String>,
     /// Serve a QUIC data path on the UDP port with the TCP port's number; requires --extended
     /// and --extension-domain.
     #[arg(long)]
@@ -208,6 +212,15 @@ impl ServerArgs {
             (self.quic, "--quic"),
             (self.quic_advertise.is_some(), "--quic-advertise"),
         ])
+    }
+
+    /// The first usage error of these flags: an extension flag without `--extended` (decision
+    /// 0005 §1), a VPN or offer flag without what it needs, a wire-named one without a domain.
+    pub fn usage_errors(&self) -> Result<(), String> {
+        super::require_extended(self.extended, &self.extension_flags())
+            .and_then(|()| self.vpn_flags_need_vpn())
+            .and_then(|()| self.offer_flags_need_offer())
+            .and_then(|()| self.flags_need_domain())
     }
 
     /// The extension flags given, as `--name` (decision 0005 §1): each is valid only with
@@ -242,6 +255,7 @@ impl ServerArgs {
             (self.admin_limits.is_some(), "--admin-limits"),
             (self.admin_store.is_some(), "--admin-store"),
             (self.admin_freeze_file.is_some(), "--admin-freeze-file"),
+            (self.admin_listen.is_some(), "--admin-listen"),
             (self.require_pq, "--require-pq"),
         ]);
         used.extend(self.quic_flags());
@@ -275,7 +289,7 @@ impl ServerArgs {
 
     /// A flag that needs `--extension-domain` without it (or with an empty one): a usage
     /// error naming the first.
-    pub fn flags_need_domain(&self) -> Result<(), String> {
+    fn flags_need_domain(&self) -> Result<(), String> {
         let has_domain = self
             .extension_domain
             .as_deref()
@@ -311,7 +325,7 @@ impl ServerArgs {
     }
 
     /// The `--vpn-offer-*` flags without `--vpn-offer`: a usage error naming the first.
-    pub fn offer_flags_need_offer(&self) -> Result<(), String> {
+    fn offer_flags_need_offer(&self) -> Result<(), String> {
         match self.offer_flags().iter().find(|f| **f != "--vpn-offer") {
             Some(flag) if !self.vpn_offer => Err(format!("flag {flag} requires --vpn-offer")),
             _ => Ok(()),
@@ -319,7 +333,7 @@ impl ServerArgs {
     }
 
     /// `--vpn-pool` and `--vpn-dns` without `--vpn`: a usage error naming the first.
-    pub fn vpn_flags_need_vpn(&self) -> Result<(), String> {
+    fn vpn_flags_need_vpn(&self) -> Result<(), String> {
         if self.vpn_tun_fd.is_some() && !self.vpn_l3 {
             return Err("flag --vpn-tun-fd requires --vpn-l3".into());
         }
@@ -436,7 +450,10 @@ fn config(
     }
     config.vpn = args.vpn;
     config.require_pq = args.require_pq;
-    config.admin = args.admin || env("CHISEL_ADMIN").is_some_and(|v| is_on(&v));
+    // `--admin-listen` implies `--admin` (0015 §2).
+    config.admin =
+        args.admin || args.admin_listen.is_some() || env("CHISEL_ADMIN").is_some_and(|v| is_on(&v));
+    config.admin_listen = args.admin_listen.clone().unwrap_or_default();
     config.admin_name = args.admin_name.clone().unwrap_or_default();
     if let Some(days) = args.admin_max_grant {
         config.admin_max_grant = days;
@@ -1257,6 +1274,21 @@ mod tests {
             (k == "CHISEL_ADMIN").then(|| "1".to_owned())
         });
         assert!(env.admin);
+    }
+
+    /// Decision 0015 §2, 0017 §3.7 route 3: `--admin-listen` is an extension flag, reaches the
+    /// config, and implies `--admin`.
+    #[test]
+    fn admin_listen_is_an_extension_flag_that_implies_admin() {
+        let args = ServerArgs {
+            admin_listen: Some("9443".into()),
+            ..ServerArgs::default()
+        };
+        assert_eq!(args.extension_flags(), ["--admin-listen"]);
+        let config = config_of(&args);
+        assert_eq!(config.admin_listen, "9443");
+        assert!(config.admin, "--admin-listen implies --admin");
+        assert_eq!(config_of(&ServerArgs::default()).admin_listen, "");
     }
 
     /// crs-nuc5: `--require-pq` is an extension flag (decision 0005 §1: it has no Go
