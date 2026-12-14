@@ -544,6 +544,38 @@ async fn the_node_refuses_an_accepting_side_it_cannot_verify() {
     assert_eq!(entry["credential"], "cert");
 }
 
+/// The node refuses a node certificate offered as the accepting side's host certificate: one
+/// from the fleet CA, for the key the node reached, but naming `<fleet>/<node>` rather than
+/// `<fleet>`, so one node cannot stand in for the accepting side.
+#[tokio::test]
+async fn the_node_refuses_a_node_certificate_as_the_accepting_side() {
+    let node = ca_node("cert-node-as-hub", &json!({}));
+    let posing = certify(
+        fleet_ca(),
+        &acceptor_key(),
+        CertType::Host,
+        &["home/hub"],
+        77,
+        24,
+    );
+    let reached = chisel_core::identities::fingerprint(&acceptor_key());
+    let answer = json!({
+        "fleet": "home",
+        "node": "gw-b",
+        "state": "joined",
+        "cert": posing.to_openssh().unwrap(),
+    });
+    let refused = node
+        .cert_join()
+        .enrol_by_certificate(|_: Dial| async move {
+            Ok((serde_json::to_vec(&answer).unwrap(), reached))
+        })
+        .await
+        .unwrap_err();
+    assert!(refused.contains("host certificate"), "{refused}");
+    assert!(!std::path::Path::new(&node.joined_file()).exists());
+}
+
 /// The node checks its own certificate before it sends anything: one from another CA, for
 /// another fleet, or not for its own host key is refused without a dial. A token anchor takes
 /// no certificate, and a CA anchor no token.
