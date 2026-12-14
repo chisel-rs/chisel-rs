@@ -117,6 +117,7 @@ or suite.
 | T-QUIC-6 | **T/D**: forged or flooded datagrams | datagrams only exist on an attached, pinned TLS 1.3 connection, so an off-path attacker can neither inject nor read them; a datagram for an unknown flow, an oversized one or one for a full queue is dropped and counted, never buffered without bound (B-417, B-418) |
 | T-QUIC-7 | **D**: streams held open on a connection | 8 before the attach, 4096 once attached, which only the holder of a session's token reaches (B-421) |
 | T-QUIC-8 | **E**: the server opens a stream to make the client dial | the same authority as a server-opened SSH channel, over the pinned connection: refused unless the client has `R:` remotes, SOCKS only with an `R:` SOCKS remote, decided by the one rule both paths use; the server opens streams only to a client that asked for them (B-454). The client trusts its server for the target, as Go does |
+| T-QUIC-9 | **E/T**: VPN packets on a datagram lane escape the packet channel's checks, or a lane reaches a session that has no channel | the lane is registered on the session's own attached connection and taken only while that session's packet channel is served; both paths feed one pump, so a lane packet passes the same size bounds (20..=MTU, drop and count) and the same live policy check as a channel frame, by the same code; the lane's queue is bounded (2048, tail drop, counted). The trust boundary is the one of T-QUIC-6: no plaintext lane, `--require-pq` as for QUIC (B-562, 0018 §7) |
 
 ### 4.3 Identities and key authentication (0006)
 
