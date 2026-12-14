@@ -61,4 +61,17 @@ export {
   type SocketState,
   type TransportErrorKind,
 } from "./api/client.ts";
-export { CONTROL_PATH, EVENTS_PATH, httpCommands, webSocketEvents, type Fetch } from "./api/transport.ts";
+export {
+  CONTROL_PATH,
+  EVENTS_PATH,
+  NODE_API_PATH,
+  NODE_EVENTS_PATH,
+  UI_CREDENTIAL_PROTOCOL,
+  UI_PROTOCOL,
+  httpCommands,
+  launchCredential,
+  webSocketEvents,
+  type Fetch,
+  type LaunchPage,
+  type MakeSocket,
+} from "./api/transport.ts";
