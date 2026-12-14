@@ -25,6 +25,7 @@ cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test
 | cookies, `Host` and `Origin` checks, the Content Security Policy | `src/guards.rs` |
 | step-up for members, roles, CAs and revocations | `POST /api/v1/stepup` |
 | the per-tenant hash-chained audit | `src/audit.rs`, `GET /api/v1/audit` |
+| tenant export, a backup of one tenant for its owner (crs-jnep.27) | `src/export.rs`, `GET /api/v1/export` |
 | the frontend (a placeholder until G1) | `src/frontend.rs` |
 | the GUI's control API (chisel-rs-app, decision 0010 §4): one request per `POST`, and a WebSocket for requests and the events of watched fleets (crs-jnep.31) | `src/control.rs`, `POST /api/v1/control`, `GET /api/v1/control/events` |
 
@@ -71,6 +72,22 @@ append the address it saw (nginx `proxy_add_x_forwarded_for`, Caddy and HAProxy 
 Entries with a port (`192.0.2.1:5000`, `[2001:db8::1]:443`) or an IPv6 zone are read as their
 address; an entry that is no address counts as a client of its own. Without `--trusted-proxy` the
 header is ignored.
+
+## Exporting a tenant
+
+A tenant owner downloads everything the tenant has with `GET /api/v1/export` (behaviour B-539,
+B-540): one JSON document, `format` `chisel-control-export`, `version` 1, with the tenant and the
+sections `members`, `cas`, `revoked_key_ids`, `fleets` and `audit` (the whole chain with its
+head). A reader ignores sections it does not know, so later slices add theirs without a new
+version. `chisel_control_plane::export::check` verifies a document offline: its format and
+version, every link of the audit chain, and that the chain ends at its head. It holds no session,
+token or private key, and nothing of another tenant. It is the tenant's records in the clear:
+keep it as you keep the database.
+
+Exports are heavy, so they are bounded (flags in brackets): a tenant's own bucket
+(`--limit tenant-export=2/1`), a few at once across all tenants (`--exports 2`), a size cap
+(`--max-export 67108864`) and a timeout (`--export-timeout 30`). Each one is audited as
+`tenant.export` with its size. Importing an export is not built yet.
 
 ## The sign-in protocol, for a CLI
 
