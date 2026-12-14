@@ -1600,9 +1600,11 @@ impl ChiselHandler {
             return;
         }
         self.packets_open = true;
+        // The slot opens before the channel is confirmed, so a lane asked for at once is
+        // taken (a refusal is final for the client).
+        let lanes = self.packets_lane.open();
         reply.accept().await;
         let pipe = egress(&principal);
-        let lanes = self.packets_lane.open();
         let policy =
             LivePolicy::new(ids, &principal.name).refusing_offers(self.options.vpn_offers.clone());
         let (log, prefix) = (
