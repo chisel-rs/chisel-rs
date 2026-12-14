@@ -21,7 +21,10 @@ VPN_START = "<!-- VPN:START -->"
 VPN_END = "<!-- VPN:END -->"
 VPN_CONTENDERS = ("chisel-rs ws", "chisel-rs vpn-socks", "chisel-rs vpn-socks +require-pq",
                   "chisel-rs vpn-tun", "go chisel ws", "go chisel socks", "wireguard (kernel)",
-                  "chisel-rs vpn-l3")
+                  "chisel-rs vpn-l3", "chisel-rs socks", "chisel-rs quic ws", "chisel-rs quic socks",
+                  "chisel-rs reverse ws", "chisel-rs reverse socks", "chisel-rs wss", "chisel-rs vpn-offer")
+VPN_UDP_CONTENDERS = ("chisel-rs udp", "chisel-rs quic udp", "chisel-rs vpn-tun udp", "chisel-rs vpn-l3 udp",
+                      "go chisel udp", "wireguard (kernel) udp")
 
 
 def summary(median, p95=None, lo=None, hi=None):
@@ -78,21 +81,37 @@ def vpn_table(base):
     return "\n".join(rows)
 
 
-def vpn_results():
-    """vpn-bench.md as vpn_bench.py renders it: a section per profile, each followed by the
-    post-quantum table, whose rows must not be read as contenders."""
+def vpn_udp_table(base):
+    """vpn_bench.py's UDP table: contender i delivers base+i down at loss i.5 %, base+100+i up
+    at loss i.25 %."""
+    head = ("| UDP contender | download Mbit/s | download loss % | upload Mbit/s | upload loss % "
+            "| jitter ms | host CPU s | tunnel RSS MB |")
+    rows = ["UDP, iperf3 at 100 Mbit/s offered each way:", "", head, "|---|" + "---:|" * 7,
+            "| **Better** |" + " x |" * 7]
+    for i, name in enumerate(VPN_UDP_CONTENDERS):
+        rows.append(f"| {name} | {base + i}.0 | {i}.5 | {base + 100 + i}.0 | {i}.25 | 0.1 | 1.0 | 2.0 |")
+    return "\n".join(rows)
+
+
+def vpn_results(udp=True):
+    """vpn-bench.md as vpn_bench.py renders it: a section per profile, its UDP table after the
+    TCP one, then the post-quantum table, whose rows must not be read as contenders."""
     pq = "Post-quantum against classical:\n\n| Mode | classical kex |\n|---|---|\n| vpn-tun | x |"
-    return "\n\n".join([
-        "### lan", vpn_table(1000), pq,
-        "### wan (delay 20ms rate 100mbit each way)", vpn_table(2000), pq,
-        "### lossy (delay 20ms loss 1% rate 100mbit each way)", vpn_table(3000),
-    ])
+    profiles = [("lan", 1000), ("wan (delay 20ms rate 100mbit each way)", 2000),
+                ("lossy (delay 20ms loss 1% rate 100mbit each way)", 3000)]
+    out = []
+    for heading, base in profiles:
+        out += [f"### {heading}", vpn_table(base)]
+        if udp:
+            out.append(vpn_udp_table(base + 500))
+        out.append(pq)
+    return "\n\n".join(out)
 
 
-def vpn_doc():
+def vpn_doc(udp=True):
     note = (f"Run [{VPN_RUN}](https://github.com/chisel-rs/chisel-rs/actions/runs/{VPN_RUN}) of the Nightly "
             "workflow, 2026-12-11, from `dev`, measuring commit `66259cff21b1`, on a GitHub-hosted runner.")
-    return f"# vpn\n\n<!-- VPNBENCH:START -->\n{note}\n\n{vpn_results()}\n<!-- VPNBENCH:END -->\ntail\n"
+    return f"# vpn\n\n<!-- VPNBENCH:START -->\n{note}\n\n{vpn_results(udp)}\n<!-- VPNBENCH:END -->\ntail\n"
 
 
 def tree(root, data=None):
@@ -211,19 +230,44 @@ class ReadmePerf(unittest.TestCase):
         self.assertEqual(run(self.root, "--write").returncode, 0)
         block = self.vpn_block()
         self.assertIn("| Profile | Contender | download Mbit/s | upload Mbit/s | latency median ms |", block)
-        rows = [line for line in block.splitlines() if line.startswith(("| lan", "| wan", "| lossy"))]
-        self.assertEqual(rows, [
-            "| lan | chisel-rs `vpn-tun` | 1103.0 | 1203.0 | 1003.5 |",
-            "| lan | chisel-rs `vpn-l3` | 1107.0 | 1207.0 | 1007.5 |",
-            "| lan | chisel-rs `vpn-socks` | 1101.0 | 1201.0 | 1001.5 |",
-            "| lan | WireGuard (kernel) | 1106.0 | 1206.0 | 1006.5 |",
-            "| lan | Go chisel (`socks`) | 1105.0 | 1205.0 | 1005.5 |",
-            "| wan | chisel-rs `vpn-tun` | 2103.0 | 2203.0 | 2003.5 |",
-            "| wan | chisel-rs `vpn-l3` | 2107.0 | 2207.0 | 2007.5 |",
-            "| wan | chisel-rs `vpn-socks` | 2101.0 | 2201.0 | 2001.5 |",
-            "| wan | WireGuard (kernel) | 2106.0 | 2206.0 | 2006.5 |",
-            "| wan | Go chisel (`socks`) | 2105.0 | 2205.0 | 2005.5 |",
-        ])
+        tcp = block.split("| UDP contender |")[0]
+        rows = [line for line in tcp.splitlines() if line.startswith(("| lan", "| wan", "| lossy"))]
+        expected = []
+        for profile, base in (("lan", 1000), ("wan", 2000)):
+            for name, i in (
+                ("chisel-rs `vpn-tun`", 3), ("chisel-rs `vpn-l3`", 7), ("chisel-rs `vpn-socks`", 1),
+                ("chisel-rs `vpn-offer` (reverse VPN)", 14), ("chisel-rs `ws`", 0), ("chisel-rs `socks`", 8),
+                ("chisel-rs `quic ws`", 9), ("chisel-rs `quic socks`", 10), ("chisel-rs `reverse ws`", 11),
+                ("chisel-rs `reverse socks`", 12), ("chisel-rs `wss`", 13), ("WireGuard (kernel)", 6),
+                ("Go chisel (`ws`)", 4), ("Go chisel (`socks`)", 5),
+            ):
+                v = base + i
+                expected.append(f"| {profile} | {name} | {v + 100}.0 | {v + 200}.0 | {v}.5 |")
+        self.assertEqual(rows, expected)
+
+    def test_vpn_block_compares_udp_links_with_their_loss(self):
+        tree(self.root)
+        self.assertEqual(run(self.root, "--write").returncode, 0)
+        udp = self.vpn_block().split("| Profile | UDP contender |")[1]
+        self.assertIn(" download Mbit/s | download loss % | upload Mbit/s | upload loss % |", udp)
+        rows = [line for line in udp.splitlines() if line.startswith(("| lan", "| wan", "| lossy"))]
+        expected = []
+        for profile, base in (("lan", 1500), ("wan", 2500)):
+            for name, i in (
+                ("chisel-rs `udp`", 0), ("chisel-rs `quic udp`", 1), ("chisel-rs `vpn-tun`", 2),
+                ("chisel-rs `vpn-l3`", 3), ("WireGuard (kernel)", 5), ("Go chisel (`udp`)", 4),
+            ):
+                expected.append(
+                    f"| {profile} | {name} | {base + i}.0 | {i}.5 | {base + 100 + i}.0 | {i}.25 |"
+                )
+        self.assertEqual(rows, expected)
+        self.assertIn("offered load", self.vpn_block())
+
+    def test_a_vpn_doc_without_udp_tables_shows_the_udp_rows_as_dashes(self):
+        tree(self.root)
+        (self.root / "docs" / "bench" / "vpn-compare.md").write_text(vpn_doc(udp=False))
+        self.assertEqual(run(self.root, "--write").returncode, 0)
+        self.assertIn("| lan | chisel-rs `udp` | - | - | - | - |", self.vpn_block())
 
     def test_vpn_block_says_what_the_l3_row_is(self):
         tree(self.root)
