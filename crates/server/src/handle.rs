@@ -2092,25 +2092,51 @@ fn with_acme(
 mod tests {
     use super::{Config, Server, User, bind_serving, capabilities};
 
-    /// crs-ik9j: with port `0` the OS picks the TCP port, and the UDP port of that number can
-    /// belong to someone else (another test's socket, another process). Starting the server then
-    /// failed, flaking `crates/client/tests/quic.rs`. It must take another port instead.
+    /// crs-ik9j: with port `0` one side picks the port, and the other side's port of that
+    /// number can belong to someone else (another test's socket, another process). Starting the
+    /// server then failed, flaking `crates/client/tests/quic.rs`. It must take another port
+    /// instead. Since crs-xr0u the UDP side picks, so here its first choice is held on TCP.
     #[tokio::test]
-    async fn an_automatic_port_is_picked_again_when_its_udp_twin_is_taken() {
+    async fn an_automatic_port_is_picked_again_when_its_tcp_twin_is_taken() {
+        let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let taken = held.local_addr().unwrap();
         let mut tried = Vec::new();
-        let (listener, _, quic) = bind_serving("127.0.0.1", "0", |udp| {
-            tried.push(udp);
-            if tried.len() == 1 {
-                Err("Address already in use".to_owned())
-            } else {
-                Ok(Some(udp))
-            }
+        let (listener, _, quic) = bind_serving("127.0.0.1", "0", |addr| {
+            tried.push(addr);
+            let at = if tried.len() == 1 { taken } else { addr };
+            std::net::UdpSocket::bind(at)
+                .map(Some)
+                .map_err(|e| e.to_string())
         })
         .await
         .unwrap();
         assert_eq!(tried.len(), 2);
-        assert_ne!(tried[0], tried[1]);
-        assert_eq!(quic, Some(listener.local_addr().unwrap()));
+        let port = listener.local_addr().unwrap().port();
+        assert_ne!(port, taken.port());
+        assert_eq!(quic.unwrap().local_addr().unwrap().port(), port);
+    }
+
+    /// crs-xr0u: Windows reserves UDP port ranges apart from TCP ones, so the UDP twin of every
+    /// port the TCP side picks can be forbidden (os error 10013), block after block, and every
+    /// QUIC test failed to start its server. With QUIC on, an automatic port must be one the
+    /// UDP side chose, with TCP following it.
+    #[tokio::test]
+    async fn an_automatic_port_is_one_the_udp_side_chose() {
+        let mut asked = Vec::new();
+        let (listener, _, quic) = bind_serving("127.0.0.1", "0", |addr| {
+            asked.push(addr);
+            if addr.port() != 0 {
+                return Err("os error 10013: access forbidden".to_owned());
+            }
+            std::net::UdpSocket::bind(addr)
+                .map(Some)
+                .map_err(|e| e.to_string())
+        })
+        .await
+        .expect("no port the UDP side may bind");
+        let udp = quic.unwrap().local_addr().unwrap();
+        assert_eq!(udp.port(), listener.local_addr().unwrap().port());
+        assert_eq!(asked[0].port(), 0, "{asked:?}");
     }
 
     /// A port the operator named is theirs to fix: no other port is served instead.
