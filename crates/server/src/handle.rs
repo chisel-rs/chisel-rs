@@ -2471,13 +2471,6 @@ mod tests {
                     ..domain.clone()
                 },
             ),
-            (
-                "fleet_krl",
-                Config {
-                    fleet_krl: "fleet.krl".into(),
-                    ..domain.clone()
-                },
-            ),
         ] {
             assert_eq!(refused(config), format!("{name} requires fleet_tokens"));
         }
@@ -2490,6 +2483,38 @@ mod tests {
         assert_eq!(
             refused(taking),
             "fleet_join_credentials cert requires fleet_join_ca and fleet_join_host_cert"
+        );
+    }
+
+    /// 0015 §14.6, §17: a joining node may have its own `fleet_krl`, consulted at every admin
+    /// certificate login, so it needs `fleet_join` (or `fleet_tokens`) and reaches the
+    /// joined grant's source.
+    #[test]
+    fn a_joining_node_takes_its_own_krl() {
+        let joining = Config {
+            key_seed: "fleet".into(),
+            extended: true,
+            extension_domain: "example.org".into(),
+            admin: true,
+            identities: "identities.json".into(),
+            fleet_join: "home".into(),
+            fleet_trust: "ca.pub".into(),
+            fleet_krl: "fleet.krl".into(),
+            ..Config::default()
+        };
+        assert_eq!(super::check_fleet_settings(&joining), Ok(()));
+        assert_eq!(
+            super::joined_source(&joining).krl.as_deref(),
+            Some("fleet.krl")
+        );
+        let alone = Config {
+            fleet_join: String::new(),
+            fleet_trust: String::new(),
+            ..joining
+        };
+        assert_eq!(
+            super::check_fleet_settings(&alone),
+            Err("fleet_krl requires fleet_tokens or fleet_join".into())
         );
     }
 

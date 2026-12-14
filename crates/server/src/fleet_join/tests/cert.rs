@@ -415,7 +415,12 @@ async fn certificate_joins_have_the_token_joins_bounds() {
 /// A node with the fleet CA as its anchor, its certificate for `home/gw-b`, and the accepting
 /// node's URL.
 fn ca_node(tag: &str, limits: &Value) -> Node {
-    let node = node(tag, alice(), limits);
+    ca_node_with(tag, limits, None)
+}
+
+/// [`ca_node`], with the node's own `--fleet-krl` at `krl` in its directory, if given.
+fn ca_node_with(tag: &str, limits: &Value, krl: Option<&str>) -> Node {
+    let node = node_with(tag, alice(), limits, krl);
     std::fs::write(
         node.dir.path("anchor.pub"),
         format!("cert-authority {}", line(fleet_ca())),
@@ -661,6 +666,78 @@ async fn the_admin_logs_in_to_a_joined_node_by_certificate_only() {
         .await
         .unwrap();
     assert!(!auth.success(), "the CA key is no login key");
+}
+
+/// §14.6, §17: a leaked admin user certificate is revoked on the node itself by its own
+/// `--fleet-krl`, read at every login, so a change is live; a KRL that cannot be read (damaged
+/// or gone) refuses every certificate login (fail closed); a refusal is audited on the node,
+/// with the certificate's id and the reason, and the peer is told nothing more.
+#[tokio::test]
+async fn the_node_krl_refuses_admin_certificates_and_fails_closed() {
+    let admin = Dir::new("cert-admin-krl");
+    let accept = Accept::new(cert_settings(&admin, None)).unwrap();
+    let node = ca_node_with("cert-login-krl", &json!({}), Some("fleet.krl"));
+    std::fs::write(node.dir.path("fleet.krl"), krl_revoking(&[60])).unwrap();
+    enrol_cert(&node, &accept, &acceptor_key()).await.0.unwrap();
+    node.ids.reload().unwrap();
+    let login = |serial| {
+        certify(
+            fleet_ca(),
+            alice().public(),
+            CertType::User,
+            &["home"],
+            serial,
+            1,
+        )
+    };
+    assert!(node.ids.certificate_login(&login(50)).is_ok());
+    let revoked = node.ids.certificate_login(&login(60)).unwrap_err();
+    assert!(revoked.contains("revoked"), "{revoked}");
+
+    std::fs::write(node.dir.path("fleet.krl"), krl_revoking(&[50, 60])).unwrap();
+    assert!(node.ids.certificate_login(&login(50)).is_err(), "live");
+
+    for damage in [&b"SSHKRL\n\0 broken"[..], b""] {
+        std::fs::write(node.dir.path("fleet.krl"), damage).unwrap();
+        let why = node.ids.certificate_login(&login(70)).unwrap_err();
+        assert!(why.contains("KRL"), "{why}");
+    }
+    std::fs::remove_file(node.dir.path("fleet.krl")).unwrap();
+    assert!(
+        node.ids.certificate_login(&login(70)).is_err(),
+        "a KRL that went missing is not an empty one"
+    );
+
+    std::fs::write(node.dir.path("fleet.krl"), krl_revoking(&[60])).unwrap();
+    let options = crate::session::Options {
+        identities: Some(node.ids.clone()),
+        extensions: Some(chisel_core::extensions::Negotiation {
+            capabilities: vec![
+                chisel_core::identities::CAPABILITY,
+                chisel_core::admin::CAPABILITY,
+            ],
+            domain: Some(DOMAIN.into()),
+        }),
+        admin: Some(node.hub.clone()),
+        ..crate::session::Options::default()
+    };
+    let (mut handle, _stop) = connect_ssh(options).await;
+    let auth = handle
+        .authenticate_openssh_cert("", alice().private.clone(), login(60))
+        .await
+        .unwrap();
+    assert!(!auth.success(), "a revoked certificate does not log in");
+    let entry = audit(&node.dir.path("admin-audit.jsonl"))
+        .into_iter()
+        .rfind(|e| e["op"] == "login")
+        .expect("the refused login is audited");
+    assert_eq!(entry["result"], "denied", "{entry}");
+    assert_eq!(entry["credential"], "cert", "{entry}");
+    assert_eq!(entry["certificate"], credential_id(&login(60)), "{entry}");
+    assert!(
+        entry["reason"].as_str().unwrap().contains("revoked"),
+        "{entry}"
+    );
 }
 
 /// §14.6, the fleet CA key stolen: it mints a node certificate and an admin certificate, and

@@ -278,6 +278,11 @@ struct Node {
 }
 
 fn node(tag: &str, anchor: &TestKey, limits: &Value) -> Node {
+    node_with(tag, anchor, limits, None)
+}
+
+/// [`node`], with the node's own `--fleet-krl` at `krl` in its directory, if given.
+fn node_with(tag: &str, anchor: &TestKey, limits: &Value, krl: Option<&str>) -> Node {
     let dir = Dir::new(&format!("node-{tag}"));
     let identities = File::new(
         &format!("fleet-join-{tag}"),
@@ -290,6 +295,7 @@ fn node(tag: &str, anchor: &TestKey, limits: &Value) -> Node {
         file: format!("{store}/{JOINED_FILE}"),
         fleet: Some("home".into()),
         trust: Some(dir.path("anchor.pub")),
+        krl: krl.map(|name| dir.path(name)),
     };
     let ids = Arc::new(
         Identities::load_joined(
@@ -549,6 +555,7 @@ async fn the_joined_grant_goes_with_the_nodes_consent() {
         file: node.joined_file(),
         fleet: None,
         trust: None,
+        krl: None,
     };
     let ids = Identities::load_joined(
         node.identities.path(),
