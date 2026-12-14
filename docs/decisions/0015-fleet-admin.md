@@ -489,15 +489,23 @@ on. A stolen **enrolment token** or **fleet CA key** (§14) adds two doors, boun
   The admin never silently overwrites local changes: the `prev` check of §5 says so.
 - **Node-side pull, a per-node setting (decision, question 6).** Push stays the default. A node
   whose operator wants it may *also* fetch its bundle: `pull` in `admin-limits` (local, never
-  pushable) names the admin endpoint (the address of an accepting node and its pinned host key), the
-  interval (default 5 minutes, at least 30 seconds) and the fleet id. The node dials out over the generic
+  pushable) names the admin `endpoint` (the address of an accepting node), its pinned host key
+  `fingerprint`, the interval `every` (default 5 minutes, from 30 seconds to 24 hours), the `fleet`
+  id and the `identity`: the local admin identity whose live operator or owner grant the pull applies
+  under, read again before every fetch and again before the apply. The node dials out over the generic
   dial path (`--dial` on a server, 0017 B5; there is no second one for admin), authenticates with its own node key, and asks the admin side for the newest
-  bundle for its id. It treats the result **exactly like a pushed one**: the same signatures,
-  `target`, `seq`, `prev`, `not_after`, scopes, ceilings, `local-approval` and confirm window of
-  §8. The channel proves nothing about the content: a hostile or stolen admin endpoint can
-  withhold a bundle or serve an old one (`Stale`), never a forged one. A pulling node needs no
-  inbound path, which is its use (nodes behind NAT); a node without `pull` never contacts an
-  admin. The audit records `via: pull`.
+  bundle for its id, saying what it has in force so the admin side can answer "nothing new". It
+  treats the result **like a pushed one**: the same signatures, `target`, `seq`, `prev`,
+  `not_after`, scopes, ceilings, freeze and `local-approval` of §8, and a release must be for the
+  pull's fleet. The fetch writes into a sink the node bounds, so an endpoint cannot make it hold more
+  than the largest document it reads. **One deviation, the confirm window:** a pull has no session to
+  confirm from, so a change that would need a confirm (§8: one that may cut the admin off) is refused,
+  and a pulled bundle held for local approval keeps that rule at its accept. The pull-side confirm
+  window is decision 0021 §6's (D6). The channel proves nothing about the content: a hostile or
+  stolen admin endpoint can withhold a bundle or serve an old one (`Stale`), never a forged one. A
+  pulling node needs no inbound path, which is its use (nodes behind NAT); a node without `pull`
+  never contacts an admin. The audit records `via: pull` with the identity, endpoint and
+  fingerprint, and a refusal that repeats unchanged once.
 
 ### 12. What the GUI needs from the API
 
@@ -677,7 +685,7 @@ and `policy.fleet`); **wire names** are `name@D` (0005 §4).
 | `--fleet-join-confirm` | flag | admin side | hold each new node as pending; file key `join_confirm` |
 | `chisel admin <sub>` | subcommands | any | `plan`, `apply`, `accept`, `freeze`, `revoke`, `remove`, `token create`, `token revoke`, `rollback`; their options are unprefixed, like `chisel mapping add --replace` |
 | identity `admin` | key | identities file | `role`, `scopes`, `not_after`, `signers`, `approvals` (§2) |
-| limits file | keys | `admin-limits` | `scopes`, `ceiling` (`vpn_allow_within`, `listen_within`, `listen_ports`, `mappings_max`, `never_internal`), `approvals`, `apply`, `max_grant_days`, `pull` (`endpoint`, `every`, `fleet`), `join_role`, `join_max_days`, `join_scopes` (§7, §11, §14) |
+| limits file | keys | `admin-limits` | `scopes`, `ceiling` (`vpn_allow_within`, `listen_within`, `listen_ports`, `mappings_max`, `never_internal`), `approvals`, `apply`, `max_grant_days`, `pull` (`endpoint`, `fingerprint`, `every`, `fleet`, `identity`), `join_role`, `join_max_days`, `join_scopes` (§7, §11, §14) |
 | bundle | keys | signed JSON | `format`, `fleet`, `target`, `seq`, `prev`, `issued`, `not_after`, `config`, `overrides`, `signatures` (`key`, `sig`) (§5) |
 | scopes | strings | grants, limits | `identities`, `identities.remotes`, `identities.mappings`, `identities.vpn`, `vpn`, `policy`, `extensions`, `listen`, `forwards`, `limits.session` (§6) |
 | `fleet.d/` | directory | node | `identities.fleet.json`, `policy.fleet`, `joined.fleet.json`, `gen-<seq>/`, `current` (§6, §8, §14) |

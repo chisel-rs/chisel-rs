@@ -283,14 +283,18 @@ The setting is `pull` in the node's own limits file, never pushable:
 | `fleet` | the fleet a pulled document must be for |
 | `identity` | the identity in the identities file whose `admin` grant a pulled document is checked under: its `signers`, `approvals` and scopes, as if it had pushed it. It needs the operator or owner role |
 
-The node pulls at once and then every `every`, asking for the newest document for its own id. What it
-gets is checked **exactly like a pushed one**, single bundle or release part: signatures, `target`, the
+The node pulls at once and then every `every`, asking for the newest document for its own id and saying
+what it has in force, so the endpoint can answer "nothing new". It reads no more than the largest
+document it takes (the larger of 1 MiB and `max_bundle_bytes`). What it gets is checked **like a pushed one**, single bundle or release part: signatures, `target`, the
 fleet above, `seq`, `prev` and `not_after` (or the release checks), scopes, ceilings, the freeze file,
 `local-approval`. The channel proves nothing about the content: a hostile endpoint can withhold a
 document or serve an old one (`stale`), never a forged one. A change that needs a confirm window is
-refused, since no session can confirm a pull. Each document's outcome is audited with `via: pull`, the
-`identity`, the `endpoint` and its `fingerprint`; nothing new, or an endpoint that cannot be reached,
-writes no audit entry (it is logged). The file is live: removing `pull` stops the fetches.
+refused, since no session can confirm a pull, and a pulled bundle held for `local-approval` keeps that
+rule when the operator accepts it (the pull-side confirm window is decision 0021 §6's). The identity's
+grant is checked before each fetch and again before the apply. Each document's outcome is audited with
+`via: pull`, the `identity`, the `endpoint` and its `fingerprint`, and a refusal that repeats unchanged
+only once; nothing new, or an endpoint that cannot be reached, writes no audit entry (it is logged). The
+file is live: removing `pull` stops the fetches, and changing `every` re-times the next pull at once.
 
 **Not yet usable.** The fetch itself, the stores, mirrors and the `fleet-fetch@D` request it travels
 on, comes with [decision 0021](decisions/0021-fleet-config-distribution.md) §5's fleet stores
