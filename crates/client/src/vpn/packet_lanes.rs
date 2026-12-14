@@ -10,6 +10,7 @@ use tokio::sync::mpsc;
 
 use crate::connect::QuicSlot;
 use crate::log::{debug, info};
+use crate::quic::DEADLINE;
 
 /// Opens the packet channel's lane on each QUIC connection `quic` attaches, and hands it to
 /// `lanes`. Ends with the server's refusal text when it refuses one, or with `None` once
@@ -22,7 +23,10 @@ pub(super) async fn watch(
     loop {
         let path = quic.borrow_and_update().path();
         if let Some(path) = path {
-            match path.open_lane(PACKETS).await {
+            // A server that never answers gives way to the next path.
+            let opened = tokio::time::timeout(DEADLINE, path.open_lane(PACKETS)).await;
+            let opened = opened.unwrap_or_else(|_| Err(OpenError::Transport("timed out".into())));
+            match opened {
                 Ok(lane) => {
                     if lanes.send(lane).await.is_err() {
                         return None;
@@ -32,7 +36,7 @@ pub(super) async fn watch(
                 Err(OpenError::Refused(why)) => {
                     info!(
                         log,
-                        "VPN: packet channel: QUIC datagram lane refused ({why}): \
+                        "VPN: packet channel: QUIC datagram lane refused ({why:?}): \
                          packets stay on the SSH channel"
                     );
                     return Some(why);
