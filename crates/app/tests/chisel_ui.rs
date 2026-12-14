@@ -20,6 +20,20 @@ fn built_with_frontend() -> bool {
     std::env::var_os("CHISEL_UI_DIST").is_some()
 }
 
+/// Whether `test` is skipped, as it needs a build with its frontend (`with`) or without; a skip
+/// says so on stderr, past the test harness's capture, rather than passing in silence.
+fn skipped(test: &str, with: bool) -> bool {
+    if built_with_frontend() == with {
+        return false;
+    }
+    let needs = if with { "with" } else { "without" };
+    let _ = writeln!(
+        std::io::stderr(),
+        "skipped {test}: it needs chisel-ui built {needs} its frontend (CHISEL_UI_DIST)"
+    );
+    true
+}
+
 /// A directory of its own, removed when dropped.
 struct Dir(PathBuf);
 
@@ -127,7 +141,7 @@ fn a_bad_argument_is_shown_escaped() {
 
 #[test]
 fn a_build_without_its_frontend_refuses_to_start() {
-    if built_with_frontend() {
+    if skipped("a_build_without_its_frontend_refuses_to_start", false) {
         return;
     }
     let output = finished(&["--port", "0"]);
@@ -239,7 +253,10 @@ impl Running {
 
 #[test]
 fn the_launch_url_is_printed_once_and_the_token_nowhere_else() {
-    if !built_with_frontend() {
+    if skipped(
+        "the_launch_url_is_printed_once_and_the_token_nowhere_else",
+        true,
+    ) {
         return;
     }
     let ui = Running::start(&[]);
@@ -271,7 +288,7 @@ fn the_launch_url_is_printed_once_and_the_token_nowhere_else() {
 
 #[test]
 fn read_only_serves_views_and_refuses_changes() {
-    if !built_with_frontend() {
+    if skipped("read_only_serves_views_and_refuses_changes", true) {
         return;
     }
     let ui = Running::start(&["--read-only"]);
