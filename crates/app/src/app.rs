@@ -36,6 +36,16 @@ pub const COMMANDS: &[&str] = &[
     "link.disconnect",
 ];
 
+/// What a caller may do: everything its OS user may, or only look (decision 0010 §5.6, the
+/// node-served UI's `--read-only`, for a wall display).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Access {
+    #[default]
+    Full,
+    /// Every view, and no command that changes anything.
+    ReadOnly,
+}
+
 /// The app: its profiles (in the file at `path`), its secrets and its engine.
 pub struct App {
     path: PathBuf,
@@ -70,7 +80,22 @@ impl App {
 
     /// Answers one request as its JSON bytes came.
     pub async fn handle_json(&self, body: &[u8]) -> Response {
+        self.handle_json_as(body, Access::Full).await
+    }
+
+    /// Answers one request as its JSON bytes came, from a caller with `access`: a read-only
+    /// one is refused every command that changes anything, before it runs.
+    pub async fn handle_json_as(&self, body: &[u8], access: Access) -> Response {
         match api::decode_request(body) {
+            Ok(request) if access == Access::ReadOnly && request.command.changes_state() => {
+                Response::error(
+                    request.id,
+                    refuse(
+                        ErrorCode::Forbidden,
+                        "this session is read-only: it shows everything and changes nothing",
+                    ),
+                )
+            }
             Ok(request) => self.handle(request).await,
             Err(refusal) => *refusal,
         }

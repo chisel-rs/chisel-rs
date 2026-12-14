@@ -17,8 +17,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
 use tokio_tungstenite::tungstenite::protocol::CloseFrame;
-use tokio_tungstenite::tungstenite::protocol::frame::coding::{CloseCode, Data, OpCode};
 use tokio_tungstenite::tungstenite::protocol::frame::Frame;
+use tokio_tungstenite::tungstenite::protocol::frame::coding::{CloseCode, Data, OpCode};
 use tokio_tungstenite::tungstenite::{self, Message};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
@@ -150,14 +150,24 @@ impl Answer {
     }
 
     fn all(&self) -> String {
-        let headers: Vec<String> = self.headers.iter().map(|(n, v)| format!("{n}: {v}")).collect();
+        let headers: Vec<String> = self
+            .headers
+            .iter()
+            .map(|(n, v)| format!("{n}: {v}"))
+            .collect();
         format!("{} {}\n{}", self.status, headers.join("\n"), self.body)
     }
 }
 
 /// Sends one HTTP/1.1 request, exactly as given (no header is added but `Connection: close`
 /// and the body's length), and reads the answer.
-async fn http(addr: SocketAddr, method: &str, target: &str, headers: &[(String, String)], body: &[u8]) -> Answer {
+async fn http(
+    addr: SocketAddr,
+    method: &str,
+    target: &str,
+    headers: &[(String, String)],
+    body: &[u8],
+) -> Answer {
     let mut head = format!("{method} {target} HTTP/1.1\r\nConnection: close\r\n");
     for (name, value) in headers {
         head.push_str(&format!("{name}: {value}\r\n"));
@@ -223,7 +233,14 @@ fn json_headers(headers: &[(String, String)]) -> Vec<(String, String)> {
 async fn api(ui: &Ui, mut request: Value) -> Value {
     request["v"] = json!(1);
     request["id"] = json!(7);
-    let answer = http(ui.addr, "POST", "/api", &json_headers(&ui.own()), request.to_string().as_bytes()).await;
+    let answer = http(
+        ui.addr,
+        "POST",
+        "/api",
+        &json_headers(&ui.own()),
+        request.to_string().as_bytes(),
+    )
+    .await;
     assert_eq!(answer.status, 200, "{}", answer.all());
     serde_json::from_str(&answer.body).unwrap()
 }
@@ -237,7 +254,11 @@ fn refused(response: &Value) -> &str {
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 /// Opens the WebSocket with exactly `headers` beside the upgrade's own.
-async fn websocket(ui: &Ui, headers: &[(String, String)], limits: Option<usize>) -> Result<Socket, tungstenite::Error> {
+async fn websocket(
+    ui: &Ui,
+    headers: &[(String, String)],
+    limits: Option<usize>,
+) -> Result<Socket, Box<tungstenite::Error>> {
     let mut request = tungstenite::http::Request::builder()
         .uri(format!("ws://{}/api/ws", ui.addr))
         .header("Connection", "Upgrade")
@@ -260,10 +281,11 @@ async fn websocket(ui: &Ui, headers: &[(String, String)], limits: Option<usize>)
     tokio_tungstenite::client_async_with_config(request, MaybeTlsStream::Plain(stream), config)
         .await
         .map(|(socket, _)| socket)
+        .map_err(Box::new)
 }
 
-fn refused_upgrade(result: Result<Socket, tungstenite::Error>) -> u16 {
-    match result {
+fn refused_upgrade(result: Result<Socket, Box<tungstenite::Error>>) -> u16 {
+    match result.map_err(|e| *e) {
         Err(tungstenite::Error::Http(response)) => response.status().as_u16(),
         Err(e) => panic!("refused otherwise: {e}"),
         Ok(_) => panic!("the upgrade was accepted"),
@@ -343,7 +365,9 @@ fn save_office() -> Value {
 
 /// The profiles the app holds, as it answers them.
 async fn profiles(app: &App) -> Value {
-    let answer = app.handle_json(br#"{"v":1,"id":1,"cmd":"profiles.list"}"#).await;
+    let answer = app
+        .handle_json(br#"{"v":1,"id":1,"cmd":"profiles.list"}"#)
+        .await;
     serde_json::to_value(&answer).unwrap()
 }
 
@@ -354,7 +378,14 @@ async fn a_request_without_the_token_is_refused_and_told_nothing() {
     let ui = full().await;
     let bare = without(&ui.own(), "Authorization");
     let page = http(ui.addr, "GET", "/", &bare, b"").await;
-    let call = http(ui.addr, "POST", "/api", &json_headers(&bare), br#"{"v":1,"id":1,"cmd":"hello"}"#).await;
+    let call = http(
+        ui.addr,
+        "POST",
+        "/api",
+        &json_headers(&bare),
+        br#"{"v":1,"id":1,"cmd":"hello"}"#,
+    )
+    .await;
     assert_eq!(page.status, 403, "{}", page.all());
     assert_eq!(call.status, 403, "{}", call.all());
     assert_eq!(page.body, call.body, "one refusal for every reason");
@@ -364,12 +395,23 @@ async fn a_request_without_the_token_is_refused_and_told_nothing() {
 #[tokio::test]
 async fn a_wrong_token_is_refused_exactly_as_a_missing_one() {
     let ui = full().await;
-    let missing = http(ui.addr, "GET", "/", &without(&ui.own(), "Authorization"), b"").await;
+    let missing = http(
+        ui.addr,
+        "GET",
+        "/",
+        &without(&ui.own(), "Authorization"),
+        b"",
+    )
+    .await;
     let wrong = "0".repeat(ui.launch.bearer().len());
     for headers in [
         with(&ui.own(), "Authorization", &format!("Bearer {wrong}")),
         with(&ui.own(), "Authorization", "Bearer "),
-        with(&ui.own(), "Authorization", &format!("Basic {}", ui.launch.bearer())),
+        with(
+            &ui.own(),
+            "Authorization",
+            &format!("Basic {}", ui.launch.bearer()),
+        ),
         with(
             &without(&ui.own(), "Authorization"),
             "Cookie",
@@ -377,10 +419,22 @@ async fn a_wrong_token_is_refused_exactly_as_a_missing_one() {
         ),
     ] {
         let answer = http(ui.addr, "GET", "/", &headers, b"").await;
-        assert_eq!(answer.status, missing.status, "{headers:?}: {}", answer.all());
+        assert_eq!(
+            answer.status,
+            missing.status,
+            "{headers:?}: {}",
+            answer.all()
+        );
         assert_eq!(answer.body, missing.body);
     }
-    let guessed = http(ui.addr, "GET", &format!("/?token={wrong}"), &without(&ui.own(), "Authorization"), b"").await;
+    let guessed = http(
+        ui.addr,
+        "GET",
+        &format!("/?token={wrong}"),
+        &without(&ui.own(), "Authorization"),
+        b"",
+    )
+    .await;
     assert_eq!(guessed.status, 403, "{}", guessed.all());
     assert_eq!(guessed.body, missing.body);
 }
@@ -393,9 +447,16 @@ async fn the_bearer_token_opens_every_request() {
     assert_eq!(page.body.as_bytes(), PAGE);
     let hello = api(&ui, json!({"cmd": "hello"})).await;
     assert!(hello["ok"]["commands"].is_array(), "{hello}");
-    let mut socket = websocket(&ui, &without(&ui.own(), "Authorization").into_iter().chain([("Authorization".to_string(), ui.bearer())]).collect::<Vec<_>>(), None)
-        .await
-        .unwrap();
+    let mut socket = websocket(
+        &ui,
+        &without(&ui.own(), "Authorization")
+            .into_iter()
+            .chain([("Authorization".to_string(), ui.bearer())])
+            .collect::<Vec<_>>(),
+        None,
+    )
+    .await
+    .unwrap();
     let hello = ask(&mut socket, json!({"cmd": "hello"})).await;
     assert!(hello["ok"]["commands"].is_array(), "{hello}");
 }
@@ -425,7 +486,11 @@ async fn the_launch_url_is_swapped_once_for_a_strict_http_only_cookie() {
     let again = http(ui.addr, "GET", target, &browser, b"").await;
     assert_eq!(again.status, 403, "the URL works once: {}", again.all());
 
-    let jar = with(&browser, "Cookie", &format!("chisel_ui_{}={session}", ui.port()));
+    let jar = with(
+        &browser,
+        "Cookie",
+        &format!("chisel_ui_{}={session}", ui.port()),
+    );
     let page = http(ui.addr, "GET", "/", &jar, b"").await;
     assert_eq!(page.status, 200, "{}", page.all());
     // Cookies are not kept apart by port: another loopback server may plant one of this name.
@@ -448,10 +513,29 @@ async fn a_token_in_any_other_query_is_refused() {
     let ui = full().await;
     let target = format!("/api?token={}", ui.launch.bearer());
     let headers = json_headers(&without(&ui.own(), "Authorization"));
-    let answer = http(ui.addr, "POST", &target, &headers, br#"{"v":1,"id":1,"cmd":"hello"}"#).await;
+    let answer = http(
+        ui.addr,
+        "POST",
+        &target,
+        &headers,
+        br#"{"v":1,"id":1,"cmd":"hello"}"#,
+    )
+    .await;
     assert_eq!(answer.status, 403, "{}", answer.all());
-    let with_bearer = http(ui.addr, "POST", &target, &json_headers(&ui.own()), br#"{"v":1,"id":1,"cmd":"hello"}"#).await;
-    assert_eq!(with_bearer.status, 403, "a token in a URL is never kept around: {}", with_bearer.all());
+    let with_bearer = http(
+        ui.addr,
+        "POST",
+        &target,
+        &json_headers(&ui.own()),
+        br#"{"v":1,"id":1,"cmd":"hello"}"#,
+    )
+    .await;
+    assert_eq!(
+        with_bearer.status,
+        403,
+        "a token in a URL is never kept around: {}",
+        with_bearer.all()
+    );
 }
 
 // --- Host and Origin ---
@@ -486,12 +570,28 @@ async fn only_a_loopback_host_at_this_port_is_served() {
     }
     let no_host = http(ui.addr, "GET", "/", &without(&ui.own(), "Host"), b"").await;
     assert_ne!(no_host.status, 200, "{}", no_host.all());
-    let twice = [ui.own(), vec![("Host".to_string(), "evil.example".to_string())]].concat();
+    let twice = [
+        ui.own(),
+        vec![("Host".to_string(), "evil.example".to_string())],
+    ]
+    .concat();
     let answer = http(ui.addr, "GET", "/", &twice, b"").await;
     assert_ne!(answer.status, 200, "{}", answer.all());
-    let absolute = http(ui.addr, "GET", &format!("http://evil.example:{port}/"), &ui.own(), b"").await;
+    let absolute = http(
+        ui.addr,
+        "GET",
+        &format!("http://evil.example:{port}/"),
+        &ui.own(),
+        b"",
+    )
+    .await;
     assert_eq!(absolute.status, 403, "{}", absolute.all());
-    let rebound = websocket(&ui, &with(&ui.own(), "Host", &format!("evil.example:{port}")), None).await;
+    let rebound = websocket(
+        &ui,
+        &with(&ui.own(), "Host", &format!("evil.example:{port}")),
+        None,
+    )
+    .await;
     assert_eq!(refused_upgrade(rebound), 403);
 }
 
@@ -519,9 +619,18 @@ async fn a_state_changing_request_needs_this_origin() {
     }
     let answer = http(ui.addr, "POST", "/api", &json_headers(&ui.own()), body).await;
     assert_eq!(answer.status, 200, "{}", answer.all());
-    let localhost = with(&with(&ui.own(), "Host", &format!("localhost:{port}")), "Origin", &format!("http://localhost:{port}"));
+    let localhost = with(
+        &with(&ui.own(), "Host", &format!("localhost:{port}")),
+        "Origin",
+        &format!("http://localhost:{port}"),
+    );
     let answer = http(ui.addr, "POST", "/api", &json_headers(&localhost), body).await;
-    assert_eq!(answer.status, 200, "the origin of the host asked: {}", answer.all());
+    assert_eq!(
+        answer.status,
+        200,
+        "the origin of the host asked: {}",
+        answer.all()
+    );
     for method in ["PUT", "DELETE", "PATCH"] {
         let answer = http(ui.addr, method, "/api", &without(&ui.own(), "Origin"), b"").await;
         assert_eq!(answer.status, 403, "{method}: {}", answer.all());
@@ -532,8 +641,15 @@ async fn a_state_changing_request_needs_this_origin() {
 async fn the_websocket_needs_this_origin_and_refuses_none() {
     let ui = full().await;
     let port = ui.port();
-    assert_eq!(refused_upgrade(websocket(&ui, &without(&ui.own(), "Origin"), None).await), 403);
-    for origin in ["http://evil.example", "null", &format!("http://127.0.0.1:{}", port + 1)] {
+    assert_eq!(
+        refused_upgrade(websocket(&ui, &without(&ui.own(), "Origin"), None).await),
+        403
+    );
+    for origin in [
+        "http://evil.example",
+        "null",
+        &format!("http://127.0.0.1:{}", port + 1),
+    ] {
         let result = websocket(&ui, &with(&ui.own(), "Origin", origin), None).await;
         assert_eq!(refused_upgrade(result), 403, "{origin}");
     }
@@ -543,8 +659,19 @@ async fn the_websocket_needs_this_origin_and_refuses_none() {
 #[tokio::test]
 async fn a_post_that_is_not_json_is_refused() {
     let ui = full().await;
-    let form = with(&ui.own(), "Content-Type", "application/x-www-form-urlencoded");
-    let answer = http(ui.addr, "POST", "/api", &form, br#"{"v":1,"id":1,"cmd":"hello"}"#).await;
+    let form = with(
+        &ui.own(),
+        "Content-Type",
+        "application/x-www-form-urlencoded",
+    );
+    let answer = http(
+        ui.addr,
+        "POST",
+        "/api",
+        &form,
+        br#"{"v":1,"id":1,"cmd":"hello"}"#,
+    )
+    .await;
     assert_eq!(answer.status, 415, "{}", answer.all());
 }
 
@@ -552,10 +679,21 @@ async fn a_post_that_is_not_json_is_refused() {
 async fn every_answer_forbids_framing_caching_sniffing_and_referrers() {
     let ui = full().await;
     let served = http(ui.addr, "GET", "/", &ui.own(), b"").await;
-    let refused = http(ui.addr, "GET", "/", &without(&ui.own(), "Authorization"), b"").await;
+    let refused = http(
+        ui.addr,
+        "GET",
+        "/",
+        &without(&ui.own(), "Authorization"),
+        b"",
+    )
+    .await;
     for answer in [&served, &refused] {
         let csp = answer.header("content-security-policy").unwrap_or_default();
-        for directive in ["default-src 'self'", "frame-ancestors 'none'", "base-uri 'none'"] {
+        for directive in [
+            "default-src 'self'",
+            "frame-ancestors 'none'",
+            "base-uri 'none'",
+        ] {
             assert!(csp.contains(directive), "{directive} in {csp:?}");
         }
         assert!(!csp.contains("unsafe-inline"), "{csp}");
@@ -581,7 +719,11 @@ async fn binding_anything_but_loopback_is_refused() {
     ] {
         let refused = Listener::bind(addr.parse().unwrap(), Options::default()).await;
         let error = refused.err().unwrap_or_else(|| panic!("{addr} was bound"));
-        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput, "{addr}: {error}");
+        assert_eq!(
+            error.kind(),
+            std::io::ErrorKind::InvalidInput,
+            "{addr}: {error}"
+        );
         assert!(error.to_string().contains("loopback"), "{error}");
     }
     let listener = Listener::bind("127.0.0.1:0".parse().unwrap(), Options::default())
@@ -622,7 +764,11 @@ async fn read_only_refuses_every_command_that_changes_anything() {
     let mut socket = websocket(&ui, &ui.own(), None).await.unwrap();
     for request in changes.iter() {
         let answer = ask(&mut socket, request.clone()).await;
-        assert_eq!(refused(&answer), "forbidden", "over the socket, {request}: {answer}");
+        assert_eq!(
+            refused(&answer),
+            "forbidden",
+            "over the socket, {request}: {answer}"
+        );
     }
     assert_eq!(before, profiles(&ui.app).await, "nothing changed");
     assert_eq!(ui.app.engine().connected_profile(), None);
@@ -636,7 +782,10 @@ async fn read_only_refuses_every_command_that_changes_anything() {
         json!({"cmd": "watch", "fleets": []}),
     ] {
         let answer = api(&ui, request.clone()).await;
-        assert!(answer.get("ok").is_some(), "every view is served, {request}: {answer}");
+        assert!(
+            answer.get("ok").is_some(),
+            "every view is served, {request}: {answer}"
+        );
     }
 }
 
@@ -649,12 +798,24 @@ async fn a_body_over_the_limit_is_refused_unread() {
         ..Limits::default()
     };
     let ui = serve(Access::Full, limits).await;
-    let mut request = json!({"v": 1, "id": 1, "cmd": "profile.save", "profile": profile(&nowhere())}).to_string();
+    let mut request =
+        json!({"v": 1, "id": 1, "cmd": "profile.save", "profile": profile(&nowhere())}).to_string();
     request.push_str(&" ".repeat(2048));
-    let answer = http(ui.addr, "POST", "/api", &json_headers(&ui.own()), request.as_bytes()).await;
+    let answer = http(
+        ui.addr,
+        "POST",
+        "/api",
+        &json_headers(&ui.own()),
+        request.as_bytes(),
+    )
+    .await;
     assert_eq!(answer.status, 413, "{}", answer.all());
     let list = api(&ui, json!({"cmd": "profiles.list"})).await;
-    assert_eq!(list["ok"]["profiles"], json!([]), "nothing was saved: {list}");
+    assert_eq!(
+        list["ok"]["profiles"],
+        json!([]),
+        "nothing was saved: {list}"
+    );
 }
 
 #[tokio::test]
@@ -669,11 +830,19 @@ async fn a_websocket_message_over_the_limit_closes_the_socket() {
     // One message in frames that are each within the limit, and together over it.
     let part = "x".repeat(600);
     socket
-        .send(Message::Frame(Frame::message(part.clone(), OpCode::Data(Data::Text), false)))
+        .send(Message::Frame(Frame::message(
+            part.clone(),
+            OpCode::Data(Data::Text),
+            false,
+        )))
         .await
         .unwrap();
     socket
-        .send(Message::Frame(Frame::message(part, OpCode::Data(Data::Continue), true)))
+        .send(Message::Frame(Frame::message(
+            part,
+            OpCode::Data(Data::Continue),
+            true,
+        )))
         .await
         .unwrap();
     assert_eq!(closed_with(&mut socket).await, Some(CloseCode::Size));
@@ -740,14 +909,31 @@ async fn failed_tokens_are_throttled_per_listener_and_missing_ones_are_not() {
     for _ in 0..10 {
         assert_eq!(http(ui.addr, "GET", "/", &bare, b"").await.status, 403);
     }
-    assert_eq!(http(ui.addr, "GET", "/", &ui.own(), b"").await.status, 200, "no token is no guess");
-    let wrong = with(&ui.own(), "Authorization", &format!("Bearer {}", "f".repeat(64)));
+    assert_eq!(
+        http(ui.addr, "GET", "/", &ui.own(), b"").await.status,
+        200,
+        "no token is no guess"
+    );
+    let wrong = with(
+        &ui.own(),
+        "Authorization",
+        &format!("Bearer {}", "f".repeat(64)),
+    );
     for _ in 0..3 {
         assert_eq!(http(ui.addr, "GET", "/", &wrong, b"").await.status, 403);
     }
     let throttled = http(ui.addr, "GET", "/", &ui.own(), b"").await;
-    assert_eq!(throttled.status, 429, "not even the token is tried: {}", throttled.all());
-    assert!(throttled.header("retry-after").is_some(), "{}", throttled.all());
+    assert_eq!(
+        throttled.status,
+        429,
+        "not even the token is tried: {}",
+        throttled.all()
+    );
+    assert!(
+        throttled.header("retry-after").is_some(),
+        "{}",
+        throttled.all()
+    );
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(http(ui.addr, "GET", "/", &ui.own(), b"").await.status, 200);
 }
@@ -815,7 +1001,10 @@ async fn no_command_reads_a_secret_back_over_the_transport() {
     while let Ok(Some(Ok(message))) = timeout(Duration::from_millis(300), socket.next()).await {
         answers.push_str(&message.to_string());
     }
-    assert!(answers.contains("\"saved\":true"), "the secret was saved: {answers}");
+    assert!(
+        answers.contains("\"saved\":true"),
+        "the secret was saved: {answers}"
+    );
     for secret in ["pa55word", "t0ken"] {
         assert!(!answers.contains(secret), "{secret} read back: {answers}");
     }
@@ -829,25 +1018,59 @@ async fn the_token_never_shows_in_a_log_an_error_a_debug_or_an_answer() {
     // Every refusal there is, each logged.
     let bad_host = with(&ui.own(), "Host", "evil.example");
     let bad_origin = with(&ui.own(), "Origin", "http://evil.example");
-    let truncated = with(&ui.own(), "Authorization", &format!("Bearer {}", &token[..63]));
-    for headers in [bad_host, bad_origin, truncated, without(&ui.own(), "Authorization")] {
-        seen.push_str(&http(ui.addr, "POST", "/api", &json_headers(&headers), b"{}").await.all());
+    let truncated = with(
+        &ui.own(),
+        "Authorization",
+        &format!("Bearer {}", &token[..63]),
+    );
+    for headers in [
+        bad_host,
+        bad_origin,
+        truncated,
+        without(&ui.own(), "Authorization"),
+    ] {
+        seen.push_str(
+            &http(ui.addr, "POST", "/api", &json_headers(&headers), b"{}")
+                .await
+                .all(),
+        );
     }
-    let swap = http(ui.addr, "GET", &format!("/?token={token}"), &[("Host".into(), ui.host())], b"").await;
+    let swap = http(
+        ui.addr,
+        "GET",
+        &format!("/?token={token}"),
+        &[("Host".into(), ui.host())],
+        b"",
+    )
+    .await;
     seen.push_str(&swap.all());
-    let replay = http(ui.addr, "GET", &format!("/?token={token}"), &[("Host".into(), ui.host())], b"").await;
+    let replay = http(
+        ui.addr,
+        "GET",
+        &format!("/?token={token}"),
+        &[("Host".into(), ui.host())],
+        b"",
+    )
+    .await;
     seen.push_str(&replay.all());
     let mut socket = websocket(&ui, &ui.own(), None).await.unwrap();
     let watching = ask(&mut socket, json!({"cmd": "watch", "fleets": []})).await;
     assert!(watching.get("ok").is_some(), "{watching}");
     seen.push_str(&watching.to_string());
     seen.push_str(&ask(&mut socket, json!({"cmd": "hello"})).await.to_string());
-    seen.push_str(&ask(&mut socket, json!({"cmd": "nonsense"})).await.to_string());
+    seen.push_str(
+        &ask(&mut socket, json!({"cmd": "nonsense"}))
+            .await
+            .to_string(),
+    );
     while let Ok(Some(Ok(message))) = timeout(Duration::from_millis(200), socket.next()).await {
         seen.push_str(&message.to_string());
     }
     let logged = ui.logged();
-    assert!(logged.lines().count() >= 4, "every refusal is logged: {logged}");
+    assert!(
+        logged.lines().count() >= 4,
+        "every refusal is logged: {logged}"
+    );
     seen.push_str(&logged);
     seen.push_str(&format!("{:?}", ui.launch));
     seen.push_str(&format!("{:?}", Options::default()));
@@ -858,7 +1081,10 @@ async fn the_token_never_shows_in_a_log_an_error_a_debug_or_an_answer() {
     seen.push_str(&format!("{listener:?}"));
     for (secret, what) in [(&token, "token"), (&other, "another listener's token")] {
         assert!(!seen.contains(secret.as_str()), "the {what} leaked: {seen}");
-        assert!(!seen.contains(&secret[..16]), "part of the {what} leaked: {seen}");
+        assert!(
+            !seen.contains(&secret[..16]),
+            "part of the {what} leaked: {seen}"
+        );
     }
     assert!(seen.contains("[redacted]"), "{seen}");
 }

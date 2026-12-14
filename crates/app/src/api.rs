@@ -188,6 +188,37 @@ impl Command {
         "link.connect",
         "link.disconnect",
     ];
+
+    /// Whether the command changes anything: a profile, a secret, a link or a rollout. A
+    /// read-only session refuses these (decision 0010 §5.6) and serves every other.
+    pub fn changes_state(&self) -> bool {
+        match self {
+            Command::Hello
+            | Command::StatusGet
+            | Command::MappingsList
+            | Command::SessionsList
+            | Command::Watch { .. }
+            | Command::FleetsList
+            | Command::NodesList { .. }
+            | Command::NodeGet { .. }
+            | Command::ReleasesList { .. }
+            | Command::ReleaseGet { .. }
+            | Command::RolloutGet { .. }
+            | Command::ProfilesList
+            | Command::ProfileExport { .. } => false,
+            Command::RolloutPause { .. }
+            | Command::RolloutResume { .. }
+            | Command::HaltRequest { .. }
+            | Command::ProfileSave { .. }
+            | Command::ProfileDelete { .. }
+            | Command::ProfileImport { .. }
+            | Command::ProfilePin { .. }
+            | Command::SecretSet { .. }
+            | Command::SecretForget { .. }
+            | Command::LinkConnect { .. }
+            | Command::LinkDisconnect => true,
+        }
+    }
 }
 
 /// A response: the request's `id`, and `{"ok": …}` or `{"error": …}`.
