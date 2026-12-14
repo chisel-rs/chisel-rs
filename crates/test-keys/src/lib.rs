@@ -260,4 +260,68 @@ mod port_tests {
             seen.push(port);
         }
     }
+    /// Set in a child this test binary starts: how many ports `port_picker_child` takes.
+    const CHILD: &str = "CHISEL_TEST_PORTS_CHILD";
+
+    /// crs-pl8a: nextest runs every test in a process of its own, so a port this process holds
+    /// must be refused to the others too, not only to its own later calls (crs-k0bj). Two
+    /// processes asking at once, each keeping 400 ports, never get the same one (picked at
+    /// random from the ~22 800 below Linux's ephemeral range, they would share about seven).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn two_processes_asking_at_once_never_get_the_same_port() {
+        use std::io::{BufRead, BufReader};
+        use std::process::{Command, Stdio};
+        use std::time::Duration;
+        let start = || {
+            let mut child = Command::new(std::env::current_exe().unwrap())
+                .args(["port_tests::port_picker_child", "--exact", "--nocapture"])
+                .env(CHILD, "400")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            let stdout = BufReader::new(child.stdout.take().unwrap());
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                for line in stdout.lines().map_while(Result::ok) {
+                    if let Some(ports) = line.strip_prefix("PORTS ") {
+                        let _ = tx.send(ports.to_string());
+                    }
+                }
+            });
+            (child, rx)
+        };
+        let (mut a, from_a) = start();
+        let (mut b, from_b) = start();
+        let ports = |rx: &std::sync::mpsc::Receiver<String>| -> Vec<u16> {
+            rx.recv_timeout(Duration::from_secs(60))
+                .expect("the child's ports")
+                .split(' ')
+                .map(|p| p.parse().unwrap())
+                .collect()
+        };
+        let (of_a, of_b) = (ports(&from_a), ports(&from_b));
+        // Both still hold theirs: their stdin is open until here.
+        drop(a.stdin.take());
+        drop(b.stdin.take());
+        let _ = (a.wait(), b.wait());
+        assert_eq!((of_a.len(), of_b.len()), (400, 400));
+        let shared: Vec<u16> = of_a.iter().copied().filter(|p| of_b.contains(p)).collect();
+        assert!(shared.is_empty(), "both processes got {shared:?}");
+    }
+
+    /// The child side of the test above: takes the ports, prints them, and holds them until
+    /// its stdin closes. Without the variable it does nothing.
+    #[test]
+    fn port_picker_child() {
+        let Some(count) = std::env::var_os(CHILD) else {
+            return;
+        };
+        let count: usize = count.to_str().unwrap().parse().unwrap();
+        let ports: Vec<String> = (0..count).map(|_| free_port().to_string()).collect();
+        println!("PORTS {}", ports.join(" "));
+        let _ = std::io::Read::read_to_end(&mut std::io::stdin(), &mut Vec::new());
+    }
 }
