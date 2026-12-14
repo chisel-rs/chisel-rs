@@ -110,7 +110,8 @@ test("the API answers the page's origin with its credential, and nothing without
       }),
   );
   expect(events).toMatchObject({ protocol: "chisel-ui", answer: { id: 2, ok: {} } });
-  expect(watched.problems).toEqual([]);
+  // The browser logs the refusal this test asked for, and nothing else.
+  expect(watched.problems).toEqual(["Failed to load resource: the server responded with a status of 403 (Forbidden)"]);
 });
 
 test("a reload keeps the credential and keeps working", async ({ browser }) => {
@@ -158,9 +159,9 @@ test("the shell's tasks work by pointer", async ({ browser }) => {
   await expect(page.getByRole("link", { name: "Links" })).toHaveAttribute("aria-current", "page");
   await page.getByRole("link", { name: "Home" }).click();
   await page.getByRole("button", { name: "Open gw-b" }).click();
-  await expect(page.getByRole("heading", { name: "gw-b" })).toBeVisible();
+  await expect(page.getByRole("complementary", { name: "gw-b" })).toBeVisible();
   await page.getByRole("button", { name: "Close the inspector" }).click();
-  await expect(page.getByRole("heading", { name: "gw-b" })).toHaveCount(0);
+  await expect(page.getByRole("complementary", { name: "gw-b" })).toHaveCount(0);
   await page.getByRole("button", { name: "Search or run a command" }).click();
   await expect(page.getByRole("dialog", { name: "Search or run a command" })).toBeVisible();
   expect(await axe(page)).toEqual([]);
