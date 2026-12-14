@@ -54,5 +54,8 @@
                  authenticated like the rest. TCP and forward UDP tunnels use it; if blocked
                  the client says so and carries on over the websocket path. Off
                  by default. Needs --extended and a server started with --quic.
+  --admin-listen [HOST:]PORT
+                 Refused for now: a client is not an admin target yet. Use it on
+                 chisel server.
 
   Examples for each feature: chisel help <topic> (chisel --help lists the topics).

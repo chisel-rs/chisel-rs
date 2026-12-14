@@ -116,7 +116,8 @@ impl Command {
                 .and_then(|()| a.offer_flags_need_offer())
                 .and_then(|()| a.flags_need_domain()),
             Command::Client(a) => cmd::require_extended(a.extended, &a.extension_flags())
-                .and_then(|()| a.vpn_flags_need_vpn_socks()),
+                .and_then(|()| a.vpn_flags_need_vpn_socks())
+                .and_then(|()| a.admin_listen_needs_an_admin_target()),
             Command::Setup(_)
             | Command::Invite(_)
             | Command::Join(_)

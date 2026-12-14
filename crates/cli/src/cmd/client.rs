@@ -155,6 +155,7 @@ impl ClientArgs {
             (self.control.is_some(), "--control"),
             (self.require_pq, "--require-pq"),
             (self.quic, "--quic"),
+            (self.admin_listen.is_some(), "--admin-listen"),
         ]
         .into_iter()
         .filter_map(|(given, flag)| given.then_some(flag))
@@ -187,7 +188,14 @@ impl ClientArgs {
     /// `--admin-listen` on a client (0017 §3.8: a node of either role): refused, with the
     /// reason, while a client has no admin API to serve on it (crs-099z).
     pub fn admin_listen_needs_an_admin_target(&self) -> Result<(), String> {
-        Ok(())
+        match self.admin_listen {
+            Some(_) => Err(
+                "flag --admin-listen is a chisel server flag for now: a client is not \
+                 an admin target yet (crs-099z)"
+                    .into(),
+            ),
+            None => Ok(()),
+        }
     }
 
     pub fn vpn_flags_need_vpn_socks(&self) -> Result<(), String> {
