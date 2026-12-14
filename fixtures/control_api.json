@@ -321,6 +321,20 @@
       }
     },
     {
+      "name": "fingerprint mismatch",
+      "json": {
+        "v": 1, "event": "fingerprint.mismatch", "profile": "office", "server": "https://chisel.example.com",
+        "pinned": "6Cs6lU7uGNeSAnIcBMsVJrL5IkoL3FzE5fWFUSqT6vE=", "presented": "Lq0N3zpWb0f7yXkqJ6gS2jTn4mWcUeYwz1vTQbRkPs8="
+      }
+    },
+    {
+      "name": "fingerprint unpinned",
+      "json": {
+        "v": 1, "event": "fingerprint.unpinned", "profile": "office", "server": "https://chisel.example.com",
+        "pinned": null, "presented": "6Cs6lU7uGNeSAnIcBMsVJrL5IkoL3FzE5fWFUSqT6vE="
+      }
+    },
+    {
       "name": "node report",
       "json": {
         "v": 1, "event": "node.report", "fleet": "fl_7a3e", "node": "SHA256:hub1",
