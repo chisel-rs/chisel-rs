@@ -17,6 +17,7 @@ pub mod invite;
 pub mod join;
 pub mod server;
 pub mod setup;
+pub mod ui;
 mod warnings;
 
 /// Set when the config file changed: the running command stops and is started again.

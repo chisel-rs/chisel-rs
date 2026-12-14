@@ -57,9 +57,24 @@ class ReleaseWorkflow(unittest.TestCase):
         self.assertRegex(self.text, r"unpack/\$NAME/chisel-tun-helper\" --help")
         self.assertRegex(self.text, r"test -s \"unpack/\$NAME/chisel-tun-helper.service\"")
 
+    def test_every_archive_also_holds_chisel_ui_beside_chisel(self):
+        """crs-jnep.5 (decision 0010 section 5, option A): `chisel ui` runs the chisel-ui beside
+        chisel, so every archive holds both. Its frontend is the node build, embedded at build
+        time; the verify step checks it reports the version, and that `chisel ui` reaches it."""
+        self.assertIn("npm run build:node", self.text)
+        # No npm package's install script runs in a release build (the build needs none).
+        self.assertIn("npm ci --ignore-scripts", self.text)
+        self.assertNotRegex(self.text, r"npm ci(?! --ignore-scripts)")
+        self.assertIn("CHISEL_UI_DIST", self.text)
+        self.assertIn("cargo build --release --locked -p chisel-rs-app --features ui --bin chisel-ui", self.text)
+        self.assertRegex(self.text, r'unpack/\$NAME/\$UI_BIN" --version')
+        self.assertRegex(self.text, r'unpack/\$NAME/\$BIN" ui --version')
+        self.assertIn("chisel-ui.exe", self.text)
+
     def test_the_tun_helper_is_not_a_separate_asset_and_stays_off_crates_io(self):
-        self.assertIn("Seven archives and the SBOM", self.text)
-        self.assertIn('-eq 8', self.text)
+        # Two SBOMs since crs-jnep.5: chisel's and chisel-ui's.
+        self.assertIn("Seven archives and the two SBOMs", self.text)
+        self.assertIn('-eq 9', self.text)
         manifest = (ROOT / "crates" / "tun-helper" / "Cargo.toml").read_text()
         self.assertIn("publish = false", manifest)
 
@@ -116,11 +131,18 @@ class SupplyChain(unittest.TestCase):
         self.assertIn("chisel-rs_${VERSION}_sbom.cdx.json", self.sbom)
         self.assertIn("crates/cli", self.sbom)  # the chisel-rs crate: the shipped binary
 
+    def test_chisel_ui_has_an_sbom_of_its_own(self):
+        # crs-jnep.5: chisel-ui links the app core and its HTTP stack, which chisel does not.
+        self.assertIn("chisel-rs_${VERSION}_chisel-ui_sbom.cdx.json", self.sbom)
+        self.assertIn("crates/app/sbom.json", self.sbom)
+        self.assertIn("--manifest-path crates/app/Cargo.toml --features ui", self.sbom)
+        self.assertIn('"chisel-rs-app"', self.sbom)
+
     def test_the_sbom_is_checksummed_and_attached_to_the_draft_release(self):
         self.assertIn("sbom", needs(self.checksums))
-        # `chisel-rs_*` takes the SBOM's artifact in with the seven archives: eight files.
+        # `chisel-rs_*` takes both SBOMs' artifacts in with the seven archives: nine files.
         self.assertIn("sha256sum chisel-rs_* > SHA256SUMS", self.checksums)
-        self.assertIn("-eq 8", self.checksums)
+        self.assertIn("-eq 9", self.checksums)
         # The release job downloads every artifact and uploads them all.
         self.assertIn("assets/*", self.release)
 

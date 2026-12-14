@@ -885,6 +885,7 @@ const TOPICS: &[&str] = &[
     "discovery",
     "reload",
     "limits",
+    "ui",
     "whats-new",
 ];
 

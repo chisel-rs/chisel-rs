@@ -1,0 +1,27 @@
+  chisel help ui
+
+  The web UI, served by this machine to a browser on this machine only. It
+  binds 127.0.0.1, never another address, and stops when you stop it.
+
+    chisel ui --port 8080
+
+  It prints a launch URL, http://127.0.0.1:8080/#token=...: open it in your
+  browser. The token is this run's key to the UI. It is printed only there,
+  kept by the page for that tab, and never sent in an address; whoever has
+  the URL can use the UI as you, so do not share it. Run chisel ui again for
+  a new one. Leave out --port to take any free port.
+
+  For a screen everyone may see, serve every view and refuse every change:
+
+    chisel ui --port 8080 --read-only
+
+  To use a headless machine's UI from your laptop, reach its loopback port
+  over a chisel mapping or SSH forwarding; chisel ui has no option to listen
+  beyond loopback.
+
+  Profiles are kept in ~/.config/chisel/profiles.json (--profiles FILE to
+  choose another). The UI is the chisel-ui binary, which ships beside chisel
+  in the release archive; chisel ui runs the one beside chisel, never one
+  found on your PATH.
+
+  Docs: https://github.com/chisel-rs/chisel-rs/blob/main/docs/decisions/0010-gui.md

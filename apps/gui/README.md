@@ -8,8 +8,8 @@ UI, the desktop app and the phone app use the same package later.
 
 TypeScript, Vite and Svelte 5, built to static files with no server-side rendering. The
 toolchain is self-contained here, with its own lock file. Nothing in the Rust workspace
-depends on it, and CI runs it only when `apps/gui` changes (the "GUI gate" in
-`.github/workflows/checks.yml`).
+depends on it, and CI runs it only when `apps/gui` or `crates/app` (whose listener the node UI
+suite drives) changes (the "GUI gate" in `.github/workflows/checks.yml`).
 
 ## Commands
 
@@ -24,10 +24,17 @@ npm test             # unit tests: tokens, contrast, lint, strings, components, 
 npm run build        # static files in dist/: the control plane's page
 npm run build:node   # the shell alone in dist-node/, for a node's own UI (chisel ui)
 npm run test:e2e     # Playwright on the build: axe-core, keyboard, motion, text size, reflow
+npm run test:e2e:node # the node build in the real chisel-ui, on loopback (needs cargo)
 npm run tokens       # rewrite src/lib/styles/tokens.css after changing src/lib/tokens
 ```
 
 `test:e2e` needs Chromium (`npx playwright install chromium`) and a build first.
+
+`test:e2e:node` needs `build:node` first, and a Rust toolchain: its global setup builds `chisel-ui`, the binary
+`chisel ui` runs, with `cargo build --bin chisel-ui` and the node build embedded through `CHISEL_UI_DIST`, starts two
+(full and read-only) on free loopback ports, each in a fresh temporary directory, reads the launch URL each prints, and
+stops exactly those two when the suite ends. Set `CHISEL_UI_BIN` to a `chisel-ui` built already (with `CHISEL_UI_DIST`)
+to skip cargo. The node page's own Content Security Policy is `src/app/csp.ts`.
 
 ## Layout
 

@@ -304,7 +304,8 @@ jobs:
         run: python3 scripts/ci-gate verdict
 
   # The GUI frontend under apps/gui (bead crs-jnep.3, decision 0010 section 14): its own Node
-  # toolchain, so it runs only when apps/gui or this workflow changes. Its gate is not required
+  # toolchain, so it runs only when apps/gui, the app core its node UI suite serves it from
+  # (crates/app), or this workflow changes. Its gate is not required
   # by a ruleset; the required check names are unchanged (test_gui_workflow.py).
   gui-changes:
     name: Path filter
@@ -321,7 +322,7 @@ jobs:
         env:
           EVENT: ${{ github.event_name }}
           BEFORE: ${{ github.event.before || github.event.merge_group.base_sha }}
-          PATHS: '["apps/gui/**", ".github/workflows/checks.yml"]'
+          PATHS: '["apps/gui/**", "crates/app/**", ".github/workflows/checks.yml"]'
         run: python3 scripts/ci-gate changes >> "$GITHUB_OUTPUT"
 
   gui:
@@ -353,6 +354,16 @@ jobs:
       - run: npx playwright install --with-deps chromium
       # axe-core on the catalogue in every theme and density, keyboard reach, reduced motion.
       - run: npm run test:e2e
+      # The node UI end to end (crs-jnep.5): the node build embedded in the real chisel-ui,
+      # served on loopback, full and read-only; axe-core, the launch credential, the strict
+      # policy and the shell's tasks by pointer and keyboard.
+      - run: rustup toolchain install stable --profile minimal --no-self-update && rustup default stable
+      - run: npm run test:e2e:node
+      # chisel-ui (crs-jnep.5) with its frontend embedded: the launch URL printed once, the token
+      # in no other output, read-only. Without the build those tests can only see it refuse.
+      - env:
+          CHISEL_UI_DIST: ${{ github.workspace }}/apps/gui/dist-node
+        run: cargo test --locked -p chisel-rs-app --features ui --test chisel_ui
 
   gui-gate:
     name: GUI gate

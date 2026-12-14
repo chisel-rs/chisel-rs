@@ -32,8 +32,10 @@
 //! The token never appears in a log line, an error, a `Debug` or an answer; [`Launch`] holds
 //! it, for the shell to print once.
 
+pub mod frontend;
 mod guard;
 mod listener;
+mod media;
 mod throttle;
 mod token;
 
