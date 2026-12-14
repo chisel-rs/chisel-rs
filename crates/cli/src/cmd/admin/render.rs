@@ -187,9 +187,168 @@ pub fn reply(reply: &Reply) -> Shown {
             }
         },
         Some("fleet.adopt") => adopt(&mut shown, &r),
+        Some(cmd) if cmd.starts_with("release.") => release(&mut shown, cmd, &r),
         _ => {}
     }
     shown
+}
+
+/// The most node names one line of a release lists before it counts the rest.
+const NAMES_SHOWN: usize = 20;
+
+/// `names` joined, at most [`NAMES_SHOWN`] of them and a count of the rest.
+fn some(names: &[String]) -> String {
+    let mut line: Vec<String> = names.iter().take(NAMES_SHOWN).cloned().collect();
+    if names.len() > NAMES_SHOWN {
+        line.push(format!("and {} more", names.len() - NAMES_SHOWN));
+    }
+    line.join(", ")
+}
+
+/// The strings of a list.
+fn strings(v: &Value) -> Vec<String> {
+    list(v)
+        .iter()
+        .filter_map(|s| s.as_str().map(str::to_owned))
+        .collect()
+}
+
+/// `release N (on release B)` or `release N (the first)`.
+fn release_title(r: &Value) -> String {
+    match r["base"].as_u64() {
+        Some(base) => format!("release {} on release {base}", r["release"]),
+        None => format!("release {} (the first)", r["release"]),
+    }
+}
+
+/// What a release changes, and who has yet to sign.
+fn changes(shown: &mut Shown, r: &Value) {
+    let changed = strings(&r["changed"]);
+    shown.out(format!(
+        "  {} changed, {} removed, {} unchanged: {} node(s) to confirm with --max-changed",
+        changed.len(),
+        list(&r["removed"]).len(),
+        r["unchanged"],
+        r["width"]
+    ));
+    if !changed.is_empty() {
+        shown.out(format!("  changed: {}", some(&changed)));
+    }
+    let waiting = list(&r["waiting"]);
+    if waiting.is_empty() {
+        shown.out("  every changed node has the signatures it needs");
+    } else {
+        let names: Vec<String> = waiting
+            .iter()
+            .map(|w| format!("{} ({} of {})", text(w, "node"), w["have"], w["need"]))
+            .collect();
+        shown.out(format!(
+            "  {} node(s) still need signatures: {}",
+            waiting.len(),
+            some(&names)
+        ));
+    }
+}
+
+fn release(shown: &mut Shown, cmd: &str, r: &Value) {
+    match cmd {
+        "release.plan" => {
+            shown.out(format!("plan: {}, nothing written", release_title(r)));
+            changes(shown, r);
+        }
+        "release.build" => {
+            shown.out(format!(
+                "built release {} (unsigned): root {}, model {}",
+                r["release"],
+                text(r, "root"),
+                text(r, "model")
+            ));
+            changes(shown, r);
+            shown.out(format!(
+                "  each signer recompiles and signs: chisel admin release sign {} --max-changed {}",
+                r["release"], r["width"]
+            ));
+        }
+        "release.sign" => {
+            let signed = strings(&r["signed"]);
+            shown.out(format!(
+                "signed release {}: {} signature(s), by {}",
+                r["release"],
+                signed.len(),
+                some(&signed)
+            ));
+            changes(shown, r);
+        }
+        "release.show" => {
+            shown.out(format!(
+                "{} of fleet {}: root {}, model {}",
+                release_title(r),
+                text(r, "fleet"),
+                text(r, "root"),
+                text(r, "model")
+            ));
+            shown.out(format!(
+                "  issued {}, valid until {}; signed by {} of the planned {}",
+                text(r, "issued"),
+                text(r, "not_after"),
+                some(&strings(&r["signed"])),
+                some(&strings(&r["signers"]))
+            ));
+            if r["model_here"] == true {
+                changes(shown, r);
+            } else {
+                shown.out(format!(
+                    "  {} node(s), {} changed or removed; check out its model to see which",
+                    r["nodes"], r["width"]
+                ));
+            }
+            if let Some(n) = r.get("node") {
+                shown.out(format!(
+                    "  {} ({}): {}, leaf {}, wave {} from {}",
+                    text(n, "name"),
+                    text(n, "id"),
+                    if n["changed"] == true {
+                        "told its new view"
+                    } else {
+                        "unchanged, kept its leaf"
+                    },
+                    text(n, "leaf"),
+                    n["wave"],
+                    text(n, "not_before")
+                ));
+            }
+        }
+        "release.prove" => shown.out(format!(
+            "{} ({}) in release {}: leaf {}, a proof of {} hash(es) to root {}, signed by {}",
+            text(r, "node"),
+            text(r, "id"),
+            r["release"],
+            text(r, "leaf"),
+            r["proof"],
+            text(r, "root"),
+            some(&strings(&r["signed"]))
+        )),
+        "release.list" => {
+            let releases = list(&r["releases"]);
+            if releases.is_empty() {
+                shown.out("no release kept");
+            }
+            for rel in releases {
+                let base = rel["base"]
+                    .as_u64()
+                    .map_or("the first".to_owned(), |b| format!("on release {b}"));
+                shown.out(format!(
+                    "release {}: {} signature(s), {} of {} node(s) changed, {base}, valid until {}",
+                    rel["release"],
+                    rel["signatures"],
+                    rel["width"],
+                    rel["nodes"],
+                    text(rel, "not_after")
+                ));
+            }
+        }
+        _ => {}
+    }
 }
 
 fn describe(shown: &mut Shown, r: &Value) {

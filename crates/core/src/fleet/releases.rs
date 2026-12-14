@@ -149,6 +149,18 @@ impl Options {
             signers,
         }
     }
+
+    /// Issued now, by this machine's clock.
+    pub fn now(max_changed: usize, signers: Vec<String>) -> Options {
+        Options::new(Timestamp::now(), max_changed, signers)
+    }
+
+    /// Valid for `valid_for` instead (`--valid-for`).
+    pub fn valid_for(mut self, valid_for: std::time::Duration) -> Result<Options, Error> {
+        self.valid_for = SignedDuration::try_from(valid_for)
+            .map_err(|e| Error::Invalid(format!("valid for {valid_for:?}: {e}")))?;
+        Ok(self)
+    }
 }
 
 /// One node's entry in a release: what its leaf is made of, beside its view.
@@ -515,11 +527,13 @@ pub fn verify(
         ));
     }
     record.guard(model, max_changed)?;
-    let signed = held(header)?;
-    if let Some(key) = signed.iter().find(|k| !record.signers.contains(k)) {
-        return Err(Error::NotPlanned(key.clone()));
+    if let Some(key) = held(header)?
+        .into_iter()
+        .find(|k| !record.signers.contains(k))
+    {
+        return Err(Error::NotPlanned(key));
     }
-    Ok(record.summary(model, signed))
+    Ok(record.summary(model))
 }
 
 /// Signs `record` with `signer` in the namespace of `domain`, after [`verify`] holds on this
@@ -585,8 +599,8 @@ pub async fn sign(
     )
     .map_err(|e| Error::Signer(format!("the new signature: {e}")))?;
     record.header.signatures.push(added.clone());
-    let signed = held(&record.header)?;
-    Ok(record.summary(model, signed))
+    held(&record.header)?;
+    Ok(record.summary(model))
 }
 
 /// The distinct keys whose signatures on `header` hold, each in its own release namespace,
@@ -647,7 +661,7 @@ impl Record {
     /// Refused if more nodes change than `max_changed`, or a changed node is out of the
     /// planned signers' reach.
     fn guard(&self, model: &Model, max_changed: usize) -> Result<(), Error> {
-        let changed = self.nodes.values().filter(|e| e.changed).count() + self.removed.len();
+        let changed = self.width();
         if changed > max_changed {
             return Err(Error::TooWide {
                 changed,
@@ -669,7 +683,10 @@ impl Record {
             .map(|(id, _)| id)
     }
 
-    fn summary(&self, model: &Model, signed: Vec<String>) -> Summary {
+    /// What the release changes in `model` (the revision it was compiled from) and who has
+    /// signed it; it does not check the signatures, which [`verify`] and [`Archive::read`] do.
+    pub fn summary(&self, model: &Model) -> Summary {
+        let signed = self.signed();
         let names = names(model);
         let mut changed = Vec::new();
         let mut waiting = Vec::new();
@@ -698,17 +715,21 @@ impl Record {
         }
     }
 
+    /// The keys that signed the header, sorted.
+    pub fn signed(&self) -> Vec<String> {
+        let keys: BTreeSet<&String> = self.header.signatures.iter().map(|s| &s.key).collect();
+        keys.into_iter().cloned().collect()
+    }
+
+    /// The number of nodes it changes, removed nodes included: what `max_changed` confirms.
+    pub fn width(&self) -> usize {
+        self.nodes.values().filter(|e| e.changed).count() + self.removed.len()
+    }
+
     /// What node `id` was told in this release, from the record alone.
     pub fn told(&self, id: &str) -> Option<Told> {
         let entry = self.nodes.get(id)?;
-        let mut signers: Vec<String> = self
-            .header
-            .signatures
-            .iter()
-            .map(|s| s.key.clone())
-            .collect();
-        signers.sort();
-        signers.dedup();
+        let signers = self.signed();
         Some(Told {
             release: self.header.release,
             root: self.header.root,

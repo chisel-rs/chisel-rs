@@ -17,10 +17,13 @@ use chisel_core::fleet::limits::Ceiling;
 use chisel_core::fleet::push::{
     Admin, Failure, Outcome, PushEvent, PushOptions, PushReport, Signer, Waves,
 };
+use chisel_core::fleet::releases::Error as ReleaseError;
 use chisel_core::fleet::topology::{Describe, Fleet, NodeState};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use tokio::sync::mpsc;
+
+use super::release::Desk;
 
 /// The most characters of one string a line carries.
 pub const MAX_TEXT: usize = 256;
@@ -83,18 +86,61 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         interval: Option<String>,
     },
+    /// The release a build would make now: what changes, who must sign. Writes nothing.
+    #[serde(rename = "release.plan")]
+    ReleasePlan {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        signers: Vec<String>,
+    },
+    /// Build the next release from the model, unsigned, into the archive, if it changes no
+    /// more than `max_changed` nodes.
+    #[serde(rename = "release.build")]
+    ReleaseBuild {
+        max_changed: usize,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        signers: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        valid_for: Option<String>,
+    },
+    /// Recompile the model and sign the release only if the roots agree.
+    #[serde(rename = "release.sign")]
+    ReleaseSign { release: u64, max_changed: usize },
+    /// A release from the archive, and what one node was told in it.
+    #[serde(rename = "release.show")]
+    ReleaseShow {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        release: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        node: Option<String>,
+    },
+    /// One node's whole part of a release: what proves what it was told.
+    #[serde(rename = "release.prove")]
+    ReleaseProve { release: u64, node: String },
+    /// The releases the archive keeps.
+    #[serde(rename = "release.list")]
+    ReleaseList {},
 }
 
 impl Request {
-    /// Whether it changes what nodes run: a push, a rollback or an adopt (which changes the
-    /// drift record). Once started, one of these runs to its end. Asked only by the control
-    /// socket's server, which is unix-only.
+    /// Whether it changes what nodes run or what the admin keeps: a push, a rollback, an adopt
+    /// (which changes the drift record), or a release build or signature (which change the
+    /// archive). Once started, one of these runs to its end, and only one runs at a time. Asked
+    /// only by the control socket's server, which is unix-only.
     #[cfg(unix)]
     pub fn changes_nodes(&self) -> bool {
         matches!(
             self,
-            Request::Push { .. } | Request::Rollback { .. } | Request::Adopt { .. }
+            Request::Push { .. }
+                | Request::Rollback { .. }
+                | Request::Adopt { .. }
+                | Request::ReleaseBuild { .. }
+                | Request::ReleaseSign { .. }
         )
+    }
+
+    /// Whether it is one of `chisel admin release`'s, which need no fleet file or node.
+    pub fn is_release(&self) -> bool {
+        self.cmd().starts_with("release.")
     }
 
     /// The request's `cmd`.
@@ -106,6 +152,12 @@ impl Request {
             Request::Rollback { .. } => "fleet.rollback",
             Request::Adopt { .. } => "fleet.adopt",
             Request::Watch { .. } => "fleet.watch",
+            Request::ReleasePlan { .. } => "release.plan",
+            Request::ReleaseBuild { .. } => "release.build",
+            Request::ReleaseSign { .. } => "release.sign",
+            Request::ReleaseShow { .. } => "release.show",
+            Request::ReleaseProve { .. } => "release.prove",
+            Request::ReleaseList {} => "release.list",
         }
     }
 }
@@ -155,7 +207,7 @@ pub struct Reply {
 }
 
 impl Reply {
-    fn done(cmd: &str, status: Status, result: Value) -> Reply {
+    pub(super) fn done(cmd: &str, status: Status, result: Value) -> Reply {
         Reply {
             ok: true,
             cmd: Some(cmd.to_owned()),
@@ -175,6 +227,14 @@ impl Reply {
                 text: safe_text(text, MAX_TEXT),
             }),
             ..Reply::default()
+        }
+    }
+
+    /// The reply to release request `cmd`: done, or failed with the release error's code.
+    pub fn of_release(cmd: &str, ran: Result<Value, ReleaseError>) -> Reply {
+        match ran {
+            Ok(result) => Reply::done(cmd, Status::Ok, result),
+            Err(e) => Reply::failed(Some(cmd), e.code(), &e.to_string()),
         }
     }
 
@@ -245,6 +305,7 @@ pub struct Ops {
     call_timeout: Duration,
     retry: (Duration, Duration),
     ceiling: Ceiling,
+    releases: Option<Desk>,
 }
 
 impl Ops {
@@ -266,7 +327,14 @@ impl Ops {
             call_timeout: Duration::from_secs(30),
             retry: (Duration::from_secs(1), Duration::from_secs(60)),
             ceiling: Ceiling::default(),
+            releases: None,
         }
+    }
+
+    /// The release desk `release.*` requests run on.
+    pub fn releases(mut self, desk: Desk) -> Ops {
+        self.releases = Some(desk);
+        self
     }
 
     /// How long one call to a node may go unanswered.
@@ -296,6 +364,20 @@ impl Ops {
     /// Runs `request`, sending its event lines to `events` as it goes, and gives its reply.
     pub async fn run(&self, request: Request, events: &mpsc::Sender<Value>) -> Reply {
         let cmd = request.cmd();
+        if request.is_release() {
+            let ran = match &self.releases {
+                Some(desk) => desk.run(&request).await,
+                None => None,
+            };
+            return Reply::of_release(
+                cmd,
+                ran.unwrap_or_else(|| {
+                    Err(ReleaseError::Invalid(
+                        "no release desk here: give --model <dir> and --archive <dir>".into(),
+                    ))
+                }),
+            );
+        }
         let ran = match request {
             Request::Describe { node } => self.describe(node.as_deref()).await,
             Request::Plan { desired, waves } => self.plan(&desired, waves.as_deref()).await,
@@ -323,6 +405,7 @@ impl Ops {
                 confirm,
             } => self.adopt(&node, &desired, confirm).await,
             Request::Watch { interval } => self.watch(interval.as_deref(), events).await,
+            _ => Err("a release request is answered by the release desk".into()),
         };
         match ran {
             Ok((status, result)) => Reply::done(cmd, status, result),
