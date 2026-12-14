@@ -547,4 +547,17 @@ mod tests {
             }
         }
     }
+
+    /// PR 485 review: an answer with no address record (a PTR alone) names services of the
+    /// whole offer, and there is no host to judge. A consumer whose global allow list opens
+    /// only one port of the offer must not get it.
+    #[test]
+    fn an_answer_without_addresses_is_hidden_from_a_consumer_allowed_only_a_port() {
+        let global =
+            lists(r#"{"allow": [{"from": "alice", "to": "192.168.1.0/24", "ports": "631"}]}"#);
+        let mut w = two_under(&global);
+        let bare = encode_frame(Kind::Mdns, &samples::mdns_answer("_ipp._tcp.local", &[]));
+        assert_eq!(w.hub.relay_answer("lab", &lab_offers(), &bare).to, 0);
+        assert_eq!(got(&mut w, "alice"), None);
+    }
 }

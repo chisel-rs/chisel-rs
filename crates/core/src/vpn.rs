@@ -1209,6 +1209,45 @@ mod tests {
         );
     }
 
+    /// PR 485 review: discovery of an offer is portless, as of a host. A rule that limits ports
+    /// covers no host, so it opens no discovery: not as a `reach` rule that opts in, and not
+    /// as the global allow list. An answer that carries no address (a PTR alone) is judged by
+    /// the offer only, so a port-limited rule must not open it.
+    #[test]
+    fn a_rule_that_limits_ports_opens_no_discovery_of_an_offer() {
+        let net = Prefix::parse("192.168.1.0/24").unwrap();
+        let one_port =
+            lists(r#"{"allow": [{"from": "alice", "to": "192.168.1.0/24", "ports": "631"}]}"#);
+        assert!(
+            !discovering().discovers(&alice(), &one_port, "lab", &net),
+            "global allow"
+        );
+        let ported = reach_policy(
+            serde_json::json!({"from": "lab", "to": "192.168.1.0/24", "ports": "631", "discovery": true}),
+            serde_json::json!([]),
+        );
+        assert!(
+            !ported.discovers(&alice(), &Lists::default(), "lab", &net),
+            "reach"
+        );
+    }
+
+    /// PR 485 review (the open question, answered yes): the identity's own `deny`, whose `from`
+    /// names the offerer, bounds discovery of an offer as it refuses a flow there. One with no
+    /// ports that covers the offer stops it; the same deny limited to a port does not.
+    #[test]
+    fn the_entrys_own_deny_bounds_discovery_of_an_offer() {
+        let net = Prefix::parse("192.168.1.0/24").unwrap();
+        let rule = serde_json::json!({"from": "lab", "to": "192.168.1.0/24", "discovery": true});
+        let whole = reach_policy(rule.clone(), serde_json::json!([{"to": "192.168.1.0/24"}]));
+        assert!(!whole.discovers(&alice(), &Lists::default(), "lab", &net));
+        let ported = reach_policy(
+            rule,
+            serde_json::json!([{"to": "192.168.1.0/24", "ports": "22"}]),
+        );
+        assert!(ported.discovers(&alice(), &Lists::default(), "lab", &net));
+    }
+
     /// 0007 §2: `vpn`, version 1, with wire names of its own.
     #[test]
     fn the_vpn_capability_is_version_1_with_wire_names() {
