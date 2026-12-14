@@ -118,16 +118,15 @@ impl Registry {
                 let arg = clap::Arg::new(own.id())
                     .long(own.long.clone())
                     .help(own.flag.help());
-                let arg = match own.flag.kind() {
-                    FlagKind::Switch => arg.action(clap::ArgAction::SetTrue),
-                    FlagKind::List => arg.action(clap::ArgAction::Append),
-                    _ => arg.action(clap::ArgAction::Set),
+                let takes = |arg: clap::Arg, action| {
+                    arg.action(action)
+                        .value_name("VALUE")
+                        .value_parser(clap::value_parser!(String))
                 };
                 let arg = match own.flag.kind() {
-                    FlagKind::Switch => arg,
-                    _ => arg
-                        .value_name("VALUE")
-                        .value_parser(clap::value_parser!(String)),
+                    FlagKind::Switch => arg.action(clap::ArgAction::SetTrue),
+                    FlagKind::List => takes(arg, clap::ArgAction::Append),
+                    _ => takes(arg, clap::ArgAction::Set),
                 };
                 if own.flag.is_secret() {
                     arg.env(own.env())
@@ -298,7 +297,10 @@ pub(crate) fn own_values(registry: &Registry, matches: &clap::ArgMatches) -> Vec
 /// from its environment variable. A build without the `ext` feature registers none, so never
 /// reads one into a settings object.
 #[derive(Debug, Clone, Default)]
-#[cfg_attr(not(feature = "ext"), expect(dead_code, reason = "no extension to apply it to"))]
+#[cfg_attr(
+    not(feature = "ext"),
+    expect(dead_code, reason = "no extension to apply it to")
+)]
 pub struct OwnValue {
     /// The extension's capability name.
     extension: String,

@@ -74,48 +74,20 @@ fn settings_reach_the_library_on_both_commands() {
 #[test]
 fn the_server_starts_with_the_example_enabled() {
     let path = temp_file("good.json", r#"{"example": {"decline": "not today"}}"#);
-    let mut child = Command::new(env!("CARGO_BIN_EXE_chisel-ext-example"))
-        .args([
-            "server",
-            "--host",
-            "127.0.0.1",
-            "--port",
-            "0",
-            "--extended",
-            "--extension-domain",
-            "example.org",
-            "--extension",
-            "example",
-            "--extension-settings",
-            &path,
-        ])
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("run chisel-ext-example");
-    let stderr = child.stderr.take().expect("stderr");
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-            let _ = tx.send(line);
-        }
-    });
-    let deadline = Instant::now() + Duration::from_secs(30);
-    let mut seen = Vec::new();
-    while let Some(left) = deadline.checked_duration_since(Instant::now()) {
-        match rx.recv_timeout(left) {
-            Ok(line) => {
-                let listening = line.contains("Listening on");
-                seen.push(line);
-                if listening {
-                    break;
-                }
-            }
-            Err(_) => break,
-        }
-    }
-    let _ = child.kill();
-    let _ = child.wait();
+    let seen = server_log_until_listening(&[
+        "server",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "0",
+        "--extended",
+        "--extension-domain",
+        "example.org",
+        "--extension",
+        "example",
+        "--extension-settings",
+        &path,
+    ]);
     let _ = std::fs::remove_file(path);
     assert!(seen.iter().any(|l| l.contains("Listening on")), "{seen:#?}");
     assert!(!seen.iter().any(|l| l.contains("not today")), "{seen:#?}");
