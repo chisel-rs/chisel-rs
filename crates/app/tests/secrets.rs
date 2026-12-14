@@ -103,10 +103,16 @@ fn a_connection_takes_the_session_copies() {
     let ids: Vec<&SecretId> = taken.iter().map(|(id, _)| id).collect();
     assert_eq!(
         ids,
-        [&id(SecretKind::Auth), &id(SecretKind::Header("X-Token".into()))]
+        [
+            &id(SecretKind::Auth),
+            &id(SecretKind::Header("X-Token".into()))
+        ]
     );
     assert!(!secrets.in_session(&id(SecretKind::Auth)));
-    assert!(secrets.resolve(&profile()).is_err(), "nothing is left behind");
+    assert!(
+        secrets.resolve(&profile()).is_err(),
+        "nothing is left behind"
+    );
 }
 
 #[test]

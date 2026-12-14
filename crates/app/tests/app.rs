@@ -231,14 +231,50 @@ async fn until_connected(app: &App) {
     .expect("connected");
 }
 
-#[tokio::test]
-async fn a_saved_profile_connects_and_a_changed_one_reconnects() {
+/// A started server that takes alice's password, and its URL.
+async fn auth_server() -> (server::Server, String) {
     let mut config = server::Config::default();
     config.key_seed = "chisel-app-endpoint-test".into();
     config.auth = "alice:pa55word".into();
     let server = server::Server::new(config).unwrap();
     server.start("127.0.0.1", "0").await.unwrap();
     let url = format!("http://{}", server.local_addr().unwrap());
+    (server, url)
+}
+
+/// Sets the office profile's password and secret header, kept as `keep` says.
+async fn set_office_secrets(app: &App, keep: &str) {
+    for (secret, value) in [
+        (json!({"kind": "auth"}), "pa55word"),
+        (json!({"kind": "header", "name": "X-Token"}), "t0ken"),
+    ] {
+        call(
+            app,
+            json!({"cmd": "secret.set", "profile": "office", "secret": secret,
+            "value": value, "keep": keep}),
+        )
+        .await;
+    }
+}
+
+/// Asks mappings.list until the link carries a mapping on local `port`.
+async fn until_mapping(app: &App, port: u16) {
+    timeout(LONG, async {
+        loop {
+            let list = call(app, json!({"cmd": "mappings.list"})).await;
+            if list.to_string().contains(&format!("127.0.0.1:{port}")) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the link carries the new mapping");
+}
+
+#[tokio::test]
+async fn a_saved_profile_connects_and_a_changed_one_reconnects() {
+    let (server, url) = auth_server().await;
     let dir = TempDir::new("connect");
     let app = app(&dir, Some(Arc::default()));
     let (local, target) = (free_port(), free_port());
@@ -248,17 +284,7 @@ async fn a_saved_profile_connects_and_a_changed_one_reconnects() {
         "profile": profile(&url, server.fingerprint(), local, target)}),
     )
     .await;
-    for (secret, value) in [
-        (json!({"kind": "auth"}), "pa55word"),
-        (json!({"kind": "header", "name": "X-Token"}), "t0ken"),
-    ] {
-        call(
-            &app,
-            json!({"cmd": "secret.set", "profile": "office", "secret": secret,
-            "value": value, "keep": "keychain"}),
-        )
-        .await;
-    }
+    set_office_secrets(&app, "keychain").await;
     let connect = call(&app, json!({"cmd": "link.connect", "profile": "office"})).await;
     assert_eq!(ok(&connect)["cmd"], "link.connect");
     until_connected(&app).await;
@@ -270,17 +296,7 @@ async fn a_saved_profile_connects_and_a_changed_one_reconnects() {
         "profile": profile(&url, server.fingerprint(), moved, target)}),
     )
     .await;
-    timeout(LONG, async {
-        loop {
-            let list = call(&app, json!({"cmd": "mappings.list"})).await;
-            if list.to_string().contains(&format!("127.0.0.1:{moved}")) {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("the link carries the new mapping");
+    until_mapping(&app, moved).await;
     until_connected(&app).await;
     let off = call(&app, json!({"cmd": "link.disconnect"})).await;
     assert_eq!(ok(&off)["client"]["state"], "stopped");
@@ -288,12 +304,7 @@ async fn a_saved_profile_connects_and_a_changed_one_reconnects() {
 
 #[tokio::test]
 async fn a_session_secret_lasts_only_as_long_as_its_connection() {
-    let mut config = server::Config::default();
-    config.key_seed = "chisel-app-endpoint-test".into();
-    config.auth = "alice:pa55word".into();
-    let server = server::Server::new(config).unwrap();
-    server.start("127.0.0.1", "0").await.unwrap();
-    let url = format!("http://{}", server.local_addr().unwrap());
+    let (server, url) = auth_server().await;
     let dir = TempDir::new("session");
     let app = app(&dir, None);
     let (local, target) = (free_port(), free_port());
@@ -303,17 +314,7 @@ async fn a_session_secret_lasts_only_as_long_as_its_connection() {
         "profile": profile(&url, server.fingerprint(), local, target)}),
     )
     .await;
-    for (secret, value) in [
-        (json!({"kind": "auth"}), "pa55word"),
-        (json!({"kind": "header", "name": "X-Token"}), "t0ken"),
-    ] {
-        call(
-            &app,
-            json!({"cmd": "secret.set", "profile": "office", "secret": secret,
-            "value": value, "keep": "session"}),
-        )
-        .await;
-    }
+    set_office_secrets(&app, "session").await;
     let connect = call(&app, json!({"cmd": "link.connect", "profile": "office"})).await;
     assert_eq!(ok(&connect)["cmd"], "link.connect");
     until_connected(&app).await;
@@ -330,17 +331,7 @@ async fn a_session_secret_lasts_only_as_long_as_its_connection() {
         "profile": profile(&url, server.fingerprint(), moved, target)}),
     )
     .await;
-    timeout(LONG, async {
-        loop {
-            let list = call(&app, json!({"cmd": "mappings.list"})).await;
-            if list.to_string().contains(&format!("127.0.0.1:{moved}")) {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("the link carries the new mapping");
+    until_mapping(&app, moved).await;
     until_connected(&app).await;
     // Once the connection ends, so do its secrets: the next connect asks again.
     call(&app, json!({"cmd": "link.disconnect"})).await;
