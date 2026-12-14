@@ -99,6 +99,8 @@ mod socks;
 mod tun;
 #[cfg(all(feature = "vpn", target_os = "linux"))]
 pub use tun::{Tun, TunError, TunTasks};
+mod tun_plan;
+pub use tun_plan::{TunPlan, TunPlanError, tun_plan};
 #[cfg(all(feature = "vpn", target_os = "linux"))]
 mod tun_helper;
 #[cfg(all(feature = "vpn", target_os = "linux"))]
