@@ -17,6 +17,10 @@
 //     Domain)...) for the server, srv.Via(harness.Extended("rust", "-v")...) for its
 //     clients. A Go side gets only flags Go chisel knows (Extended("go", …) adds nothing).
 //   - Use Domain for --extension-domain: the tests' wire-name domain (0005 §4).
+//   - A test of the extension API (decision 0016) calls harness.UseExample(t) after
+//     RequireCombo: every Rust side then runs chisel-ext-example, the stock command line with
+//     the example extension registered, which the lane builds (CHISEL_EXAMPLE_BIN), and
+//     `--extension example` turns it on. Name these TestExtApi… and TestExtFallbackApi….
 //   - Name tests by what they cover: TestExt<Name>… for an extension (rust-rust), and
 //     TestExtFallback<Name>… for a Rust side with the extension against a plain Go peer
 //     (rust-go, go-rust): the compatible-mode log line, plain tunnels still working, a

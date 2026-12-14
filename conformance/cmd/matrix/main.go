@@ -3,7 +3,8 @@
 // conformance/results/<combo>.json.
 //
 // Exit status is non-zero only if go-go (the reference) fails or the matrix
-// itself cannot run (set CHISEL_GO_BIN / CHISEL_RUST_BIN to skip the build); failures in Rust combos are expected until the port lands.
+// itself cannot run (set CHISEL_GO_BIN / CHISEL_RUST_BIN, and CHISEL_RUST_EXAMPLE_BIN for
+// EXT=1, to skip the build); failures in Rust combos are expected until the port lands.
 package main
 
 import (
@@ -43,7 +44,7 @@ func run() error {
 	bins, ok := matrix.PrebuiltBins(os.Getenv)
 	if !ok {
 		var err error
-		if bins, err = build(root, tmp); err != nil {
+		if bins, err = build(root, tmp, sel.Ext); err != nil {
 			return err
 		}
 	}
@@ -66,9 +67,10 @@ func run() error {
 }
 
 // build compiles Go chisel into tmp and (incrementally) the Rust release
-// binary. A failed or absent Rust build yields an empty path, which makes every
-// Rust combo fail rather than crash the matrix.
-func build(root, tmp string) (matrix.Bins, error) {
+// binary, and with example chisel-ext-example for the extension lane. A failed or
+// absent Rust build yields an empty path, which makes every Rust combo (or every
+// test of the example) fail rather than crash the matrix.
+func build(root, tmp string, example bool) (matrix.Bins, error) {
 	goBin := filepath.Join(tmp, "chisel-go")
 	if err := runIn(filepath.Join(root, "upstream", "chisel"), "go", "build", "-o", goBin, "."); err != nil {
 		return matrix.Bins{}, fmt.Errorf("building Go chisel: %w", err)
@@ -79,7 +81,14 @@ func build(root, tmp string) (matrix.Bins, error) {
 		fmt.Fprintln(os.Stderr, "matrix: cargo build failed, treating Rust binary as missing:", err)
 	}
 	rustBin, _ := matrix.RustBinary(root)
-	return matrix.Bins{Go: goBin, Rust: rustBin}, nil
+	bins := matrix.Bins{Go: goBin, Rust: rustBin}
+	if example {
+		if err := runIn(root, "cargo", matrix.ExampleBuildArgs...); err != nil {
+			fmt.Fprintln(os.Stderr, "matrix: building chisel-ext-example failed, treating it as missing:", err)
+		}
+		bins.Example, _ = matrix.ExampleBinary(root)
+	}
+	return bins, nil
 }
 
 // buildShim builds cmd/extshim into tmp for the EXTENDED=1 lane: the Rust binary rust,

@@ -166,3 +166,22 @@ certificate, after it. As built:
   enabled names unchecked, and they must not carry a control character into the log.
 - **Not built here:** an extension's own flags through the registry (0016 §8, `--vpn-l2-taps`); until then an
   extension takes everything from its settings object. A follow-on bead.
+
+## A10. The conformance lane: what step 9 settled (crs-heam)
+
+- **The lane runs a third binary, `chisel-ext-example`**, beside Go chisel and the stock `chisel`, so the
+  stock binary's coverage is unchanged. `go run ./cmd/matrix` with `EXT=1` builds it
+  (`matrix.ExampleBuildArgs`: the `chisel-rs-ext-example` package with its `ext` feature); CI builds it once in
+  the build job and hands it over in `CHISEL_RUST_EXAMPLE_BIN`. The matrix gives it to the extension lane's
+  tests only, as `CHISEL_EXAMPLE_BIN` (a missing build is a path that does not exist, so the tests fail rather
+  than skip), and `harness.UseExample(t)` points each Rust side of a test at it.
+- **Names follow the lane's convention** (`conformance/ext/doc.go`): `TestExtApi…` for rust-rust and
+  `TestExtFallbackApi…` for go-rust and rust-go, rather than §10's `TestExtFallbackExample…`.
+- **Covered black-box:** negotiation at the highest version, with both log lines; the acceptor's data in the
+  answer; only an enabled extension is offered or agreed; request and channel echo under the wire names;
+  refusal of both without agreement; settings reaching `init` (a decline, logged with its reason); the panic
+  breaker; the audit line's identity and fingerprint; a Go peer on either side sees plain chisel (B-568, and
+  the Conformance cells of B-423, B-491, B-494, B-563).
+- **Not covered by the lane, still by the Rust tests:** a bad section and a bad reload, and a revoked grant,
+  need the example to have a section, which it has not; a hung handler needs the request deadline (30 s, no
+  flag) to be shortened from the command line. Both are follow-on beads.

@@ -416,3 +416,24 @@ func TestIdentitiesFileWritesAndReplaces(t *testing.T) {
 		t.Fatalf("after Write: %v", got)
 	}
 }
+
+// Decision 0016 §10: the extension API's tests run chisel-ext-example on each Rust side only.
+func TestUseExamplePointsOnlyTheRustSidesAtTheExample(t *testing.T) {
+	t.Setenv("CHISEL_CLIENT_IMPL", "go")
+	t.Setenv("CHISEL_SERVER_IMPL", "rust")
+	t.Setenv("CHISEL_CLIENT_BIN", "/bins/go")
+	t.Setenv("CHISEL_SERVER_BIN", "/bins/rust")
+	t.Setenv(harness.ExampleBinEnv, "/bins/example")
+	t.Run("use", func(t *testing.T) {
+		harness.UseExample(t)
+		if got := harness.ClientBin(t); got != "/bins/go" {
+			t.Errorf("the Go client became %q", got)
+		}
+		if got := harness.ServerBin(t); got != "/bins/example" {
+			t.Errorf("the Rust server is %q, want the example", got)
+		}
+	})
+	if got := harness.ServerBin(t); got != "/bins/rust" {
+		t.Errorf("the example outlived its test: %q", got)
+	}
+}

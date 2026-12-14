@@ -123,10 +123,11 @@ func newVPNPeer(t *testing.T, srv *harness.Server, key harness.ClientKey) *vpnPe
 	if ok, reply := sc.TrySendConfigRaw(t, []byte(offer)); !ok || !strings.Contains(reply, `"vpn":1`) {
 		t.Fatalf("the server did not agree vpn: accepted=%v reply %q", ok, reply)
 	}
-	ok, payload, err := sc.SendRequest("vpn-setup@"+ext.Domain, true, []byte(`{"Routes":[],"Mtu":0}`))
-	if err != nil || !ok {
-		t.Fatalf("vpn-setup: ok=%v err=%v reply %q", ok, err, payload)
+	r := sc.Request(t, "vpn-setup@"+ext.Domain, []byte(`{"Routes":[],"Mtu":0}`))
+	if r.Err != nil || !r.OK {
+		t.Fatalf("vpn-setup: ok=%v err=%v reply %q", r.OK, r.Err, r.Payload)
 	}
+	payload := r.Payload
 	var setup struct {
 		Address4 string
 		Mtu      int
@@ -138,11 +139,10 @@ func newVPNPeer(t *testing.T, srv *harness.Server, key harness.ClientKey) *vpnPe
 	if err != nil {
 		t.Fatalf("vpn-setup granted no IPv4 address: %q", payload)
 	}
-	ch, reqs, err := sc.OpenChannel("vpn-packets@"+ext.Domain, nil)
+	ch, err := sc.Open(t, "vpn-packets@"+ext.Domain, nil)
 	if err != nil {
 		t.Fatalf("opening the packet channel: %v", err)
 	}
-	go ssh.DiscardRequests(reqs)
 	p := &vpnPeer{conn: sc, ch: ch, me: me.To4(), mtu: setup.Mtu, frame: make(chan []byte, 16), err: make(chan error, 1)}
 	go func() {
 		for {
@@ -315,7 +315,7 @@ func TestExtVpnUDPFlowOutsideTheAllowIsDenied(t *testing.T) {
 	srv := vpnServer(t, key, "10.0.0.0/8")
 	p := newVPNPeer(t, srv, key)
 	echo := udpEcho(t)
-	_, _, err := p.conn.OpenChannel("vpn-udp@"+ext.Domain, []byte(fmt.Sprintf(`{"Dst":%q}`, echo)))
+	_, err := p.conn.Open(t, "vpn-udp@"+ext.Domain, []byte(fmt.Sprintf(`{"Dst":%q}`, echo)))
 	oe, ok := err.(*ssh.OpenChannelError)
 	if !ok || oe.Reason != ssh.Prohibited {
 		t.Fatalf("opening a flow to %s: %v, want a prohibited open failure", echo, err)

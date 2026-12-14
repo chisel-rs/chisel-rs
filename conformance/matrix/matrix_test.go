@@ -509,3 +509,63 @@ func TestRunExportsImplsOnlyWhenAsked(t *testing.T) {
 		}
 	}
 }
+
+// Decision 0016 §10: CI builds chisel-ext-example beside the other binaries and hands it over
+// in CHISEL_RUST_EXAMPLE_BIN.
+func TestPrebuiltBinsReadsTheExampleBin(t *testing.T) {
+	env := map[string]string{"CHISEL_GO_BIN": "/b/go", "CHISEL_RUST_BIN": "/b/rust", "CHISEL_RUST_EXAMPLE_BIN": "/b/example"}
+	got, ok := matrix.PrebuiltBins(func(k string) string { return env[k] })
+	if !ok || got != (matrix.Bins{Go: "/b/go", Rust: "/b/rust", Example: "/b/example"}) {
+		t.Fatalf("got %+v ok=%v", got, ok)
+	}
+}
+
+func TestExampleBinaryDiscovery(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("CARGO_TARGET_DIR", "")
+	if p, ok := matrix.ExampleBinary(root); ok {
+		t.Fatalf("found %q in empty tree", p)
+	}
+	bin := filepath.Join(matrix.TargetDir(root), "release", "chisel-ext-example")
+	writeBin(t, bin)
+	if p, ok := matrix.ExampleBinary(root); !ok || p != bin {
+		t.Fatalf("ExampleBinary = %q, %v; want %q", p, ok, bin)
+	}
+}
+
+// The extension lane (ExportImpls) hands the example binary to its tests, a missing one as a
+// path that does not exist so they fail; the parity suite never sees it, even from the
+// ambient environment.
+func TestRunExportsTheExampleBinOnlyToTheExtLane(t *testing.T) {
+	t.Setenv(harnessExampleBinEnv, "ambient")
+	dir := t.TempDir()
+	example := filepath.Join(dir, "chisel-ext-example")
+	writeBin(t, example)
+	for _, tc := range []struct {
+		export  bool
+		example string
+		want    func(string) bool
+	}{
+		{false, example, func(got string) bool { return got == "" }},
+		{true, example, func(got string) bool { return got == example }},
+		{true, filepath.Join(dir, "nope"), func(got string) bool {
+			_, err := os.Stat(got)
+			return got != "" && got != "ambient" && err != nil
+		}},
+	} {
+		fr := &fakeRunner{}
+		cfg := matrix.Config{Bins: matrix.Bins{Example: tc.example}, OutDir: t.TempDir(), Runner: fr.run, ExportImpls: tc.export}
+		if _, err := matrix.Run(cfg); err != nil {
+			t.Fatal(err)
+		}
+		for _, env := range fr.envs {
+			if got := envOf(env, harnessExampleBinEnv); !tc.want(got) {
+				t.Errorf("export=%v example=%q: the tests got %q", tc.export, tc.example, got)
+			}
+		}
+	}
+}
+
+// harnessExampleBinEnv is harness.ExampleBinEnv, spelled out: the matrix must not import the
+// harness.
+const harnessExampleBinEnv = "CHISEL_EXAMPLE_BIN"
