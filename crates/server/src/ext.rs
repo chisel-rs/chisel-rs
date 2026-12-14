@@ -10,9 +10,10 @@ use russh::server::{ChannelOpenHandle, GlobalRequestReply, Msg};
 use russh::{Channel, ChannelOpenFailure};
 
 use crate::session::hang_up;
+use crate::to_client::ToClient;
 
 /// What extensions send, over the server's side of the session.
-struct ServerLink(russh::server::Handle);
+struct ServerLink(ToClient);
 
 impl Link for ServerLink {
     fn request(
@@ -20,7 +21,7 @@ impl Link for ServerLink {
         name: String,
         payload: Vec<u8>,
     ) -> BoxFuture<'static, Option<GlobalRequestReply>> {
-        let handle = self.0.clone();
+        let handle = self.0.handle().clone();
         Box::pin(async move { handle.global_request(name, &payload).await.ok() })
     }
 
@@ -38,14 +39,14 @@ impl Link for ServerLink {
     }
 
     fn close(&self) -> BoxFuture<'static, ()> {
-        let handle = self.0.clone();
+        let handle = self.0.handle().clone();
         Box::pin(async move { hang_up(&handle).await })
     }
 }
 
-/// The [`Link`] of the session `handle` drives.
-pub(crate) fn link(handle: &russh::server::Handle) -> Arc<dyn Link> {
-    Arc::new(ServerLink(handle.clone()))
+/// The [`Link`] of the session `to_client` opens towards.
+pub(crate) fn link(to_client: ToClient) -> Arc<dyn Link> {
+    Arc::new(ServerLink(to_client))
 }
 
 /// A channel open for an agreed extension (the caller checked [`Session::owns`]): reject it

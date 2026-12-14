@@ -19,7 +19,7 @@ use chisel_tunnel::stats::{Traffic, Unopened, pipe_remote, pipe_traffic};
 use chisel_tunnel::udp::Limits;
 use chisel_tunnel::udp_flows::{serve_connected, serve_peers};
 use russh::Channel;
-use russh::server::{self, ChannelOpenHandle, GlobalRequestReply, Msg};
+use russh::server::{ChannelOpenHandle, GlobalRequestReply, Msg};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 use tokio::task::JoinHandle;
 
@@ -91,7 +91,8 @@ pub struct Link {
     /// The session's number, for log lines.
     pub session: u32,
     pub log: Logger,
-    pub handle: server::Handle,
+    /// The session's opens towards its client.
+    pub handle: crate::to_client::ToClient,
     /// The session's extension domain, which names the requests and the channel.
     pub domain: String,
     /// `CHISEL_DIAL_TIMEOUT`, for forward mappings' dials.
@@ -1033,7 +1034,7 @@ fn forget(table: &Mutex<Table>, id: &str, n: u64) {
 /// Tunnel one accepted connection of a reverse mapping to the client over `typ`.
 async fn serve_reverse(
     conn: TcpStream,
-    handle: server::Handle,
+    handle: crate::to_client::ToClient,
     typ: String,
     open: Vec<u8>,
     log: Logger,

@@ -853,7 +853,7 @@ impl ChiselHandler {
         for remote in cfg.remotes.into_iter().filter(|r| r.reverse) {
             self.spawn(bind_reverse(
                 self.options.log.clone(),
-                handle.clone(),
+                self.to_client(handle.clone()),
                 remote,
                 self.options.udp,
                 format!("session#{id}: tun"),
@@ -909,7 +909,7 @@ impl ChiselHandler {
             crate::mappings::Link {
                 session: self.id,
                 log: self.options.log.clone(),
-                handle,
+                handle: self.to_client(handle),
                 domain,
                 dial_timeout: self.options.dial_timeout,
                 traffic: self.traffic.clone(),
@@ -1027,7 +1027,7 @@ impl ChiselHandler {
                 offer,
                 domain,
                 answer,
-                crate::ext::link(handle),
+                crate::ext::link(self.to_client(handle.clone())),
                 &self.options.log,
             )
             .await,
@@ -1211,7 +1211,7 @@ impl ChiselHandler {
         if self.offering.is_none() {
             offers.connect(&principal.name);
             let opener = crate::offer_flows::HandleOpener {
-                handle,
+                handle: self.to_client(handle),
                 domain: self.agreed.domain().unwrap_or_default().to_owned(),
             };
             self.offering = Some(OfferingSession {
@@ -2164,7 +2164,35 @@ impl Held {
     }
 }
 
+/// A certificate session's `notAfter`, read against the session's clock (decision 0006 §11.3.2).
+#[derive(Clone)]
+pub(crate) struct Deadline {
+    held: Held,
+    clock: Clock,
+}
+
+impl Deadline {
+    /// The certificate's `notAfter` is now or past.
+    pub(crate) fn passed(&self) -> bool {
+        self.held.expired(self.clock.now()).is_some()
+    }
+}
+
 impl ChiselHandler {
+    /// The deadline of a session that signed in by certificate; `None` for any other.
+    fn deadline(&self) -> Option<Deadline> {
+        let held = self.held().filter(|h| h.peer.is_some())?;
+        Some(Deadline {
+            held,
+            clock: self.options.clock.clone(),
+        })
+    }
+
+    /// The session's opens towards its client, refused past its certificate's `notAfter`.
+    fn to_client(&self, handle: server::Handle) -> crate::to_client::ToClient {
+        crate::to_client::ToClient::new(handle, self.deadline(), self.options.log.clone(), self.id)
+    }
+
     /// What this session signed in with, if it has an identity.
     fn held(&self) -> Option<Held> {
         Some(Held {
