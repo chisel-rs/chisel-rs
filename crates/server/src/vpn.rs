@@ -48,6 +48,44 @@ pub struct LiveFlows(Arc<std::sync::Mutex<Registry>>);
 struct Registry {
     next: u64,
     open: std::collections::HashMap<u64, Flow>,
+    /// How many reload sweeps have run, so a flow that registers late can tell whether one
+    /// ran after it read its policy (crs-93d9).
+    sweeps: u64,
+}
+
+/// Taken before a flow reads its policy: whether a reload's sweep ran between that read and
+/// the flow's registration, and so may have missed it (crs-93d9).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ticket(u64);
+
+/// Whether `grant` (`None`: no VPN access at all) of the identity `name` allows a `proto` flow
+/// to `dst`, by the function that admits it: an egress flow by `decide`, a hub flow into an
+/// offer that `owner` owns by `decide_reach`. The one judgement of a flow after its admission,
+/// by a reload's sweep or by the flow itself when it may have missed one; the rule that
+/// refuses it, if any.
+pub fn judge(
+    name: &str,
+    grant: Option<&VpnGrant>,
+    owner: Option<&str>,
+    dst: SocketAddr,
+    proto: Proto,
+) -> Result<(), Option<Denial>> {
+    let grant = grant.ok_or(None)?;
+    let consumer = grant.consumer(name);
+    match owner {
+        None => grant.policy.decide(&consumer, &grant.global, dst, proto),
+        Some(owner) => grant
+            .policy
+            .decide_reach(&consumer, &grant.global, owner, dst, proto),
+    }
+    .map_err(Some)
+}
+
+/// A flow just registered: its stream, and whether a sweep ran since its [`Ticket`], in which
+/// case the caller re-judges it with [`LiveFlows::recheck`] against the current grant.
+pub struct Admitted<S> {
+    pub stream: Killable<S>,
+    pub missed_sweep: bool,
 }
 
 struct Flow {
@@ -56,6 +94,22 @@ struct Flow {
     /// The offer's owner for a hub flow (0013 §6), `None` for one by the server's egress.
     owner: Option<String>,
     kill: Option<oneshot::Sender<()>>,
+}
+
+impl Flow {
+    /// Close this flow unless `grant` (`None`: no VPN access at all) of the identity `name`
+    /// allows it, by the function that admitted it: an egress flow by `decide`, a hub flow by
+    /// `decide_reach`. Says what it closed, once.
+    fn close_unless_allowed(&mut self, name: &str, grant: Option<&VpnGrant>) -> Option<Closed> {
+        let why = judge(name, grant, self.owner.as_deref(), self.dst, self.proto).err()?;
+        let _ = self.kill.take()?.send(());
+        Some(Closed {
+            proto: self.proto,
+            dst: self.dst,
+            owner: self.owner.clone(),
+            why,
+        })
+    }
 }
 
 /// A flow a reload closed, and why.
@@ -70,33 +124,26 @@ pub struct Closed {
 }
 
 impl LiveFlows {
-    /// Register a flow to `dst` by the server's egress; `stream` is the one that carries it,
-    /// and fails once the flow is closed. The flow is forgotten when the returned stream is
-    /// dropped.
-    pub fn admit<S>(&self, proto: Proto, dst: SocketAddr, stream: S) -> Killable<S> {
-        self.register(proto, dst, None, stream)
+    /// The ticket a flow takes before it reads its policy, and hands to its registration.
+    pub fn ticket(&self) -> Ticket {
+        Ticket(self.0.lock().unwrap().sweeps)
     }
 
-    /// [`admit`](Self::admit) for a hub flow into an offer that `owner` owns (0013 §6).
-    pub fn admit_hub<S>(
+    /// Register a flow to `dst`, by the server's egress, or into an offer that `owner` owns
+    /// for a hub flow (0013 §6), under the `ticket` it took before its policy read; `stream`
+    /// is the one that carries it, and fails once the flow is closed. The flow is forgotten
+    /// when the returned stream is dropped.
+    pub fn admit<S>(
         &self,
+        ticket: Ticket,
         proto: Proto,
         dst: SocketAddr,
-        owner: &str,
+        owner: Option<&str>,
         stream: S,
-    ) -> Killable<S> {
-        self.register(proto, dst, Some(owner.to_owned()), stream)
-    }
-
-    fn register<S>(
-        &self,
-        proto: Proto,
-        dst: SocketAddr,
-        owner: Option<String>,
-        stream: S,
-    ) -> Killable<S> {
+    ) -> Admitted<S> {
         let (kill, killed) = oneshot::channel();
         let mut registry = self.0.lock().unwrap();
+        let missed_sweep = registry.sweeps != ticket.0;
         let id = registry.next;
         registry.next += 1;
         registry.open.insert(
@@ -104,16 +151,20 @@ impl LiveFlows {
             Flow {
                 proto,
                 dst,
-                owner,
+                owner: owner.map(str::to_owned),
                 kill: Some(kill),
             },
         );
-        Killable {
+        let stream = Killable {
             stream,
             killed: Some(killed),
             gone: false,
             id,
             flows: self.clone(),
+        };
+        Admitted {
+            stream,
+            missed_sweep,
         }
     }
 
@@ -123,39 +174,108 @@ impl LiveFlows {
     /// its admission was.
     /// Closing only signals the flow; nothing here waits for it to drain.
     pub fn close_disallowed(&self, name: &str, grant: Option<&VpnGrant>) -> Vec<Closed> {
-        let mut closed = Vec::new();
-        for flow in self.0.lock().unwrap().open.values_mut() {
-            let verdict = grant.map(|g| match &flow.owner {
-                None => g
-                    .policy
-                    .decide(&g.consumer(name), &g.global, flow.dst, flow.proto),
-                Some(owner) => {
-                    g.policy
-                        .decide_reach(&g.consumer(name), &g.global, owner, flow.dst, flow.proto)
-                }
-            });
-            let why = match verdict {
-                Some(Ok(())) => continue,
-                Some(Err(denial)) => Some(denial),
-                None => None,
-            };
-            if let Some(kill) = flow.kill.take() {
-                let _ = kill.send(());
-                closed.push(Closed {
-                    proto: flow.proto,
-                    dst: flow.dst,
-                    owner: flow.owner.clone(),
-                    why,
-                });
-            }
-        }
-        closed
+        let mut registry = self.0.lock().unwrap();
+        registry.sweeps = registry.sweeps.wrapping_add(1);
+        registry
+            .open
+            .values_mut()
+            .filter_map(|flow| flow.close_unless_allowed(name, grant))
+            .collect()
+    }
+
+    /// [`close_disallowed`](Self::close_disallowed) for the one flow `flow`, which missed a
+    /// sweep (crs-93d9): `grant` is the one current now, read after its registration.
+    pub fn recheck<S>(
+        &self,
+        flow: &Killable<S>,
+        name: &str,
+        grant: Option<&VpnGrant>,
+    ) -> Option<Closed> {
+        self.0
+            .lock()
+            .unwrap()
+            .open
+            .get_mut(&flow.id)?
+            .close_unless_allowed(name, grant)
     }
 
     /// How many flows are registered.
     #[cfg(test)]
     fn len(&self) -> usize {
         self.0.lock().unwrap().open.len()
+    }
+}
+
+/// Test seam (crs-93d9): hold a flow to one destination at one [`Stage`](gate::Stage) of its
+/// admission, so a test can land an identities reload between the flow's policy read and that
+/// stage. Keyed by destination and stage, so tests running side by side do not meet.
+#[cfg(test)]
+pub(crate) mod gate {
+    use std::collections::HashMap;
+    use std::net::SocketAddr;
+    use std::sync::{LazyLock, Mutex};
+    use std::time::Duration;
+
+    use tokio::sync::oneshot;
+
+    struct Waiting {
+        reached: oneshot::Sender<()>,
+        release: oneshot::Receiver<()>,
+    }
+
+    /// Where a flow is held.
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+    pub enum Stage {
+        /// An egress TCP flow, just before it dials.
+        Dial,
+        /// Any flow, just before it registers in [`LiveFlows`](super::LiveFlows).
+        Register,
+    }
+
+    type Gates = HashMap<(SocketAddr, Stage), Waiting>;
+
+    static GATES: LazyLock<Mutex<Gates>> = LazyLock::new(Default::default);
+
+    /// A held destination: the next flow to it waits at its registration until released.
+    pub struct Gate {
+        reached: oneshot::Receiver<()>,
+        release: oneshot::Sender<()>,
+    }
+
+    /// Hold the next flow to `dst` at `stage`.
+    pub fn hold(dst: SocketAddr, stage: Stage) -> Gate {
+        let (reached_tx, reached) = oneshot::channel();
+        let (release, release_rx) = oneshot::channel();
+        let waiting = Waiting {
+            reached: reached_tx,
+            release: release_rx,
+        };
+        GATES.lock().unwrap().insert((dst, stage), waiting);
+        Gate { reached, release }
+    }
+
+    impl Gate {
+        /// Wait, at most five seconds, for the held flow to reach its registration.
+        pub async fn reached(&mut self) {
+            tokio::time::timeout(Duration::from_secs(5), &mut self.reached)
+                .await
+                .expect("the held flow reached its registration within 5s")
+                .unwrap();
+        }
+
+        /// Let the held flow register.
+        pub fn release(self) {
+            let _ = self.release.send(());
+        }
+    }
+
+    /// Where a flow to `dst` reaches `stage`: wait there while a test holds it.
+    pub async fn pass(dst: SocketAddr, stage: Stage) {
+        let waiting = GATES.lock().unwrap().remove(&(dst, stage));
+        if let Some(waiting) = waiting {
+            let _ = waiting.reached.send(());
+            let _ = waiting.release.await;
+        }
     }
 }
 
@@ -740,8 +860,8 @@ pub(crate) mod tests {
             "10.8.1.5:22".parse().unwrap(),
             "10.1.1.1:22".parse().unwrap(),
         );
-        let _hub = flows.admit_hub(Proto::Tcp, hub, "lab", ());
-        let _egress = flows.admit(Proto::Tcp, egress, ());
+        let _hub = flows.admit(flows.ticket(), Proto::Tcp, hub, Some("lab"), ());
+        let _egress = flows.admit(flows.ticket(), Proto::Tcp, egress, None, ());
         let reach_only = grant_of(serde_json::json!({
             "reach": [{"from": "lab", "to": "10.8.0.0/16"}]}));
         assert_eq!(
@@ -777,8 +897,8 @@ pub(crate) mod tests {
     fn a_hub_flows_entry_goes_with_its_stream() {
         let flows = LiveFlows::default();
         let dst = "10.8.1.5:22".parse().unwrap();
-        let first = flows.admit_hub(Proto::Tcp, dst, "lab", ());
-        let second = flows.admit_hub(Proto::Udp, dst, "lab", ());
+        let first = flows.admit(flows.ticket(), Proto::Tcp, dst, Some("lab"), ());
+        let second = flows.admit(flows.ticket(), Proto::Udp, dst, Some("lab"), ());
         assert_eq!(flows.len(), 2);
         drop(first);
         assert_eq!(flows.len(), 1);

@@ -1380,10 +1380,16 @@ impl ChiselHandler {
         self.options.identities.as_ref()?.vpn_grant(name)
     }
 
-    /// The shared evaluator's answer for this session's `proto` flow to `dst`, against the
-    /// identity's live `vpn` entry and the global lists (0013 §10); the reason if refused.
-    fn vpn_decide(&self, dst: SocketAddr, proto: Proto) -> Result<(), String> {
-        let (Some(principal), Some(grant)) = (&self.identity, self.vpn_grant()) else {
+    /// The shared evaluator's answer for this session's `proto` flow to `dst`, against
+    /// `grant`, the identity's live `vpn` entry and the global lists (0013 §10); the reason if
+    /// refused.
+    fn vpn_decide(
+        &self,
+        grant: Option<&VpnGrant>,
+        dst: SocketAddr,
+        proto: Proto,
+    ) -> Result<(), String> {
+        let (Some(principal), Some(grant)) = (&self.identity, grant) else {
             return Err("no allow rule".into());
         };
         grant
@@ -1625,6 +1631,95 @@ enum VpnTarget {
     Hub(SocketAddr, HubFlow),
 }
 
+/// What a VPN flow registers with (crs-93d9): the [`vpn::Ticket`] it took before its policy
+/// read, and what re-judging it needs should a reload's sweep run before it registers.
+struct FlowAdmission {
+    flows: crate::vpn::LiveFlows,
+    ticket: crate::vpn::Ticket,
+    identities: Option<Arc<Identities>>,
+    name: String,
+    log: Logger,
+    id: u32,
+    who: String,
+}
+
+impl FlowAdmission {
+    /// Before an egress flow acts on its decision by dialling `dst` (crs-93d9): if a reload's
+    /// sweep ran since its ticket, judge it again against the grant current now, and say why
+    /// if that refuses it; either way take a fresh ticket first, so its registration after the
+    /// dial looks only for sweeps from here on. A flow a reload has refused is never dialled.
+    async fn confirm(
+        &mut self,
+        proto: Proto,
+        dst: SocketAddr,
+    ) -> Result<(), Option<chisel_core::policy::Denial>> {
+        #[cfg(test)]
+        crate::vpn::gate::pass(dst, crate::vpn::gate::Stage::Dial).await;
+        let now = self.flows.ticket();
+        if now != self.ticket {
+            let grant = self.grant();
+            crate::vpn::judge(&self.name, grant.as_ref(), None, dst, proto)?;
+        }
+        self.ticket = now;
+        Ok(())
+    }
+
+    /// The grant of this flow's identity current now.
+    fn grant(&self) -> Option<VpnGrant> {
+        self.identities
+            .as_ref()
+            .and_then(|ids| ids.vpn_grant(&self.name))
+    }
+
+    /// Register the flow to `dst` (into `owner`'s offer for a hub flow) that `stream`
+    /// carries. If a reload's sweep ran after this flow read its policy, it may have missed
+    /// it: judge the flow again, by the same decision, against the grant current now, and
+    /// close and log it if refused, so no flow outlives a reload that refuses it. The one
+    /// place a flow registers, and so where a test holds it (`vpn::gate`).
+    async fn register<S>(
+        self,
+        proto: Proto,
+        dst: SocketAddr,
+        owner: Option<&str>,
+        stream: S,
+    ) -> crate::vpn::Killable<S> {
+        #[cfg(test)]
+        crate::vpn::gate::pass(dst, crate::vpn::gate::Stage::Register).await;
+        let admitted = self.flows.admit(self.ticket, proto, dst, owner, stream);
+        if admitted.missed_sweep {
+            let grant = self.grant();
+            if let Some(closed) = self
+                .flows
+                .recheck(&admitted.stream, &self.name, grant.as_ref())
+            {
+                log_closed(&self.log, self.id, &self.who, &closed);
+            }
+        }
+        admitted.stream
+    }
+}
+
+/// The log line for a VPN flow that a reload closed, with its owner for a hub flow.
+fn log_closed(log: &Logger, id: u32, who: &str, closed: &crate::vpn::Closed) {
+    let (proto, dst) = (closed.proto, closed.dst);
+    match (&closed.owner, &closed.why) {
+        (Some(owner), why) => {
+            let owner = safe_text(owner, SHOWN_MAX);
+            let why = why
+                .as_ref()
+                .map_or("no vpn policy".into(), |d| d.to_string());
+            info!(
+                log,
+                "session#{id}: vpn: closed {proto} flow to {dst} for {who} via {owner}: no longer allowed by its policy (identities reload): {why}"
+            );
+        }
+        (None, _) => info!(
+            log,
+            "session#{id}: vpn: closed {proto} flow to {dst} for {who}: no longer allowed by its policy (identities reload)"
+        ),
+    }
+}
+
 impl ChiselHandler {
     /// Where a flow of this session goes (0013 §6): into an owned offer, to its owner, when the
     /// client has a `reach` rule for it, and otherwise by the server's egress under `allow`. An
@@ -1634,7 +1729,7 @@ impl ChiselHandler {
         &self,
         proto: Proto,
         data: &[u8],
-    ) -> Result<VpnTarget, ChannelOpenFailure> {
+    ) -> Result<(FlowAdmission, VpnTarget), ChannelOpenFailure> {
         let (id, who) = (self.id, self.who());
         if self.vpn_mtu.is_none() {
             debug!(
@@ -1646,6 +1741,8 @@ impl ChiselHandler {
         let dst = serde_json::from_slice::<vpn::FlowOpen>(data)
             .map_err(|e| prohibited(&format!("invalid vpn flow: {e}")))?
             .dst;
+        // Before the policy read, so a sweep between it and the registration is seen.
+        let admission = self.flow_admission();
         let grant = self.vpn_grant();
         let denied = |label: &str, why: &str| {
             let why = if why.is_empty() {
@@ -1669,7 +1766,7 @@ impl ChiselHandler {
                 }),
             };
             match offers.open_hub(grant, &origin, dst, proto).await {
-                Ok(flow) => return Ok(VpnTarget::Hub(dst, flow)),
+                Ok(flow) => return Ok((admission, VpnTarget::Hub(dst, flow))),
                 // Not an offered network: an ordinary flow, below.
                 Err(FlowError::NotOffered) => {}
                 Err(e) => {
@@ -1679,11 +1776,27 @@ impl ChiselHandler {
                 }
             }
         }
-        if let Err(why) = self.vpn_decide(dst, proto) {
+        if let Err(why) = self.vpn_decide(grant.as_ref(), dst, proto) {
             denied("policy", &why);
             return Err(prohibited(&format!("vpn flow to {dst} not allowed")));
         }
-        Ok(VpnTarget::Egress(dst))
+        Ok((admission, VpnTarget::Egress(dst)))
+    }
+
+    /// The admission of a VPN flow of this session, its ticket taken now.
+    fn flow_admission(&self) -> FlowAdmission {
+        FlowAdmission {
+            flows: self.live_flows.clone(),
+            ticket: self.live_flows.ticket(),
+            identities: self.options.identities.clone(),
+            name: self
+                .identity
+                .as_ref()
+                .map_or_else(String::new, |p| p.name.clone()),
+            log: self.options.log.clone(),
+            id: self.id,
+            who: self.who(),
+        }
     }
 
     /// `vpn-tcp@D` (0007 §2.3, §4, §7): after setup, dial a destination the identity's live
@@ -1694,11 +1807,11 @@ impl ChiselHandler {
         data: &[u8],
         reply: server::ChannelOpenHandle,
     ) {
-        let dst = match self.vpn_flow_target(Proto::Tcp, data).await {
-            Ok(VpnTarget::Egress(dst)) => dst,
-            Ok(VpnTarget::Hub(dst, flow)) => {
+        let (admission, dst) = match self.vpn_flow_target(Proto::Tcp, data).await {
+            Ok((admission, VpnTarget::Egress(dst))) => (admission, dst),
+            Ok((admission, VpnTarget::Hub(dst, flow))) => {
                 return self
-                    .pipe_hub_flow(channel, reply, Proto::Tcp, dst, flow)
+                    .pipe_hub_flow(channel, reply, Proto::Tcp, dst, flow, admission)
                     .await;
             }
             Err(refusal) => return reply.reject(refusal).await,
@@ -1709,7 +1822,7 @@ impl ChiselHandler {
                 reply,
                 &dst.to_string(),
                 "vpn",
-                Some((Proto::Tcp, dst)),
+                Some((Proto::Tcp, dst, admission)),
             )
             .await
         {
@@ -1731,11 +1844,11 @@ impl ChiselHandler {
         data: &[u8],
         reply: server::ChannelOpenHandle,
     ) {
-        let dst = match self.vpn_flow_target(Proto::Udp, data).await {
-            Ok(VpnTarget::Egress(dst)) => dst,
-            Ok(VpnTarget::Hub(dst, flow)) => {
+        let (admission, dst) = match self.vpn_flow_target(Proto::Udp, data).await {
+            Ok((admission, VpnTarget::Egress(dst))) => (admission, dst),
+            Ok((admission, VpnTarget::Hub(dst, flow))) => {
                 return self
-                    .pipe_hub_flow(channel, reply, Proto::Udp, dst, flow)
+                    .pipe_hub_flow(channel, reply, Proto::Udp, dst, flow, admission)
                     .await;
             }
             Err(refusal) => return reply.reject(refusal).await,
@@ -1770,9 +1883,9 @@ impl ChiselHandler {
             self.who()
         );
         reply.accept().await;
-        let stream = self
-            .live_flows
-            .admit(Proto::Udp, dst, channel.into_stream());
+        let stream = admission
+            .register(Proto::Udp, dst, None, channel.into_stream())
+            .await;
         self.spawn(async move {
             let counts = serve_udp_flow(stream, socket, limits).await;
             flows.fetch_sub(1, Ordering::SeqCst);
@@ -1795,6 +1908,7 @@ impl ChiselHandler {
         proto: Proto,
         dst: SocketAddr,
         flow: HubFlow,
+        admission: FlowAdmission,
     ) {
         let (id, log) = (self.id, self.options.log.clone());
         debug!(
@@ -1805,9 +1919,9 @@ impl ChiselHandler {
         );
         reply.accept().await;
         let (conns, traffic) = (self.conns.clone(), self.traffic.clone());
-        let mut channel = self
-            .live_flows
-            .admit_hub(proto, dst, &flow.owner, channel.into_stream());
+        let mut channel = admission
+            .register(proto, dst, Some(&flow.owner), channel.into_stream())
+            .await;
         self.spawn(async move {
             let mut flow = flow;
             let report = |l: String| debug!(log, "session#{id}: vpn: {l}");
@@ -1832,10 +1946,23 @@ impl ChiselHandler {
         reply: server::ChannelOpenHandle,
         dest: &str,
         what: &'static str,
-        flow: Option<(Proto, SocketAddr)>,
+        mut flow: Option<(Proto, SocketAddr, FlowAdmission)>,
     ) -> bool {
         let (id, log) = (self.id, self.options.log.clone());
-        let live = self.live_flows.clone();
+        if let Some((proto, dst, admission)) = &mut flow
+            && let Err(why) = admission.confirm(*proto, *dst).await
+        {
+            let why = why.map_or("no vpn policy".into(), |d| d.to_string());
+            info!(
+                log,
+                "session#{id}: vpn: Denied {proto} flow to {dst} for {} (identities reload): {why}",
+                admission.who
+            );
+            reply
+                .reject(prohibited(&format!("vpn flow to {dst} not allowed")))
+                .await;
+            return false;
+        }
         let conn = match chisel_tunnel::tcp::connect_within(dest, self.options.dial_timeout).await {
             Ok(conn) => conn,
             Err(e) => {
@@ -1852,8 +1979,10 @@ impl ChiselHandler {
             let mut conn = conn;
             let report = |l: String| debug!(log, "session#{id}: {what}: {l}");
             match flow {
-                Some((proto, dst)) => {
-                    let mut channel = live.admit(proto, dst, channel.into_stream());
+                Some((proto, dst, admission)) => {
+                    let mut channel = admission
+                        .register(proto, dst, None, channel.into_stream())
+                        .await;
                     counted_pipe(&conns, &mut channel, &mut conn, Some(&traffic), report).await;
                 }
                 None => {
@@ -2158,21 +2287,7 @@ impl ChiselHandler {
             while changed.changed().await.is_ok() {
                 let grant = ids.vpn_grant(&principal.name);
                 for closed in flows.close_disallowed(&principal.name, grant.as_ref()) {
-                    let (proto, dst) = (closed.proto, closed.dst);
-                    match (&closed.owner, &closed.why) {
-                        (Some(owner), why) => {
-                            let owner = safe_text(owner, SHOWN_MAX);
-                            let why = why.as_ref().map_or("no vpn policy".into(), |d| d.to_string());
-                            info!(
-                                log,
-                                "session#{id}: vpn: closed {proto} flow to {dst} for {who} via {owner}: no longer allowed by its policy (identities reload): {why}"
-                            );
-                        }
-                        (None, _) => info!(
-                            log,
-                            "session#{id}: vpn: closed {proto} flow to {dst} for {who}: no longer allowed by its policy (identities reload)"
-                        ),
-                    }
+                    log_closed(&log, id, &who, &closed);
                 }
             }
         });
@@ -5630,8 +5745,10 @@ pub(crate) mod tests {
         use super::*;
         use crate::identities::test_keys::*;
         use crate::identities::tests::File;
+        use crate::vpn::gate::Stage;
         use crate::vpn::tests::{ICMP, TestEgress, frames, ipv4, test_egress};
         use chisel_core::vpn;
+        use std::sync::atomic::AtomicUsize;
 
         const DOMAIN: &str = "jlcodesource.github.io";
 
@@ -6787,11 +6904,7 @@ pub(crate) mod tests {
             let (log, lines) = captured();
             let (options, _egress) = vpn_server(&ids, log);
             let (handle, _stop) = set_up(options).await;
-            let channel = handle
-                .channel_open_custom(udp_channel(), &flow(&target.to_string()))
-                .await
-                .unwrap();
-            let mut stream = channel.into_stream();
+            let mut stream = open_udp(&handle, target).await;
             stream
                 .write_all(&datagrams(&[b"first", b"second"]))
                 .await
@@ -6822,11 +6935,7 @@ pub(crate) mod tests {
             );
             let (options, _egress) = vpn_server(&ids, crate::log::stderr());
             let (handle, _stop) = set_up(options).await;
-            let channel = handle
-                .channel_open_custom(udp_channel(), &flow(&target.to_string()))
-                .await
-                .unwrap();
-            let mut stream = channel.into_stream();
+            let mut stream = open_udp(&handle, target).await;
             stream.write_all(&datagrams(&[b"listed"])).await.unwrap();
             assert_eq!(next_datagram(&mut stream).await, b"listed");
             for dst in [format!("127.0.0.1:{other}"), format!("127.0.0.2:{port}")] {
@@ -6849,6 +6958,18 @@ pub(crate) mod tests {
             };
             file.rewrite(&json.to_string());
             ids.reload().unwrap();
+        }
+
+        /// Alice's `vpn-udp@D` flow to `dst`, open.
+        async fn open_udp(
+            handle: &client::Handle<Client>,
+            dst: std::net::SocketAddr,
+        ) -> russh::ChannelStream<russh::client::Msg> {
+            handle
+                .channel_open_custom(udp_channel(), &flow_bytes(dst))
+                .await
+                .unwrap()
+                .into_stream()
         }
 
         /// Alice's `vpn-tcp@D` flow to `dst`, open.
@@ -6950,16 +7071,7 @@ pub(crate) mod tests {
             let (log, lines) = captured();
             let (options, _egress) = vpn_server(&ids, log);
             let (handle, _stop) = set_up(options).await;
-            let open = |dst: std::net::SocketAddr| {
-                let handle = &handle;
-                async move {
-                    handle
-                        .channel_open_custom(udp_channel(), &flow_bytes(dst))
-                        .await
-                        .unwrap()
-                        .into_stream()
-                }
-            };
+            let open = |dst| open_udp(&handle, dst);
             let mut kept_stream = open(kept).await;
             let mut dropped_stream = open(dropped).await;
             for stream in [&mut kept_stream, &mut dropped_stream] {
@@ -7328,6 +7440,230 @@ pub(crate) mod tests {
             round_trip_via(&mut near, &mut far, b"inside").await;
         }
 
+        /// That `want` is logged, and, a moment later, still exactly once: a late duplicate,
+        /// from a sweep or a re-check that closed the flow again, would show by then.
+        async fn logged_once(lines: &Arc<Mutex<Vec<String>>>, want: &str) {
+            assert!(logged(lines, want).await, "{:#?}", lines.lock().unwrap());
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let all = lines.lock().unwrap().clone();
+            assert_eq!(
+                all.iter().filter(|l| l.contains(want)).count(),
+                1,
+                "{all:#?}"
+            );
+        }
+
+        /// Crs-93d9: open a flow with `open` while its destination `dst` is held at `stage`
+        /// (its registration, or its dial), run `reload` while it waits there, and let it go on
+        /// only once the reload's sweep has logged `swept` (a witness flow it closed): the
+        /// reload lands between the flow's policy read and that stage.
+        async fn admitted_across_a_reload<S>(
+            lines: &Arc<Mutex<Vec<String>>>,
+            stage: crate::vpn::gate::Stage,
+            dst: std::net::SocketAddr,
+            swept: &str,
+            open: impl std::future::Future<Output = S>,
+            reload: impl FnOnce(),
+        ) -> S {
+            let mut gate = crate::vpn::gate::hold(dst, stage);
+            let steps = async move {
+                gate.reached().await;
+                reload();
+                assert!(logged(lines, swept).await, "{:#?}", lines.lock().unwrap());
+                gate.release();
+            };
+            tokio::join!(open, steps).0
+        }
+
+        /// Crs-93d9: an egress flow whose policy was read before a reload, but that
+        /// registers after the reload's sweep, is still closed when the new policy refuses
+        /// it, and logged once.
+        #[tokio::test]
+        async fn a_reload_during_an_egress_flows_admission_closes_it() {
+            let (witness, late) = (echo_server().await, echo_server().await);
+            let (file, ids) = alice_may_reach("race-egress", &["127.0.0.1/32"]);
+            let (log, lines) = captured();
+            let (options, _egress) = vpn_server(&ids, log);
+            let (handle, _stop) = set_up(options).await;
+            let mut witness_stream = open_tcp(&handle, witness).await;
+            round_trip(&mut witness_stream, b"before").await;
+            let mut stream = admitted_across_a_reload(
+                &lines,
+                Stage::Register,
+                late,
+                &format!("closed tcp flow to {witness} for alice"),
+                open_tcp(&handle, late),
+                || reload_alice(&file, &ids, Some(&["10.0.0.0/8"])),
+            )
+            .await;
+            assert!(ends(&mut stream).await, "the late egress flow stayed open");
+            logged_once(&lines, &format!("vpn: closed tcp flow to {late} for alice")).await;
+        }
+
+        /// A listener that accepts and drops every connection, and how many it has accepted.
+        async fn counting_listener() -> (std::net::SocketAddr, Arc<AtomicUsize>) {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let accepted = Arc::new(AtomicUsize::new(0));
+            let count = accepted.clone();
+            tokio::spawn(async move {
+                while listener.accept().await.is_ok() {
+                    count.fetch_add(1, Ordering::SeqCst);
+                }
+            });
+            (addr, accepted)
+        }
+
+        /// Crs-93d9, review of PR 480: an egress TCP flow that a reload refuses after its
+        /// policy read but before its dial is refused and never connects to the destination
+        /// the reload just forbade, and the refusal is logged once.
+        #[tokio::test]
+        async fn a_reload_before_an_egress_flows_dial_refuses_it_unconnected() {
+            let witness = echo_server().await;
+            let (late, accepted) = counting_listener().await;
+            let (file, ids) = alice_may_reach("race-egress-dial", &["127.0.0.1/32"]);
+            let (log, lines) = captured();
+            let (options, _egress) = vpn_server(&ids, log);
+            let (handle, _stop) = set_up(options).await;
+            let mut witness_stream = open_tcp(&handle, witness).await;
+            round_trip(&mut witness_stream, b"before").await;
+            let opened = admitted_across_a_reload(
+                &lines,
+                Stage::Dial,
+                late,
+                &format!("closed tcp flow to {witness} for alice"),
+                handle.channel_open_custom(tcp_channel(), &flow_bytes(late)),
+                || reload_alice(&file, &ids, Some(&["10.0.0.0/8"])),
+            )
+            .await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert_eq!(
+                accepted.load(Ordering::SeqCst),
+                0,
+                "the refused flow connected to its destination"
+            );
+            assert_eq!(
+                refusal(opened),
+                (1, format!("vpn flow to {late} not allowed"))
+            );
+            let want = format!(
+                "vpn: Denied tcp flow to {late} for alice (key {}) (identities reload): ",
+                alice().fingerprint
+            );
+            logged_once(&lines, &want).await;
+        }
+
+        /// Crs-93d9: the same interleaving for a UDP egress flow.
+        #[tokio::test]
+        async fn a_reload_during_a_udp_flows_admission_closes_it() {
+            let (witness, late) = (udp_echo_server().await, udp_echo_server().await);
+            let (file, ids) = alice_may_reach("race-udp", &["127.0.0.1/32"]);
+            let (log, lines) = captured();
+            let (options, _egress) = vpn_server(&ids, log);
+            let (handle, _stop) = set_up(options).await;
+            let open = |dst| open_udp(&handle, dst);
+            let mut witness_stream = open(witness).await;
+            witness_stream
+                .write_all(&datagrams(&[b"before"]))
+                .await
+                .unwrap();
+            assert_eq!(next_datagram(&mut witness_stream).await, b"before");
+            let mut stream = admitted_across_a_reload(
+                &lines,
+                Stage::Register,
+                late,
+                &format!("closed udp flow to {witness} for alice"),
+                open(late),
+                || reload_alice(&file, &ids, Some(&["10.0.0.0/8"])),
+            )
+            .await;
+            assert!(ends(&mut stream).await, "the late udp flow stayed open");
+            logged_once(&lines, &format!("vpn: closed udp flow to {late} for alice")).await;
+        }
+
+        /// Crs-93d9: an egress flow admitted across a reload that still allows it survives.
+        #[tokio::test]
+        async fn a_reload_during_an_egress_flows_admission_that_allows_it_leaves_it_open() {
+            let (witness, late) = (echo_server().await, echo_server().await);
+            let (file, ids) = alice_may_reach("race-egress-keep", &["127.0.0.1/32"]);
+            let (log, lines) = captured();
+            let (options, _egress) = vpn_server(&ids, log);
+            let (handle, _stop) = set_up(options).await;
+            let mut witness_stream = open_tcp(&handle, witness).await;
+            round_trip(&mut witness_stream, b"before").await;
+            let only_late = format!("127.0.0.1/32:{}/tcp", late.port());
+            let mut stream = admitted_across_a_reload(
+                &lines,
+                Stage::Register,
+                late,
+                &format!("closed tcp flow to {witness} for alice"),
+                open_tcp(&handle, late),
+                || reload_alice(&file, &ids, Some(&[&only_late])),
+            )
+            .await;
+            round_trip(&mut stream, b"still allowed").await;
+            let all = lines.lock().unwrap().clone();
+            assert!(
+                !all.iter()
+                    .any(|l| l.contains(&format!("closed tcp flow to {late}"))),
+                "{all:#?}"
+            );
+        }
+
+        /// Crs-93d9: a hub flow whose reach was decided before a reload, but that registers
+        /// after the reload's sweep, is still closed when the new policy refuses it, and
+        /// logged once with its owner.
+        #[tokio::test]
+        async fn a_reload_during_a_hub_flows_admission_closes_it() {
+            let (file, ids, fake, lines, handle, _stop) = alice_in_labs_offer("race-hub").await;
+            let (_witness, _witness_far) = hub_flow(&handle, &fake, "10.8.1.5:9301").await;
+            let late: std::net::SocketAddr = "10.8.2.5:9302".parse().unwrap();
+            let mut near = admitted_across_a_reload(
+                &lines,
+                Stage::Register,
+                late,
+                &hub_closed("10.8.1.5:9301"),
+                open_tcp(&handle, late),
+                || reload_alices_vpn(&file, &ids, serde_json::json!({"allow": ["10.0.0.0/8"]})),
+            )
+            .await;
+            assert!(ends(&mut near).await, "the late hub flow stayed open");
+            logged_once(&lines, &hub_closed("10.8.2.5:9302")).await;
+        }
+
+        /// Crs-93d9: a hub flow admitted across a reload that still reaches it survives.
+        #[tokio::test]
+        async fn a_reload_during_a_hub_flows_admission_that_reaches_it_leaves_it_open() {
+            let (file, ids, fake, lines, handle, _stop) =
+                alice_in_labs_offer("race-hub-keep").await;
+            let (_witness, _witness_far) = hub_flow(&handle, &fake, "10.8.1.5:9303").await;
+            let late: std::net::SocketAddr = "10.8.2.5:9304".parse().unwrap();
+            let mut near = admitted_across_a_reload(
+                &lines,
+                Stage::Register,
+                late,
+                &hub_closed("10.8.1.5:9303"),
+                open_tcp(&handle, late),
+                || {
+                    reload_alices_vpn(
+                        &file,
+                        &ids,
+                        serde_json::json!({"allow": ["10.0.0.0/8"],
+                            "reach": [{"from": "lab", "to": "10.8.2.0/24"}]}),
+                    )
+                },
+            )
+            .await;
+            let mut far = owners_end(&fake).await;
+            round_trip_via(&mut near, &mut far, b"still reached").await;
+            let all = lines.lock().unwrap().clone();
+            assert!(
+                !all.iter()
+                    .any(|l| l.contains("closed tcp flow to 10.8.2.5:9304")),
+                "{all:#?}"
+            );
+        }
+
         /// Write `text` at `near` and read it at `far`.
         async fn round_trip_via<A, B>(near: &mut A, far: &mut B, text: &[u8])
         where
@@ -7373,11 +7709,7 @@ pub(crate) mod tests {
                 ..Limits::default()
             };
             let (handle, _stop) = set_up(with_udp(options, udp)).await;
-            let channel = handle
-                .channel_open_custom(udp_channel(), &flow(&target.to_string()))
-                .await
-                .unwrap();
-            let mut stream = channel.into_stream();
+            let mut stream = open_udp(&handle, target).await;
             stream
                 .write_all(&datagrams(&[b"too long!", b"fits"]))
                 .await
@@ -7398,11 +7730,7 @@ pub(crate) mod tests {
                 ..Limits::default()
             };
             let (handle, _stop) = set_up(with_udp(options, udp)).await;
-            let channel = handle
-                .channel_open_custom(udp_channel(), &flow(&target.to_string()))
-                .await
-                .unwrap();
-            let mut stream = channel.into_stream();
+            let mut stream = open_udp(&handle, target).await;
             stream.write_all(&datagrams(&[b"ping"])).await.unwrap();
             assert_eq!(next_datagram(&mut stream).await, b"ping");
             let mut rest = Vec::new();
