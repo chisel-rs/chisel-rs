@@ -600,6 +600,40 @@ mod tests {
         }
     }
 
+    /// 0015 §14.1: the join keys read with their defaults (`reader`, 7 days, the §7 scopes),
+    /// `operator` is the most `join_role` takes, and `owner`, a zero `join_max_days` or an
+    /// unknown scope fail the load.
+    #[test]
+    fn the_join_keys_read_and_never_take_owner() {
+        use crate::fleet::enrol::JoinRole;
+        let limits = Limits::default();
+        assert_eq!(limits.join_role, JoinRole::Reader);
+        assert_eq!(limits.join_max_days, 7);
+        assert_eq!(
+            limits.join_scopes(),
+            strings(&["identities.mappings", "identities.vpn", "policy"])
+        );
+        let limits = Limits::parse(
+            &json!({"join_role": "operator", "join_max_days": 2,
+                    "join_scopes": ["policy", "listen"]})
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(limits.join_role, JoinRole::Operator);
+        assert_eq!(limits.join_max_days, 2);
+        // `listen` is not in the node's §7 scopes, so a join never gets it.
+        assert_eq!(limits.join_scopes(), strings(&["policy"]));
+        for (file, expected) in [
+            (json!({"join_role": "owner"}), "never"),
+            (json!({"join_role": "admin"}), "join_role"),
+            (json!({"join_max_days": 0}), "join_max_days must be at least 1"),
+            (json!({"join_scopes": ["everything"]}), "unknown scope"),
+        ] {
+            let err = Limits::parse(&file.to_string()).unwrap_err();
+            assert!(err.contains(expected), "{file}: {err}");
+        }
+    }
+
     /// `describe` reports the scopes and the floor (0015 §3).
     #[test]
     fn describe_reports_scopes_and_approvals() {
