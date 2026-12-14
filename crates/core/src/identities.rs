@@ -81,7 +81,16 @@ impl CertBinding {
     /// A SAN binding: only as trustworthy as the CA that issued the certificate (§11.2), so a
     /// server needs a CA to use one. Fingerprint and SPKI pins need none (§11.6b).
     pub fn is_san(&self) -> bool {
-        matches!(self, Self::Uri(_) | Self::Dns(_))
+        self.san().is_some()
+    }
+
+    /// A SAN binding's kind (`uri` or `dns`) and name; `None` for a pin.
+    pub fn san(&self) -> Option<(&'static str, &str)> {
+        match self {
+            Self::Uri(v) => Some(("uri", v)),
+            Self::Dns(v) => Some(("dns", v)),
+            Self::Fingerprint(_) | Self::Spki(_) => None,
+        }
     }
 
     /// The key two bindings clash on: the kind and the value, DNS lower-cased.

@@ -639,12 +639,9 @@ fn open_line(
     let user = user.map_or("-", |u| u.name.as_str());
     let key = key.map_or(String::new(), |k| format!(" key={k}"));
     let bound = cert.map_or(String::new(), |c| {
-        let san = match c.binding.split_once(' ') {
-            Some((kind @ ("uri" | "dns"), value)) => {
-                format!(" {kind}={}", safe_text(value, SHOWN_MAX))
-            }
-            _ => String::new(),
-        };
+        let san = c.binding.san().map_or(String::new(), |(kind, name)| {
+            format!(" {kind}={}", safe_text(name, SHOWN_MAX))
+        });
         format!(" cert={}{san}", c.fingerprint)
     });
     let remotes: Vec<_> = remotes.iter().map(Remote::encode).collect();
@@ -2834,6 +2831,7 @@ struct QuicExit {
 pub(crate) mod tests {
     use super::*;
     use chisel_core::extensions::Capability;
+    use chisel_core::identities::CertBinding;
     use chisel_core::remote::decode_remote;
     use russh::client;
     use russh::keys::PublicKeyOrCertificate;
@@ -2885,11 +2883,11 @@ pub(crate) mod tests {
         );
     }
 
-    /// A certificate session's principal, bound by `binding` (as `CertBinding` prints it).
-    fn bound_by(binding: &str) -> CertPrincipal {
+    /// A certificate session's principal, bound by `binding`.
+    fn bound_by(binding: CertBinding) -> CertPrincipal {
         CertPrincipal {
             name: "alice".into(),
-            binding: binding.into(),
+            binding,
             fingerprint: "SHA256:c".into(),
         }
     }
@@ -2897,7 +2895,7 @@ pub(crate) mod tests {
     /// Decision 0006 §11.5: a certificate session adds `cert=SHA256:…` after `key=`.
     #[test]
     fn open_line_names_the_key_and_the_certificate() {
-        let pinned = bound_by("fingerprint SHA256:c");
+        let pinned = bound_by(CertBinding::Fingerprint("SHA256:c".into()));
         let line = |key, cert| open_line(None, key, cert, "a:1", &[]);
         assert_eq!(
             line(Some("SHA256:k"), None),
@@ -2919,15 +2917,15 @@ pub(crate) mod tests {
     fn open_line_names_the_matched_uri_or_dns_name() {
         let line = |binding| open_line(None, None, Some(&bound_by(binding)), "a:1", &[]);
         assert_eq!(
-            line("uri spiffe://example.org/sa/alice"),
+            line(CertBinding::Uri("spiffe://example.org/sa/alice".into())),
             "Open (user=- cert=SHA256:c uri=spiffe://example.org/sa/alice addr=a:1 remotes=)"
         );
         assert_eq!(
-            line("dns alice.example.org"),
+            line(CertBinding::Dns("alice.example.org".into())),
             "Open (user=- cert=SHA256:c dns=alice.example.org addr=a:1 remotes=)"
         );
         assert_eq!(
-            line("spki SHA256:s"),
+            line(CertBinding::Spki("SHA256:s".into())),
             "Open (user=- cert=SHA256:c addr=a:1 remotes=)"
         );
     }
@@ -2938,11 +2936,13 @@ pub(crate) mod tests {
     fn open_line_makes_the_san_safe() {
         let line = |binding| open_line(None, None, Some(&bound_by(binding)), "a:1", &[]);
         assert_eq!(
-            line("uri spiffe://e/a\u{1b}[2J\u{202e}b\u{2028}"),
+            line(CertBinding::Uri(
+                "spiffe://e/a\u{1b}[2J\u{202e}b\u{2028}".into()
+            )),
             "Open (user=- cert=SHA256:c uri=spiffe://e/a?[2J?b? addr=a:1 remotes=)"
         );
-        let long = format!("dns {}", "a".repeat(500));
-        assert!(line(&long).contains(&format!(" dns={}… addr=", "a".repeat(199))));
+        let long = CertBinding::Dns("a".repeat(500));
+        assert!(line(long).contains(&format!(" dns={}… addr=", "a".repeat(199))));
     }
 
     #[test]

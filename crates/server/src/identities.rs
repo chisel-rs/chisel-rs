@@ -62,8 +62,8 @@ pub struct Principal {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CertPrincipal {
     pub name: String,
-    /// The `certs` entry that matched, as `uri spiffe://…`, for the `Open` log line.
-    pub binding: String,
+    /// The `certs` entry that matched, for the `Open` log line.
+    pub binding: CertBinding,
     /// The certificate's `SHA256:` fingerprint.
     pub fingerprint: String,
 }
@@ -635,7 +635,7 @@ impl Identities {
         let snapshot = self.read();
         let mut matches = snapshot.identities.iter().filter_map(|i| {
             let binding = i.certs.iter().find(|b| b.matches(cert))?;
-            Some((i.name.clone(), binding.to_string()))
+            Some((i.name.clone(), binding.clone()))
         });
         let Some((name, binding)) = matches.next() else {
             return CertLookup::Unbound;
@@ -1341,7 +1341,7 @@ pub(crate) mod tests {
             ids.find_cert(&cert),
             CertLookup::Bound(CertPrincipal {
                 name: "alice".into(),
-                binding: "uri spiffe://example.org/alice".into(),
+                binding: CertBinding::Uri("spiffe://example.org/alice".into()),
                 fingerprint: cert.fingerprint.clone(),
             })
         );
