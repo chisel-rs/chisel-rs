@@ -8,6 +8,10 @@
 //! PATH or beside a symlink to `chisel`, so a file planted there is never run. A missing file, or
 //! one that is not an executable file, is refused with where it looked and where to get one. The
 //! arguments go through unchanged, the standard streams are shared, and the exit code comes back.
+//!
+//! The file checks are advisory: they catch a wrong install, not an attacker. The trust boundary
+//! is write access to the install directory: whoever can write `chisel-ui` there can replace
+//! `chisel` itself, so it is trusted exactly as `chisel` is.
 
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
