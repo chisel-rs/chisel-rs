@@ -33,6 +33,13 @@ h4 {
   text-wrap: balance;
 }
 
+/* A screen's title: one per screen, the thing it is about (decision 0010 section 10, "Type"). */
+h1 {
+  margin: 0;
+  font-size: var(--font-size-screen);
+  font-weight: var(--weight-semibold);
+}
+
 p {
   text-wrap: pretty;
 }

@@ -451,11 +451,6 @@
     display: grid;
     gap: var(--space-2);
   }
-  h1 {
-    margin: 0;
-    font-size: var(--font-size-screen);
-    font-weight: var(--weight-semibold);
-  }
   .lede {
     max-inline-size: var(--measure);
     margin: 0;

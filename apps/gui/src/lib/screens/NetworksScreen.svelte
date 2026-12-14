@@ -78,11 +78,6 @@
     display: grid;
     gap: var(--space-5);
   }
-  h1 {
-    margin: 0;
-    font-size: var(--font-size-screen);
-    font-weight: var(--weight-semibold);
-  }
   h2 {
     margin: 0;
     font-size: var(--font-size-section);

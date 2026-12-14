@@ -146,11 +146,6 @@
     align-items: baseline;
     gap: var(--space-4);
   }
-  h1 {
-    margin: 0;
-    font-size: var(--font-size-screen);
-    font-weight: var(--weight-semibold);
-  }
   h2 {
     margin: 0;
     font-size: var(--font-size-section);
