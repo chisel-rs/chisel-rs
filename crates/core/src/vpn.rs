@@ -522,6 +522,23 @@ impl VpnPolicy {
         policy::evaluate(&self.grant(), &self.deny, global, &flow)
     }
 
+    /// The answer for a hub flow (0013 §6) of this client to `dst`, in an offer that `owner`
+    /// owns: its `reach` rules, whose `from` names the offerer as a source rule's names the
+    /// consumer, and its `deny` rules. Admission and the re-check after every reload use this
+    /// one function, so the two cannot disagree.
+    pub fn decide_reach(&self, owner: &str, dst: SocketAddr, proto: Proto) -> Result<(), Denial> {
+        let flow = Flow {
+            consumer: Consumer::Identity {
+                name: owner,
+                address: None,
+            },
+            dst,
+            proto,
+            host: None,
+        };
+        policy::evaluate(&self.reach, &self.deny, &Lists::default(), &flow)
+    }
+
     /// Whether the deny lists (the global ones, then this entry's) and the global allow list
     /// leave a resolver at `ip` to the client: what a setup may grant, after its own `allow`.
     pub fn screen_host(&self, consumer: &Consumer<'_>, global: &Lists, ip: IpAddr) -> bool {

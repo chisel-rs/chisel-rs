@@ -1798,9 +1798,11 @@ impl ChiselHandler {
         );
         reply.accept().await;
         let (conns, traffic) = (self.conns.clone(), self.traffic.clone());
+        let mut channel = self
+            .live_flows
+            .admit_hub(proto, dst, &flow.owner, channel.into_stream());
         self.spawn(async move {
             let mut flow = flow;
-            let mut channel = channel.into_stream();
             let report = |l: String| debug!(log, "session#{id}: vpn: {l}");
             counted_pipe(
                 &conns,
@@ -2148,11 +2150,22 @@ impl ChiselHandler {
         self.spawn(async move {
             while changed.changed().await.is_ok() {
                 let grant = ids.vpn_grant(&principal.name);
-                for (proto, dst) in flows.close_disallowed(&principal.name, grant.as_ref()) {
-                    info!(
-                        log,
-                        "session#{id}: vpn: closed {proto} flow to {dst} for {who}: no longer allowed by its policy (identities reload)"
-                    );
+                for closed in flows.close_disallowed(&principal.name, grant.as_ref()) {
+                    let (proto, dst) = (closed.proto, closed.dst);
+                    match (&closed.owner, &closed.why) {
+                        (Some(owner), why) => {
+                            let owner = safe_text(owner, SHOWN_MAX);
+                            let why = why.as_ref().map_or("no vpn policy".into(), |d| d.to_string());
+                            info!(
+                                log,
+                                "session#{id}: vpn: closed {proto} flow to {dst} for {who} via {owner}: no longer allowed by its policy (identities reload): {why}"
+                            );
+                        }
+                        (None, _) => info!(
+                            log,
+                            "session#{id}: vpn: closed {proto} flow to {dst} for {who}: no longer allowed by its policy (identities reload)"
+                        ),
+                    }
                 }
             }
         });
@@ -6917,7 +6930,11 @@ pub(crate) mod tests {
             let want = hub_closed("10.8.1.5:22");
             assert!(logged(&lines, &want).await, "{:#?}", lines.lock().unwrap());
             let all = lines.lock().unwrap().clone();
-            assert_eq!(all.iter().filter(|l| l.contains(&want)).count(), 1, "{all:#?}");
+            assert_eq!(
+                all.iter().filter(|l| l.contains(&want)).count(),
+                1,
+                "{all:#?}"
+            );
         }
 
         /// Crs-2hc2: a reload that narrows the `reach` rule closes only the hub flows now
@@ -6933,7 +6950,10 @@ pub(crate) mod tests {
                 serde_json::json!({"allow": ["10.0.0.0/8"],
                     "reach": [{"from": "lab", "to": "10.8.1.0/24"}]}),
             );
-            assert!(ends(&mut dropped).await, "the narrowed hub flow stayed open");
+            assert!(
+                ends(&mut dropped).await,
+                "the narrowed hub flow stayed open"
+            );
             assert!(
                 logged(&lines, &hub_closed("10.8.2.5:22")).await,
                 "{:#?}",
@@ -6943,7 +6963,8 @@ pub(crate) mod tests {
             assert!(kept.write_all(b"still").await.is_ok());
             let all = lines.lock().unwrap().clone();
             assert!(
-                !all.iter().any(|l| l.contains("closed tcp flow to 10.8.1.5:22")),
+                !all.iter()
+                    .any(|l| l.contains("closed tcp flow to 10.8.1.5:22")),
                 "{all:#?}"
             );
         }
@@ -6985,7 +7006,10 @@ pub(crate) mod tests {
             far.read_exact(&mut got).await.unwrap();
             assert_eq!(&got, b"still");
             let all = lines.lock().unwrap().clone();
-            assert!(!all.iter().any(|l| l.contains("closed tcp flow")), "{all:#?}");
+            assert!(
+                !all.iter().any(|l| l.contains("closed tcp flow")),
+                "{all:#?}"
+            );
         }
 
         /// Crs-2hc2: ending the consumer's session ends its hub flows at the owner too, and a
@@ -7004,7 +7028,10 @@ pub(crate) mod tests {
             reload_alices_vpn(&file, &ids, serde_json::json!({"allow": ["10.0.0.0/8"]}));
             tokio::time::sleep(Duration::from_millis(200)).await;
             let all = lines.lock().unwrap().clone();
-            assert!(!all.iter().any(|l| l.contains("closed tcp flow")), "{all:#?}");
+            assert!(
+                !all.iter().any(|l| l.contains("closed tcp flow")),
+                "{all:#?}"
+            );
         }
 
         /// §7: the same policy check as TCP flows, logged as a UDP flow.
