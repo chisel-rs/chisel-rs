@@ -158,6 +158,10 @@ pub struct Config {
     /// While this file exists the node refuses every apply (decision 0015 §7); empty: no
     /// freeze file. Needs `admin`.
     pub admin_freeze_file: String,
+    /// The node's own admin listener (decision 0015 §2, 0017 §3.7 route 3): `PORT` (on
+    /// loopback) or `HOST:PORT`, serving the admin API and nothing else, for when no server or
+    /// direct path reaches the node. Empty: none. Needs `admin`.
+    pub admin_listen: String,
     /// The extensions this binary registers (decision 0016 §3). Registered ones are checked;
     /// only those named in `enabled_extensions` run. Needs the `ext` feature.
     #[cfg(feature = "ext")]
@@ -292,6 +296,7 @@ impl Default for Config {
             admin_limits: String::new(),
             admin_store: String::new(),
             admin_freeze_file: String::new(),
+            admin_listen: String::new(),
             #[cfg(feature = "ext")]
             extensions: Vec::new(),
             #[cfg(feature = "ext")]
@@ -1320,6 +1325,11 @@ impl Server {
         self.lock().as_ref().map(|r| r.addr)
     }
 
+    /// The address of the node's own admin listener (`admin_listen`), once started.
+    pub fn admin_local_addr(&self) -> Option<SocketAddr> {
+        None
+    }
+
     /// What the server is doing now (decision 0010 §4): idle until [`Server::start`], then
     /// listening, and at last stopped.
     pub fn status(&self) -> Status {
@@ -2030,6 +2040,14 @@ mod tests {
                     ..extended.clone()
                 },
             ),
+            (
+                "admin_listen",
+                Config {
+                    admin: false,
+                    admin_listen: "127.0.0.1:0".into(),
+                    ..extended.clone()
+                },
+            ),
         ] {
             assert_eq!(refused(config), format!("{name} requires admin"));
         }
@@ -2059,6 +2077,117 @@ mod tests {
         assert_eq!(hub.listening(), [addr.to_string()]);
         server.close();
         let _ = std::fs::remove_file(audit);
+    }
+
+    /// 0015 §2, 0017 §3.7 route 3: `admin_listen` without `extended` is refused like every
+    /// extension setting, so the node's own admin listener is never on in Go's mode.
+    #[test]
+    fn admin_listen_needs_extended() {
+        let refused = match Server::new(Config {
+            key_seed: "admin-listen".into(),
+            admin_listen: "127.0.0.1:0".into(),
+            ..Config::default()
+        }) {
+            Err(super::Error::Extension(e)) => e,
+            Err(e) => panic!("{e}"),
+            Ok(_) => panic!("accepted"),
+        };
+        assert_eq!(refused, "admin_listen requires extended");
+    }
+
+    /// An admin node with `admin_listen` set to `listen`, reading `file`.
+    fn listening(file: &crate::identities::tests::File, listen: &str) -> Config {
+        Config {
+            key_seed: "admin-listen".into(),
+            extended: true,
+            extension_domain: "example.org".into(),
+            identities: file.path().into(),
+            admin: true,
+            admin_listen: listen.into(),
+            ..Config::default()
+        }
+    }
+
+    /// The admin listener's address is read strictly at load: a port alone, or a host and a
+    /// port, and nothing else, so a typo never binds somewhere the operator did not mean.
+    #[test]
+    fn admin_listen_takes_a_port_or_a_host_and_port_and_nothing_else() {
+        let key = crate::identities::test_keys::alice();
+        let file = crate::identities::tests::File::new(
+            "admin-listen-addr",
+            &serde_json::json!({"alice": {"keys": [key.line], "admin": {"role": "reader"}}}),
+        );
+        for bad in [
+            "host:",
+            ":",
+            "port",
+            "127.0.0.1",
+            "127.0.0.1:65536",
+            "127.0.0.1:-1",
+            "[::1",
+            "::1:0",
+            "127.0.0.1:0 ",
+            "a b:1",
+        ] {
+            match Server::new(listening(&file, bad)) {
+                Err(super::Error::Extension(e)) => {
+                    assert!(e.starts_with("admin_listen: "), "{bad:?}: {e}")
+                }
+                Err(e) => panic!("{bad:?}: {e}"),
+                Ok(_) => panic!("{bad:?} accepted"),
+            }
+        }
+        for good in [
+            "0",
+            "9443",
+            "127.0.0.1:0",
+            "[::1]:0",
+            "localhost:0",
+            "0.0.0.0:0",
+        ] {
+            if let Err(e) = Server::new(listening(&file, good)) {
+                panic!("{good:?}: {e}");
+            }
+        }
+        let _ = std::fs::remove_file(format!("{}.admin-audit.jsonl", file.path()));
+    }
+
+    /// 0015 §2: a port alone binds loopback, so the listener is reachable from the network
+    /// only when the operator names a host; the admin API lists it beside the main listener.
+    #[tokio::test]
+    async fn an_admin_listener_on_a_port_alone_binds_loopback_and_is_listed() {
+        let key = crate::identities::test_keys::alice();
+        let file = crate::identities::tests::File::new(
+            "admin-listen-loopback",
+            &serde_json::json!({"alice": {"keys": [key.line], "admin": {"role": "reader"}}}),
+        );
+        let server = Server::new(listening(&file, "0")).unwrap();
+        server.start("127.0.0.1", "0").await.unwrap();
+        let addr = server.local_addr().unwrap();
+        let own = server.admin_local_addr().expect("the admin listener is up");
+        assert!(own.ip().is_loopback(), "{own}");
+        assert_ne!(own, addr);
+        let hub = server.admin.as_ref().expect("admin is on");
+        assert_eq!(hub.listening(), [addr.to_string(), own.to_string()]);
+        server.close();
+        let _ = std::fs::remove_file(format!("{}.admin-audit.jsonl", file.path()));
+    }
+
+    /// The admin listener's port is taken: the start fails and nothing is left listening.
+    #[tokio::test]
+    async fn an_admin_listener_that_cannot_bind_fails_the_start() {
+        let key = crate::identities::test_keys::alice();
+        let file = crate::identities::tests::File::new(
+            "admin-listen-taken",
+            &serde_json::json!({"alice": {"keys": [key.line], "admin": {"role": "reader"}}}),
+        );
+        let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = taken.local_addr().unwrap().port();
+        let server = Server::new(listening(&file, &format!("127.0.0.1:{port}"))).unwrap();
+        assert!(server.start("127.0.0.1", "0").await.is_err());
+        assert_eq!(server.local_addr(), None);
+        assert_eq!(server.admin_local_addr(), None);
+        let _ = std::fs::remove_file(format!("{}.admin-audit.jsonl", file.path()));
     }
 
     /// §4: an audit file that cannot be opened stops the server from starting.

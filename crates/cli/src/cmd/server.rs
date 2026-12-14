@@ -187,6 +187,10 @@ pub struct ServerArgs {
     /// --admin.
     #[arg(long)]
     pub admin_freeze_file: Option<String>,
+    /// The node's own admin listener, `PORT` (loopback) or `HOST:PORT`, serving only the admin
+    /// API, for when no server or direct path reaches the node; implies --admin.
+    #[arg(long)]
+    pub admin_listen: Option<String>,
     /// Serve a QUIC data path on the UDP port with the TCP port's number; requires --extended
     /// and --extension-domain.
     #[arg(long)]
@@ -1257,6 +1261,21 @@ mod tests {
             (k == "CHISEL_ADMIN").then(|| "1".to_owned())
         });
         assert!(env.admin);
+    }
+
+    /// Decision 0015 §2, 0017 §3.7 route 3: `--admin-listen` is an extension flag, reaches the
+    /// config, and implies `--admin`.
+    #[test]
+    fn admin_listen_is_an_extension_flag_that_implies_admin() {
+        let args = ServerArgs {
+            admin_listen: Some("9443".into()),
+            ..ServerArgs::default()
+        };
+        assert_eq!(args.extension_flags(), ["--admin-listen"]);
+        let config = config_of(&args);
+        assert_eq!(config.admin_listen, "9443");
+        assert!(config.admin, "--admin-listen implies --admin");
+        assert_eq!(config_of(&ServerArgs::default()).admin_listen, "");
     }
 
     /// crs-nuc5: `--require-pq` is an extension flag (decision 0005 §1: it has no Go
