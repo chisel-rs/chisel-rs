@@ -349,12 +349,19 @@ async fn an_unpinned_profile_only_learns_the_key_and_sends_nothing() {
     .expect("stopped, saying why");
     assert!(error.contains("not pinned"), "{error}");
     assert_eq!(
-        engine.presented("office").as_deref(),
+        engine.presented(&profile).as_deref(),
         Some(server.fingerprint())
     );
     assert!(
         server.sessions().is_empty(),
         "no session: nothing was sent past the host key"
+    );
+    let mut moved = profile.clone();
+    moved.server = "http://127.0.0.1:1".into();
+    assert_eq!(
+        engine.presented(&moved),
+        None,
+        "a key is the one its own server presented"
     );
     assert!(engine.mappings().mappings.is_empty());
     std::net::TcpListener::bind(("127.0.0.1", local)).expect("the mapping's port was never bound");
@@ -373,7 +380,7 @@ async fn pinning_the_presented_key_then_connects() {
         matches!(client_status(e), Some(ClientStatus::Stopped { .. })).then_some(())
     })
     .await;
-    profile.fingerprint = engine.presented("office").expect("the key it was shown");
+    profile.fingerprint = engine.presented(&profile).expect("the key it was shown");
     engine.connect(&profile, &secrets()).await.unwrap();
     connected(&engine).await;
 }

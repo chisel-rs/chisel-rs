@@ -352,6 +352,34 @@ async fn an_unpinned_profile_is_shown_its_key_and_connects_once_pinned() {
 }
 
 #[tokio::test]
+async fn a_key_the_old_server_presented_is_no_pin_for_the_new_one() {
+    let (old, url) = auth_server().await;
+    let dir = TempDir::new("stale-key");
+    let app = app(&dir, Some(Arc::default()));
+    let (local, target) = (free_port(), free_port());
+    call(
+        &app,
+        json!({"cmd": "profile.save", "profile": profile(&url, "", local, target)}),
+    )
+    .await;
+    // The old server's probe finishes, and then the profile moves to another server.
+    call(&app, json!({"cmd": "link.connect", "profile": "office"})).await;
+    until_state(&app, "stopped").await;
+    let (_new, elsewhere) = auth_server().await;
+    call(
+        &app,
+        json!({"cmd": "profile.save", "profile": profile(&elsewhere, "", local, target)}),
+    )
+    .await;
+    let stale = call(
+        &app,
+        json!({"cmd": "profile.pin", "profile": "office", "fingerprint": old.fingerprint()}),
+    )
+    .await;
+    assert_eq!(refused(&stale), "bad-request", "{stale}");
+}
+
+#[tokio::test]
 async fn saving_a_profile_never_changes_its_pin() {
     let dir = TempDir::new("save-pin");
     let app = app(&dir, Some(Arc::default()));
