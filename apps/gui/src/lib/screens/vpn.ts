@@ -1,6 +1,6 @@
 // The VPN and Networks screens' view of the control API's VpnReply (decision 0010 sections 6.3
 // and 7): the status vocabulary for each state, and the sentences that say what was left out.
-import type { ProfileVpn, SkippedRoute, VpnReply } from "../api/control.generated.ts";
+import type { ProfileVpn, SkippedRoute, VpnReply, VpnState } from "../api/control.generated.ts";
 import type { Status } from "../components/status.ts";
 import { t, type MessageKey } from "../i18n/index.ts";
 
@@ -23,15 +23,21 @@ export function vpnStatus(vpn: VpnReply): Status {
   }
 }
 
-/** The VPN's state in words. A state this build does not know is shown as unknown. */
-export function stateWord(vpn: VpnReply): string {
-  const key = `vpn.state.${vpn.state}` as MessageKey;
-  return t(key in STATE_KEYS ? key : "status.unknown");
-}
+/** Each state's word: a state added to the API fails the type check here until it has one. */
+const STATE_WORDS: Record<VpnState, MessageKey> = {
+  off: "vpn.state.off",
+  connecting: "vpn.state.connecting",
+  on: "vpn.state.on",
+  "nothing-to-route": "vpn.state.nothing-to-route",
+  unavailable: "vpn.state.unavailable",
+  refused: "vpn.state.refused",
+  failed: "vpn.state.failed",
+};
 
-const STATE_KEYS: Record<string, true> = Object.fromEntries(
-  ["off", "connecting", "on", "nothing-to-route", "unavailable", "refused", "failed"].map((s) => [`vpn.state.${s}`, true]),
-);
+/** The VPN's state in words. A state from a newer server that this build lacks is unknown. */
+export function stateWord(vpn: VpnReply): string {
+  return t(STATE_WORDS[vpn.state] ?? "status.unknown");
+}
 
 /** Why a network is not routed, as a sentence. */
 export function skippedText(skipped: SkippedRoute): string {
