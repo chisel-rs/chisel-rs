@@ -341,13 +341,12 @@ mod tests {
     }
 
     /// The file is strict, as the identities file is: a mistake fails the load, never a
-    /// silent default. Keys designed for later slices (`pull`, `join_*`) are refused too
-    /// until a node acts on them.
+    /// silent default. Keys designed for later slices (`join_*`) are refused too until a node
+    /// acts on them.
     #[test]
     fn a_bad_file_fails_the_load() {
         let cases = [
             (json!({"scope": []}), "unknown field `scope`"),
-            (json!({"pull": {}}), "unknown field `pull`"),
             (json!({"join_role": "reader"}), "unknown field `join_role`"),
             (json!({"scopes": ["keys"]}), "unknown scope \"keys\""),
             (json!({"approvals": 0}), "approvals must be at least 1"),
@@ -477,6 +476,112 @@ mod tests {
         }
         Limits::parse(r#"{"max_bundle_bytes": 4096}"#).unwrap();
         Limits::parse(r#"{"max_bundle_bytes": 67108864}"#).unwrap();
+    }
+
+    fn fingerprint() -> String {
+        format!("SHA256:{}", "A".repeat(43))
+    }
+
+    fn pull(extra: Value) -> Value {
+        let mut pull = json!({
+            "endpoint": "admin.example.net:443",
+            "fingerprint": fingerprint(),
+            "fleet": "home",
+            "identity": "fleet-admin",
+        });
+        for (key, value) in extra.as_object().unwrap() {
+            match value {
+                Value::Null => pull.as_object_mut().unwrap().remove(key),
+                _ => pull
+                    .as_object_mut()
+                    .unwrap()
+                    .insert(key.clone(), value.clone()),
+            };
+        }
+        json!({ "pull": pull })
+    }
+
+    /// 0015 §11 (question 6): without `pull` the node never fetches; with it, the file names
+    /// the endpoint and its pinned host key, the fleet, the identity whose grant a pulled
+    /// document is checked under, and the interval: five minutes unless it says otherwise.
+    #[test]
+    fn the_pull_setting_reads_with_a_five_minute_default() {
+        assert_eq!(Limits::default().pull, None);
+        let limits = Limits::parse(&pull(json!({})).to_string()).unwrap();
+        assert_eq!(
+            limits.pull,
+            Some(Pull {
+                endpoint: "admin.example.net:443".into(),
+                fingerprint: fingerprint(),
+                every: std::time::Duration::from_secs(300),
+                fleet: "home".into(),
+                identity: "fleet-admin".into(),
+            })
+        );
+        let every = Limits::parse(&pull(json!({"every": "30s"})).to_string()).unwrap();
+        assert_eq!(
+            every.pull.unwrap().every,
+            std::time::Duration::from_secs(30)
+        );
+        let day = Limits::parse(&pull(json!({"every": "24h"})).to_string()).unwrap();
+        assert_eq!(
+            day.pull.unwrap().every,
+            std::time::Duration::from_secs(86_400)
+        );
+    }
+
+    /// The pull setting fails closed: every key but `every` is required, an interval under 30
+    /// seconds or over a day is refused, the pin is a key fingerprint, and every string is
+    /// bounded and printable, since a log line or the audit may show it.
+    #[test]
+    fn a_bad_pull_setting_fails_the_load() {
+        let long = "a".repeat(257);
+        let cases = [
+            (pull(json!({"endpoint": null})), "missing field `endpoint`"),
+            (
+                pull(json!({"fingerprint": null})),
+                "missing field `fingerprint`",
+            ),
+            (pull(json!({"fleet": null})), "missing field `fleet`"),
+            (pull(json!({"identity": null})), "missing field `identity`"),
+            (pull(json!({"store": "x"})), "unknown field `store`"),
+            (
+                pull(json!({"every": "29s"})),
+                "pull every must be from 30s to 24h",
+            ),
+            (
+                pull(json!({"every": "25h"})),
+                "pull every must be from 30s to 24h",
+            ),
+            (pull(json!({"every": "soon"})), "pull every"),
+            (pull(json!({"every": 300})), "invalid type"),
+            (pull(json!({"fingerprint": "MD5:aa"})), "pull fingerprint"),
+            (
+                pull(json!({"fingerprint": format!("SHA256:{}", "A".repeat(42))})),
+                "pull fingerprint",
+            ),
+            (
+                pull(json!({"fingerprint": format!("SHA256:{}!", "A".repeat(42))})),
+                "pull fingerprint",
+            ),
+            (pull(json!({"endpoint": ""})), "pull endpoint"),
+            (pull(json!({"endpoint": long})), "pull endpoint"),
+            (pull(json!({"endpoint": "a\nb"})), "pull endpoint"),
+            (pull(json!({"fleet": ""})), "pull fleet"),
+            (pull(json!({"fleet": "home\u{1b}[31m"})), "pull fleet"),
+            (pull(json!({"identity": ""})), "pull identity"),
+            (pull(json!({"identity": "a:b"})), "pull identity"),
+            (pull(json!({"identity": "a\tb"})), "pull identity"),
+            (json!({"pull": []}), "pull is not an object"),
+            (
+                json!({"pull": ["admin.example.net:443", fingerprint(), null, "home", "x"]}),
+                "pull is not an object",
+            ),
+        ];
+        for (file, expected) in cases {
+            let err = Limits::parse(&file.to_string()).unwrap_err();
+            assert!(err.contains(expected), "{file}: {err}");
+        }
     }
 
     /// `describe` reports the scopes and the floor (0015 §3).
