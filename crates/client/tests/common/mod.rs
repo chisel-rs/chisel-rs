@@ -61,19 +61,24 @@ pub async fn round_trips(port: u16) -> bool {
 /// Log lines, collected by [`capture`].
 pub type Lines = Arc<Mutex<Vec<String>>>;
 
+/// The lines, even when a test panicked while holding them (an assert that prints its log
+/// does): that test's own failure is the one to report, not a second panic in the sink.
+fn lines_of(lines: &Lines) -> std::sync::MutexGuard<'_, Vec<String>> {
+    lines
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// A log sink that collects every line a handle logs.
 pub fn capture() -> (LogSink, Lines) {
     let lines: Lines = Arc::default();
     let to = lines.clone();
-    (
-        LogSink::new(move |r| to.lock().unwrap().push(r.line())),
-        lines,
-    )
+    (LogSink::new(move |r| lines_of(&to).push(r.line())), lines)
 }
 
 /// Whether a line containing `text` has been logged.
 pub fn said(lines: &Lines, text: &str) -> bool {
-    lines.lock().unwrap().iter().any(|l| l.contains(text))
+    lines_of(lines).iter().any(|l| l.contains(text))
 }
 
 /// What [`ping_pong`] sends: the 4 bytes a [`replier`] waits for.
