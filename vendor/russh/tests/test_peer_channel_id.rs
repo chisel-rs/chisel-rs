@@ -81,7 +81,9 @@ const EACH: u8 = 16;
 /// each end knows the peer's number for every channel the peer opened.
 #[tokio::test]
 async fn a_channel_the_peer_opened_knows_the_peers_number_for_it() {
-    tokio::time::timeout(Duration::from_secs(20), run()).await.expect("in time");
+    tokio::time::timeout(Duration::from_secs(20), run())
+        .await
+        .expect("in time");
 }
 
 async fn run() {
@@ -125,7 +127,10 @@ async fn run() {
         drifted_here || drifted_there,
         "the ends' numbers never drifted apart, so the test proves nothing: {client_numbers:?}"
     );
-    session.disconnect(Disconnect::ByApplication, "", "").await.unwrap();
+    session
+        .disconnect(Disconnect::ByApplication, "", "")
+        .await
+        .unwrap();
 }
 
 /// Checks that every channel `seen` by the end the opener's peer was given the opener's own
