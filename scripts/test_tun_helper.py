@@ -84,6 +84,23 @@ class Workflow(unittest.TestCase):
         self.assertIn("real_tun", test)
         self.assertIn("SKIPPED", test, "the job must fail if the test skipped itself")
 
+    def test_l3_end_to_end_runs_under_sudo_with_the_helper_and_may_not_skip(self):
+        """crs-javd: both ends' TUNs through the real helper binary, chisel unprivileged."""
+        test = job(self.text, "real-tun")
+        self.assertIn("--test real_l3", test)
+        self.assertIn("--features vpn", test)
+        self.assertIn("cargo build -p chisel-rs-tun-helper", test)
+        self.assertIn("CHISEL_TUN_HELPER_BIN=", test)
+        self.assertIn("grep -q SKIPPED real_l3.log", test)
+
+    def test_it_runs_when_either_end_of_l3_changes(self):
+        """real_l3 drives the CLI, the client's and server's VPN and the tunnel's lanes."""
+        changes = job(self.text, "tun-changes")
+        for path in ("crates/cli/**", "crates/client/**", "crates/server/**", "crates/tunnel/**",
+                     "crates/core/**"):
+            with self.subTest(path=path):
+                self.assertIn(f'"{path}"', changes)
+
     def test_a_gate_always_reports(self):
         gate = job(self.text, "tun-gate")
         self.assertIn("    name: TUN helper gate\n", gate)
