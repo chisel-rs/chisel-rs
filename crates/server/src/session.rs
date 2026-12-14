@@ -1283,6 +1283,7 @@ impl ChiselHandler {
         let exit = QuicExit {
             options: self.options.clone(),
             id: self.id,
+            held: self.held(),
             identity: self.identity.clone(),
             user: self.user.clone(),
             conns: self.conns.clone(),
@@ -2171,6 +2172,13 @@ impl ChiselHandler {
             peer: self.cert_login.as_ref().and(self.conn_cert.clone()),
         })
     }
+
+    /// The certificate this session signed in by is past its `notAfter` (decision 0006
+    /// §11.3.2): it may open nothing more, though its timer may not have closed it yet.
+    fn cert_expired(&self) -> bool {
+        self.held()
+            .is_some_and(|h| h.expired(self.options.clock.now()).is_some())
+    }
 }
 
 impl Handler for ChiselHandler {
@@ -2382,6 +2390,14 @@ impl Handler for ChiselHandler {
         data: &[u8],
         session: &mut Session,
     ) -> Result<GlobalRequestReply, Self::Error> {
+        // Past the certificate's `notAfter` only `ping` is answered (decision 0006 §11.3.2).
+        if name != "ping" && self.cert_expired() {
+            debug!(
+                self.options.log,
+                "session#{}: Denied {name:?} request: the client certificate has expired", self.id
+            );
+            return Ok(GlobalRequestReply::Failure(Vec::new()));
+        }
         if self.phase == Phase::AwaitingConfig {
             self.first_request.store(true, Ordering::Release);
             if self.close_if_user_removed(session)? {
@@ -2455,9 +2471,7 @@ impl Handler for ChiselHandler {
         }
         // No channel from the certificate's `notAfter` on, even before the timer closes the
         // session (decision 0006 §11.3.2).
-        if let Some(held) = self.held()
-            && held.expired(self.options.clock.now()).is_some()
-        {
+        if self.cert_expired() {
             debug!(
                 self.options.log,
                 "session#{}: Denied {typ:?} channel: the client certificate has expired", self.id
@@ -2643,6 +2657,15 @@ async fn serve_quic_stream(exit: QuicExit, incoming: chisel_tunnel::quic::Incomi
     let (options, id) = (&exit.options, exit.id);
     let dest = incoming.dest.clone();
     debug!(options.log, "session#{id}: QUIC stream to {dest}");
+    // A stream is not a channel, so it checks the certificate's deadline itself (0006 §11.3.2).
+    let now = options.clock.now();
+    if exit.held.as_ref().is_some_and(|h| h.expired(now).is_some()) {
+        debug!(
+            options.log,
+            "session#{id}: Denied QUIC stream to {dest}: the client certificate has expired"
+        );
+        return incoming.refuse("the client certificate has expired").await;
+    }
     if let Some(lane) = incoming.lane_name() {
         let lane = lane.to_owned();
         return serve_lane(exit, incoming, &lane).await;
@@ -2713,6 +2736,8 @@ async fn serve_lane(exit: QuicExit, incoming: chisel_tunnel::quic::Incoming, lan
 struct QuicExit {
     options: Options,
     id: u32,
+    /// What the session signed in with: a certificate's `notAfter` ends its streams too.
+    held: Option<Held>,
     identity: Option<Principal>,
     user: Option<User>,
     conns: Arc<ConnCount>,
