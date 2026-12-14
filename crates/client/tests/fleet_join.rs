@@ -325,12 +325,12 @@ impl Drop for CertWorld {
     }
 }
 
+/// A certificate dial's answer: the reply and the host key reached.
+type Answered = std::pin::Pin<Box<dyn Future<Output = Result<(Vec<u8>, String), String>>>>;
+
 /// What the CLI does with a certificate `Dial`: a client that signs in as `chisel-join` by the
 /// node's host key and its certificate, and reports the host key it reached.
-fn cert_dial(
-    config: &chisel_server::Config,
-) -> impl FnOnce(Dial) -> std::pin::Pin<Box<dyn Future<Output = Result<(Vec<u8>, String), String>>>>
-{
+fn cert_dial(config: &chisel_server::Config) -> impl FnOnce(Dial) -> Answered {
     let key = chisel_core::keys::PrivateKey::from_seed(config.key_seed.as_bytes())
         .host_key()
         .ssh_key()
