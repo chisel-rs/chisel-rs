@@ -18,7 +18,7 @@ use tokio::time::timeout;
 
 #[allow(dead_code)]
 mod common;
-use common::{TempDir, engine};
+use common::{TempDir, call, call_as, engine, ok, refused};
 
 const LONG: Duration = Duration::from_secs(20);
 
@@ -43,31 +43,6 @@ async fn vpn_server(key: &PrivateKey, vpn: Value, offers: bool) -> (server::Serv
 
 fn app(dir: &TempDir) -> App {
     App::open(dir.file(), Secrets::without_keychain(), engine()).unwrap()
-}
-
-async fn call_as(app: &App, mut request: Value, access: Access) -> Value {
-    request["v"] = json!(1);
-    request["id"] = json!(7);
-    let response = app
-        .handle_json_as(request.to_string().as_bytes(), access)
-        .await;
-    serde_json::to_value(&response).unwrap()
-}
-
-async fn call(app: &App, request: Value) -> Value {
-    call_as(app, request, Access::Full).await
-}
-
-fn ok(response: &Value) -> &Value {
-    response
-        .get("ok")
-        .unwrap_or_else(|| panic!("refused: {response}"))
-}
-
-fn refused(response: &Value) -> &str {
-    response["error"]["code"]
-        .as_str()
-        .unwrap_or_else(|| panic!("not refused: {response}"))
 }
 
 /// VPN settings as the control API writes them.

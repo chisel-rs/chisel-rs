@@ -14,7 +14,7 @@ use tokio::time::timeout;
 
 #[allow(dead_code)]
 mod common;
-use common::{FP, TempDir, engine, free_port, profile};
+use common::{FP, TempDir, call, engine, free_port, ok, profile, refused};
 
 const LONG: Duration = Duration::from_secs(20);
 
@@ -24,28 +24,6 @@ fn app(dir: &TempDir, keychain: Option<Arc<MemoryStore>>) -> App {
         None => Secrets::without_keychain(),
     };
     App::open(dir.file(), secrets, engine()).unwrap()
-}
-
-/// The response to `request` (an object without `v` and `id`, which are added), as JSON.
-async fn call(app: &App, mut request: Value) -> Value {
-    request["v"] = json!(1);
-    request["id"] = json!(9);
-    let response = app.handle_json(request.to_string().as_bytes()).await;
-    let response = serde_json::to_value(&response).unwrap();
-    assert_eq!(response["id"], 9, "{response}");
-    response
-}
-
-fn ok(response: &Value) -> &Value {
-    response
-        .get("ok")
-        .unwrap_or_else(|| panic!("refused: {response}"))
-}
-
-fn refused(response: &Value) -> &str {
-    response["error"]["code"]
-        .as_str()
-        .unwrap_or_else(|| panic!("not refused: {response}"))
 }
 
 fn office() -> Value {
