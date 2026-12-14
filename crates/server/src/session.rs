@@ -6837,6 +6837,176 @@ pub(crate) mod tests {
             assert!(logged(&lines, &want).await, "{:#?}", lines.lock().unwrap());
         }
 
+        /// Alice's identities file rewritten with `vpn` as her entry, and reloaded the way the
+        /// file watcher does.
+        fn reload_alices_vpn(file: &File, ids: &Identities, vpn: serde_json::Value) {
+            let json = serde_json::json!({"alice": {"keys": [alice().line], "vpn": vpn}});
+            file.rewrite(&json.to_string());
+            ids.reload().unwrap();
+        }
+
+        /// A hub flow to `dst`: alice's end of it, and the owner's, once open and carrying.
+        async fn hub_flow(
+            handle: &client::Handle<Client>,
+            fake: &crate::offer_flows::tests::Fake,
+            dst: &str,
+        ) -> (
+            russh::ChannelStream<russh::client::Msg>,
+            tokio::io::DuplexStream,
+        ) {
+            let mut near = handle
+                .channel_open_custom(tcp_channel(), &flow(dst))
+                .await
+                .unwrap()
+                .into_stream();
+            near.write_all(b"ping").await.unwrap();
+            let mut far = loop {
+                if let Some(far) = fake.far.lock().unwrap().pop() {
+                    break far;
+                }
+                tokio::task::yield_now().await;
+            };
+            let mut got = [0u8; 4];
+            far.read_exact(&mut got).await.unwrap();
+            assert_eq!(&got, b"ping");
+            (near, far)
+        }
+
+        /// Alice's hub flows into `lab`'s 10.8.0.0/16 by `reach`, on a server that logs to the
+        /// returned lines.
+        async fn alice_in_labs_offer(
+            tag: &str,
+        ) -> (
+            File,
+            Arc<Identities>,
+            Arc<crate::offer_flows::tests::Fake>,
+            Arc<Mutex<Vec<String>>>,
+            client::Handle<Client>,
+            tokio::sync::oneshot::Sender<()>,
+        ) {
+            let (file, ids, offers, fake) = alice_reaches_labs_offer(
+                tag,
+                &["10.0.0.0/8"],
+                &[serde_json::json!({"from": "lab", "to": "10.8.0.0/16"})],
+            );
+            let (log, lines) = captured();
+            let (mut options, _egress) = vpn_server(&ids, log);
+            options.vpn_offers = Some(offers);
+            let (handle, stop) = set_up(options).await;
+            (file, ids, fake, lines, handle, stop)
+        }
+
+        /// The log line of a hub flow to `dst` that a reload closed.
+        fn hub_closed(dst: &str) -> String {
+            format!(
+                "vpn: closed tcp flow to {dst} for alice (key {}) via lab: no longer allowed by its policy (identities reload)",
+                alice().fingerprint
+            )
+        }
+
+        /// Crs-2hc2, 0013 §6: a reload that removes the `reach` rule closes the hub flow it
+        /// admitted, though `allow` still covers the destination (an owned offer is never
+        /// egress), and logs it once with the owner.
+        #[tokio::test]
+        async fn a_reload_that_removes_the_reach_rule_closes_the_hub_flow() {
+            let (file, ids, fake, lines, handle, _stop) = alice_in_labs_offer("hub-unreach").await;
+            let (mut near, mut far) = hub_flow(&handle, &fake, "10.8.1.5:22").await;
+            reload_alices_vpn(&file, &ids, serde_json::json!({"allow": ["10.0.0.0/8"]}));
+            assert!(ends(&mut near).await, "the hub flow stayed open");
+            assert!(ends(&mut far).await, "the owner's end stayed open");
+            let want = hub_closed("10.8.1.5:22");
+            assert!(logged(&lines, &want).await, "{:#?}", lines.lock().unwrap());
+            let all = lines.lock().unwrap().clone();
+            assert_eq!(all.iter().filter(|l| l.contains(&want)).count(), 1, "{all:#?}");
+        }
+
+        /// Crs-2hc2: a reload that narrows the `reach` rule closes only the hub flows now
+        /// outside it.
+        #[tokio::test]
+        async fn a_reload_that_narrows_the_reach_rule_closes_only_the_flows_outside_it() {
+            let (file, ids, fake, lines, handle, _stop) = alice_in_labs_offer("hub-narrow").await;
+            let (mut kept, _kept_far) = hub_flow(&handle, &fake, "10.8.1.5:22").await;
+            let (mut dropped, _dropped_far) = hub_flow(&handle, &fake, "10.8.2.5:22").await;
+            reload_alices_vpn(
+                &file,
+                &ids,
+                serde_json::json!({"allow": ["10.0.0.0/8"],
+                    "reach": [{"from": "lab", "to": "10.8.1.0/24"}]}),
+            );
+            assert!(ends(&mut dropped).await, "the narrowed hub flow stayed open");
+            assert!(
+                logged(&lines, &hub_closed("10.8.2.5:22")).await,
+                "{:#?}",
+                lines.lock().unwrap()
+            );
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert!(kept.write_all(b"still").await.is_ok());
+            let all = lines.lock().unwrap().clone();
+            assert!(
+                !all.iter().any(|l| l.contains("closed tcp flow to 10.8.1.5:22")),
+                "{all:#?}"
+            );
+        }
+
+        /// Crs-2hc2: a reload that adds a `deny` covering a hub flow closes it, and names the
+        /// rule.
+        #[tokio::test]
+        async fn a_reload_that_adds_a_deny_closes_the_hub_flow() {
+            let (file, ids, fake, lines, handle, _stop) = alice_in_labs_offer("hub-deny").await;
+            let (mut near, _far) = hub_flow(&handle, &fake, "10.8.1.5:22").await;
+            reload_alices_vpn(
+                &file,
+                &ids,
+                serde_json::json!({"allow": ["10.0.0.0/8"],
+                    "reach": [{"from": "lab", "to": "10.8.0.0/16"}],
+                    "deny": ["10.8.1.5/32"]}),
+            );
+            assert!(ends(&mut near).await, "the denied hub flow stayed open");
+            let want = format!("{}: deny[0]", hub_closed("10.8.1.5:22"));
+            assert!(logged(&lines, &want).await, "{:#?}", lines.lock().unwrap());
+        }
+
+        /// Crs-2hc2: a reload that still lets the `reach` rule admit a hub flow leaves it up,
+        /// even when it takes away the `allow` that covered the same prefix: hub flows are
+        /// judged by `reach`, never by `allow`.
+        #[tokio::test]
+        async fn a_reload_that_still_reaches_a_hub_flow_leaves_it_open() {
+            let (file, ids, fake, lines, handle, _stop) = alice_in_labs_offer("hub-keep").await;
+            let (mut near, mut far) = hub_flow(&handle, &fake, "10.8.1.5:22").await;
+            reload_alices_vpn(
+                &file,
+                &ids,
+                serde_json::json!({"allow": ["192.0.2.0/24"],
+                    "reach": [{"from": "lab", "to": "10.8.0.0/16"}]}),
+            );
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            near.write_all(b"still").await.unwrap();
+            let mut got = [0u8; 5];
+            far.read_exact(&mut got).await.unwrap();
+            assert_eq!(&got, b"still");
+            let all = lines.lock().unwrap().clone();
+            assert!(!all.iter().any(|l| l.contains("closed tcp flow")), "{all:#?}");
+        }
+
+        /// Crs-2hc2: ending the consumer's session ends its hub flows at the owner too, and a
+        /// reload after that closes (and logs) nothing.
+        #[tokio::test]
+        async fn ending_the_session_ends_its_hub_flows() {
+            let (file, ids, fake, lines, handle, stop) = alice_in_labs_offer("hub-end").await;
+            let (near, mut far) = hub_flow(&handle, &fake, "10.8.1.5:22").await;
+            drop(near);
+            handle
+                .disconnect(russh::Disconnect::ByApplication, "", "en")
+                .await
+                .unwrap();
+            drop((handle, stop));
+            assert!(ends(&mut far).await, "the owner's end outlived the session");
+            reload_alices_vpn(&file, &ids, serde_json::json!({"allow": ["10.0.0.0/8"]}));
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let all = lines.lock().unwrap().clone();
+            assert!(!all.iter().any(|l| l.contains("closed tcp flow")), "{all:#?}");
+        }
+
         /// §7: the same policy check as TCP flows, logged as a UDP flow.
         #[tokio::test]
         async fn a_udp_flow_outside_policy_is_refused() {
