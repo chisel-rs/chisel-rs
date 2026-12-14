@@ -120,9 +120,10 @@ changes; a change that does not load is logged and the previous limits stay.
 | `accept` | the forms of push the node takes: `bundle`, `release` or both; `["release"]` keeps every change inside the release history | both |
 | `max_release_days` | a release living longer, from `issued` to `not_after`, is refused (`limit`) | 7 |
 | `max_bundle_bytes` | the largest release part the node reads, 4096 to 67108864 | 1048576 |
+| `pull` | the node-side pull: `endpoint`, `fingerprint`, `every`, `fleet`, `identity` (see [Pull](#pull)) | none: the node never fetches |
 
-Unknown keys fail the load, as in the identities file; the keys of later steps (`pull`, `join_*`) are
-refused until a node acts on them.
+Unknown keys fail the load, as in the identities file; the keys of later steps (`join_*`) are refused
+until a node acts on them.
 
 ## Plan
 
@@ -259,6 +260,47 @@ for the operator like any other part (`{"pending": true, "release": 129, "hash":
 writing the view's hash to `accept`). The release accepted last is kept in the store as `release.json`,
 with the generation its view was put in force as: it speaks for the node only while that generation is
 current.
+
+## Pull
+
+Push stays the default. A node whose operator wants it may also **fetch** its document
+([decision 0015](decisions/0015-fleet-admin.md) §11): a node behind NAT needs no inbound path for it.
+The setting is `pull` in the node's own limits file, never pushable:
+
+```json
+{ "pull": { "endpoint": "admin.example.net:443",
+            "fingerprint": "SHA256:…",
+            "every": "5m",
+            "fleet": "home",
+            "identity": "fleet-admin" } }
+```
+
+| Key | Meaning |
+|---|---|
+| `endpoint` | the admin endpoint the node asks |
+| `fingerprint` | its pinned host key |
+| `every` | how often, `30s` to `24h`; default `5m` |
+| `fleet` | the fleet a pulled document must be for |
+| `identity` | the identity in the identities file whose `admin` grant a pulled document is checked under: its `signers`, `approvals` and scopes, as if it had pushed it. It needs the operator or owner role |
+
+The node pulls at once and then every `every`, asking for the newest document for its own id and saying
+what it has in force, so the endpoint can answer "nothing new". It reads no more than the largest
+document it takes (the larger of 1 MiB and `max_bundle_bytes`). What it gets is checked **like a pushed one**, single bundle or release part: signatures, `target`, the
+fleet above, `seq`, `prev` and `not_after` (or the release checks), scopes, ceilings, the freeze file,
+`local-approval`. The channel proves nothing about the content: a hostile endpoint can withhold a
+document or serve an old one (`stale`), never a forged one. A change that needs a confirm window is
+refused, since no session can confirm a pull, and a pulled bundle held for `local-approval` keeps that
+rule when the operator accepts it (the pull-side confirm window is decision 0021 §6's). The identity's
+grant is checked before each fetch and again before the apply. Each document's outcome is audited with
+`via: pull`, the `identity`, the `endpoint` and its `fingerprint`, and a refusal that repeats unchanged
+only once; nothing new, or an endpoint that cannot be reached, writes no audit entry (it is logged). The
+file is live: removing `pull` stops the fetches, and changing `every` re-times the next pull at once.
+
+**Not yet usable.** The fetch itself, the stores, mirrors and the `fleet-fetch@D` request it travels
+on, comes with [decision 0021](decisions/0021-fleet-config-distribution.md) §5's fleet stores
+(crs-rdqf.14). Until then a node has no way to fetch and refuses `pull`: its start stops, and a reload
+that adds it keeps the previous limits. The check and the trigger are in place, so the store only
+supplies the fetch.
 
 ## The node's last word
 
@@ -497,4 +539,5 @@ same grant and audit, on a session it accepts or dials: [decision 0017](decision
 §3.8 and the beads after it. The wire types, the grant, the limits and the planner already live in the
 shared core crate (`chisel_core::fleet`, the generation store included), so a client node will bound,
 plan and apply exactly as a server does, and check a release part with the same
-`chisel_core::fleet::release`.
+`chisel_core::fleet::release`. The pull's setting and its `Fetch` are in that crate too
+(`chisel_core::fleet::pull`), so a client node will pull as a server does once it serves admin.

@@ -52,7 +52,7 @@ pub fn safe_text(text: &str, max: usize) -> String {
 
 /// A character that drives the terminal or reorders or hides the text around it: general
 /// category Cc, Cf, Zl or Zp, from the Unicode tables the Go regexp port is generated from.
-fn hides_or_moves_text(c: char) -> bool {
+pub fn hides_or_moves_text(c: char) -> bool {
     c.is_control() || ["Cf", "Zl", "Zp"].iter().any(|cat| in_category(cat, c))
 }
 

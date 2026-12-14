@@ -15,6 +15,7 @@ use chisel_core::admin::{AdminGrant, Code, Refusal, Request, read_frame, write_f
 use chisel_core::fleet::bundle::{self, Applied, Bundle, Expect, Verified};
 use chisel_core::fleet::limits::Limits;
 use chisel_core::fleet::plan::{self as planner, Current, Plan};
+use chisel_core::fleet::pull::Fetch;
 use chisel_core::fleet::release::{self, Form};
 use chisel_core::fleet::store::Store;
 use chisel_core::log::Logger;
@@ -29,6 +30,7 @@ use chisel_core::watch::watch_file;
 
 mod apply;
 mod audit;
+mod pull;
 mod pushable;
 pub(crate) use pushable::{Pushable, identity_policy, pick};
 
@@ -51,6 +53,8 @@ pub(crate) struct Settings {
     pub store: String,
     /// `--admin-freeze-file`: while it exists, applies are refused.
     pub freeze: Option<String>,
+    /// How the node fetches under `pull` (0015 §11); `None`: it cannot, and `pull` is refused.
+    pub fetch: Option<Arc<dyn Fetch>>,
     pub log: Logger,
 }
 
@@ -71,6 +75,11 @@ pub(crate) struct Hub {
     store_path: String,
     /// `--admin-freeze-file`.
     freeze: Option<String>,
+    fetch: Option<Arc<dyn Fetch>>,
+    /// What the pull audited last of a refusal it meets again every interval: audited once.
+    pull_refused: Mutex<Option<String>>,
+    /// Told on every reload of the limits file, so the pull re-times at once.
+    limits_changed: tokio::sync::Notify,
     /// An apply, rollback or accept is running: one at a time (0015 §4).
     applying: AtomicBool,
     log: Logger,
@@ -94,7 +103,7 @@ struct Runtime {
 impl Hub {
     pub(crate) fn new(settings: Settings, ids: Arc<Identities>) -> Result<Hub, String> {
         let limits = match &settings.limits {
-            Some(path) => read_limits(path)?,
+            Some(path) => read_limits(path, settings.fetch.is_some())?,
             None => Limits::default(),
         };
         let (store, rolled_back) = Store::open(&settings.store)?;
@@ -119,6 +128,9 @@ impl Hub {
             store: Mutex::new(store),
             store_path: settings.store,
             freeze: settings.freeze,
+            fetch: settings.fetch,
+            pull_refused: Mutex::default(),
+            limits_changed: tokio::sync::Notify::new(),
             applying: AtomicBool::new(false),
             log: settings.log,
             #[cfg(test)]
@@ -141,7 +153,7 @@ impl Hub {
     }
 
     /// Why identity `name` may not administer this node now; its live grant otherwise.
-    fn grant_of(&self, name: &str) -> Result<AdminGrant, &'static str> {
+    pub(super) fn grant_of(&self, name: &str) -> Result<AdminGrant, &'static str> {
         let grant = self
             .ids
             .get(name)
@@ -175,8 +187,9 @@ impl Hub {
         let Some(path) = &self.limits_path else {
             return Ok(());
         };
-        let limits = read_limits(path)?;
+        let limits = read_limits(path, self.fetch.is_some())?;
         *self.limits.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(limits);
+        self.limits_changed.notify_one();
         Ok(())
     }
 
@@ -290,8 +303,8 @@ impl Hub {
     }
 
     /// Check `bundle` as an apply will: its signatures against `grant`'s signers, `need`
-    /// distinct ones, and whether it is for this node now, newer than the last generation and
-    /// built on the one in force. With `partial`, a bundle short of signers whose signatures
+    /// distinct ones, and whether it is for this node now (and for `fleet`, when the node
+    /// knows its fleet: a pull), newer than the last generation and built on the one in force. With `partial`, a bundle short of signers whose signatures
     /// all hold is verified with what it has, so a plan can show the diff and say how many more
     /// it needs.
     fn verify<'b>(
@@ -300,11 +313,12 @@ impl Hub {
         grant: &AdminGrant,
         need: u32,
         partial: bool,
+        fleet: Option<&str>,
     ) -> Result<Verified<'b>, Refusal> {
         let (high, hash) = self.chain()?;
         let expect = |approvals| Expect {
             node: &self.node,
-            fleet: None,
+            fleet,
             domain: &self.domain,
             signers: &grant.signers,
             approvals,
@@ -698,7 +712,7 @@ impl Context {
         }
         let bundle = Bundle::parse(document.as_bytes()).map_err(refusal)?;
         let need = limits.approvals_for(grant.approvals);
-        let verified = self.hub.verify(&bundle, &grant, need, true)?;
+        let verified = self.hub.verify(&bundle, &grant, need, true, None)?;
         let have = u32::try_from(verified.signers.len()).unwrap_or(u32::MAX);
         let desired = planner::merge_patch(
             &bundle.body.config,
@@ -730,13 +744,7 @@ impl Context {
             .hub
             .grant(Some(&self.peer.principal))
             .map_err(|why| Refusal::new(Code::Denied, why))?;
-        if !matches!(grant.role.as_deref(), Some("operator" | "owner")) {
-            return Err(Refusal::new(
-                Code::Denied,
-                format!("{op} needs the operator role"),
-            ));
-        }
-        Ok(grant)
+        writer(grant, op)
     }
 
     /// A token of the bucket `plan`, `apply` and `rollback` share (0015 §4).
@@ -790,6 +798,17 @@ impl Context {
     }
 }
 
+/// `grant`, if its role may `op`, a write: operator or owner.
+fn writer(grant: AdminGrant, op: &str) -> Result<AdminGrant, Refusal> {
+    if !matches!(grant.role.as_deref(), Some("operator" | "owner")) {
+        return Err(Refusal::new(
+            Code::Denied,
+            format!("{op} needs the operator role"),
+        ));
+    }
+    Ok(grant)
+}
+
 /// What the audit records of a bundle `plan` planned: its `seq`, `hash`, `signers` and the
 /// diff's paths, never a value or the bundle's text; the op adds its verdict.
 fn audited(seq: u64, hash: &str, signers: &[String], plan: &Plan) -> Value {
@@ -801,7 +820,7 @@ fn audited(seq: u64, hash: &str, signers: &[String], plan: &Plan) -> Value {
 /// larger of a bundle's cap and the node's `max_bundle_bytes` before it is read, and refused
 /// `denied` in a form the limits' `accept` leaves out.
 fn admit(document: &[u8], limits: &Limits) -> Result<Form, Refusal> {
-    let largest = limits.max_bundle_bytes.max(bundle::MAX_BYTES);
+    let largest = limits.largest_document();
     if document.len() > largest {
         let why = format!("a document over {largest} bytes");
         return Err(Refusal::new(Code::Limit, why));
@@ -838,11 +857,19 @@ fn refusal(error: bundle::Error) -> Refusal {
     Refusal::new(code, error.to_string())
 }
 
-/// Read the limits file at `path`.
-fn read_limits(path: &str) -> Result<Limits, String> {
+/// Read the limits file at `path`, on a node that can fetch or not: `pull` is refused on one
+/// that cannot, rather than taken and never acted on.
+fn read_limits(path: &str, can_fetch: bool) -> Result<Limits, String> {
     let text = std::fs::read_to_string(path)
         .map_err(|e| format!("Failed to read admin limits file: {path}, error: {e}"))?;
-    Limits::parse(&text).map_err(|e| format!("Invalid admin limits file: {path}: {e}"))
+    let limits =
+        Limits::parse(&text).map_err(|e| format!("Invalid admin limits file: {path}: {e}"))?;
+    if limits.pull.is_some() && !can_fetch {
+        return Err(format!(
+            "Invalid admin limits file: {path}: pull is set, but this node has no way to fetch yet"
+        ));
+    }
+    Ok(limits)
 }
 
 /// The operation a request names, made safe to log: the peer chooses it.

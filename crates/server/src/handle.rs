@@ -1135,10 +1135,11 @@ impl Server {
             let warnings = tokio::spawn(admin.clone().warn_hourly(self.log.clone()));
             let limits = tokio::spawn(admin.clone().watch_limits(self.log.clone()));
             let local = tokio::spawn(admin.clone().watch_local(self.log.clone()));
+            let pulls = tokio::spawn(admin.clone().pull_every());
             offer_tasks
                 .lock()
                 .unwrap()
-                .extend([warnings, limits, local]);
+                .extend([warnings, limits, local, pulls]);
         }
         if let Some(quic) = &quic {
             info!(self.log, "QUIC listening on udp://{}", quic.local_addr());
@@ -1544,6 +1545,8 @@ fn admin_hub(
             None => format!("{}.fleet.d", config.identities),
         },
         freeze: non_empty(&config.admin_freeze_file).map(str::to_owned),
+        // The fetch mechanism (stores, mirrors, `fleet-fetch@D`) is crs-rdqf.14's.
+        fetch: None,
         log: log.clone(),
     };
     crate::admin::Hub::new(settings, identities.clone())

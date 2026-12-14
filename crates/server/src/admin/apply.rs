@@ -57,6 +57,34 @@ impl Prepared {
     }
 }
 
+/// The confirm window an apply may get.
+#[derive(Clone, Copy)]
+pub(super) enum Window {
+    /// What the push asked for, raised to the floor of an apply that may cut the admin off.
+    Asked(Option<u64>),
+    /// None: a pull has no session to confirm from (the pull-side confirm is decision 0021
+    /// §6's), so an apply that would need one is refused.
+    Never,
+}
+
+impl Window {
+    /// The window the sender asked for, if it could ask.
+    fn asked(self) -> Option<u64> {
+        match self {
+            Window::Asked(secs) => secs,
+            Window::Never => None,
+        }
+    }
+
+    /// A held bundle's window at its accept: a pull's stays without one.
+    fn held(pending: &Pending) -> Window {
+        match pending.pull_fleet {
+            Some(_) => Window::Never,
+            None => Window::Asked(Some(pending.confirm_secs)),
+        }
+    }
+}
+
 /// What a verified document asks of the node.
 enum Outcome {
     Apply(Box<Prepared>),
@@ -160,15 +188,21 @@ impl Hub {
     }
 
     /// 0015 §8 steps 1 to 3 short of writing: `document`, sent by `login` holding `grant`, in a
-    /// form the node takes, verified with every approval it needs, planned whole, and its result
-    /// loadable.
-    fn prepare(&self, document: &str, grant: &AdminGrant, login: &str) -> Result<Outcome, Refusal> {
+    /// form the node takes, verified with every approval it needs (and for `fleet`, if the node
+    /// knows it), planned whole, and its result loadable.
+    fn prepare(
+        &self,
+        document: &str,
+        grant: &AdminGrant,
+        login: &str,
+        fleet: Option<&str>,
+    ) -> Result<Outcome, Refusal> {
         let limits = self.limits();
         match admit(document.as_bytes(), &limits)? {
             Form::Bundle => self
-                .prepare_bundle(document, grant, login, &limits)
+                .prepare_bundle(document, grant, login, fleet, &limits)
                 .map(|prepared| Outcome::Apply(Box::new(prepared))),
-            Form::Release => self.prepare_release(document, grant, login, &limits),
+            Form::Release => self.prepare_release(document, grant, login, fleet, &limits),
         }
     }
 
@@ -177,11 +211,12 @@ impl Hub {
         document: &str,
         grant: &AdminGrant,
         login: &str,
+        fleet: Option<&str>,
         limits: &Limits,
     ) -> Result<Prepared, Refusal> {
         let bundle = Bundle::parse(document.as_bytes()).map_err(refusal)?;
         let need = limits.approvals_for(grant.approvals);
-        let verified = self.verify(&bundle, grant, need, false)?;
+        let verified = self.verify(&bundle, grant, need, false, fleet)?;
         let desired = planner::merge_patch(
             &bundle.body.config,
             verified.node_override.unwrap_or(&Value::Null),
@@ -211,6 +246,7 @@ impl Hub {
         document: &str,
         grant: &AdminGrant,
         login: &str,
+        fleet: Option<&str>,
         limits: &Limits,
     ) -> Result<Outcome, Refusal> {
         let part = Part::parse(document.as_bytes(), limits.max_bundle_bytes).map_err(refusal)?;
@@ -226,6 +262,12 @@ impl Hub {
             now: jiff::Timestamp::now(),
         };
         let verified = part.verify(&expect).map_err(refusal)?;
+        if fleet.is_some_and(|fleet| fleet != part.header.fleet) {
+            return Err(Refusal::new(
+                Code::Invalid,
+                "the release is for another fleet than the node's",
+            ));
+        }
         let record = |view: String, generation| store::Release {
             fleet: part.header.fleet.clone(),
             release: verified.release,
@@ -523,7 +565,10 @@ impl Hub {
             .grant_of(&pending.by)
             .map_err(|why| Refusal::new(Code::Denied, why))?;
         let _applying = self.begin()?;
-        let prepared = match self.prepare(&pending.bundle, &grant, &pending.by)? {
+        // A held pull keeps the pull's rules: the release must be for its fleet, and there is
+        // no session to confirm from.
+        let fleet = pending.pull_fleet.as_deref();
+        let prepared = match self.prepare(&pending.bundle, &grant, &pending.by, fleet)? {
             Outcome::Apply(prepared) => *prepared,
             Outcome::Current {
                 verdict,
@@ -535,8 +580,11 @@ impl Hub {
                 return Ok(current_fields(&record, signers, verdict));
             }
         };
+        let window = Window::held(&pending);
+        refuse_unconfirmable(window, &prepared)?;
         let (mut audited, _) = prepared.named();
-        let confirm_secs = confirm_secs(Some(pending.confirm_secs), prepared.plan.confirm)?;
+        let asked = window.asked();
+        let confirm_secs = confirm_secs(asked, prepared.plan.confirm)?;
         let generation = &prepared.generation;
         self.commit_part(generation, confirm_secs, prepared.release.as_ref())?;
         self.store().forget_pending().map_err(store_refusal)?;
@@ -566,38 +614,41 @@ impl Hub {
     }
 }
 
-impl Context {
-    /// `apply` (0015 §8): put a verified bundle in force as a new generation, or hold it for
-    /// the local operator under `apply: "local-approval"`.
-    pub(super) fn apply(
+impl Hub {
+    /// 0015 §8: put `document`, from `login` under `grant`, in force as a new generation, or
+    /// hold it for the local operator under `apply: "local-approval"`; a push and a pull alike.
+    /// `fleet` is the fleet the node knows it is in, if it does; `detail` what the audit
+    /// records.
+    pub(super) fn apply_document(
         self: &Arc<Self>,
-        request: &Request,
+        document: &str,
+        grant: &AdminGrant,
+        login: &str,
+        fleet: Option<&str>,
+        window: Window,
         detail: &mut Option<Value>,
     ) -> Result<Value, Refusal> {
-        let grant = self.operator("apply")?;
-        let document = request
-            .bundle
-            .as_deref()
-            .ok_or_else(|| Refusal::new(Code::Invalid, "apply needs a bundle"))?;
-        self.take_write()?;
-        let hub = &self.hub;
-        let _applying = hub.begin()?;
-        let login = &self.peer.principal.name;
-        let local = hub.limits().apply == Apply::LocalApproval;
+        let _applying = self.begin()?;
+        let local = self.limits().apply == Apply::LocalApproval;
+        let asked = window.asked();
         // Keep `document` for the local operator as the generation `seq` named `hash`.
         let hold = |seq, hash: &str| {
             let pending = Pending {
                 seq,
                 hash: hash.to_owned(),
-                by: login.clone(),
+                by: login.to_owned(),
                 bundle: document.to_owned(),
-                confirm_secs: confirm_secs(request.confirm_secs, false)?,
+                confirm_secs: confirm_secs(asked, false)?,
+                pull_fleet: match window {
+                    Window::Never => fleet.map(str::to_owned),
+                    Window::Asked(_) => None,
+                },
             };
-            hub.store().hold(&pending).map_err(store_refusal)?;
-            hub.emit("pending", json!({"seq": seq, "hash": hash}));
+            self.store().hold(&pending).map_err(store_refusal)?;
+            self.emit("pending", json!({"seq": seq, "hash": hash}));
             Ok::<_, Refusal>(())
         };
-        let prepared = match hub.prepare(document, &grant, login)? {
+        let prepared = match self.prepare(document, grant, login, fleet)? {
             Outcome::Apply(prepared) => *prepared,
             // An unchanged release moves the node's release floor: under local approval the
             // operator says so first, as for any other part.
@@ -617,11 +668,12 @@ impl Context {
                 record,
                 signers,
             } => {
-                hub.store().set_release(&record).map_err(store_refusal)?;
+                self.store().set_release(&record).map_err(store_refusal)?;
                 *detail = Some(current_fields(&record, signers, verdict));
                 return Ok(json!({"release": record.release, "current": true}));
             }
         };
+        refuse_unconfirmable(window, &prepared)?;
         let (mut audited, named) = prepared.named();
         let Prepared {
             generation,
@@ -637,8 +689,8 @@ impl Context {
             answer["pending"] = true.into();
             return Ok(answer);
         }
-        let confirm_secs = confirm_secs(request.confirm_secs, plan.confirm)?;
-        hub.commit_part(&generation, confirm_secs, release.as_ref())?;
+        let confirm_secs = confirm_secs(asked, plan.confirm)?;
+        self.commit_part(&generation, confirm_secs, release.as_ref())?;
         audited["verdict"] = "applied".into();
         audited["generation"] = seq.into();
         *detail = Some(audited);
@@ -646,6 +698,27 @@ impl Context {
         answer["generation"] = seq.into();
         answer["confirm_secs"] = confirm_secs.into();
         Ok(applied(&plan, answer))
+    }
+}
+
+impl Context {
+    /// `apply` (0015 §8): put a verified bundle in force as a new generation, or hold it for
+    /// the local operator under `apply: "local-approval"`.
+    pub(super) fn apply(
+        self: &Arc<Self>,
+        request: &Request,
+        detail: &mut Option<Value>,
+    ) -> Result<Value, Refusal> {
+        let grant = self.operator("apply")?;
+        let document = request
+            .bundle
+            .as_deref()
+            .ok_or_else(|| Refusal::new(Code::Invalid, "apply needs a bundle"))?;
+        self.take_write()?;
+        let login = &self.peer.principal.name;
+        let window = Window::Asked(request.confirm_secs);
+        self.hub
+            .apply_document(document, &grant, login, None, window, detail)
     }
 
     /// `confirm` (0015 §8 step 5): keep the generation waiting for one, on a session of the
@@ -755,6 +828,17 @@ fn applied(plan: &Plan, mut fields: Value) -> Value {
 
 /// The confirm window an apply gets: what the request asks, and at least
 /// [`MIN_CUTTING_CONFIRM_SECS`] when the push may cut the admin off.
+/// A pull has no session to confirm from: an apply that may cut the admin off is refused.
+fn refuse_unconfirmable(window: Window, prepared: &Prepared) -> Result<(), Refusal> {
+    if matches!(window, Window::Never) && prepared.plan.confirm {
+        return Err(Refusal::new(
+            Code::Denied,
+            "the change may cut the admin off and needs a confirm, which a pull cannot give",
+        ));
+    }
+    Ok(())
+}
+
 pub(super) fn confirm_secs(asked: Option<u64>, cutting: bool) -> Result<u64, Refusal> {
     let asked = asked.unwrap_or(0);
     if asked > MAX_CONFIRM_SECS {
