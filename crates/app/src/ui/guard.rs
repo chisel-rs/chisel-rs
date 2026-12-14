@@ -176,12 +176,10 @@ fn credentials(headers: &HeaderMap, upgrade: bool) -> Vec<&str> {
         (Some(_), Some(_)) => presented.push(""),
     }
     if upgrade {
-        let offered: Vec<&str> = headers
-            .get_all(SEC_WEBSOCKET_PROTOCOL)
-            .iter()
-            // An unreadable value is presented as an empty credential, a guess.
-            .flat_map(|v| v.to_str().unwrap_or(CREDENTIAL_PROTOCOL).split(','))
-            .filter_map(|p| p.trim().strip_prefix(CREDENTIAL_PROTOCOL))
+        // An unreadable list is presented as an empty credential, a guess.
+        let offered: Vec<&str> = protocols(headers)
+            .map(|p| p.unwrap_or(CREDENTIAL_PROTOCOL))
+            .filter_map(|p| p.strip_prefix(CREDENTIAL_PROTOCOL))
             .collect();
         match offered[..] {
             [] => {}
@@ -194,10 +192,17 @@ fn credentials(headers: &HeaderMap, upgrade: bool) -> Vec<&str> {
 
 /// Whether the upgrade offers [`PROTOCOL`], so the answer may choose it.
 pub(crate) fn offers_protocol(headers: &HeaderMap) -> bool {
+    protocols(headers).any(|p| p == Some(PROTOCOL))
+}
+
+/// The subprotocols an upgrade offers, trimmed, over all its `Sec-WebSocket-Protocol` lines;
+/// `None` for a line that is not text.
+fn protocols(headers: &HeaderMap) -> impl Iterator<Item = Option<&str>> {
     headers
         .get_all(SEC_WEBSOCKET_PROTOCOL)
         .iter()
-        .filter_map(|v| v.to_str().ok())
-        .flat_map(|v| v.split(','))
-        .any(|p| p.trim() == PROTOCOL)
+        .flat_map(|line| match line.to_str() {
+            Ok(text) => text.split(',').map(|p| Some(p.trim())).collect::<Vec<_>>(),
+            Err(_) => vec![None],
+        })
 }
