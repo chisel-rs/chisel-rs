@@ -33,13 +33,16 @@ use crate::env;
 use crate::handshake::{channel_allowed, check_config, version_mismatch};
 use crate::http::{Backend, Head, RequestLog, Route, not_found, reject, serve_plain};
 use crate::identities::{CertLookup, CertPrincipal, Identities, Principal, VpnGrant};
+use crate::lanes::Lanes;
 use crate::log::{debug, info};
 use crate::offer_flows::{Flow as HubFlow, FlowError, Origin as HubOrigin};
 use crate::reverse::bind_reverse;
 use crate::users::Users;
-use crate::vpn::{Egress, LaneSlot, LivePolicy, serve_packets, serve_udp_flow};
+use crate::vpn::{Egress, LivePolicy, serve_packets, serve_udp_flow};
 use chisel_tunnel::Prefixed;
+use chisel_tunnel::flow_lanes::{Framing, Laned};
 use chisel_tunnel::listen::can_listen;
+use chisel_tunnel::quic_flows::Lane;
 use chisel_tunnel::stats::{ConnCount, Traffic, counted_pipe};
 use chisel_tunnel::udp::Limits;
 
@@ -566,7 +569,7 @@ where
             vpn_mtu: None,
             l3: Default::default(),
             packets_open: false,
-            packets_lane: LaneSlot::default(),
+            lanes: Lanes::default(),
             udp_flows: Arc::default(),
             live_flows: Default::default(),
             offering: None,
@@ -759,8 +762,9 @@ struct ChiselHandler {
     l3: crate::l3::Owned,
     /// Whether this session's one packet channel was opened (§2.2).
     packets_open: bool,
-    /// Where that channel takes a QUIC datagram lane (0018 §7).
-    packets_lane: LaneSlot,
+    /// Where that channel and the session's datagram flows take their QUIC datagram lanes
+    /// (0018 §7).
+    lanes: Lanes,
     /// This session's open `vpn-udp@D` flows, capped by `CHISEL_UDP_MAX_CONNS` (§4).
     udp_flows: Arc<AtomicUsize>,
     /// The established VPN flows, closed when a reload stops allowing them.
@@ -1342,7 +1346,7 @@ impl ChiselHandler {
             user: self.user.clone(),
             conns: self.conns.clone(),
             l3: self.l3.0.clone(),
-            packets_lane: self.packets_lane.clone(),
+            lanes: self.lanes.clone(),
         };
         let serve: crate::quic::Serve = Arc::new(move |incoming| {
             tokio::spawn(serve_quic_stream(exit.clone(), incoming));
@@ -1606,7 +1610,7 @@ impl ChiselHandler {
         self.packets_open = true;
         // The slot opens before the channel is confirmed, so a lane asked for at once is
         // taken (a refusal is final for the client).
-        let lanes = self.packets_lane.open();
+        let lanes = self.lanes.open(vpn::PACKETS.into());
         reply.accept().await;
         let pipe = egress(&principal);
         let policy =
@@ -1833,6 +1837,18 @@ impl ChiselHandler {
         }
     }
 
+    /// Opens the lane slot of a datagram flow the client opened as `channel` (0018 §7): it
+    /// opens before the channel is confirmed, so a lane asked for at once is taken.
+    fn open_flow_lanes(&self, channel: &Channel<Msg>) -> tokio::sync::mpsc::Receiver<Lane> {
+        match channel.peer_id() {
+            Some(number) => self
+                .lanes
+                .open(chisel_tunnel::flow_lanes::lane_name(number)),
+            // Not a channel the client opened: no lane can name it.
+            None => tokio::sync::mpsc::channel(1).1,
+        }
+    }
+
     /// `vpn-udp@D` (0007 §2.3, §4, §5): after setup, a socket connected to a destination
     /// the identity's live policy allows, carrying the channel's datagrams; at most
     /// `CHISEL_UDP_MAX_CONNS` flows per session.
@@ -1880,10 +1896,12 @@ impl ChiselHandler {
             "session#{id}: vpn: udp flow to {dst} for {}",
             self.who()
         );
+        let lanes = self.open_flow_lanes(&channel);
         reply.accept().await;
-        let stream = admission
-            .register(Proto::Udp, dst, None, channel.into_stream())
-            .await;
+        // The lanes are inside the admission's hold, so a reload that closes the flow closes
+        // them too.
+        let stream = Laned::new(channel.into_stream(), Framing::U16, lanes);
+        let stream = admission.register(Proto::Udp, dst, None, stream).await;
         self.spawn(async move {
             let counts = serve_udp_flow(stream, socket, limits).await;
             flows.fetch_sub(1, Ordering::SeqCst);
@@ -2879,25 +2897,34 @@ impl Handler for ChiselHandler {
             }
         };
         match exit {
-            Exit::Socks { udp } => {
+            Exit::Socks { udp: true } => {
+                // The exit writes the ready marker before any frame (`socks_udp::READY`).
+                let ready = chisel_tunnel::socks_udp::READY.len();
+                let lanes = self.open_flow_lanes(&channel);
                 reply.accept().await;
                 let limits = chisel_tunnel::socks_udp_limits();
                 self.spawn(async move {
-                    let stream = channel.into_stream();
-                    let _ = if udp {
-                        chisel_tunnel::serve_socks_udp(stream, limits).await
-                    } else {
-                        chisel_tunnel::serve_socks(stream).await
-                    };
+                    let stream = Laned::new(channel.into_stream(), Framing::U32, lanes)
+                        .with_preambles(0, ready);
+                    let _ = chisel_tunnel::serve_socks_udp(stream, limits).await;
+                });
+                return Ok(());
+            }
+            Exit::Socks { udp: false } => {
+                reply.accept().await;
+                self.spawn(async move {
+                    let _ = chisel_tunnel::serve_socks(channel.into_stream()).await;
                 });
                 return Ok(());
             }
             Exit::Udp(addr) => {
                 // No dial: the target is a datagram endpoint, reached per flow.
+                let lanes = self.open_flow_lanes(&channel);
                 reply.accept().await;
                 let limits = self.options.udp;
                 self.spawn(async move {
-                    let _ = chisel_tunnel::udp::handle(channel.into_stream(), &addr, limits).await;
+                    let stream = Laned::new(channel.into_stream(), Framing::Gob, lanes);
+                    let _ = chisel_tunnel::udp::handle(stream, &addr, limits).await;
                 });
                 return Ok(());
             }
@@ -3047,8 +3074,8 @@ async fn serve_quic_stream(exit: QuicExit, incoming: chisel_tunnel::quic::Incomi
 /// A packet lane a session asks for: the L3 lane, once, for a session that was granted the
 /// mode (decision 0019 §2), or the packet channel's datagram lane (0018 §7).
 async fn serve_lane(exit: QuicExit, incoming: chisel_tunnel::quic::Incoming, lane: &str) {
-    if lane == vpn::PACKETS {
-        return serve_packets_lane(exit, incoming).await;
+    if lane == vpn::PACKETS || chisel_tunnel::flow_lanes::channel_of(lane).is_some() {
+        return serve_slot_lane(exit, incoming, lane).await;
     }
     let (options, id) = (&exit.options, exit.id);
     let claim = (lane == l3::LANE).then(|| exit.l3.take()).flatten();
@@ -3068,20 +3095,29 @@ async fn serve_lane(exit: QuicExit, incoming: chisel_tunnel::quic::Incoming, lan
     hub.serve(lane, claim, policy, &options.log, &prefix).await;
 }
 
-/// The packet channel's datagram lane (0018 §7), for a session whose channel is served: its
-/// packets are judged there, by the channel's policy.
-async fn serve_packets_lane(exit: QuicExit, incoming: chisel_tunnel::quic::Incoming) {
-    let Some(to_channel) = exit.packets_lane.sender() else {
+/// A datagram lane of a channel the session has open (0018 §7): the packet channel's, or a
+/// datagram flow's. It goes to the channel's slot, whose policy judges what it carries as it
+/// does the channel's; without one, the lane is refused.
+async fn serve_slot_lane(exit: QuicExit, incoming: chisel_tunnel::quic::Incoming, lane: &str) {
+    let Some(to_channel) = exit.lanes.sender(lane) else {
         return incoming.refuse("no such lane for this session").await;
     };
-    let Ok(lane) = incoming.accept_lane().await else {
+    let Ok(accepted) = incoming.accept_lane().await else {
         return;
     };
-    if to_channel.send(lane).await.is_ok() {
-        debug!(
-            exit.options.log,
-            "session#{}: vpn: packet channel: QUIC datagram lane added", exit.id
-        );
+    if to_channel.send(accepted).await.is_ok() {
+        let id = exit.id;
+        if lane == vpn::PACKETS {
+            debug!(
+                exit.options.log,
+                "session#{id}: vpn: packet channel: QUIC datagram lane added"
+            );
+        } else {
+            debug!(
+                exit.options.log,
+                "session#{id}: QUIC datagram lane added to {lane}"
+            );
+        }
     }
 }
 
@@ -3096,8 +3132,8 @@ struct QuicExit {
     user: Option<User>,
     conns: Arc<ConnCount>,
     l3: crate::l3::SessionL3,
-    /// Where the packet channel takes its datagram lane (0018 §7).
-    packets_lane: LaneSlot,
+    /// Where the packet channel and the datagram flows take their lanes (0018 §7).
+    lanes: Lanes,
 }
 
 #[cfg(test)]
