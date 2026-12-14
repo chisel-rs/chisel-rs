@@ -698,8 +698,10 @@ differs:
   key with the principal `<fleet>/<node>`; the accepting server holds a host certificate with the
   principal `<fleet>`; an admin logs in to a CA-joined node with a **user** certificate for an Ed25519
   key with the principal `<fleet>`. A certificate is checked for the exact CA, the type, the principal
-  (exactly, one per fleet), no critical option, and its window: at most 31 days long, with 60 s of
-  skew for one not yet valid. Over SSH, russh checks the window itself without skew.
+  (exactly, one per fleet), no critical option, a non-zero serial (a KRL revokes nothing by serial 0,
+  which `ssh-keygen -s` issues by default), and its window: at most 31 days long, with 60 s of skew for
+  one not yet valid. Over SSH, russh checks the window itself without skew, so certificates are issued
+  with a backdated start (`-V -5m:+Nd`) rather than a skew patch (the review of PR 467).
 - **The accepting server** takes certificates under `--fleet-join-credentials cert`, with
   `--fleet-join-ca` (the CA's public key) and `--fleet-join-host-cert` (its own certificate, sent in the
   answer as `cert`), and optionally `--fleet-krl`. The node signs in as `chisel-join` by its host
@@ -716,7 +718,12 @@ differs:
   join, so it cannot apply a bundle until one is configured (follow-on). The raw CA key cannot sign in.
 - **Revocation** is by expiry or a KRL (`ssh-keygen -k`, format version 1, at most 1 MiB). A signed KRL
   is refused, as is anything malformed; the file is read at every check, and an unreadable one refuses
-  every certificate.
+  every certificate. `--fleet-krl` serves both sides: on the accepting server it refuses node
+  certificates, and on a joined node (with `--fleet-join`) it refuses admin login certificates, each
+  refusal audited, so a leaked admin certificate is revoked on the node rather than by dropping the
+  grant (§14.6, §17).
+- **A certificate admin session ends with its certificate**: its live grant ends no later than the
+  certificate's `valid_before`, so an open admin channel closes then and no new one is admitted.
 - **The CA is an Ed25519 key** (or `sk-ssh-ed25519`).
 - **Server-role nodes only**, as in §14.9: client admin hosting is crs-099z.
 

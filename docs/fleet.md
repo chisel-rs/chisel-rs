@@ -388,12 +388,16 @@ revocation is by expiry or a KRL. The CA is an Ed25519 key and is never the bund
 ```bash
 # The CA, then a certificate for each node's host key, and one for the accepting node:
 ssh-keygen -t ed25519 -f fleet_ca
-ssh-keygen -s fleet_ca -h -I edge-1 -n home/edge-1 -V +7d edge-1_host_key.pub
-ssh-keygen -s fleet_ca -h -I hub -n home -V +30d hub_host_key.pub
+ssh-keygen -s fleet_ca -h -I edge-1 -z 1001 -n home/edge-1 -V -5m:+7d edge-1_host_key.pub
+ssh-keygen -s fleet_ca -h -I hub -z 1002 -n home -V -5m:+30d hub_host_key.pub
 ```
 
 A certificate is checked for the exact CA, the type (host), the principal (`<fleet>/<node>` exactly),
-no critical options, and its window: at most 31 days, with 60 seconds of skew for one not yet valid.
+no critical options, a serial, and its window: at most 31 days. **Give every certificate its own
+serial with `-z`**: `ssh-keygen -s` issues serial 0 unless told otherwise, a KRL cannot revoke a
+certificate by serial 0, and so a fleet refuses one ("issue it with -z <serial>"). **Start the window
+a few minutes back** (`-V -5m:+7d`): the SSH sign-in checks the window with no clock skew, so a
+certificate issued "from now" is refused by a peer whose clock is a little behind.
 
 **The accepting node** adds the CA, its own host certificate and, optionally, a KRL:
 
@@ -407,7 +411,7 @@ chisel server --extended --extension-domain fleet.example \
 |---|---|
 | `--fleet-join-ca <file>` | the fleet CA's public key; node certificates from any other CA are refused |
 | `--fleet-join-host-cert <file>` | this node's host certificate for `<fleet>`, sent to enrolling nodes so they can verify it |
-| `--fleet-krl <file>` | an OpenSSH KRL (`ssh-keygen -k`); read at every check; an unreadable one refuses every certificate |
+| `--fleet-krl <file>` | an OpenSSH KRL (`ssh-keygen -k -f fleet.krl -s fleet_ca.pub -z <version> revoked.txt`, unsigned); read at every check; an unreadable one refuses every certificate |
 
 Certificate joins share the token joins' rate limit, source ranges, `--fleet-max-nodes`,
 `--fleet-join-confirm` and audit (`credential: cert` and the certificate's serial, key id and CA). The
@@ -431,8 +435,15 @@ The node checks its own certificate first, signs in with its host key, and trust
 the accepting node's host certificate is from the same CA and certifies the host key it reached. The
 grant is bounded exactly as a token's, by `join_role`, `join_scopes`, `join_max_days` and
 `--admin-max-grant`, and restarts the same way. It has **no bundle signer**: the admin logs in with a
-user certificate from the CA for the principal `<fleet>` (`ssh-keygen -s fleet_ca -I admin -n home
-admin_ed25519.pub`), but a bundle signed by the CA is refused.
+user certificate from the CA for the principal `<fleet>` (`ssh-keygen -s fleet_ca -I admin -z 2001
+-n home -V -5m:+1d admin_ed25519.pub`), but a bundle signed by the CA is refused. The admin's
+session ends when its certificate does: an open admin channel closes at `valid_before`.
+
+**Revoking an admin certificate.** A joined node takes its own `--fleet-krl <file>` (with
+`--fleet-join`), read at every certificate login: a leaked admin certificate listed there is refused
+at once, and a KRL the node cannot read refuses every certificate login. Each refused login is in the
+node's admin audit (`op: login`, `credential: cert`, the certificate's id and the reason). Distribute
+the same KRL to the accepting node and to every node.
 
 **Not yet:** pinning a joined node into the admin's fleet file, `chisel admin remove`, `chisel admin`
 signing in by certificate, the fleet-file keys for the CA settings, and a client node joining (it does
