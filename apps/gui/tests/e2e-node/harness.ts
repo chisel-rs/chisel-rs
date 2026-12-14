@@ -1,34 +1,32 @@
-// The listeners the node UI's end-to-end suite drives (crs-jnep.5): two real
-// `chisel_app::ui::Listener`s, started by the `ui-harness` example of chisel-rs-app with the node
-// build (`npm run build:node`) embedded, one with full access and one read-only. Each writes its
-// launch URL, which holds its token, to a file only this user can read; the suite reads it there,
-// as a user would copy it from the terminal.
-import { readFileSync } from "node:fs";
-import { resolve } from "node:path";
+// The node UIs the end-to-end suite drives (crs-jnep.5): two real `chisel-ui`s, the binary
+// `chisel ui` runs, with the node build (`npm run build:node`) embedded, one with full access and
+// one read-only. The suite owns them: `global-setup.ts` starts each on a free loopback port with a
+// fresh directory of its own, reads the launch URL it prints, as a user copies it from the
+// terminal, and stops exactly those processes when the suite ends. The URLs reach the tests in
+// their environment, and nowhere on disk.
 
 export interface Harness {
   name: string;
-  port: number;
   readOnly: boolean;
-  /** Where the harness writes its launch URL. */
-  launchFile: string;
+  /** The environment variable its launch URL reaches the tests in. */
+  env: string;
 }
 
-const DIR = resolve(import.meta.dirname, "../../.node-ui");
-
-export const FULL: Harness = { name: "full", port: 4174, readOnly: false, launchFile: resolve(DIR, "full.url") };
-export const READ_ONLY: Harness = { name: "read-only", port: 4175, readOnly: true, launchFile: resolve(DIR, "read-only.url") };
+export const FULL: Harness = { name: "full", readOnly: false, env: "CHISEL_UI_E2E_FULL" };
+export const READ_ONLY: Harness = { name: "read-only", readOnly: true, env: "CHISEL_UI_E2E_READ_ONLY" };
 
 export const HARNESSES = [FULL, READ_ONLY];
 
-/** The origin a harness serves. */
-export function origin(harness: Harness): string {
-  return `http://127.0.0.1:${harness.port}`;
-}
-
 /** A harness's launch URL, `http://127.0.0.1:<port>/#token=…`. */
 export function launchUrl(harness: Harness): string {
-  return readFileSync(harness.launchFile, "utf8").trim();
+  const url = process.env[harness.env];
+  if (!url) throw new Error(`no launch URL for ${harness.name}: run the suite with its global setup`);
+  return url;
+}
+
+/** The origin a harness serves. */
+export function origin(harness: Harness): string {
+  return new URL(launchUrl(harness)).origin;
 }
 
 /** The token in a launch URL. */

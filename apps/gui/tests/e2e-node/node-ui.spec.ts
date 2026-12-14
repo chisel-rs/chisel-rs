@@ -1,5 +1,5 @@
 // The node UI end to end (crs-jnep.5, crs-jge6; decision 0010 sections 5 and 11): the node build
-// served by a real chisel_app::ui::Listener, opened from its launch URL in a browser. The token
+// served by the real chisel-ui (what `chisel ui` runs), opened from its launch URL in a browser. The token
 // leaves the address bar and never travels in a URL or a Referer; the page's own strict policy
 // holds with nothing blocked; the page's origin reaches the API with its credential and nothing
 // else does; a reload keeps working; a page that was not launched calls nothing; read-only

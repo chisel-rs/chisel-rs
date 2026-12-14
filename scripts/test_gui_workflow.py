@@ -47,7 +47,7 @@ class GuiWorkflow(unittest.TestCase):
             self.assertIn(f"run: {step}\n", gui, step)
 
     def test_the_node_ui_suite_runs_against_a_real_listener(self):
-        # The node build, embedded in the ui-harness example and served by chisel_app::ui's
+        # The node build, embedded in the real chisel-ui and served by chisel_app::ui's
         # Listener (crs-jnep.5, crs-jge6): it needs a Rust toolchain, and runs after both builds.
         gui = job(self.text, "gui")
         self.assertIn("rustup toolchain install stable --profile minimal --no-self-update", gui)

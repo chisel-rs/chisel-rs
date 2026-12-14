@@ -354,9 +354,9 @@ jobs:
       - run: npx playwright install --with-deps chromium
       # axe-core on the catalogue in every theme and density, keyboard reach, reduced motion.
       - run: npm run test:e2e
-      # The node UI end to end (crs-jnep.5): the node build embedded in chisel-rs-app's
-      # ui-harness and served by its real loopback Listener, full and read-only; axe-core, the
-      # launch credential, the strict policy and the shell's tasks by pointer and keyboard.
+      # The node UI end to end (crs-jnep.5): the node build embedded in the real chisel-ui,
+      # served on loopback, full and read-only; axe-core, the launch credential, the strict
+      # policy and the shell's tasks by pointer and keyboard.
       - run: rustup toolchain install stable --profile minimal --no-self-update && rustup default stable
       - run: npm run test:e2e:node
       # chisel-ui (crs-jnep.5) with its frontend embedded: the launch URL printed once, the token

@@ -4,4 +4,3 @@ dist-node/
 test-results/
 playwright-report/
 test-results-node/
-.node-ui/

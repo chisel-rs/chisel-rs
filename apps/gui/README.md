@@ -24,17 +24,17 @@ npm test             # unit tests: tokens, contrast, lint, strings, components, 
 npm run build        # static files in dist/: the control plane's page
 npm run build:node   # the shell alone in dist-node/, for a node's own UI (chisel ui)
 npm run test:e2e     # Playwright on the build: axe-core, keyboard, motion, text size, reflow
-npm run test:e2e:node # the node build through a real loopback listener (needs cargo)
+npm run test:e2e:node # the node build in the real chisel-ui, on loopback (needs cargo)
 npm run tokens       # rewrite src/lib/styles/tokens.css after changing src/lib/tokens
 ```
 
 `test:e2e` needs Chromium (`npx playwright install chromium`) and a build first.
 
-`test:e2e:node` needs `build:node` first, and a Rust toolchain: it starts two real `chisel_app::ui` listeners (full and
-read-only) with `cargo run --example ui-harness`, the node build embedded through `CHISEL_UI_DIST`, and reads their launch
-URLs from `.node-ui/`. Set `CHISEL_UI_HARNESS` to a harness built already (built with `CHISEL_UI_DIST`) to skip cargo; a
-harness already listening on ports 4174 and 4175 is reused outside CI. The node page's own Content Security Policy is
-`src/app/csp.ts`.
+`test:e2e:node` needs `build:node` first, and a Rust toolchain: its global setup builds `chisel-ui`, the binary
+`chisel ui` runs, with `cargo build --bin chisel-ui` and the node build embedded through `CHISEL_UI_DIST`, starts two
+(full and read-only) on free loopback ports, each in a fresh temporary directory, reads the launch URL each prints, and
+stops exactly those two when the suite ends. Set `CHISEL_UI_BIN` to a `chisel-ui` built already (with `CHISEL_UI_DIST`)
+to skip cargo. The node page's own Content Security Policy is `src/app/csp.ts`.
 
 ## Layout
 

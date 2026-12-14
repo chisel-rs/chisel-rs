@@ -82,10 +82,6 @@ required-features = ["ui"]
 name = "ui_frontend"
 required-features = ["ui"]
 
-[[example]]
-name = "ui-harness"
-required-features = ["ui"]
-
 [[test]]
 name = "chisel_ui"
 required-features = ["ui"]
