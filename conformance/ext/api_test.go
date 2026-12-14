@@ -21,9 +21,6 @@ import (
 	"github.com/jpillora/chisel/conformance/harness"
 )
 
-// answerWait bounds every wait on the example's server: a request, a channel, a read.
-const answerWait = 10 * time.Second
-
 // exampleOffer is a config request offering the example's versions 1 and 2, and extra
 // capabilities (`"identity":[1]`), for a raw peer.
 func exampleOffer(extra string) []byte {
@@ -47,35 +44,10 @@ func settingsFile(t *testing.T, settings string) string {
 	return path
 }
 
-// within runs f and returns what it gives, failing the test if that takes longer than
-// answerWait: an SSH request or channel waits for its answer without a deadline of its own.
-func within[T any](t *testing.T, what string, f func() T) T {
+// echo sends the example's global request with payload.
+func echo(t *testing.T, sc *harness.SSHConn, payload string) harness.Reply {
 	t.Helper()
-	done := make(chan T, 1)
-	go func() { done <- f() }()
-	select {
-	case v := <-done:
-		return v
-	case <-time.After(answerWait):
-		t.Fatalf("%s: no answer within %s", what, answerWait)
-		panic("unreachable")
-	}
-}
-
-// reply is a global request's outcome.
-type reply struct {
-	ok      bool
-	payload []byte
-	err     error
-}
-
-// echo sends the example's global request with payload, bounded by answerWait.
-func echo(t *testing.T, sc *harness.SSHConn, payload string) reply {
-	t.Helper()
-	return within(t, "example-echo", func() reply {
-		ok, p, err := sc.SendRequest("example-echo@"+ext.Domain, true, []byte(payload))
-		return reply{ok, p, err}
-	})
+	return sc.Request(t, "example-echo@"+ext.Domain, []byte(payload))
 }
 
 // agreeExample dials s, offers the example (and extra) and fails unless the server agreed it;
@@ -146,29 +118,19 @@ func TestExtApiRequestAndChannelReachTheExtension(t *testing.T) {
 	sc := harness.DialSSH(t, srv.Port, "", "")
 	defer sc.Close()
 	agreeExample(t, sc, "")
-	if r := echo(t, sc, "hello"); r.err != nil || !r.ok || string(r.payload) != "hello" {
-		t.Fatalf("example-echo: ok=%v err=%v reply %q, want hello", r.ok, r.err, r.payload)
+	if r := echo(t, sc, "hello"); r.Err != nil || !r.OK || string(r.Payload) != "hello" {
+		t.Fatalf("example-echo: ok=%v err=%v reply %q, want hello", r.OK, r.Err, r.Payload)
 	}
-	type opened struct {
-		ch  ssh.Channel
-		err error
+	ch, err := sc.Open(t, "example-stream@"+ext.Domain, nil)
+	if err != nil {
+		t.Fatalf("opening example-stream: %v", err)
 	}
-	o := within(t, "opening example-stream", func() opened {
-		ch, reqs, err := sc.OpenChannel("example-stream@"+ext.Domain, nil)
-		if err == nil {
-			go ssh.DiscardRequests(reqs)
-		}
-		return opened{ch, err}
-	})
-	if o.err != nil {
-		t.Fatalf("opening example-stream: %v", o.err)
-	}
-	defer o.ch.Close()
-	if _, err := o.ch.Write([]byte("stream")); err != nil {
+	defer ch.Close()
+	if _, err := ch.Write([]byte("stream")); err != nil {
 		t.Fatal(err)
 	}
 	buf := make([]byte, len("stream"))
-	if err := within(t, "reading the echo", func() error { _, err := io.ReadFull(o.ch, buf); return err }); err != nil || string(buf) != "stream" {
+	if err := harness.Within(t, "reading the echo", func() error { _, err := io.ReadFull(ch, buf); return err }); err != nil || string(buf) != "stream" {
 		t.Fatalf("example-stream echoed %q, %v", buf, err)
 	}
 }
@@ -184,16 +146,13 @@ func TestExtApiUnagreedRequestAndChannelAreRefused(t *testing.T) {
 	if ok, answer := sc.TrySendConfigRaw(t, []byte(`{"Version":"0","Remotes":null}`)); !ok || answer != "" {
 		t.Fatalf("plain config: accepted=%v answer %q", ok, answer)
 	}
-	if r := echo(t, sc, "hello"); r.err != nil || r.ok {
-		t.Fatalf("example-echo without agreeing the example: ok=%v err=%v reply %q, want a refusal", r.ok, r.err, r.payload)
+	if r := echo(t, sc, "hello"); r.Err != nil || r.OK {
+		t.Fatalf("example-echo without agreeing the example: ok=%v err=%v reply %q, want a refusal", r.OK, r.Err, r.Payload)
 	}
-	err := within(t, "opening example-stream", func() error {
-		ch, _, err := sc.OpenChannel("example-stream@"+ext.Domain, nil)
-		if err == nil {
-			ch.Close()
-		}
-		return err
-	})
+	ch, err := sc.Open(t, "example-stream@"+ext.Domain, nil)
+	if err == nil {
+		ch.Close()
+	}
 	var refused *ssh.OpenChannelError
 	if !errors.As(err, &refused) {
 		t.Fatalf("opening example-stream without agreeing the example: %v, want a refusal", err)
@@ -226,8 +185,8 @@ func TestExtApiPanicsDisableTheExtension(t *testing.T) {
 	for i := range 3 {
 		sc := harness.DialSSH(t, srv.Port, "", "")
 		agreeExample(t, sc, "")
-		if r := echo(t, sc, "panic"); r.err == nil && r.ok {
-			t.Fatalf("panic %d: the request succeeded: %q", i+1, r.payload)
+		if r := echo(t, sc, "panic"); r.Err == nil && r.OK {
+			t.Fatalf("panic %d: the request succeeded: %q", i+1, r.Payload)
 		}
 		sc.Close()
 	}
@@ -251,8 +210,8 @@ func TestExtApiAuditNamesTheIdentityAndKey(t *testing.T) {
 	sc := harness.DialSSHKey(t, srv.Port, "alice", key.Path)
 	defer sc.Close()
 	agreeExample(t, sc, `"identity":[1],`)
-	if r := echo(t, sc, "hello"); r.err != nil || !r.ok {
-		t.Fatalf("example-echo: ok=%v err=%v", r.ok, r.err)
+	if r := echo(t, sc, "hello"); r.Err != nil || !r.OK {
+		t.Fatalf("example-echo: ok=%v err=%v", r.OK, r.Err)
 	}
 	deadline := time.Now().Add(5 * time.Second)
 	for {

@@ -149,11 +149,11 @@ func (c *SSHConn) TrySendConfigVersion(t testing.TB, version string, remotes ...
 // accepted it, and its reply payload.
 func (c *SSHConn) TrySendConfigRaw(t testing.TB, payload []byte) (bool, string) {
 	t.Helper()
-	ok, reply, err := c.SendRequest("config", true, payload)
-	if err != nil {
-		t.Fatalf("config request: %v", err)
+	r := c.Request(t, "config", payload)
+	if r.Err != nil {
+		t.Fatalf("config request: %v", r.Err)
 	}
-	return ok, string(reply)
+	return r.OK, string(r.Payload)
 }
 
 // parseRemote handles the simple forms used by tests:
