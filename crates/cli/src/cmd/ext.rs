@@ -10,12 +10,21 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 #[cfg(feature = "ext")]
-use chisel_rs::ext::Extension;
+use chisel_rs::ext::{Extension, Flag, FlagKind};
 use clap::Args;
 
 /// The most bytes `--extension-settings` reads; a larger file is refused, not cut.
 #[cfg(feature = "ext")]
 pub const MAX_SETTINGS_BYTES: usize = 1 << 20;
+
+/// The most bytes one value of an extension's own flag may hold (amendment A11).
+pub const MAX_FLAG_VALUE: usize = 4096;
+
+/// The most values one of an extension's own flags may be given.
+pub const MAX_FLAG_VALUES: usize = 64;
+
+/// The most characters of a refused value an error shows, escaped.
+const SHOWN_CHARS: usize = 64;
 
 /// The extensions a binary registered through `cli::run_with` (decision 0016 §8): what
 /// `--extension NAME` may enable. Nothing in the binary is discovered: an extension is here
@@ -48,6 +57,303 @@ impl Registry {
             .map(|e| e.capability().name().to_owned())
             .collect()
     }
+
+    /// Every registered extension's own flags (amendment A11), with its capability name, in
+    /// the order registered.
+    fn own_flags(&self) -> Vec<OwnFlag> {
+        self.extensions
+            .iter()
+            .flat_map(|e| {
+                let extension = e.capability().name().to_owned();
+                e.flags().into_iter().map(move |flag| OwnFlag {
+                    long: format!("{extension}-{}", flag.name()),
+                    extension: extension.clone(),
+                    flag,
+                })
+            })
+            .collect()
+    }
+
+    /// The registered flags, checked once at start: each name a short lowercase identifier,
+    /// and no `--<capability>-<name>` the same as a built-in flag of `server` or `client`, or
+    /// as another flag registered here, so none shadows another.
+    pub fn check_flags(&self) -> Result<(), String> {
+        use clap::CommandFactory;
+        let command = crate::cli::Cli::command();
+        let mut taken: Vec<String> = ["server", "client"]
+            .iter()
+            .filter_map(|name| command.find_subcommand(name))
+            .flat_map(|sub| sub.get_arguments())
+            .flat_map(|arg| {
+                arg.get_long()
+                    .into_iter()
+                    .chain(arg.get_all_aliases().into_iter().flatten())
+            })
+            .map(str::to_owned)
+            .collect();
+        for own in self.own_flags() {
+            let name = own.flag.name();
+            if !chisel_core::extensions::is_identifier(name) {
+                return Err(format!(
+                    "extension {:?}: flag name {name:?} is not a short lowercase identifier",
+                    own.extension
+                ));
+            }
+            if taken.contains(&own.long) {
+                return Err(format!(
+                    "extension {:?}: flag --{} is already a flag",
+                    own.extension, own.long
+                ));
+            }
+            taken.push(own.long);
+        }
+        Ok(())
+    }
+
+    /// The registered flags as arguments of `server` and `client`.
+    fn args(&self) -> Vec<clap::Arg> {
+        self.own_flags()
+            .into_iter()
+            .map(|own| {
+                let arg = clap::Arg::new(own.id())
+                    .long(own.long.clone())
+                    .help(own.flag.help());
+                let arg = match own.flag.kind() {
+                    FlagKind::Switch => arg.action(clap::ArgAction::SetTrue),
+                    FlagKind::List => arg.action(clap::ArgAction::Append),
+                    _ => arg.action(clap::ArgAction::Set),
+                };
+                let arg = match own.flag.kind() {
+                    FlagKind::Switch => arg,
+                    _ => arg
+                        .value_name("VALUE")
+                        .value_parser(clap::value_parser!(String)),
+                };
+                if own.flag.is_secret() {
+                    arg.env(own.env())
+                } else {
+                    arg
+                }
+            })
+            .collect()
+    }
+
+    /// The registered flags given in `matches` (a `server` or `client` command's).
+    fn values(&self, matches: &clap::ArgMatches) -> Vec<OwnValue> {
+        use clap::parser::ValueSource;
+        self.own_flags()
+            .into_iter()
+            .filter_map(|own| {
+                let id = own.id();
+                let source = matches.value_source(&id)?;
+                let typed = match source {
+                    ValueSource::CommandLine => true,
+                    ValueSource::EnvVariable => false,
+                    _ => return None,
+                };
+                let values = match own.flag.kind() {
+                    FlagKind::Switch => Vec::new(),
+                    _ => matches.get_many::<String>(&id)?.cloned().collect(),
+                };
+                Some(OwnValue {
+                    extension: own.extension,
+                    key: own.flag.name().to_owned(),
+                    long: format!("--{}", own.long),
+                    switch: own.flag.kind() == FlagKind::Switch,
+                    list: own.flag.kind() == FlagKind::List,
+                    secret: own.flag.is_secret(),
+                    typed,
+                    values,
+                })
+            })
+            .collect()
+    }
+
+    /// The help lines of the registered flags, for the `server` and `client` screens; empty
+    /// when there are none.
+    pub(crate) fn help(&self) -> String {
+        let flags = self.own_flags();
+        if flags.is_empty() {
+            return String::new();
+        }
+        let mut text = String::from(
+            "\n  Flags of the extensions this binary registers (each needs --extended and its\n  \
+             --extension NAME):\n",
+        );
+        for own in flags {
+            let value = match own.flag.kind() {
+                FlagKind::Switch => "",
+                _ => " VALUE",
+            };
+            let mut about = format!("{} (extension {}", own.flag.help(), own.extension);
+            if own.flag.kind() == FlagKind::List {
+                about.push_str(", repeatable");
+            }
+            about.push(')');
+            if own.flag.is_secret() {
+                about.push_str(&format!(
+                    ". A secret: set ${} or the settings file, not the command line",
+                    own.env()
+                ));
+            }
+            text.push_str(&format!(
+                "  --{}{value}\n                 {about}\n",
+                own.long
+            ));
+        }
+        text.push('\n');
+        text
+    }
+}
+
+/// One registered extension's flag, with its command-line name (without the dashes).
+#[cfg(feature = "ext")]
+struct OwnFlag {
+    extension: String,
+    flag: Flag,
+    long: String,
+}
+
+#[cfg(feature = "ext")]
+impl OwnFlag {
+    /// Its id among the command's arguments: not a field name of the derived ones.
+    fn id(&self) -> String {
+        format!("ext-flag:{}", self.long)
+    }
+
+    /// The environment variable a secret flag is read from.
+    fn env(&self) -> String {
+        format!("CHISEL_EXT_{}", self.long.to_uppercase().replace('-', "_"))
+    }
+}
+
+/// The warnings for secret flags given on `typed`, the command line as typed: there, every
+/// user of the machine can read them (`ps`). The value is never in the warning.
+pub fn secret_warnings(typed: &[String], registry: &Registry) -> Vec<String> {
+    #[cfg(feature = "ext")]
+    {
+        let words: Vec<&str> = typed
+            .iter()
+            .take_while(|a| *a != "--")
+            .map(String::as_str)
+            .collect();
+        registry
+            .own_flags()
+            .into_iter()
+            .filter(|own| own.flag.is_secret())
+            .filter(|own| {
+                words.iter().any(|word| {
+                    let name = word.strip_prefix("--").or_else(|| word.strip_prefix('-'));
+                    name.is_some_and(|n| {
+                        n == own.long
+                            || n.strip_prefix(own.long.as_str())
+                                .is_some_and(|r| r.starts_with('='))
+                    })
+                })
+            })
+            .map(|own| {
+                format!(
+                    "Warning: flag --{} is on the command line, where every user of this \
+                     machine can read it; set ${} or put it in --extension-settings instead",
+                    own.long,
+                    own.env()
+                )
+            })
+            .collect()
+    }
+    #[cfg(not(feature = "ext"))]
+    {
+        let _ = (typed, registry);
+        Vec::new()
+    }
+}
+
+/// The `chisel` command with `registry`'s flags on `server` and `client`.
+pub(crate) fn command_with(registry: &Registry) -> clap::Command {
+    use clap::CommandFactory;
+    let command = crate::cli::Cli::command();
+    #[cfg(feature = "ext")]
+    let command = ["server", "client"]
+        .into_iter()
+        .fold(command, |command, name| {
+            command.mut_subcommand(name, |sub| sub.args(registry.args()))
+        });
+    #[cfg(not(feature = "ext"))]
+    let _ = registry;
+    command
+}
+
+/// The registered flags `matches` gave: none without the `ext` feature.
+pub(crate) fn own_values(registry: &Registry, matches: &clap::ArgMatches) -> Vec<OwnValue> {
+    #[cfg(feature = "ext")]
+    return registry.values(matches);
+    #[cfg(not(feature = "ext"))]
+    {
+        let _ = (registry, matches);
+        Vec::new()
+    }
+}
+
+/// A registered extension's flag as given (amendment A11): on the command line (`typed`) or
+/// from its environment variable. A build without the `ext` feature registers none, so never
+/// reads one into a settings object.
+#[derive(Debug, Clone, Default)]
+#[cfg_attr(not(feature = "ext"), expect(dead_code, reason = "no extension to apply it to"))]
+pub struct OwnValue {
+    /// The extension's capability name.
+    extension: String,
+    /// The key in its settings object.
+    key: String,
+    /// `--<capability>-<name>`.
+    long: String,
+    switch: bool,
+    list: bool,
+    secret: bool,
+    typed: bool,
+    values: Vec<String>,
+}
+
+impl OwnValue {
+    /// Its values' own usage errors: too many, too long, a control character. The value is
+    /// shown escaped and cut, a secret's not at all.
+    fn usage_errors(&self) -> Result<(), String> {
+        if self.values.len() > MAX_FLAG_VALUES {
+            return Err(format!(
+                "flag {}: more than {MAX_FLAG_VALUES} values",
+                self.long
+            ));
+        }
+        for value in &self.values {
+            let why = if value.len() > MAX_FLAG_VALUE {
+                format!("longer than {MAX_FLAG_VALUE} bytes")
+            } else if value.chars().any(char::is_control) {
+                "holds a control character".to_owned()
+            } else {
+                continue;
+            };
+            let shown = if self.secret {
+                " (not shown)".to_owned()
+            } else if value.len() > MAX_FLAG_VALUE {
+                String::new()
+            } else {
+                let cut: String = value.chars().take(SHOWN_CHARS).collect();
+                let more = if cut.len() < value.len() { "..." } else { "" };
+                format!(" {cut:?}{more}")
+            };
+            return Err(format!("flag {}: invalid value{shown}: {why}", self.long));
+        }
+        Ok(())
+    }
+
+    /// Its value in the settings object.
+    #[cfg(feature = "ext")]
+    fn json(&self) -> serde_json::Value {
+        match (self.switch, self.list) {
+            (true, _) => serde_json::Value::Bool(true),
+            (_, true) => self.values.clone().into(),
+            _ => self.values.first().cloned().unwrap_or_default().into(),
+        }
+    }
 }
 
 impl std::fmt::Debug for Registry {
@@ -70,6 +376,10 @@ pub struct ExtArgs {
     /// requires --extended.
     #[arg(long, value_name = "FILE")]
     pub extension_settings: Option<String>,
+    /// The registered extensions' own flags given (amendment A11), read from the parsed
+    /// command by `cli::parse`.
+    #[arg(skip)]
+    pub own: Vec<OwnValue>,
 }
 
 impl ExtArgs {
@@ -79,6 +389,30 @@ impl ExtArgs {
             (!self.extension.is_empty(), "--extension"),
             (self.extension_settings.is_some(), "--extension-settings"),
         ]
+    }
+
+    /// The usage errors of the extensions' own flags given (amendment A11): one without
+    /// `extended`, one whose extension is not enabled, a value out of bounds. Each names its
+    /// flag and shows the value escaped and cut, a secret's not at all.
+    pub fn own_flag_errors(&self, extended: bool) -> Result<(), String> {
+        let typed: Vec<&str> = self
+            .own
+            .iter()
+            .filter(|own| own.typed)
+            .map(|own| own.long.as_str())
+            .collect();
+        super::require_extended(extended, &typed)?;
+        if let Some(own) = self
+            .own
+            .iter()
+            .find(|own| own.typed && !self.extension.contains(&own.extension))
+        {
+            return Err(format!(
+                "flag {} needs --extension {}",
+                own.long, own.extension
+            ));
+        }
+        self.own.iter().try_for_each(OwnValue::usage_errors)
     }
 
     /// The flags' own usage errors, checked before anything is read: a name that is not a
@@ -109,10 +443,28 @@ impl ExtArgs {
     /// one, a failed `init`). Without the `ext` feature, a flag given is refused.
     #[cfg(feature = "ext")]
     pub fn apply(&self, registry: &Registry, config: &mut impl ExtConfig) -> Result<(), String> {
-        let settings = match self.extension_settings.as_deref() {
+        let mut settings = match self.extension_settings.as_deref() {
             Some(path) => read_settings(path)?,
             None => BTreeMap::new(),
         };
+        // A flag wins over the file; one from the environment counts only for an enabled
+        // extension.
+        for own in self
+            .own
+            .iter()
+            .filter(|o| self.extension.contains(&o.extension))
+        {
+            let entry = settings
+                .entry(own.extension.clone())
+                .or_insert_with(|| serde_json::json!({}));
+            let Some(object) = entry.as_object_mut() else {
+                return Err(format!(
+                    "flag {}: the settings file's {:?} is not an object",
+                    own.long, own.extension
+                ));
+            };
+            object.insert(own.key.clone(), own.json());
+        }
         config.set_extensions(
             registry.extensions.clone(),
             self.extension.clone(),
@@ -228,6 +580,7 @@ mod tests {
         ExtArgs {
             extension: names.iter().map(|n| n.to_string()).collect(),
             extension_settings: settings.map(str::to_owned),
+            own: Vec::new(),
         }
     }
 
@@ -400,8 +753,8 @@ mod tests {
 
         #[test]
         fn a_flag_wins_over_the_settings_file() {
-            let path = std::env::temp_dir()
-                .join(format!("chisel-ext-flags-{}.json", std::process::id()));
+            let path =
+                std::env::temp_dir().join(format!("chisel-ext-flags-{}.json", std::process::id()));
             std::fs::write(&path, r#"{"demo": {"greeting": "file", "level": 3}}"#).unwrap();
             let line = format!(
                 "{SERVER} --extension-settings {} --demo-greeting hi",
@@ -438,7 +791,11 @@ mod tests {
 
         /// The usage error `--demo-<flag> <value>` gets on `server`.
         fn refusal(flag: &str, value: &str) -> String {
-            let line = [words(SERVER), vec![format!("--demo-{flag}"), value.to_owned()]].concat();
+            let line = [
+                words(SERVER),
+                vec![format!("--demo-{flag}"), value.to_owned()],
+            ]
+            .concat();
             match checked(&line, &demo()) {
                 Err(Refused::Flags(m)) => m,
                 Err(Refused::Parse(e)) => panic!("not a flag check: {e}"),
@@ -453,8 +810,15 @@ mod tests {
             assert!(e.contains(r"\u{1b}"), "escaped: {e}");
             assert!(!e.contains('\u{1b}'), "{e:?}");
             let e = refusal("greeting", &"x".repeat(MAX_FLAG_VALUE + 1));
-            assert!(e.contains(&format!("longer than {MAX_FLAG_VALUE} bytes")), "{e}");
-            assert!(e.len() < 200, "the value is not quoted whole: {} bytes", e.len());
+            assert!(
+                e.contains(&format!("longer than {MAX_FLAG_VALUE} bytes")),
+                "{e}"
+            );
+            assert!(
+                e.len() < 200,
+                "the value is not quoted whole: {} bytes",
+                e.len()
+            );
             let mut line = words(SERVER);
             for _ in 0..=MAX_FLAG_VALUES {
                 line.extend(["--demo-tap".to_owned(), "t".to_owned()]);
@@ -481,7 +845,11 @@ mod tests {
             let typed = words(&format!("{SERVER} --demo-token t0ken"));
             let warnings = secret_warnings(&typed, &demo());
             assert_eq!(warnings.len(), 1, "{warnings:?}");
-            for words in ["--demo-token", "CHISEL_EXT_DEMO_TOKEN", "--extension-settings"] {
+            for words in [
+                "--demo-token",
+                "CHISEL_EXT_DEMO_TOKEN",
+                "--extension-settings",
+            ] {
                 assert!(warnings[0].contains(words), "{}", warnings[0]);
             }
             assert!(!warnings[0].contains("t0ken"), "{}", warnings[0]);
@@ -508,7 +876,10 @@ mod tests {
             assert_eq!(demo().check_flags(), Ok(()));
             let tls = Registry::new().register(flagged("tls", vec![Flag::text("ca", "CA")]));
             let e = tls.check_flags().unwrap_err();
-            assert!(e.contains("--tls-ca") && e.contains("already a flag"), "{e}");
+            assert!(
+                e.contains("--tls-ca") && e.contains("already a flag"),
+                "{e}"
+            );
             let both = Registry::new()
                 .register(flagged("a-b", vec![Flag::text("c", "C")]))
                 .register(flagged("a", vec![Flag::text("b-c", "C")]));
@@ -527,9 +898,15 @@ mod tests {
         #[test]
         fn the_help_lists_each_flag_on_both_commands() {
             for command in ["server", "client"] {
-                let text = crate::help::for_args(&words(&format!("{command} --help")), "v", &demo())
-                    .expect("help");
-                for words in ["--demo-greeting", "What to say", "--demo-token", "extension demo"] {
+                let text =
+                    crate::help::for_args(&words(&format!("{command} --help")), "v", &demo())
+                        .expect("help");
+                for words in [
+                    "--demo-greeting",
+                    "What to say",
+                    "--demo-token",
+                    "extension demo",
+                ] {
                     assert!(text.contains(words), "{command}: no {words:?} in\n{text}");
                 }
             }

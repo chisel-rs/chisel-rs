@@ -24,7 +24,7 @@ chisel-server = { package = "chisel-rs-server", version = "=0.5.0-dev", path = "
 # Patched fork, published as chisel-rs-russh: see vendor/russh/CHISEL_PATCHES.md and
 # docs/decisions/0001-ssh-library.md. Its lib is still named `russh`.
 russh = { package = "chisel-rs-russh", version = "0.65.6", path = "vendor/russh" }
-clap = { version = "4", features = ["derive", "env"] }
+clap = { version = "4", features = ["derive", "env", "string"] }
 tokio = { version = "1", features = ["full"] }
 tokio-tungstenite = "0.27"
 futures-util = "0.3"

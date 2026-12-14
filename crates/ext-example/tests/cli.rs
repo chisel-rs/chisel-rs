@@ -147,14 +147,21 @@ fn the_examples_own_flag_reaches_it_and_wins_over_the_settings_file() {
         (server_log_until_listening(&server), err(&example(&client)))
     };
     let refused = |text: &str| {
-        text.contains(r#"extension "example": init failed"#) && text.contains("decline must be text")
+        text.contains(r#"extension "example": init failed"#)
+            && text.contains("decline must be text")
     };
     let (server, client) = with(&[]);
     assert!(server.iter().any(|l| refused(l)), "server: {server:#?}");
     assert!(refused(&client), "client: {client}");
     let (server, client) = with(&["--example-decline", "not today"]);
-    assert!(server.iter().any(|l| l.contains("Listening on")), "server: {server:#?}");
-    assert!(!refused(&client) && !client.contains("--example-decline"), "client: {client}");
+    assert!(
+        server.iter().any(|l| l.contains("Listening on")),
+        "server: {server:#?}"
+    );
+    assert!(
+        !refused(&client) && !client.contains("--example-decline"),
+        "client: {client}"
+    );
     let _ = std::fs::remove_file(path);
     for cmd in ["server", "client"] {
         let help = example(&[cmd, "--help"]);
