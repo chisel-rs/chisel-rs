@@ -172,8 +172,12 @@ class Commands(unittest.TestCase):
 
     def test_t2_tests_the_crate_and_its_dependents(self):
         cmds = commands("crates/server/src/watch.rs")
-        # chisel-rs-client tests against the server (a dev-dependency), so it is a dependent.
-        crates = "-p chisel-rs -p chisel-rs-client -p chisel-rs-ext-example -p chisel-rs-server"
+        # chisel-rs-client tests against the server (a dev-dependency), so it is a dependent;
+        # chisel-rs-app runs the server in process through chisel-rs, so it is one too.
+        crates = (
+            "-p chisel-rs -p chisel-rs-app -p chisel-rs-client -p chisel-rs-ext-example"
+            " -p chisel-rs-server"
+        )
         self.assert_runs(
             cmds,
             LOCKED + "cargo fmt --check",
