@@ -2,6 +2,7 @@
 //! containment, the circuit breaker and what `Server::extensions` reports. The role that runs
 //! the extension drives these, so server and client share them.
 
+use std::any::Any;
 use std::collections::VecDeque;
 use std::future::{Future, poll_fn};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -51,14 +52,7 @@ pub async fn contain<F: Future>(future: F) -> Result<F::Output, String> {
         |cx| match catch_unwind(AssertUnwindSafe(|| future.as_mut().poll(cx))) {
             Ok(Poll::Ready(output)) => Poll::Ready(Ok(output)),
             Ok(Poll::Pending) => Poll::Pending,
-            Err(panic) => {
-                let text = panic
-                    .downcast_ref::<&str>()
-                    .copied()
-                    .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
-                    .unwrap_or("no message");
-                Poll::Ready(Err(super::clean(text, super::PEER_MESSAGE_MAX)))
-            }
+            Err(panic) => Poll::Ready(Err(message(&*panic))),
         },
     )
     .await
@@ -68,17 +62,18 @@ pub async fn contain<F: Future>(future: F) -> Result<F::Output, String> {
 /// outside a session (`init`, `parse_section`, `validate_all`, `policy_changed`), whose panic
 /// must fail that start or load, or be reported, rather than unwind through the caller.
 pub(super) fn caught<T>(method: &str, call: impl FnOnce() -> T) -> Result<T, String> {
-    catch_unwind(AssertUnwindSafe(call)).map_err(|panic| {
-        let text = panic
-            .downcast_ref::<&str>()
-            .copied()
-            .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
-            .unwrap_or("no message");
-        format!(
-            "{method} panicked: {}",
-            super::clean(text, super::PEER_MESSAGE_MAX)
-        )
-    })
+    catch_unwind(AssertUnwindSafe(call))
+        .map_err(|panic| format!("{method} panicked: {}", message(&*panic)))
+}
+
+/// A panic's message, cleaned and cut to a peer message's length, as the log shows it.
+fn message(panic: &(dyn Any + Send)) -> String {
+    let text = panic
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or("no message");
+    super::clean(text, super::PEER_MESSAGE_MAX)
 }
 
 /// The two ways a context is cancelled: its session ends, or its extension is disabled.
