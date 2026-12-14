@@ -64,7 +64,6 @@ pub(super) enum Window {
     Asked(Option<u64>),
     /// None: a pull has no session to confirm from (the pull-side confirm is decision 0021
     /// §6's), so an apply that would need one is refused.
-    #[cfg_attr(not(test), allow(dead_code))]
     Never,
 }
 

@@ -10,7 +10,7 @@ use std::time::Duration;
 use chisel_core::admin::{AdminGrant, Code, Refusal};
 use chisel_core::control::safe_text;
 use chisel_core::fleet::bundle;
-use chisel_core::fleet::pull::{Pull, Wanted};
+use chisel_core::fleet::pull::{MIN_EVERY, Pull, Wanted};
 use serde_json::{Value, json};
 
 use super::Hub;
@@ -23,6 +23,22 @@ const FETCH_TIMEOUT: Duration = Duration::from_secs(60);
 const SHOWN_MAX: usize = 200;
 
 impl Hub {
+    /// Pull at once and then every `every`, until the task is dropped. The limits file is live:
+    /// without `pull` the node fetches nothing and looks again every [`MIN_EVERY`], and a new
+    /// interval counts from the next pull.
+    pub(crate) async fn pull_every(self: Arc<Self>) {
+        loop {
+            let every = match self.limits().pull.as_ref().map(|p| p.every) {
+                Some(every) => {
+                    self.pull_once().await;
+                    every
+                }
+                None => MIN_EVERY,
+            };
+            tokio::time::sleep(every).await;
+        }
+    }
+
     /// One pull: `None` when there is nothing to do (no `pull`, nothing new, the endpoint not
     /// reached), else what became of the document fetched, audited `via: pull`.
     pub(crate) async fn pull_once(self: &Arc<Self>) -> Option<Result<Value, Refusal>> {

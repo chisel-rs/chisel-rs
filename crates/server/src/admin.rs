@@ -30,8 +30,6 @@ use chisel_core::watch::watch_file;
 
 mod apply;
 mod audit;
-// Wired to a timer in the next commit; until then only the tests call it.
-#[cfg_attr(not(test), allow(dead_code))]
 mod pull;
 mod pushable;
 pub(crate) use pushable::{Pushable, identity_policy, pick};
