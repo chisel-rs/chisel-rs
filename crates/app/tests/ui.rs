@@ -1173,6 +1173,60 @@ async fn a_websocket_whose_client_stops_reading_is_closed_and_its_place_freed() 
 }
 
 #[tokio::test]
+async fn a_get_or_head_body_left_unread_is_never_read_as_the_next_request() {
+    let ui = full().await;
+    let host = ui.host();
+    // The body is a whole request of its own, holding the token, one the listener answers
+    // `405`: were the body left on the connection and read as the next request, that answer
+    // would show.
+    let mut smuggled = "DELETE / HTTP/1.1\r\n".to_string();
+    for (name, value) in ui.own() {
+        smuggled.push_str(&format!("{name}: {value}\r\n"));
+    }
+    smuggled.push_str("\r\n");
+    let chunked = format!("{:x}\r\n{smuggled}\r\n0\r\n\r\n", smuggled.len());
+    let length = format!("Content-Length: {}", smuggled.len());
+    let cases = [
+        ("GET", "/", 200, length.as_str(), smuggled.as_str()),
+        ("HEAD", "/", 200, length.as_str(), smuggled.as_str()),
+        (
+            "GET",
+            "/",
+            200,
+            "Transfer-Encoding: chunked",
+            chunked.as_str(),
+        ),
+        ("GET", "/api", 403, length.as_str(), smuggled.as_str()),
+    ];
+    for (method, target, first, framing, body) in cases {
+        // Keep-alive, and a request of its own after the body.
+        let raw = format!(
+            "{method} {target} HTTP/1.1\r\nHost: {host}\r\n{framing}\r\n\r\n{body}\
+             GET /missing HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n"
+        );
+        let mut stream = TcpStream::connect(ui.addr).await.unwrap();
+        stream.write_all(raw.as_bytes()).await.unwrap();
+        let mut answers = Vec::new();
+        timeout(LONG, stream.read_to_end(&mut answers))
+            .await
+            .expect("the connection closes")
+            .ok();
+        let statuses: Vec<u16> = String::from_utf8_lossy(&answers)
+            .split("HTTP/1.1 ")
+            .skip(1)
+            .filter_map(|answer| answer.get(..3)?.parse().ok())
+            .collect();
+        let case = format!("{method} {target} with {framing}: answered {statuses:?}");
+        assert_eq!(statuses.first(), Some(&first), "{case}");
+        assert!(
+            !statuses.contains(&405),
+            "the body was read as a request: {case}"
+        );
+        assert!(statuses.len() <= 2, "{case}");
+    }
+}
+
+#[tokio::test]
 async fn wrong_tokens_are_throttled_and_the_right_one_always_passes() {
     let limits = Limits {
         failed_tokens: 3,
