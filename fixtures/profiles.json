@@ -1,6 +1,86 @@
 {
   "schema": "chisel-rs/profiles/v1",
   "current": {
+    "schema": 3,
+    "profiles": [
+      {
+        "id": "office",
+        "name": "Office",
+        "server": "https://chisel.example.com",
+        "fingerprint": "6Cs6lU7uGNeSAnIcBMsVJrL5IkoL3FzE5fWFUSqT6vE=",
+        "user": "alice",
+        "proxy": "http://proxy.example.com:3128",
+        "proxy_user": "bob",
+        "headers": [
+          {
+            "name": "X-Team",
+            "value": "blue",
+            "secret": false
+          },
+          {
+            "name": "X-Token",
+            "value": null,
+            "secret": true
+          }
+        ],
+        "tls": {
+          "skip_verify": false,
+          "ca": "/etc/chisel/ca.pem",
+          "cert": "",
+          "key": "",
+          "server_name": "chisel.internal"
+        },
+        "remotes": [
+          {
+            "local_host": "0.0.0.0",
+            "local_port": "3000",
+            "local_proto": "tcp",
+            "remote_host": "127.0.0.1",
+            "remote_port": "3000",
+            "remote_proto": "tcp",
+            "socks": false,
+            "udpsocks": false,
+            "reverse": false,
+            "stdio": false
+          },
+          {
+            "local_host": "0.0.0.0",
+            "local_port": "2222",
+            "local_proto": "tcp",
+            "remote_host": "localhost",
+            "remote_port": "22",
+            "remote_proto": "tcp",
+            "socks": false,
+            "udpsocks": false,
+            "reverse": true,
+            "stdio": false
+          }
+        ],
+        "keepalive": "10s",
+        "extended": true,
+        "require_pq": true,
+        "identity": true,
+        "auto_connect": true,
+        "engine_host": "in-process",
+        "vpn": {
+          "on": false,
+          "mode": "packets",
+          "include": [
+            "10.20.0.0/16",
+            "172.31.0.0/16"
+          ],
+          "exclude": [
+            "10.20.9.0/24"
+          ],
+          "offers": [
+            "192.168.1.0/24=10.201.1.0/24"
+          ],
+          "socks": "127.0.0.1:1080"
+        }
+      }
+    ]
+  },
+  "v2": {
     "schema": 2,
     "profiles": [
       {
@@ -107,7 +187,7 @@
     ]
   },
   "v1_migrated": {
-    "schema": 2,
+    "schema": 3,
     "profiles": [
       {
         "id": "office",
