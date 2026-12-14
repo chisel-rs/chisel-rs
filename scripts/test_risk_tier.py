@@ -16,6 +16,13 @@ from workflow_jobs import ROOT, jobs, workflow
 
 SCRIPT = ROOT / "scripts" / "risk-tier"
 LOCKED = "~/.cache/orch-checks/locked "
+# T2 of crates/server/src/watch.rs: the server and what depends on it. chisel-rs-client tests
+# against the server (a dev-dependency), so it is a dependent; chisel-rs-app runs the server in
+# process through chisel-rs, so it is one too.
+SERVER = "crates/server/src/watch.rs"
+SERVER_AND_DEPENDENTS = (
+    "-p chisel-rs -p chisel-rs-app -p chisel-rs-client -p chisel-rs-ext-example -p chisel-rs-server"
+)
 
 
 def run(*paths, ci="", extra=()):
@@ -66,7 +73,7 @@ class Tiers(unittest.TestCase):
     def test_contained_code_is_t2(self):
         self.check(
             "T2",
-            "crates/server/src/watch.rs",
+            SERVER,
             "crates/client/src/reload.rs",
             "crates/core/tests/some_test.rs",
             "crates/tunnel/tests/some_test.rs",
@@ -121,17 +128,17 @@ class Tiers(unittest.TestCase):
 
     def test_the_gui_with_a_crate_takes_the_crate_s_tier(self):
         gui = "apps/gui/src/lib/shell/Shell.svelte"
-        self.assertEqual(tier(gui, "crates/server/src/watch.rs"), "T2")
+        self.assertEqual(tier(gui, SERVER), "T2")
         self.assertEqual(tier(gui, "crates/tunnel/src/ssh.rs"), "T3")
 
     def test_mixed_changes_take_the_higher_tier(self):
         self.assertEqual(tier("README.md", "scripts/ci-gate"), "T1")
-        self.assertEqual(tier("README.md", "crates/server/src/watch.rs"), "T2")
-        self.assertEqual(tier("scripts/ci-gate", "crates/server/src/watch.rs"), "T2")
+        self.assertEqual(tier("README.md", SERVER), "T2")
+        self.assertEqual(tier("scripts/ci-gate", SERVER), "T2")
         self.assertEqual(tier("docs/protocol.md", "crates/tunnel/src/ssh.rs"), "T3")
 
     def test_several_crates_are_t3(self):
-        self.assertEqual(tier("crates/server/src/watch.rs", "crates/client/src/reload.rs"), "T3")
+        self.assertEqual(tier(SERVER, "crates/client/src/reload.rs"), "T3")
 
     def test_the_tier_can_be_raised_and_never_lowered(self):
         self.assertEqual(tier("README.md", extra=["--at-least", "T3"]), "T3")
@@ -171,13 +178,8 @@ class Commands(unittest.TestCase):
         self.assert_does_not_run(cmds, "cargo", "make ")
 
     def test_t2_tests_the_crate_and_its_dependents(self):
-        cmds = commands("crates/server/src/watch.rs")
-        # chisel-rs-client tests against the server (a dev-dependency), so it is a dependent;
-        # chisel-rs-app runs the server in process through chisel-rs, so it is one too.
-        crates = (
-            "-p chisel-rs -p chisel-rs-app -p chisel-rs-client -p chisel-rs-ext-example"
-            " -p chisel-rs-server"
-        )
+        cmds = commands(SERVER)
+        crates = SERVER_AND_DEPENDENTS
         self.assert_runs(
             cmds,
             LOCKED + "cargo fmt --all --check",
@@ -203,12 +205,12 @@ class Commands(unittest.TestCase):
 
     def test_the_gui_checks_run_only_when_the_gui_changed(self):
         gui = "apps/gui/src/lib/shell/Shell.svelte"
-        self.assert_runs(commands(gui, "crates/server/src/watch.rs"), "npm --prefix apps/gui test",
+        self.assert_runs(commands(gui, SERVER), "npm --prefix apps/gui test",
                          "cargo test -p")
         self.assert_runs(commands(gui, "crates/tunnel/src/ssh.rs"), "npm --prefix apps/gui test",
                          "make ratchet")
         self.assert_does_not_run(commands("crates/tunnel/src/ssh.rs"), "npm")
-        self.assert_does_not_run(commands("crates/server/src/watch.rs"), "npm")
+        self.assert_does_not_run(commands(SERVER), "npm")
 
     def test_t3_runs_everything_with_the_ratchet_once(self):
         cmds = commands("crates/tunnel/src/ssh.rs")
@@ -229,9 +231,7 @@ class Commands(unittest.TestCase):
         there); rustdoc with -D warnings (PR 493); tests that do not stop at the first failing
         binary (PR 495)."""
         for path, only in (("crates/tunnel/src/ssh.rs", ""),
-                           ("crates/server/src/watch.rs",
-                            " -p chisel-rs -p chisel-rs-app -p chisel-rs-client"
-                            " -p chisel-rs-ext-example -p chisel-rs-server")):
+                           (SERVER, " " + SERVER_AND_DEPENDENTS)):
             cmds = commands(path)
             with self.subTest(path=path):
                 self.assertIn(LOCKED + "cargo fmt --all --check", cmds)
@@ -289,12 +289,12 @@ class Commands(unittest.TestCase):
     def test_the_control_plane_checks_run_only_when_it_changed(self):
         cp = "apps/control-plane/src/login.rs"
         needle = "cargo test --manifest-path apps/control-plane/Cargo.toml"
-        self.assertEqual(tier(cp, "crates/server/src/watch.rs"), "T2")
-        self.assert_runs(commands(cp, "crates/server/src/watch.rs"), needle, "cargo test -p")
+        self.assertEqual(tier(cp, SERVER), "T2")
+        self.assert_runs(commands(cp, SERVER), needle, "cargo test -p")
         self.assertEqual(tier(cp, "crates/tunnel/src/ssh.rs"), "T3")
         self.assert_runs(commands(cp, "crates/tunnel/src/ssh.rs"), needle, "make ratchet")
         self.assert_does_not_run(commands("crates/tunnel/src/ssh.rs"), "apps/control-plane")
-        self.assert_does_not_run(commands("crates/server/src/watch.rs"), "apps/control-plane")
+        self.assert_does_not_run(commands(SERVER), "apps/control-plane")
 
     def test_in_ci_nothing_is_locked(self):
         cmds = commands("Cargo.lock", ci="true")
@@ -324,7 +324,7 @@ class FeatureBuilds(unittest.TestCase):
                 self.assertIn(LOCKED + build, cmds)
 
     def test_t2_builds_the_features_of_the_crate_and_its_dependents(self):
-        cmds = commands("crates/server/src/watch.rs")
+        cmds = commands(SERVER)
         for build in (
             "cargo clippy -p chisel-rs --all-targets --features vpn -- -D warnings",
             "cargo test -p chisel-rs --features ext",
