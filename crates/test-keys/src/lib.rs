@@ -2,9 +2,10 @@
 //! credential is written into the source. Never published (`publish = false`).
 #![forbid(unsafe_code)]
 
-pub use russh::keys::ssh_key::PrivateKey;
+use russh::keys::ssh_key::certificate::{Builder, CertType};
 use russh::keys::ssh_key::private::{Ed25519Keypair, KeypairData, SkEd25519};
 use russh::keys::ssh_key::{Cipher, Kdf, LineEnding, public};
+pub use russh::keys::ssh_key::{PrivateKey, PublicKey};
 
 /// A fresh unencrypted ed25519 key, the kind `--identity` takes.
 pub fn ed25519() -> PrivateKey {
@@ -45,20 +46,31 @@ pub fn security_key() -> PrivateKey {
 /// An OpenSSH user certificate (its one-line form) for `subject`, signed by `ca`, naming
 /// `principal` and valid from a minute ago for an hour.
 pub fn user_certificate(ca: &PrivateKey, subject: &PrivateKey, principal: &str) -> String {
-    use russh::keys::ssh_key::certificate::{Builder, CertType};
+    certificate(ca, subject.public_key(), CertType::User, principal)
+}
+
+/// An OpenSSH host certificate (its one-line form) for the key `subject`, signed by `ca`, naming
+/// `principal` and valid from a minute ago for an hour: a fleet node's (decision 0015 §14.3).
+pub fn host_certificate(ca: &PrivateKey, subject: &PublicKey, principal: &str) -> String {
+    certificate(ca, subject, CertType::Host, principal)
+}
+
+/// A certificate of `kind` for `subject`, by `ca`, naming `principal`, valid from a minute ago
+/// for an hour.
+fn certificate(ca: &PrivateKey, subject: &PublicKey, kind: CertType, principal: &str) -> String {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .expect("after 1970")
         .as_secs();
     let mut builder = Builder::new(
         random_bytes(),
-        subject.public_key().key_data().clone(),
+        subject.key_data().clone(),
         now - 60,
         now + 3600,
     )
     .expect("a builder");
     builder
-        .cert_type(CertType::User)
+        .cert_type(kind)
         .and_then(|b| b.key_id("chisel-rs test certificate"))
         .and_then(|b| b.valid_principal(principal))
         .expect("certificate fields");

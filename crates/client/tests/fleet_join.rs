@@ -213,23 +213,6 @@ async fn a_used_token_is_refused_to_a_second_node_and_audited() {
     );
 }
 
-/// A certificate for `subject`, by `ca`, a host certificate naming `principal`, valid from a
-/// minute ago for a day.
-fn host_certificate(ca: &PrivateKey, subject: &russh::keys::PublicKey, principal: &str) -> String {
-    use russh::keys::ssh_key::certificate::{Builder, CertType};
-    let start = now() - 60;
-    let mut builder =
-        Builder::new([3u8; 16], subject.key_data().clone(), start, start + 86_400).unwrap();
-    builder
-        .cert_type(CertType::Host)
-        .unwrap()
-        .serial(3)
-        .unwrap();
-    builder.key_id("e2e").unwrap();
-    builder.valid_principal(principal).unwrap();
-    builder.sign(ca).unwrap().to_openssh().unwrap()
-}
-
 /// The host public key of a server started from `seed`.
 fn host_key(seed: &str) -> russh::keys::PublicKey {
     chisel_core::keys::PrivateKey::from_seed(seed.as_bytes())
@@ -260,7 +243,11 @@ impl CertWorld {
         std::fs::write(path("ca.pub"), ca.public_key().to_openssh().unwrap()).unwrap();
         std::fs::write(
             path("host-cert.pub"),
-            host_certificate(presented_by.unwrap_or(&ca), &host_key(&seed), "home"),
+            chisel_test_keys::host_certificate(
+                presented_by.unwrap_or(&ca),
+                &host_key(&seed),
+                "home",
+            ),
         )
         .unwrap();
         let hub_ids = TempFile::new(&format!("cert-{tag}-hub.json"), "{}");
@@ -297,7 +284,7 @@ impl CertWorld {
         let principal = format!("home/{node}");
         std::fs::write(
             &cert,
-            host_certificate(&self.ca, &host_key(&seed), &principal),
+            chisel_test_keys::host_certificate(&self.ca, &host_key(&seed), &principal),
         )
         .unwrap();
         let ids = self.path(&format!("{node}-identities.json"));
