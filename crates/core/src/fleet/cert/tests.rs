@@ -195,6 +195,28 @@ fn a_critical_option_refuses_the_certificate() {
     assert!(err.contains("critical option"), "{err}");
 }
 
+/// A certificate with serial 0 is refused, whatever it is for: a KRL revokes nothing by serial
+/// 0, and `ssh-keygen -s` issues it unless told `-z`, so the message says how to issue one.
+#[test]
+fn a_certificate_without_a_serial_is_refused() {
+    for (kind, principal) in [(CertType::Host, "home/gw-b"), (CertType::User, "home")] {
+        let mut builder = Builder::new(
+            [7u8; 16],
+            key(1).public_key().key_data().clone(),
+            NOW - DAY,
+            NOW + DAY,
+        )
+        .unwrap();
+        builder.cert_type(kind).unwrap().serial(0).unwrap();
+        builder.key_id("gw-b-2026").unwrap();
+        builder.valid_principal(principal).unwrap();
+        let cert = builder.sign(&ca()).unwrap();
+        let err = check(&cert, ca().public_key(), kind, principal, NOW).unwrap_err();
+        assert!(err.contains("serial 0"), "{err}");
+        assert!(err.contains("-z"), "{err}");
+    }
+}
+
 /// A certificate's text is read strictly: one OpenSSH certificate line, bounded, without
 /// hidden text; a plain key or a damaged one is refused.
 #[test]
