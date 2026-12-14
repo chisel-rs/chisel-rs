@@ -331,7 +331,7 @@ chisel server --extended --extension-domain fleet.example \
 
 Its audit is `<tokens>.admin-audit.jsonl`: the setting itself at every start (`accept-auto-join`, on or
 off), and every attempt, joined or refused, with the token's id (`sha256:` and 12 hex digits), the
-node's key fingerprint and its address. A source address may try 10 times a minute.
+node's key fingerprint and its address. A source (an IPv4 address or an IPv6 /64) may try 10 times a minute. A node that joins again, rebuilt with a fresh token, replaces its own record and takes no second slot.
 
 **The token.** The admin makes one on the accepting node, for one node name of the fleet file's fleet,
 signed by the admin's key:
@@ -347,7 +347,8 @@ A token holds 256 bits from the OS's random source, lives 15 minutes by default 
 never `owner`), and is used once. The store keeps only its hash and compares it in constant time; the
 token goes to a private file and is never printed, logged or put on a command line. `token list` shows
 the tokens and joined nodes without hashes, `token revoke <node|id>` revokes a pending token, and
-`token accept <node>` accepts a held node.
+`token accept <node>` accepts a held node, both within the `--fleet` file's fleet. `token create`
+needs the admin's private key on the host that holds the store.
 
 **The joining node** names the fleet it consents to join and the only key it trusts, and enrols at start
 from a file or standard input:
@@ -368,7 +369,10 @@ expiry, then dials the accepting node the token names, pinning its host key, and
 `chisel-join` with the token's secret. It writes the grant to `joined.fleet.json` in its admin store and
 loads it as the identity `fleet-<fleet>`: the anchor's key, the role no higher than the token's or
 `join_role`, the scopes `join_scopes` allows, and an end no later than `join_max_days` and
-`--admin-max-grant`. The grant is re-bounded by the current limits at every use, so lowering
+`--admin-max-grant`. A node already joined (a valid grant for this fleet and anchor) keeps its grant at
+every restart without reading the token, so a spent or expired token left in its unit does no harm, and
+a refused enrolment is logged and audited and the node starts without the grant. A local identity
+already named `fleet-<fleet>` refuses the join, naming it. The grant is re-bounded by the current limits at every use, so lowering
 `join_role` lowers it at once; a local identity of the same name wins; and removing `--fleet-join`
 drops the file. A join never widens what the node trusts or allows: only `--fleet-trust` names a key,
 and only the node's own limits bound it. Both sides audit the join (`op: join`, `source: join` on the

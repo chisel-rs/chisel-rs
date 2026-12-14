@@ -664,20 +664,25 @@ change still needs two-person approval and the node's own floor.
 - **The accepting side is a `chisel server`** with `--fleet-tokens <file>` (the token store) and
   `--fleet-accept-auto-join`, since there is no admin service process yet. The settings of §14.2 are
   its flags only: the fleet-file keys (`accept_auto_join`, `max_nodes`, `join_from`,
-  `join_credentials`, `join_confirm`) are not read yet. Its audit is `<tokens>.admin-audit.jsonl`.
+  `join_credentials`, `join_confirm`) are not read yet. Its audit is `<tokens>.admin-audit.jsonl`. It needs
+  no `--admin`: it grants nothing on itself. `chisel admin token create` needs the admin's private
+  key on the host that holds the store.
 - **The token is signed by the anchor key** (SSHSIG, namespace `chisel-fleet-join@<domain>`) over its
   claims: the accepting node's URL and host-key pin, the domain, fleet, node name, role and expiry. The
   node verifies it against `--fleet-trust` before it sends anything, then pins the accepting node's
   host key from the token; this replaces the admin signing the enrolment answer, so the accepting node
-  never holds the admin's key, only token hashes. The token is `chisel-fleet-1:` and base64url JSON.
+  never holds the admin's key, only token hashes (accepted in the review of PR 464). The token is
+  `chisel-fleet-1:` and base64url JSON.
 - **The token is bound to a role** as well, `reader` by default and `operator` at most; the node grants
   the lower of it and `join_role`, and re-bounds the grant by its current limits at every use.
 - **`chisel admin token create`** takes `--node-name`, `--role`, `--ttl`, `--tokens`, `--url`,
   `--fingerprint` and `--out` (a private file: the token is never printed), with the fleet from the
   global `--fleet` file and the signing key from `--key`. `token list` and `token accept <node>` (for
   `--fleet-join-confirm`) are added; `token revoke` takes a node name or a token id.
-- **The node enrols at start** from `--fleet-join-token <file|->`, never argv. The grant is loaded as
-  the identity `fleet-<fleet>`; a local identity of that name wins.
+- **The node enrols at start** from `--fleet-join-token <file|->`, never argv. A node that already
+  holds a valid joined grant keeps it without reading the token, and a refused enrolment is logged
+  and audited without stopping the start. The grant is loaded as the identity `fleet-<fleet>`; a
+  local identity of that name refuses the join, naming it.
 - **`fleet-join@D` is shared with §16's invites**: one request name, and the server routes a
   `chisel-join` sign-in by which store knows the secret.
 - **Each source address** may try 10 enrolments a minute.
