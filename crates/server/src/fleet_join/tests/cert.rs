@@ -182,10 +182,10 @@ async fn a_certificate_joins_over_a_session() {
     };
     assert_eq!(answer["state"], "joined");
     assert_eq!(answer["node"], "gw-b");
-    assert_eq!(
-        answer["cert"],
-        acceptor_cert(fleet_ca()).to_openssh().unwrap()
-    );
+    // The certificate on disk, not a fresh one: a rebuilt certificate's window starts at the
+    // second it is built.
+    let host_cert = std::fs::read_to_string(dir.path("host-cert.pub")).unwrap();
+    assert_eq!(answer["cert"], host_cert.trim());
     let nodes = Tokens::new(dir.path("tokens.json")).nodes().unwrap();
     assert_eq!(nodes.len(), 1);
     assert_eq!(nodes[0].key, phone().fingerprint);
