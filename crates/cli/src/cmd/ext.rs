@@ -163,43 +163,61 @@ macro_rules! ext_config {
 }
 ext_config!(chisel_rs::server::Config, chisel_rs::client::Config);
 
-/// `--extension-settings FILE`: a JSON object keyed by extension name, at most
-/// [`MAX_SETTINGS_BYTES`]. It may hold an extension's secrets, so it is warned about as the
-/// identities file is when others can read or write it, and no error quotes it: they name
-/// the flag, the path (escaped) and a line and column.
+/// `--extension-settings FILE`: a regular file (a FIFO would block the start) holding a JSON
+/// object keyed by extension names, at most [`MAX_SETTINGS_BYTES`]. It may hold an
+/// extension's secrets, so it is warned about as the identities file is when others can read
+/// or write it, and no error quotes it: they name the flag, the path (escaped) and a line and
+/// column.
 #[cfg(feature = "ext")]
 fn read_settings(path: &str) -> Result<BTreeMap<String, serde_json::Value>, String> {
-    use std::io::Read;
     let what = "extension settings file";
     let warnings = [
         chisel_core::fsperm::secret_file_warning(path, what, "it can hold the extensions' secrets"),
-        chisel_core::fsperm::world_writable_warning(path, what),
+        chisel_core::fsperm::world_writable_warning(
+            path,
+            what,
+            "anyone could change what the extensions do",
+        ),
     ];
     for warning in warnings.into_iter().flatten() {
         chisel_core::log::print_stamped(&warning);
     }
     let flag = format!("flag --extension-settings {path:?}");
-    let mut text = String::new();
-    std::fs::File::open(path)
-        .and_then(|f| {
-            f.take(MAX_SETTINGS_BYTES as u64 + 1)
-                .read_to_string(&mut text)
-        })
-        .map_err(|e| format!("{flag}: {e}"))?;
-    if text.len() > MAX_SETTINGS_BYTES {
-        return Err(format!("{flag} is larger than {MAX_SETTINGS_BYTES} bytes"));
+    let text =
+        chisel_core::fsperm::read_regular_file(path, MAX_SETTINGS_BYTES).map_err(|e| {
+            match e.kind() {
+                std::io::ErrorKind::InvalidInput => format!("{flag} is not a regular file"),
+                std::io::ErrorKind::FileTooLarge => {
+                    format!("{flag} is larger than {MAX_SETTINGS_BYTES} bytes")
+                }
+                _ => format!("{flag}: {e}"),
+            }
+        })?;
+    let map = match serde_json::from_str(&text) {
+        Ok(serde_json::Value::Object(map)) => map,
+        Ok(_) => {
+            return Err(format!(
+                "{flag} must be a JSON object keyed by extension name"
+            ));
+        }
+        Err(e) => {
+            return Err(format!(
+                "{flag} is not valid JSON (line {}, column {})",
+                e.line(),
+                e.column()
+            ));
+        }
+    };
+    // A key is not quoted back: the file is the operator's, but its keys may be anything.
+    if !map
+        .keys()
+        .all(|k| chisel_core::extensions::is_identifier(k))
+    {
+        return Err(format!(
+            "{flag} holds a key that is not an extension name (a short lowercase identifier)"
+        ));
     }
-    match serde_json::from_str(&text) {
-        Ok(serde_json::Value::Object(map)) => Ok(map.into_iter().collect()),
-        Ok(_) => Err(format!(
-            "{flag} must be a JSON object keyed by extension name"
-        )),
-        Err(e) => Err(format!(
-            "{flag} is not valid JSON (line {}, column {})",
-            e.line(),
-            e.column()
-        )),
-    }
+    Ok(map.into_iter().collect())
 }
 
 #[cfg(test)]

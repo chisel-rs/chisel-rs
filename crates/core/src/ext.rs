@@ -1059,8 +1059,10 @@ const RESERVED_WIRE_NAMES: [&str; 12] = [
     "vpn-udp",
 ];
 
+/// A start-time error naming `extension`, escaped: the name may come from an embedder's
+/// settings or enabled list unchecked, and must not carry a control character into the log.
 fn config_error(extension: &str, message: impl fmt::Display) -> Error {
-    Error::Config(format!("extension \"{extension}\": {message}"))
+    Error::Config(format!("extension {extension:?}: {message}"))
 }
 
 /// Check one registered extension on its own (§3).

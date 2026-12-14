@@ -227,7 +227,11 @@ impl Identities {
                 file,
                 "it names who may connect and how",
             ),
-            chisel_core::fsperm::world_writable_warning(path, file),
+            chisel_core::fsperm::world_writable_warning(
+                path,
+                file,
+                chisel_core::fsperm::WHO_MAY_CONNECT,
+            ),
         ];
         for warning in warnings.into_iter().flatten() {
             info!(log, "{warning}");

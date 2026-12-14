@@ -157,8 +157,12 @@ certificate, after it. As built:
 - **Names are checked by the CLI as well** (a usage error, the value escaped) so a bad one never reaches the
   library or the log; the library's own checks (unregistered, settings for an unregistered name, `init`)
   still decide the rest.
-- **The settings file:** one JSON object keyed by extension name, at most 1 MiB (`MAX_SETTINGS_BYTES`), read
-  once at start, **not reloaded** (an extension's settings are start-time, like `init`); errors give a line and
-  column, never content. The permission warnings are the identities file's.
+- **The settings file:** a regular file (opened without blocking, so a FIFO or a device is refused instead of
+  hanging the start), one JSON object whose keys are all extension names, at most 1 MiB
+  (`MAX_SETTINGS_BYTES`), read once at start, **not reloaded** (an extension's settings are start-time, like
+  `init`). Errors give a line and column, never content, and never quote a key. The permission warnings are
+  the identities file's, with their own consequence ("what the extensions do").
+- **The library escapes extension names in its start errors** (`{:?}`): an embedder may pass settings keys and
+  enabled names unchecked, and they must not carry a control character into the log.
 - **Not built here:** an extension's own flags through the registry (0016 §8, `--vpn-l2-taps`); until then an
   extension takes everything from its settings object. A follow-on bead.

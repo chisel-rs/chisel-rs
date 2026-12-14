@@ -2,8 +2,22 @@
 //! T-ID-4, T-MAP-5): keys, the identities file, the authfile and chain files. Unix only;
 //! elsewhere every check passes, as there are no mode bits to read.
 
+use std::borrow::Cow;
 use std::fs::OpenOptions;
 use std::path::Path;
+
+/// `path` as a message shows it: as it is, or escaped (Rust's `{:?}`) when it holds a
+/// character that does not print plainly, such as a control character, an escape sequence or
+/// a bidi override, so a line naming it cannot be made to read as something else.
+pub fn shown(path: &str) -> Cow<'_, str> {
+    let plain = path
+        .chars()
+        .all(|c| matches!(c, '"' | '\'' | '\\') || c.escape_debug().nth(1).is_none());
+    match plain {
+        true => Cow::Borrowed(path),
+        false => Cow::Owned(format!("{path:?}")),
+    }
+}
 
 /// The permission bits of `path`, `None` when it cannot be read or has none (not Unix).
 #[cfg(unix)]
@@ -23,6 +37,7 @@ fn mode(_: &str) -> Option<u32> {
 /// it is not. A warning only: Go chisel reads such a key without a word.
 pub fn key_file_warning(path: &str) -> Option<String> {
     let mode = mode(path).filter(|m| m & 0o077 != 0)?;
+    let path = shown(path);
     Some(format!(
         "key file {path} is accessible by group or others (mode {mode:o}); anyone who can \
          read it can impersonate this server: chmod 600 {path}"
@@ -33,24 +48,56 @@ pub fn key_file_warning(path: &str) -> Option<String> {
 /// `why` it matters.
 pub fn secret_file_warning(path: &str, what: &str, why: &str) -> Option<String> {
     let mode = mode(path).filter(|m| m & 0o044 != 0)?;
+    let path = shown(path);
     Some(format!(
         "{what} {path} is readable by group or others (mode {mode:o}); {why}"
     ))
 }
 
-/// A warning when everyone can write `path`, a file that decides who may connect.
-pub fn world_writable_warning(path: &str, what: &str) -> Option<String> {
+/// A warning when everyone can write `path`, a `what` such as `identities file`, with
+/// `whereby` what anyone could then change (`anyone could change who may connect`).
+pub fn world_writable_warning(path: &str, what: &str, whereby: &str) -> Option<String> {
     let mode = mode(path).filter(|m| m & 0o002 != 0)?;
+    let path = shown(path);
     Some(format!(
-        "{what} {path} is writable by everyone (mode {mode:o}); anyone could change who may \
-         connect: chmod o-w {path}"
+        "{what} {path} is writable by everyone (mode {mode:o}); {whereby}: chmod o-w {path}"
     ))
+}
+
+/// What anyone who can write a file of logins or identities could do.
+pub const WHO_MAY_CONNECT: &str = "anyone could change who may connect";
+
+/// Reads `path` as text if it is a regular file of at most `max` bytes. On Unix it is opened
+/// without blocking, so a FIFO or a device, named by mistake or on purpose, is refused at once
+/// instead of hanging the caller. Errors: `InvalidInput` when it is not a regular file,
+/// `FileTooLarge` when it holds more than `max` bytes (it is refused, never cut).
+pub fn read_regular_file(path: &str, max: usize) -> std::io::Result<String> {
+    use std::io::{Error, ErrorKind, Read};
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NONBLOCK);
+    let file = options.open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(Error::new(ErrorKind::InvalidInput, "not a regular file"));
+    }
+    let mut text = String::new();
+    file.take(max as u64 + 1).read_to_string(&mut text)?;
+    if text.len() > max {
+        return Err(Error::new(
+            ErrorKind::FileTooLarge,
+            format!("larger than {max} bytes"),
+        ));
+    }
+    Ok(text)
 }
 
 /// The client's `--identity` key file must be private: unlike the server's, it is a
 /// chisel-rs extension, so there is no Go behaviour to match and loose access is an error.
 pub fn require_private_key(path: &str) -> Result<(), String> {
-    match mode(path).filter(|m| m & 0o077 != 0) {
+    let mode = mode(path);
+    let path = shown(path);
+    match mode.filter(|m| m & 0o077 != 0) {
         Some(mode) => Err(format!(
             "client key {path} is accessible by group or others (mode {mode:o}); restrict it: \
              chmod 600 {path}"
@@ -194,7 +241,7 @@ mod tests {
         for mode in [0o600, 0o644, 0o664, 0o640] {
             let f = Temp::new("identities.json", mode);
             assert_eq!(
-                world_writable_warning(f.path(), "identities file"),
+                world_writable_warning(f.path(), "identities file", WHO_MAY_CONNECT),
                 None,
                 "{mode:o}"
             );
@@ -203,7 +250,7 @@ mod tests {
             let f = Temp::new("identities.json", mode);
             let path = f.path();
             assert_eq!(
-                world_writable_warning(path, "identities file"),
+                world_writable_warning(path, "identities file", WHO_MAY_CONNECT),
                 Some(format!(
                     "identities file {path} is writable by everyone (mode {mode:o}); anyone could \
                      change who may connect: chmod o-w {path}"
