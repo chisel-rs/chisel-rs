@@ -28,7 +28,9 @@ impl<T> Default for Lanes<T> {
 
 impl<T> Lanes<T> {
     /// Opens the slot `name`: the lanes it takes, one at a time, each replacing the one
-    /// before. The slot closes when the receiver is dropped.
+    /// before. The slot closes when the receiver is dropped. A slot already open under `name`
+    /// is replaced: a peer that reuses one of its own channel numbers takes its own flow's
+    /// slot, and only in its own session, as each session has its own `Lanes`.
     pub fn open(&self, name: String) -> mpsc::Receiver<T> {
         let (tx, rx) = mpsc::channel(1);
         let mut slots = self.0.lock().unwrap();

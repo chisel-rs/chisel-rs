@@ -301,6 +301,9 @@ impl<S: AsyncRead + Unpin> AsyncRead for Laned<S> {
                 Poll::Ready(Ok(())) => this.from_channel.extend_from_slice(chunk.filled()),
                 Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
                 Poll::Pending => {
+                    // A lane's frames are read only while the channel is idle at a frame
+                    // boundary: a channel that is always busy starves the lane, whose
+                    // datagrams then queue and are dropped (and counted) past its bound.
                     if !(this.from_channel.is_empty() && this.read.at_boundary()) {
                         return Poll::Pending;
                     }
