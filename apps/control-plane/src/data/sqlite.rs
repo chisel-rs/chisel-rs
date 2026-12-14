@@ -189,6 +189,85 @@ fn load_operator(conn: &Connection, tenant: TenantId, id: OperatorId) -> Result<
     })
 }
 
+/// Every operator of `tenant`, by name, with their keys.
+fn list_members(conn: &Connection, tenant: TenantId) -> Result<Vec<Operator>> {
+    let ids = all(
+        conn,
+        "SELECT id FROM operators WHERE tenant_id = ?1 ORDER BY name",
+        params![tenant.to_string()],
+        |r| id_of(r.get(0)?, OperatorId::parse),
+    )?;
+    ids.into_iter()
+        .map(|id| load_operator(conn, tenant, id))
+        .collect()
+}
+
+/// Every CA of `tenant`, oldest first.
+fn list_cas(conn: &Connection, tenant: TenantId) -> Result<Vec<Ca>> {
+    all(
+        conn,
+        "SELECT id, public_key, fingerprint FROM cas WHERE tenant_id = ?1 ORDER BY created, id",
+        params![tenant.to_string()],
+        |r| {
+            Ok(Ca {
+                id: id_of(r.get(0)?, CaId::parse)?,
+                public_key: r.get(1)?,
+                fingerprint: r.get(2)?,
+            })
+        },
+    )
+}
+
+/// Every fleet of `tenant`, by name.
+fn list_fleets(conn: &Connection, tenant: TenantId) -> Result<Vec<Fleet>> {
+    all(
+        conn,
+        "SELECT id, name, created FROM fleets WHERE tenant_id = ?1 ORDER BY name",
+        params![tenant.to_string()],
+        |r| {
+            Ok(Fleet {
+                id: id_of(r.get(0)?, FleetId::parse)?,
+                name: r.get(1)?,
+                created: r.get(2)?,
+            })
+        },
+    )
+}
+
+/// At most `limit` of `tenant`'s audit rows after `after` and up to `through`, oldest first.
+fn audit_rows(
+    conn: &Connection,
+    tenant: TenantId,
+    after: u64,
+    through: u64,
+    limit: usize,
+) -> Result<Vec<AuditRow>> {
+    // SQLite's integers are signed: a bound past them is the end of the chain.
+    let through = i64::try_from(through).unwrap_or(i64::MAX);
+    let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+    all(
+        conn,
+        "SELECT seq, at, actor, action, object, source, result, prev_hash, hash FROM audit \
+         WHERE tenant_id = ?1 AND seq > ?2 AND seq <= ?3 ORDER BY seq LIMIT ?4",
+        params![tenant.to_string(), after, through, limit],
+        |r| {
+            Ok(AuditRow {
+                seq: r.get(0)?,
+                at: r.get(1)?,
+                event: AuditEvent {
+                    actor: r.get(2)?,
+                    action: r.get(3)?,
+                    object: r.get(4)?,
+                    source: r.get(5)?,
+                    result: r.get(6)?,
+                },
+                prev_hash: r.get(7)?,
+                hash: r.get(8)?,
+            })
+        },
+    )
+}
+
 fn insert_operator(
     tx: &Transaction<'_>,
     tenant: TenantId,
@@ -570,16 +649,7 @@ impl Storage for Sqlite {
     }
 
     fn members(&self, scope: TenantScope) -> Result<Vec<Operator>> {
-        let conn = self.conn();
-        let ids = all(
-            &conn,
-            "SELECT id FROM operators WHERE tenant_id = ?1 ORDER BY name",
-            params![scope.tenant.to_string()],
-            |r| id_of(r.get(0)?, OperatorId::parse),
-        )?;
-        ids.into_iter()
-            .map(|id| load_operator(&conn, scope.tenant, id))
-            .collect()
+        list_members(&self.conn(), scope.tenant)
     }
 
     fn add_member(
@@ -622,18 +692,7 @@ impl Storage for Sqlite {
     }
 
     fn cas(&self, scope: TenantScope) -> Result<Vec<Ca>> {
-        all(
-            &self.conn(),
-            "SELECT id, public_key, fingerprint FROM cas WHERE tenant_id = ?1 ORDER BY created, id",
-            params![scope.tenant.to_string()],
-            |r| {
-                Ok(Ca {
-                    id: id_of(r.get(0)?, CaId::parse)?,
-                    public_key: r.get(1)?,
-                    fingerprint: r.get(2)?,
-                })
-            },
-        )
+        list_cas(&self.conn(), scope.tenant)
     }
 
     fn remove_ca(&self, scope: TenantScope, id: CaId) -> Result<()> {
@@ -718,18 +777,7 @@ impl Storage for Sqlite {
     }
 
     fn fleets(&self, scope: TenantScope) -> Result<Vec<Fleet>> {
-        all(
-            &self.conn(),
-            "SELECT id, name, created FROM fleets WHERE tenant_id = ?1 ORDER BY name",
-            params![scope.tenant.to_string()],
-            |r| {
-                Ok(Fleet {
-                    id: id_of(r.get(0)?, FleetId::parse)?,
-                    name: r.get(1)?,
-                    created: r.get(2)?,
-                })
-            },
-        )
+        list_fleets(&self.conn(), scope.tenant)
     }
 
     fn audit(&self, scope: TenantScope, event: AuditEvent, now: u64) -> Result<()> {
@@ -740,27 +788,7 @@ impl Storage for Sqlite {
     }
 
     fn audit_log(&self, scope: TenantScope) -> Result<Vec<AuditRow>> {
-        all(
-            &self.conn(),
-            "SELECT seq, at, actor, action, object, source, result, prev_hash, hash FROM audit \
-             WHERE tenant_id = ?1 ORDER BY seq",
-            params![scope.tenant.to_string()],
-            |r| {
-                Ok(AuditRow {
-                    seq: r.get(0)?,
-                    at: r.get(1)?,
-                    event: AuditEvent {
-                        actor: r.get(2)?,
-                        action: r.get(3)?,
-                        object: r.get(4)?,
-                        source: r.get(5)?,
-                        result: r.get(6)?,
-                    },
-                    prev_hash: r.get(7)?,
-                    hash: r.get(8)?,
-                })
-            },
-        )
+        audit_rows(&self.conn(), scope.tenant, 0, u64::MAX, usize::MAX)
     }
 
     fn export_snapshot(&self, scope: TenantScope) -> Result<Snapshot> {
@@ -777,28 +805,8 @@ impl Storage for Sqlite {
             .optional()
             .map_err(storage)?
             .ok_or(Error::NotFound)?;
-        let ids = all(
-            &tx,
-            "SELECT id FROM operators WHERE tenant_id = ?1 ORDER BY name",
-            params![tenant],
-            |r| id_of(r.get(0)?, OperatorId::parse),
-        )?;
-        let members = ids
-            .into_iter()
-            .map(|id| load_operator(&tx, scope.tenant, id))
-            .collect::<Result<_>>()?;
-        let cas = all(
-            &tx,
-            "SELECT id, public_key, fingerprint FROM cas WHERE tenant_id = ?1 ORDER BY created, id",
-            params![tenant],
-            |r| {
-                Ok(Ca {
-                    id: id_of(r.get(0)?, CaId::parse)?,
-                    public_key: r.get(1)?,
-                    fingerprint: r.get(2)?,
-                })
-            },
-        )?;
+        let members = list_members(&tx, scope.tenant)?;
+        let cas = list_cas(&tx, scope.tenant)?;
         let revoked_key_ids = all(
             &tx,
             "SELECT key_id, created FROM revoked_key_ids WHERE tenant_id = ?1 ORDER BY key_id",
@@ -810,18 +818,7 @@ impl Storage for Sqlite {
                 })
             },
         )?;
-        let fleets = all(
-            &tx,
-            "SELECT id, name, created FROM fleets WHERE tenant_id = ?1 ORDER BY name",
-            params![tenant],
-            |r| {
-                Ok(Fleet {
-                    id: id_of(r.get(0)?, FleetId::parse)?,
-                    name: r.get(1)?,
-                    created: r.get(2)?,
-                })
-            },
-        )?;
+        let fleets = list_fleets(&tx, scope.tenant)?;
         let audit_seq = tx
             .query_row(
                 "SELECT COALESCE(MAX(seq), 0) FROM audit WHERE tenant_id = ?1",
@@ -851,30 +848,7 @@ impl Storage for Sqlite {
         through: u64,
         limit: usize,
     ) -> Result<Vec<AuditRow>> {
-        // SQLite's integers are signed: a bound past them is the end of the chain.
-        let through = i64::try_from(through).unwrap_or(i64::MAX);
-        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
-        all(
-            &self.conn(),
-            "SELECT seq, at, actor, action, object, source, result, prev_hash, hash FROM audit \
-             WHERE tenant_id = ?1 AND seq > ?2 AND seq <= ?3 ORDER BY seq LIMIT ?4",
-            params![scope.tenant.to_string(), after, through, limit],
-            |r| {
-                Ok(AuditRow {
-                    seq: r.get(0)?,
-                    at: r.get(1)?,
-                    event: AuditEvent {
-                        actor: r.get(2)?,
-                        action: r.get(3)?,
-                        object: r.get(4)?,
-                        source: r.get(5)?,
-                        result: r.get(6)?,
-                    },
-                    prev_hash: r.get(7)?,
-                    hash: r.get(8)?,
-                })
-            },
-        )
+        audit_rows(&self.conn(), scope.tenant, after, through, limit)
     }
 }
 
