@@ -614,10 +614,15 @@ fn decide(
 /// The internal-address rule (crs-t6dx, 0013 §10 step 2): a loopback, link-local or
 /// unspecified `ip` is refused unless `grant` names its block, and the global allow list too
 /// when there is one, so a wildcard cannot reopen it. Checked before any list.
-fn internal_named(grant: &[Rule], global: &Lists, ip: IpAddr) -> Result<(), Denial> {
+fn internal_named<'r>(
+    grant: impl IntoIterator<Item = &'r Rule>,
+    global: &Lists,
+    ip: IpAddr,
+) -> Result<(), Denial> {
     let names = |rules: &[Rule]| rules.iter().any(|r| r.to.reaches(ip));
     if crate::prefix::internal(ip)
-        && (!names(grant) || global.allow.as_deref().is_some_and(|a| !names(a)))
+        && (!grant.into_iter().any(|r| r.to.reaches(ip))
+            || global.allow.as_deref().is_some_and(|a| !names(a)))
     {
         return Err(Denial::InternalAddress);
     }
@@ -724,104 +729,146 @@ pub fn evaluate_hub(
     dst: SocketAddr,
     proto: Proto,
 ) -> Result<(), Denial> {
-    let flow = Flow {
-        consumer,
+    let at = HubTarget::Addr {
         dst,
         proto,
-        host: None,
+        portless: false,
     };
-    hub(reach, deny, global, &flow, owner, false)
+    hub(reach, deny, global, consumer, owner, at)
 }
 
 /// [`evaluate_hub`] for a host with no port, as discovery of it (0013 §16.2): only a rule
-/// that limits neither ports nor protocol covers it, as for [`evaluate_host`].
-pub fn evaluate_hub_host(
-    reach: &[Rule],
+/// that limits neither ports nor protocol covers it, as for [`evaluate_host`]. `reach` is
+/// any selection of the rules, such as those that opt in to discovery.
+pub fn evaluate_hub_host<'r>(
+    reach: impl IntoIterator<Item = &'r Rule> + Clone,
     deny: &[Rule],
     global: &Lists,
     consumer: Consumer<'_>,
     owner: &str,
     ip: IpAddr,
 ) -> Result<(), Denial> {
-    let flow = Flow {
-        consumer,
+    let at = HubTarget::Addr {
         dst: SocketAddr::new(ip, 0),
         proto: Proto::Tcp,
-        host: None,
+        portless: true,
     };
-    hub(reach, deny, global, &flow, owner, true)
+    hub(reach, deny, global, consumer, owner, at)
 }
 
 /// [`evaluate_hub`] for a whole offered network `net`, as a consumer's discovery of it (0013
-/// §16.2): the `from` of each list names whom it does for a flow. A deny refuses it only when
-/// it covers all of `net` with no port or protocol limit, since a host it leaves out may still
-/// be discovered; `reach` and the global allow list each need a rule that covers some of it.
-pub fn evaluate_hub_net(
-    reach: &[Rule],
+/// §16.2), in the same order. A deny refuses it only when it covers all of `net` with no port
+/// or protocol limit, since a host it leaves out may still be discovered; `reach` and the
+/// global allow list each need a rule with no port or protocol limit that covers some of it,
+/// since discovery is portless (an answer may carry no address).
+pub fn evaluate_hub_net<'r>(
+    reach: impl IntoIterator<Item = &'r Rule> + Clone,
     deny: &[Rule],
     global: &Lists,
     consumer: Consumer<'_>,
     owner: &str,
     net: &Prefix,
 ) -> Result<(), Denial> {
-    let owner = Consumer::Identity {
+    hub(reach, deny, global, consumer, owner, HubTarget::Net(net))
+}
+
+/// What a hub decision judges: an address (a flow, or a host with no port when `portless`),
+/// or a whole offered network.
+#[derive(Clone, Copy)]
+enum HubTarget<'a> {
+    Addr {
+        dst: SocketAddr,
+        proto: Proto,
+        portless: bool,
+    },
+    Net(&'a Prefix),
+}
+
+impl HubTarget<'_> {
+    /// The first rule of `rules` (the global list when `global`) whose `from` names `who` and
+    /// that denies the target.
+    fn first_deny(&self, rules: &[Rule], who: Consumer<'_>, global: bool) -> Option<Denial> {
+        match *self {
+            HubTarget::Addr {
+                dst,
+                proto,
+                portless,
+            } => first_deny(rules, global, &addressed(who, dst, proto), portless),
+            HubTarget::Net(net) => rules
+                .iter()
+                .position(|r| r.from.matches(&who) && r.to.covers_net(net) && r.whole_host())
+                .map(|index| Denial::Deny { global, index }),
+        }
+    }
+
+    /// Some rule of `rules` whose `from` names `who` grants the target; why not if none does.
+    fn permits<'r>(
+        &self,
+        rules: impl IntoIterator<Item = &'r Rule>,
+        who: Consumer<'_>,
+    ) -> Result<(), Denial> {
+        match *self {
+            HubTarget::Addr {
+                dst,
+                proto,
+                portless,
+            } => permits(rules, &addressed(who, dst, proto), portless),
+            HubTarget::Net(net) => rules
+                .into_iter()
+                .any(|r| r.from.matches(&who) && r.to.overlaps_net(net) && r.whole_host())
+                .then_some(())
+                .ok_or(Denial::NoAllowRule),
+        }
+    }
+}
+
+/// A flow of `who` to `dst`, with no host name.
+fn addressed(who: Consumer<'_>, dst: SocketAddr, proto: Proto) -> Flow<'_> {
+    Flow {
+        consumer: who,
+        dst,
+        proto,
+        host: None,
+    }
+}
+
+/// The hub's order (0013 §10) for `at`: the internal-address rule (for an address), the global
+/// deny, the entry's deny, then `reach` AND the global allow list when there is one. The
+/// global lists' `from` names `consumer`; `reach` and `deny` name the offer's `owner`.
+fn hub<'r>(
+    reach: impl IntoIterator<Item = &'r Rule> + Clone,
+    deny: &[Rule],
+    global: &Lists,
+    consumer: Consumer<'_>,
+    owner: &str,
+    at: HubTarget<'_>,
+) -> Result<(), Denial> {
+    let as_owner = Consumer::Identity {
         name: owner,
         address: None,
     };
-    let first = |rules: &[Rule], who: &Consumer<'_>, global: bool| {
-        rules
-            .iter()
-            .position(|r| r.from.matches(who) && r.to.covers_net(net) && r.whole_host())
-            .map(|index| Denial::Deny { global, index })
-    };
-    if let Some(denial) =
-        first(&global.deny, &consumer, true).or_else(|| first(deny, &owner, false))
+    if let HubTarget::Addr { dst, .. } = at {
+        internal_named(reach.clone(), global, dst.ip())?;
+    }
+    if let Some(denial) = at
+        .first_deny(&global.deny, consumer, true)
+        .or_else(|| at.first_deny(deny, as_owner, false))
     {
         return Err(denial);
     }
-    let some = |rules: &[Rule], who: &Consumer<'_>| {
-        rules
-            .iter()
-            .any(|r| r.from.matches(who) && r.to.overlaps_net(net))
-    };
-    if !some(reach, &owner) {
-        return Err(Denial::NoAllowRule);
-    }
+    at.permits(reach, as_owner)?;
     match &global.allow {
-        Some(allow) if !some(allow, &consumer) => Err(Denial::GlobalAllow),
-        _ => Ok(()),
+        Some(allow) => at.permits(allow, consumer).map_err(|_| Denial::GlobalAllow),
+        None => Ok(()),
     }
-}
-
-/// The hub's order (0013 §10) for `flow`, whose consumer the global lists name, in an offer
-/// that `owner` owns, whom `reach` and `deny` name.
-fn hub(
-    reach: &[Rule],
-    deny: &[Rule],
-    global: &Lists,
-    flow: &Flow<'_>,
-    owner: &str,
-    portless: bool,
-) -> Result<(), Denial> {
-    let to_owner = Flow {
-        consumer: Consumer::Identity {
-            name: owner,
-            address: None,
-        },
-        ..*flow
-    };
-    internal_named(reach, global, flow.dst.ip())?;
-    if let Some(denial) = first_deny(&global.deny, true, flow, portless)
-        .or_else(|| first_deny(deny, false, &to_owner, portless))
-    {
-        return Err(denial);
-    }
-    permits(reach, &to_owner, portless)?;
-    global_permits(global, flow, portless)
 }
 
 /// Some rule of `rules` covers the flow; why not if none does.
-fn permits(rules: &[Rule], flow: &Flow<'_>, portless: bool) -> Result<(), Denial> {
+fn permits<'r>(
+    rules: impl IntoIterator<Item = &'r Rule>,
+    flow: &Flow<'_>,
+    portless: bool,
+) -> Result<(), Denial> {
     let ip = flow.dst.ip();
     let mut seen = false;
     for r in rules {

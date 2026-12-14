@@ -11,13 +11,24 @@ use chisel_core::discovery::{
     ssdp_query,
 };
 use chisel_core::offers::Offer;
+use chisel_core::policy::Lists;
 use tokio::sync::mpsc;
 
-use crate::identities::VpnGrant;
+use crate::identities::GrantRef;
 
 /// A live view of a consumer's grant, its policy and the global lists: the identities file as
-/// of now, so a reload applies from the next frame.
-pub(crate) type PolicyView = Arc<dyn Fn() -> Option<VpnGrant> + Send + Sync>;
+/// of now, so a reload applies from the next frame. It hands the grant, borrowed, to the
+/// check it is given, and does not call it when the consumer has no VPN entry: nothing is
+/// cloned per frame. The check must not block.
+pub(crate) type PolicyView = Arc<dyn Fn(&mut dyn FnMut(GrantRef<'_>)) + Send + Sync>;
+
+/// `check` of the grant `view` holds; `None` when the consumer has no VPN entry.
+fn judged<R>(view: &PolicyView, check: impl FnOnce(GrantRef<'_>) -> R) -> Option<R> {
+    let mut check = Some(check);
+    let mut verdict = None;
+    view(&mut |grant| verdict = check.take().map(|check| check(grant)));
+    verdict
+}
 
 /// What a frame did, for the log and the tests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -128,8 +139,8 @@ impl Hub {
         let to = consumers
             .iter()
             .filter(|(name, _, view)| {
-                view().is_some_and(|grant| {
-                    let (consumer, global) = (grant.consumer(name), &*grant.global);
+                judged(view, |grant| {
+                    let (consumer, global): (_, &Lists) = (grant.consumer(name), grant.global);
                     grant
                         .policy
                         .discovers(&consumer, global, identity, &offer.net)
@@ -137,6 +148,7 @@ impl Hub {
                             .iter()
                             .all(|ip| grant.policy.sees(&consumer, global, identity, *ip))
                 })
+                .unwrap_or(false)
             })
             .filter(|(_, frames, _)| frames.try_send(body.to_vec()).is_ok())
             .count();
@@ -167,20 +179,32 @@ impl Hub {
                 .collect();
             (me.extra.clone(), owners)
         };
-        let Some(grant) = view() else {
+        // The owners' offers are read first, so no other lock is taken under the grant's.
+        let asked: Vec<_> = owners
+            .into_iter()
+            .map(|(owner, queries)| {
+                let net = query_within(kind, payload, &offers(&owner)).map(|offer| offer.net);
+                (owner, queries, net)
+            })
+            .collect();
+        let Some(verdicts) = judged(&view, |grant| {
+            let consumer = grant.consumer(identity);
+            asked
+                .iter()
+                .map(|(owner, _, net)| {
+                    let net = (*net)?;
+                    grant
+                        .policy
+                        .discovers(&consumer, grant.global, owner, &net)
+                        .then_some(())
+                        .ok_or(Dropped::NotAllowed)
+                })
+                .collect::<Vec<_>>()
+        }) else {
             return Delivered::default();
         };
-        let consumer = grant.consumer(identity);
         let mut sent = Delivered::default();
-        for (owner, queries) in owners {
-            let held = offers(&owner);
-            let verdict = query_within(kind, payload, &held).and_then(|offer| {
-                grant
-                    .policy
-                    .discovers(&consumer, &grant.global, &owner, &offer.net)
-                    .then_some(())
-                    .ok_or(Dropped::NotAllowed)
-            });
+        for ((_, queries, _), verdict) in asked.iter().zip(verdicts) {
             match verdict {
                 Ok(()) if queries.try_send(body.to_vec()).is_ok() => sent.to += 1,
                 Ok(()) => {}
@@ -247,7 +271,7 @@ fn query_within<'a>(kind: Kind, payload: &[u8], offers: &'a [Offer]) -> Result<&
 mod tests {
     use super::*;
     use chisel_core::discovery::{encode_frame, samples};
-    use chisel_core::policy::Lists;
+
     use chisel_core::vpn::VpnPolicy;
 
     fn ip(s: &str) -> std::net::IpAddr {
@@ -270,11 +294,12 @@ mod tests {
     /// [`reaching`] under the global lists `global`, as the identities file has them now.
     fn viewing_under(opt_in: bool, deny: &[&str], global: Arc<Mutex<Lists>>) -> PolicyView {
         let policy = reaching(opt_in, deny);
-        Arc::new(move || {
-            Some(VpnGrant {
-                policy: policy.clone(),
+        Arc::new(move |check: &mut dyn FnMut(GrantRef<'_>)| {
+            let global = Arc::new(global.lock().unwrap().clone());
+            check(GrantRef {
+                policy: &policy,
                 addresses: None,
-                global: Arc::new(global.lock().unwrap().clone()),
+                global: &global,
             })
         })
     }
@@ -546,5 +571,18 @@ mod tests {
                 assert_eq!(sent.dropped, Some(Dropped::NotAllowed), "{global}");
             }
         }
+    }
+
+    /// PR 485 review: an answer with no address record (a PTR alone) names services of the
+    /// whole offer, and there is no host to judge. A consumer whose global allow list opens
+    /// only one port of the offer must not get it.
+    #[test]
+    fn an_answer_without_addresses_is_hidden_from_a_consumer_allowed_only_a_port() {
+        let global =
+            lists(r#"{"allow": [{"from": "alice", "to": "192.168.1.0/24", "ports": "631"}]}"#);
+        let mut w = two_under(&global);
+        let bare = encode_frame(Kind::Mdns, &samples::mdns_answer("_ipp._tcp.local", &[]));
+        assert_eq!(w.hub.relay_answer("lab", &lab_offers(), &bare).to, 0);
+        assert_eq!(got(&mut w, "alice"), None);
     }
 }

@@ -162,6 +162,31 @@ pub struct VpnGrant {
 impl VpnGrant {
     /// The consumer of `name`'s flows, matched by its identity and pool address.
     pub fn consumer<'a>(&self, name: &'a str) -> Consumer<'a> {
+        self.borrowed().consumer(name)
+    }
+
+    /// This grant, borrowed.
+    pub fn borrowed(&self) -> GrantRef<'_> {
+        GrantRef {
+            policy: &self.policy,
+            addresses: self.addresses,
+            global: &self.global,
+        }
+    }
+}
+
+/// A [`VpnGrant`] borrowed from one snapshot, for a check that need not own it (a discovery
+/// frame is judged for every consumer, crs-yxd5).
+#[derive(Debug, Clone, Copy)]
+pub struct GrantRef<'a> {
+    pub policy: &'a VpnPolicy,
+    pub addresses: Option<Addresses>,
+    pub global: &'a Arc<Lists>,
+}
+
+impl GrantRef<'_> {
+    /// The consumer of `name`'s flows, matched by its identity and pool address.
+    pub fn consumer<'a>(&self, name: &'a str) -> Consumer<'a> {
         Consumer::Identity {
             name,
             address: self.addresses.map(|a| std::net::IpAddr::V4(a.v4)),
@@ -785,18 +810,28 @@ impl Identities {
     /// The identity's `vpn` policy and its addresses from one snapshot, so a reload cannot
     /// land between the two reads: `None` when it has no `vpn` entry.
     pub fn vpn_grant(&self, name: &str) -> Option<VpnGrant> {
+        self.with_vpn_grant(name, |grant| VpnGrant {
+            policy: grant.policy.clone(),
+            addresses: grant.addresses,
+            global: grant.global.clone(),
+        })
+    }
+
+    /// [`vpn_grant`](Self::vpn_grant) borrowed: `f` reads the grant under the snapshot's read
+    /// lock, so nothing is cloned. `f` must not block or wait.
+    pub fn with_vpn_grant<R>(&self, name: &str, f: impl FnOnce(GrantRef<'_>) -> R) -> Option<R> {
         let snapshot = self.read();
         let policy = snapshot
             .identities
             .iter()
             .find(|i| i.name == name)?
             .vpn
-            .clone()?;
-        Some(VpnGrant {
+            .as_ref()?;
+        Some(f(GrantRef {
             policy,
             addresses: snapshot.addresses.get(name).copied(),
-            global: snapshot.global.clone(),
-        })
+            global: &snapshot.global,
+        }))
     }
 
     /// The identities that may offer networks, with their `vpn` policy, from one snapshot:
