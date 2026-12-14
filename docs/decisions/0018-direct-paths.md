@@ -246,6 +246,17 @@ request.
 
 1. **D1: Datagram lanes** (§7): the two-lane rule for UDP flows and the VPN packet channel over the existing
    client-server data path. Replaces crs-080x and crs-x9y2; closes crs-ueue. Needs nothing else here.
+   *The VPN packet channel's half is built (crs-x9y2, B-564): the stream mode's `vpn-packets@D` channel
+   opens on SSH as before, and the client registers a lane named `vpn-packets` (0019 §2's registration,
+   `u32` flow id) on each QUIC connection the session attaches; the server takes it only for a session
+   whose packet channel is served, and a refusal is final. Both ends run one pump: a packet that fits
+   the lane's budget takes the lane, any other (and every packet once the lane is gone) the channel, and
+   packets from either are judged by the same `deliver` (the server's live policy). A lane packet
+   outside 20..=MTU is dropped and counted; the lane's queue is the 2048 of 0019's lanes. Where it
+   differs from this section: only the client registers the lane, since it alone opens the packet
+   channel (the server has no packet channel to offer), and a reconnecting QUIC path gives a new lane
+   rather than moving the old one. The two-lane rule for UDP remotes, `udpsocks` and `vpn-udp@D` flows
+   is not built yet (crs-c9ye).*
 2. **D2: The node-and-own-peer upgrade** (§3, §6): `--direct`, `--direct-share`, candidate gathering, the
    `Candidates` field, IPv6 first.
 3. **D3: Node-key authentication** (§4): the certificate, the verifier and attach purpose 1, in the tunnel

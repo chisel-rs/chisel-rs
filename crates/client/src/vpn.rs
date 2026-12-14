@@ -73,6 +73,7 @@ use chisel_core::vpn::{
 };
 pub use chisel_tunnel::packet_device::{DeviceEnd, PacketDevice, packet_device};
 use chisel_tunnel::packets;
+use chisel_tunnel::quic_flows::Lane;
 use russh::GlobalRequestReply;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{mpsc, watch};
@@ -91,6 +92,7 @@ mod gso;
 mod http;
 mod l3_lane;
 mod offer;
+mod packet_lanes;
 mod socks;
 #[cfg(all(feature = "vpn", target_os = "linux"))]
 #[allow(unsafe_code)] // TUN device calls; docs/security/unsafe.md
@@ -604,7 +606,7 @@ impl Vpn {
         // An L3 session's packets ride its lane, and nothing else is opened for it (0019 §8).
         let lane = match setup.mode {
             L3Mode::Stream => None,
-            L3Mode::L3 => match l3_lane::open(lane_quic).await {
+            L3Mode::L3 => match l3_lane::open(lane_quic.clone()).await {
                 Ok(lane) => Some(lane),
                 Err(why) => return fail(VpnError::Failed(format!("L3 VPN: {why}"))),
             },
@@ -633,10 +635,17 @@ impl Vpn {
             .await
         {
             Ok(channel) => {
+                // Once QUIC is attached the channel gains a datagram lane (0018 §7).
+                let (to_pump, mut lanes) = mpsc::channel(1);
+                let stream = channel.into_stream();
                 #[cfg(feature = "vpn")]
-                engine::run(channel.into_stream(), mtu, device, self.clone()).await;
+                let carrying = engine::run(stream, mtu, device, self.clone(), &mut lanes);
                 #[cfg(not(feature = "vpn"))]
-                pump(channel.into_stream(), mtu, device, &self.log).await;
+                let carrying = pump(stream, mtu, device, &mut lanes, &self.log);
+                tokio::select! {
+                    _ = carrying => {}
+                    () = packet_lanes::serve(lane_quic, to_pump, &self.log) => {}
+                }
             }
             Err(e) => fail(VpnError::Failed(format!("vpn-packets: {e}"))),
         }
@@ -833,12 +842,18 @@ fn open_error(e: &russh::Error) -> io::Error {
 /// Serve one packet channel: the device's packets to the server, framed, and the server's
 /// frames to the device, until either side ends it or a frame is malformed.
 #[cfg(any(test, not(feature = "vpn")))]
-pub(crate) async fn pump<S>(stream: S, mtu: usize, device: &PacketDevice, log: &Logger) -> Counts
+pub(crate) async fn pump<S>(
+    stream: S,
+    mtu: usize,
+    device: &PacketDevice,
+    lanes: &mut mpsc::Receiver<Lane>,
+    log: &Logger,
+) -> Counts
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let mut from_device = device.outgoing().lock().await;
-    carry(stream, mtu, &mut from_device, device, log).await
+    carry(stream, mtu, &mut from_device, device, lanes, log).await
 }
 
 /// Serve one packet channel: the packets from `to_tunnel` to the server, framed, and the
@@ -848,6 +863,7 @@ pub(crate) async fn carry<S>(
     mtu: usize,
     to_tunnel: &mut mpsc::Receiver<Vec<u8>>,
     device: &PacketDevice,
+    lanes: &mut mpsc::Receiver<Lane>,
     log: &Logger,
 ) -> Counts
 where
@@ -855,7 +871,8 @@ where
 {
     // Never wait for the device: a full queue drops (§5).
     let deliver = |packet| device.incoming().try_send(packet).is_ok();
-    let (pumped, error) = packets::pump(stream, mtu, to_tunnel, deliver).await;
+    let mut pumped = packets::Counts::default();
+    let error = packets::pump_lanes(stream, mtu, to_tunnel, lanes, deliver, &mut pumped).await;
     if let Some(e) = error {
         debug!(log, "VPN: {e}; closing the packet channel");
     }
@@ -866,10 +883,11 @@ where
     };
     debug!(
         log,
-        "VPN: packet channel closed (sent {}, received {}, dropped {})",
+        "VPN: packet channel closed (sent {}, received {}, dropped {}), over datagrams {}",
         counts.sent,
         counts.received,
-        counts.dropped
+        counts.dropped,
+        pumped.datagrams
     );
     counts
 }
@@ -904,8 +922,10 @@ mod tests {
     fn run(mtu: usize, capacity: usize) -> Running {
         let (client, server) = tokio::io::duplex(64 * 1024);
         let (device, end) = packet_device(capacity);
-        let pumped =
-            tokio::spawn(async move { pump(client, mtu, &device, crate::log::stderr()).await });
+        let pumped = tokio::spawn(async move {
+            let lanes = &mut mpsc::channel(1).1;
+            pump(client, mtu, &device, lanes, crate::log::stderr()).await
+        });
         Running {
             server,
             end,
@@ -992,8 +1012,10 @@ mod tests {
         for round in 0..2u8 {
             let (client, mut server) = tokio::io::duplex(64 * 1024);
             let d = device.clone();
-            let pumped =
-                tokio::spawn(async move { pump(client, 1400, &d, crate::log::stderr()).await });
+            let pumped = tokio::spawn(async move {
+                let lanes = &mut mpsc::channel(1).1;
+                pump(client, 1400, &d, lanes, crate::log::stderr()).await
+            });
             let p = packet(20, round);
             end.to_tunnel.send(p.clone()).await.unwrap();
             let want = frames(&[p]);
