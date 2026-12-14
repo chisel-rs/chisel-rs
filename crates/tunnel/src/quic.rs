@@ -765,7 +765,7 @@ impl ServerCertVerifier for Pin {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::quic_flows::Sent;
     use chisel_core::quic::TOKEN_LEN;
@@ -1188,6 +1188,29 @@ mod tests {
         .unwrap();
         event(&mut rx).await;
         (listener, Path::new(conn))
+    }
+
+    /// A lane registered over a loopback connection: the entry side's end, the exit side's,
+    /// the entry side's connection (to close it), and the listener that keeps it served.
+    pub(crate) async fn lane_pair() -> (Lane, Lane, quinn::Connection, Listener) {
+        let (exits, mut exit) = mpsc::unbounded_channel();
+        let handler: TunnelHandler = Arc::new(move |_, incoming: Incoming| {
+            let exits = exits.clone();
+            tokio::spawn(async move {
+                let _ = exits.send(incoming.accept_lane().await.unwrap());
+            });
+        });
+        let (listener, mut rx) =
+            Listener::bind_with(LOOPBACK.parse().unwrap(), Settings::default(), Some(handler))
+                .unwrap();
+        let token = listener.issue(1);
+        let conn = connect(listener.local_addr(), &listener.cert_sha256(), &token, false)
+            .await
+            .unwrap();
+        event(&mut rx).await;
+        let entry = Path::new(conn.clone()).open_lane("pair").await.unwrap();
+        let exit = exit.recv().await.expect("the exit side accepts");
+        (entry, exit, conn, listener)
     }
 
     /// Decision 0019 §2: a lane is registered by name over a setup stream, then carries one

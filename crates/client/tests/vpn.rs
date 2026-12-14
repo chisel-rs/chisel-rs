@@ -141,9 +141,21 @@ fn vpn_client_config(
 async fn started(
     server: &chisel_server::Server,
     key: &test_keys::PrivateKey,
+    vpn: VpnConfig,
+    routes: &[&str],
+    log: LogSink,
+) -> Client {
+    started_with(server, key, vpn, routes, log, |_| {}).await
+}
+
+/// [`started`], with `configure` applied to the client's config last.
+async fn started_with(
+    server: &chisel_server::Server,
+    key: &test_keys::PrivateKey,
     mut vpn: VpnConfig,
     routes: &[&str],
     log: LogSink,
+    configure: impl FnOnce(&mut Config),
 ) -> Client {
     vpn.routes = routes.iter().map(|r| r.parse().unwrap()).collect();
     let mut addr = server.local_addr().unwrap();
@@ -154,6 +166,7 @@ async fn started(
     let mut config = vpn_client_config(addr, server.fingerprint(), key, vpn);
     config.max_retry_count = Some(0);
     config.log = Some(log);
+    configure(&mut config);
     let client = Client::new(config).unwrap();
     client.start().await.unwrap();
     assert!(timeout(LONG, client.ready()).await.expect("connects"));
@@ -239,25 +252,8 @@ async fn a_ping_through_the_vpn_is_answered() {
         seq: 3,
         data: b"through the vpn".to_vec(),
     };
-    end.to_tunnel.send(request_packet(&request)).await.unwrap();
-    let unsupported = "vpn: ICMP echo is unsupported on this server: ";
-    let outcome = timeout(LONG, async {
-        loop {
-            tokio::select! {
-                reply = end.from_tunnel.recv() => return reply.map(Ok),
-                _ = tokio::time::sleep(Duration::from_millis(20)) => {
-                    if server_lines.lock().unwrap().iter().any(|l| l.contains(unsupported)) {
-                        return Some(Err(()));
-                    }
-                }
-            }
-        }
-    })
-    .await
-    .expect("a reply, or the server's refusal")
-    .expect("the device is open");
-    match outcome {
-        Ok(reply) => assert_eq!(
+    match ping(&mut end, &server_lines, &request).await {
+        Some(reply) => assert_eq!(
             reply,
             reply_packet(&Echo {
                 src: request.dst,
@@ -265,7 +261,7 @@ async fn a_ping_through_the_vpn_is_answered() {
                 ..request
             })
         ),
-        Err(()) => {
+        None => {
             if cfg!(target_os = "macos") {
                 panic!("macOS has ICMP sockets, yet the server refused ICMP echo");
             }
@@ -273,6 +269,80 @@ async fn a_ping_through_the_vpn_is_answered() {
         }
     }
     client.close();
+}
+
+/// Sends the echo `request` from the device; the reply that reaches the device, or `None`
+/// when the server says it has no ICMP sockets (Windows, Linux without ping sockets for its
+/// group).
+async fn ping(end: &mut DeviceEnd, server_lines: &Lines, request: &Echo) -> Option<Vec<u8>> {
+    end.to_tunnel.send(request_packet(request)).await.unwrap();
+    let unsupported = "vpn: ICMP echo is unsupported on this server: ";
+    timeout(LONG, async {
+        loop {
+            tokio::select! {
+                reply = end.from_tunnel.recv() => return Some(reply.expect("the device is open")),
+                _ = tokio::time::sleep(Duration::from_millis(20)) => {
+                    if server_lines.lock().unwrap().iter().any(|l| l.contains(unsupported)) {
+                        return None;
+                    }
+                }
+            }
+        }
+    })
+    .await
+    .expect("a reply, or the server's refusal")
+}
+
+/// 0018 §7: once QUIC is attached, a stream-mode VPN's packet channel gains a datagram lane,
+/// and packets cross it both ways; without QUIC there is none and the SSH channel carries them.
+/// Either way the server judges each packet by the same policy: a ping to a host the `deny`
+/// names is dropped and counted, and a ping the `allow` covers is answered.
+#[tokio::test]
+async fn the_packet_channel_takes_a_datagram_lane_with_quic_and_judges_packets_alike() {
+    for quic in [false, true] {
+        let key = test_keys::ed25519();
+        let vpn = serde_json::json!({"allow": ["127.0.0.0/8"], "deny": ["127.0.0.2/32"]});
+        let (server, server_lines, _file) = configured_server(&key, vpn, |config| {
+            config.vpn = true;
+            config.quic = quic;
+        })
+        .await;
+        let (device, mut end) = packet_device(16);
+        let (log, lines) = sink();
+        let vpn = VpnConfig::new(device);
+        let client = started_with(&server, &key, vpn, &[], log, |c| c.quic = quic).await;
+        let me = vpn_outcome(&client).await.expect("granted").address4.unwrap();
+        if quic {
+            logged(&lines, "VPN: packet channel: QUIC datagram lane up").await;
+            logged(&server_lines, "vpn: packet channel: QUIC datagram lane added").await;
+        }
+        let echo = |dst: [u8; 4], seq| Echo {
+            src: me.into(),
+            dst: std::net::Ipv4Addr::from(dst).into(),
+            id: 0x0bee,
+            seq,
+            data: b"over a lane".to_vec(),
+        };
+        let denied = echo([127, 0, 0, 2], 1);
+        end.to_tunnel.send(request_packet(&denied)).await.unwrap();
+        // The ping after it settles that the denied one has been judged.
+        let answered = ping(&mut end, &server_lines, &echo([127, 0, 0, 1], 2)).await;
+        client.close();
+        let (sent, received, dropped) = if answered.is_some() { (1, 1, 1) } else { (0, 0, 2) };
+        let datagrams = if quic { sent + received + dropped } else { 0 };
+        logged(
+            &server_lines,
+            &format!(
+                "vpn: packet channel closed (sent {sent}, received {received}, \
+                 dropped {dropped}), over datagrams {datagrams}"
+            ),
+        )
+        .await;
+        if !quic {
+            let lines = lines.lock().unwrap();
+            assert!(!lines.iter().any(|l| l.contains("datagram lane")), "{lines:#?}");
+        }
+    }
 }
 
 /// §2.1: an identity without a `vpn` entry is refused; plain remotes keep running (0005 §3).

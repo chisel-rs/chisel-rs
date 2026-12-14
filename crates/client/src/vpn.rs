@@ -91,6 +91,7 @@ mod gso;
 mod http;
 mod l3_lane;
 mod offer;
+mod packet_lanes;
 mod socks;
 #[cfg(all(feature = "vpn", target_os = "linux"))]
 #[allow(unsafe_code)] // TUN device calls; docs/security/unsafe.md
