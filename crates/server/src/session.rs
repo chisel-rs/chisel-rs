@@ -5749,6 +5749,27 @@ pub(crate) mod tests {
                 assert_eq!(spy.mtls(), None, "no certificate, no mTLS identity");
             }
 
+            /// The principal names the algorithm of the key that signed in, not a constant: a
+            /// fleet CA may be a security-key ed25519 key, whose certificate logins the session
+            /// is held by (0015 §14.4). Identities take plain ed25519 keys today (B-186), so this
+            /// is pinned where the principal is built.
+            #[test]
+            fn the_principal_names_the_algorithm_of_the_key_that_signed_in() {
+                let identity = Principal {
+                    name: "fleet".into(),
+                    fingerprint: "SHA256:ca".into(),
+                };
+                for algorithm in ["ssh-ed25519", "sk-ssh-ed25519@openssh.com"] {
+                    let p = extension_principal(&identity, Some(algorithm), None);
+                    assert_eq!(p.algorithm(), algorithm);
+                    assert_eq!(p.fingerprint(), "SHA256:ca");
+                    assert_eq!(p.auth_method(), AuthMethod::Key);
+                }
+                let cert = Principal::certificate_only("alice");
+                let p = extension_principal(&cert, None, Some("SHA256:leaf"));
+                assert_eq!((p.algorithm(), p.fingerprint()), ("x509", "SHA256:leaf"));
+            }
+
             /// A password user is no identity, so an extension sees no principal, as before.
             #[tokio::test]
             async fn a_password_session_has_no_principal() {
