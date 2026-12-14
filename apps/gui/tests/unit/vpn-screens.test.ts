@@ -97,7 +97,7 @@ describe("the VPN screen", () => {
     const routed = screen.getByRole("region", { name: "What goes through the VPN" });
     expect(within(routed).getByText(/10\.20\.9\.0\/24 is excluded and is not routed/)).toBeInTheDocument();
     expect(
-      within(routed).getByText(/192\.168\.1\.0\/24 is your own network \(offered as 192\.168\.1\.0\/24=10\.201\.1\.0\/24\) and is not routed/),
+      within(routed).getByText(/192\.168\.1\.0\/24 is your own network \(offered as 10\.201\.1\.0\/24\) and is not routed/),
     ).toBeInTheDocument();
     for (const route of ["10.0.0.0/9", "10.128.0.0/10"]) expect(within(routed).getByText(route)).toBeInTheDocument();
   });
