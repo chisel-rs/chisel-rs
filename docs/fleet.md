@@ -331,7 +331,7 @@ chisel server --extended --extension-domain fleet.example \
 
 Its audit is `<tokens>.admin-audit.jsonl`: the setting itself at every start (`accept-auto-join`, on or
 off), and every attempt, joined or refused, with the token's id (`sha256:` and 12 hex digits), the
-node's key fingerprint and its address. A source (an IPv4 address or an IPv6 /64) may try 10 times a minute. A node that joins again, rebuilt with a fresh token, replaces its own record and takes no second slot.
+node's key fingerprint and its address. A source (an IPv4 address, IPv4-mapped or not, or an IPv6 /64) may try 10 times a minute. A node that joins again, rebuilt with a fresh token, replaces its own record and takes no second slot.
 
 **The token.** The admin makes one on the accepting node, for one node name of the fleet file's fleet,
 signed by the admin's key:
@@ -369,7 +369,8 @@ expiry, then dials the accepting node the token names, pinning its host key, and
 `chisel-join` with the token's secret. It writes the grant to `joined.fleet.json` in its admin store and
 loads it as the identity `fleet-<fleet>`: the anchor's key, the role no higher than the token's or
 `join_role`, the scopes `join_scopes` allows, and an end no later than `join_max_days` and
-`--admin-max-grant`. A node already joined (a valid grant for this fleet and anchor) keeps its grant at
+`--admin-max-grant`. A node already joined (a grant for this fleet and anchor that its own end and the current
+`join_max_days` still allow) keeps its grant at
 every restart without reading the token, so a spent or expired token left in its unit does no harm, and
 a refused enrolment is logged and audited and the node starts without the grant. A local identity
 already named `fleet-<fleet>` refuses the join, naming it. The grant is re-bounded by the current limits at every use, so lowering
