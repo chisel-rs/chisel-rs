@@ -34,6 +34,7 @@ struct Pair {
     server: chisel_server::Server,
 }
 
+#[derive(Clone)]
 struct Setup {
     server_quic: bool,
     client_quic: bool,
@@ -65,6 +66,17 @@ impl Default for Setup {
 }
 
 async fn connected(setup: Setup) -> Pair {
+    let (pair, ready) = started(setup).await;
+    assert!(
+        ready,
+        "the client stopped: {:?}",
+        pair.client_log.lock().unwrap()
+    );
+    pair
+}
+
+/// A started pair, and whether its client became ready (it stops at its first failure).
+async fn started(setup: Setup) -> (Pair, bool) {
     let (server_sink, server_log) = capture();
     let (client_sink, client_log) = capture();
     let mut sconfig = chisel_server::Config::default();
@@ -102,14 +114,15 @@ async fn connected(setup: Setup) -> Pair {
     config.fingerprint = server.fingerprint().to_owned();
     let client = Client::new(config).unwrap();
     client.start().await.unwrap();
-    assert!(timeout(LONG, client.ready()).await.unwrap());
-    Pair {
+    let ready = timeout(LONG, client.ready()).await.unwrap();
+    let pair = Pair {
         _authfile: authfile,
         client,
         client_log,
         server_log,
         server,
-    }
+    };
+    (pair, ready)
 }
 
 #[tokio::test]
@@ -536,13 +549,41 @@ async fn a_server_without_socks_refuses_an_association_over_quic_as_over_ssh() {
 }
 
 /// A connected pair with `--reverse` and one `R:` remote listening on the server at `local`.
-async fn reversed(local: u16, to: &str, setup: Setup) -> Pair {
-    connected(Setup {
-        reverse: true,
-        remotes: vec![format!("R:127.0.0.1:{local}:{to}")],
-        ..setup
-    })
-    .await
+/// A pair whose client has the reverse remote `R:127.0.0.1:<local>:<to>`, and its `local`: a
+/// port from `pick`, and another if the server finds it taken when it binds it (crs-gna0).
+async fn reversed_on(mut pick: impl FnMut() -> u16, to: &str, setup: Setup) -> (Pair, u16) {
+    const TRIES: usize = 5;
+    for _ in 0..TRIES {
+        let local = pick();
+        let (pair, ready) = started(Setup {
+            reverse: true,
+            remotes: vec![format!("R:127.0.0.1:{local}:{to}")],
+            ..setup.clone()
+        })
+        .await;
+        if ready {
+            return (pair, local);
+        }
+        // The server finds the port taken when it checks the config (Go's text), or when it
+        // binds the port just after.
+        let taken = [
+            format!("Server cannot listen on R:127.0.0.1:{local}=>"),
+            format!("reverse listen on 127.0.0.1:{local} failed"),
+        ];
+        let log = pair.server_log.lock().unwrap().clone();
+        assert!(
+            taken
+                .iter()
+                .any(|t| log.iter().any(|l| l.contains(t.as_str()))),
+            "the client stopped: {log:?}"
+        );
+    }
+    panic!("every one of {TRIES} reverse ports was taken");
+}
+
+/// [`reversed_on`] a free TCP port.
+async fn reversed(to: &str, setup: Setup) -> (Pair, u16) {
+    reversed_on(free_port, to, setup).await
 }
 
 /// crs-gna0: a reverse remote's port can be taken between `free_port` picking it and the server
@@ -563,8 +604,8 @@ async fn a_reverse_port_taken_before_the_server_binds_it_is_tried_again() {
 
 #[tokio::test]
 async fn a_reverse_tunnel_goes_over_quic_once_attached() {
-    let (target, local) = (echo().await, free_port());
-    let p = reversed(local, &format!("127.0.0.1:{target}"), Setup::default()).await;
+    let target = echo().await;
+    let (p, local) = reversed(&format!("127.0.0.1:{target}"), Setup::default()).await;
     attached(&p).await;
     assert!(round_trips(local).await);
     assert!(
@@ -576,9 +617,8 @@ async fn a_reverse_tunnel_goes_over_quic_once_attached() {
 
 #[tokio::test]
 async fn a_reverse_tunnel_goes_over_the_websocket_path_when_quic_is_unavailable() {
-    let (target, local) = (echo().await, free_port());
-    let p = reversed(
-        local,
+    let target = echo().await;
+    let (p, local) = reversed(
         &format!("127.0.0.1:{target}"),
         Setup {
             advertise: "127.0.0.1:9",
@@ -593,9 +633,8 @@ async fn a_reverse_tunnel_goes_over_the_websocket_path_when_quic_is_unavailable(
 
 #[tokio::test]
 async fn a_reverse_tunnel_over_quic_works_with_require_pq() {
-    let (target, local) = (echo().await, free_port());
-    let p = reversed(
-        local,
+    let target = echo().await;
+    let (p, local) = reversed(
         &format!("127.0.0.1:{target}"),
         Setup {
             require_pq: true,
@@ -610,8 +649,8 @@ async fn a_reverse_tunnel_over_quic_works_with_require_pq() {
 
 #[tokio::test]
 async fn a_reverse_dial_failure_over_quic_is_logged_as_over_ssh() {
-    let (target, local) = (free_port(), free_port());
-    let p = reversed(local, &format!("127.0.0.1:{target}"), Setup::default()).await;
+    let target = free_port();
+    let (p, local) = reversed(&format!("127.0.0.1:{target}"), Setup::default()).await;
     attached(&p).await;
     assert!(!round_trips(local).await);
     assert!(
@@ -627,8 +666,9 @@ async fn a_reverse_dial_failure_over_quic_is_logged_as_over_ssh() {
 
 #[tokio::test]
 async fn a_reverse_udp_tunnel_goes_over_quic_datagrams_once_attached() {
-    let (target, local) = (udp_echo().await, free_udp_port());
-    let p = reversed(local, &format!("127.0.0.1:{target}/udp"), Setup::default()).await;
+    let target = udp_echo().await;
+    let to = format!("127.0.0.1:{target}/udp");
+    let (p, local) = reversed_on(free_udp_port, &to, Setup::default()).await;
     attached(&p).await;
     assert_eq!(
         udp_round_trip(local, b"datagram").await.as_deref(),
@@ -647,8 +687,7 @@ async fn a_reverse_udp_tunnel_goes_over_quic_datagrams_once_attached() {
 
 #[tokio::test]
 async fn a_reverse_socks_connect_and_association_go_over_quic_once_attached() {
-    let local = free_shared_port();
-    let p = reversed(local, "udpsocks", Setup::default()).await;
+    let (p, local) = reversed_on(free_shared_port, "udpsocks", Setup::default()).await;
     attached(&p).await;
     let (mut control, code, _) = socks_request(local, 1, echo().await).await;
     assert_eq!(code, 0);
