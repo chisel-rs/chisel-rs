@@ -305,10 +305,10 @@ async fn bs_export_holds_nothing_of_a_whatever_it_asks() {
         let mut found = Vec::new();
         strings(&reply.body, &mut found);
         for text in &found {
-            for secret in &of_a {
+            for (i, secret) in of_a.iter().enumerate() {
                 assert!(
                     !text.contains(secret.as_str()),
-                    "{path}: B's export holds {secret:?} of A in {text:?}"
+                    "{path}: B's export holds A's secret number {i}"
                 );
             }
         }
