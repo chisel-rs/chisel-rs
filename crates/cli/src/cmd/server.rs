@@ -1413,6 +1413,51 @@ mod tests {
         assert!(env.admin);
     }
 
+    /// Decision 0015 §14: a refused enrolment (here an expired token) is logged and audited, and
+    /// the node starts without the joined grant rather than not at all.
+    #[tokio::test]
+    async fn a_refused_enrolment_does_not_stop_the_start() {
+        use chisel_core::fleet::enrol::{Claims, JoinRole, Token};
+        let dir = std::env::temp_dir().join(format!("chisel-enrol-start-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let at = |name: &str| dir.join(name).to_str().unwrap().to_owned();
+        let admin = chisel_test_keys::ed25519();
+        std::fs::write(at("anchor.pub"), admin.public_key().to_openssh().unwrap()).unwrap();
+        std::fs::write(at("identities.json"), "{}").unwrap();
+        let expired = Token::mint(
+            &admin,
+            Claims {
+                url: "https://hub.example.org".into(),
+                fingerprint: "SHA256:UTXqlGzLMuawGSLz8jz6ubSy1JvHYqHJBQ5eXIixnC4".into(),
+                domain: "example.org".into(),
+                fleet: "home".into(),
+                node: "edge-1".into(),
+                role: JoinRole::Reader,
+                expires: 1,
+            },
+            "an-expired-secret".into(),
+        )
+        .unwrap();
+        std::fs::write(at("edge-1.token"), expired.encode()).unwrap();
+        let mut config = Config::default();
+        config.key_seed = "enrol-start".into();
+        config.extended = true;
+        config.extension_domain = "example.org".into();
+        config.identities = at("identities.json");
+        config.admin = true;
+        config.admin_store = at("fleet.d");
+        config.fleet_join = "home".into();
+        config.fleet_trust = at("anchor.pub");
+        super::enrol(&config, &at("edge-1.token"))
+            .await
+            .expect("the start goes on");
+        let audit = std::fs::read_to_string(at("identities.json.admin-audit.jsonl")).unwrap();
+        assert!(audit.contains("\"refused\""), "{audit}");
+        assert!(audit.contains("expired"), "{audit}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Decision 0015 §14.3: the token is read from a file or standard input, never argv, and
     /// within bounds.
     #[test]

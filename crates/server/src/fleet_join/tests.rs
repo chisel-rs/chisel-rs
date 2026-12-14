@@ -308,6 +308,7 @@ impl Node {
             limits: Some(self.limits.path().to_owned()),
             max_grant_days: 30,
             audit: self.dir.path("admin-audit.jsonl"),
+            identities: self.identities.path().to_owned(),
             host_key: phone().line.clone(),
         }
     }
@@ -546,4 +547,115 @@ async fn the_joined_grant_goes_with_the_nodes_consent() {
     .unwrap();
     assert!(ids.find(alice().public()).is_none());
     assert!(!std::path::Path::new(&node.joined_file()).exists());
+}
+
+/// A joined node restarts with its grant whatever became of the token still in its unit: an
+/// expired one or a used one is not checked at all while a valid joined file for the fleet is
+/// there, and nothing is dialled.
+#[tokio::test]
+async fn a_joined_node_restarts_whatever_its_token() {
+    let admin = Dir::new("admin-restart");
+    let accept = Accept::new(settings(&admin, true)).unwrap();
+    let node = node("restart", alice(), &json!({}));
+    let token = mint(&admin, alice(), "gw-b", JoinRole::Reader, MINUTE);
+    let joined = enrol(&node, &accept, &token).await.0.unwrap();
+    let expired = Token::mint(
+        &alice().private,
+        Claims {
+            url: "https://admin.example.com".into(),
+            fingerprint: "SHA256:UTXqlGzLMuawGSLz8jz6ubSy1JvHYqHJBQ5eXIixnC4".into(),
+            domain: DOMAIN.into(),
+            fleet: "home".into(),
+            node: "gw-b".into(),
+            role: JoinRole::Reader,
+            expires: now() - 1,
+        },
+        "an-expired-secret".into(),
+    )
+    .unwrap();
+    for stale in [&expired, &token] {
+        let (again, dialled) = enrol(&node, &accept, stale).await;
+        assert_eq!(again.unwrap(), joined);
+        assert!(!dialled, "a joined node sends no token");
+    }
+    // A joined file for another anchor is no grant: the token is checked again.
+    std::fs::write(node.dir.path("anchor.pub"), &phone().line).unwrap();
+    let (refused, dialled) = enrol(&node, &accept, &expired).await;
+    assert!(refused.is_err());
+    assert!(!dialled);
+}
+
+/// A local identity already named `fleet-<fleet>` would shadow the joined grant for good, so
+/// the join fails loudly, before anything is sent.
+#[tokio::test]
+async fn a_local_identity_of_the_joined_name_fails_the_join_loudly() {
+    let admin = Dir::new("admin-shadow");
+    let accept = Accept::new(settings(&admin, true)).unwrap();
+    let node = node("shadow", alice(), &json!({}));
+    node.identities.rewrite(
+        &json!({"ci": {"keys": [&ci().line]}, "fleet-home": {"keys": [&phone().line]}}).to_string(),
+    );
+    let token = mint(&admin, alice(), "gw-b", JoinRole::Reader, MINUTE);
+    let (refused, dialled) = enrol(&node, &accept, &token).await;
+    let error = refused.unwrap_err();
+    assert!(error.contains("fleet-home"), "{error}");
+    assert!(!dialled);
+    assert!(
+        accept.tokens.check(token.secret(), now()).is_ok(),
+        "the token is not spent"
+    );
+}
+
+/// The rate limit comes before the token store is read: once a source is over it, a sign-in
+/// is refused as this side's even when an invite might have matched.
+#[test]
+fn sign_ins_are_rate_limited_before_the_store_is_read() {
+    let dir = Dir::new("sign-in");
+    let accept = Accept::new(settings(&dir, true)).unwrap();
+    for _ in 0..ATTEMPTS_PER_MINUTE {
+        assert_eq!(accept.sign_in("an invite's secret", PEER, true), None);
+    }
+    std::fs::write(dir.path("tokens.json"), "not json").unwrap();
+    assert_eq!(
+        accept.sign_in("an invite's secret", PEER, true),
+        Some(false)
+    );
+    let entries = audit(&dir.path("fleet-join-audit.jsonl"));
+    assert_eq!(entries.last().unwrap()["code"], "rate-limited");
+    let token = {
+        std::fs::remove_file(dir.path("tokens.json")).unwrap();
+        mint(&dir, alice(), "gw-b", JoinRole::Reader, MINUTE)
+    };
+    assert_eq!(
+        accept.sign_in(token.secret(), "198.51.100.1:1", true),
+        Some(true)
+    );
+    assert_eq!(
+        accept.sign_in(token.secret(), "198.51.100.2:1", false),
+        Some(true),
+        "without invites every sign-in is this side's"
+    );
+}
+
+/// IPv6 sources are counted by /64, and a full table evicts its oldest source rather than
+/// locking every new one out.
+#[test]
+fn the_rate_limit_counts_ipv6_by_64_and_evicts_the_oldest() {
+    let dir = Dir::new("v6");
+    let accept = Accept::new(settings(&dir, true)).unwrap();
+    for i in 0..ATTEMPTS_PER_MINUTE {
+        assert!(accept.within_rate(&format!("[2001:db8::{:x}]:1", i + 1)));
+    }
+    assert!(!accept.within_rate("[2001:db8::ffff]:1"), "the same /64");
+    assert!(accept.within_rate("[2001:db8:0:1::1]:1"), "another /64");
+
+    let accept = Accept::new(settings(&dir, true)).unwrap();
+    for i in 0..MAX_SOURCES {
+        let peer = format!("10.{}.{}.{}:1", i >> 16, (i >> 8) & 255, i & 255);
+        assert!(accept.within_rate(&peer));
+    }
+    assert!(
+        accept.within_rate("198.51.100.9:1"),
+        "a new source still gets in"
+    );
 }

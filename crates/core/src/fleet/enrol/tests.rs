@@ -242,8 +242,8 @@ fn a_token_is_single_use_and_bound_to_its_fleet_and_node() {
     let revoked = tokens
         .create("home", "gw-d", JoinRole::Reader, MINUTE, 1000)
         .unwrap();
-    assert!(tokens.revoke("gw-d").unwrap());
-    assert!(!tokens.revoke("gw-d").unwrap());
+    assert!(tokens.revoke("home", "gw-d").unwrap());
+    assert!(!tokens.revoke("home", "gw-d").unwrap());
     assert_eq!(
         tokens.check(&revoked.secret, 1000).unwrap_err(),
         Refused::Revoked
@@ -308,8 +308,8 @@ fn max_nodes_and_confirm_bound_the_joins() {
     // Refused for the cap, the token is still good once there is room.
     assert!(tokens.check(&b.secret, 0).is_ok());
     assert!(tokens.nodes().unwrap()[0].pending);
-    assert!(tokens.accept("gw-a").unwrap());
-    assert!(!tokens.accept("gw-z").unwrap());
+    assert!(tokens.accept("home", "gw-a").unwrap());
+    assert!(!tokens.accept("home", "gw-z").unwrap());
     assert!(!tokens.nodes().unwrap()[0].pending);
 }
 
@@ -464,5 +464,104 @@ fn the_trust_anchor_is_one_public_key() {
         "x".repeat(MAX_ANCHOR_BYTES + 1),
     ] {
         assert!(read_anchor(&bad).is_err(), "{bad:?}");
+    }
+}
+
+/// A node rebuilt and enrolled again with a fresh token replaces its own record, so it takes no
+/// second slot under `--fleet-max-nodes`.
+#[test]
+fn a_rejoin_takes_no_extra_slot() {
+    let tokens = store("rejoin");
+    let rules = Rules {
+        max_nodes: Some(1),
+        confirm: false,
+    };
+    let first = tokens
+        .create("home", "gw-a", JoinRole::Reader, MINUTE, 0)
+        .unwrap();
+    tokens
+        .consume(&first.secret, 0, &claim("gw-a"), &rules)
+        .unwrap();
+    let again = tokens
+        .create("home", "gw-a", JoinRole::Reader, MINUTE, 0)
+        .unwrap();
+    tokens
+        .consume(&again.secret, 0, &claim("gw-a"), &rules)
+        .expect("a re-join replaces the node's own record");
+    assert_eq!(tokens.nodes().unwrap().len(), 1);
+    let other = tokens
+        .create("home", "gw-b", JoinRole::Reader, MINUTE, 0)
+        .unwrap();
+    assert_eq!(
+        tokens
+            .consume(&other.secret, 0, &claim("gw-b"), &rules)
+            .unwrap_err(),
+        Refused::Full
+    );
+}
+
+/// `revoke` and `accept` act within one fleet: the same node name in another fleet is left
+/// alone.
+#[test]
+fn revoke_and_accept_are_scoped_by_fleet() {
+    let tokens = store("scoped");
+    let home = tokens
+        .create("home", "gw-a", JoinRole::Reader, MINUTE, 0)
+        .unwrap();
+    let lab = tokens
+        .create("lab", "gw-a", JoinRole::Reader, MINUTE, 0)
+        .unwrap();
+    assert!(tokens.revoke("home", "gw-a").unwrap());
+    assert_eq!(tokens.check(&home.secret, 0).unwrap_err(), Refused::Revoked);
+    assert!(tokens.check(&lab.secret, 0).is_ok());
+    assert!(
+        !tokens.revoke("home", &lab.id).unwrap(),
+        "an id of another fleet"
+    );
+
+    let rules = Rules {
+        max_nodes: None,
+        confirm: true,
+    };
+    let home = tokens
+        .create("home", "gw-a", JoinRole::Reader, MINUTE, 0)
+        .unwrap();
+    tokens
+        .consume(&home.secret, 0, &claim("gw-a"), &rules)
+        .unwrap();
+    let in_lab = Claim {
+        fleet: "lab".into(),
+        ..claim("gw-a")
+    };
+    tokens.consume(&lab.secret, 0, &in_lab, &rules).unwrap();
+    assert!(tokens.accept("lab", "gw-a").unwrap());
+    let nodes = tokens.nodes().unwrap();
+    let pending = |fleet: &str| nodes.iter().find(|n| n.fleet == fleet).unwrap().pending;
+    assert!(pending("home") && !pending("lab"));
+}
+
+/// Defence in depth: the node refuses a token that lives longer than 24 hours from now, even
+/// signed by its anchor.
+#[test]
+fn a_token_living_past_a_day_is_refused_by_the_node() {
+    let now = 1_000_000;
+    let long = token(now + 24 * 3600 + 1);
+    let error = long.verify(&public(1), "home", now).unwrap_err();
+    assert!(error.contains("24 hours"), "{error}");
+    token(now + 24 * 3600)
+        .verify(&public(1), "home", now)
+        .unwrap();
+}
+
+/// The store is read within a byte bound, so a huge file is an error, never parsed.
+#[test]
+fn the_store_is_read_within_bounds() {
+    let tokens = store("store-bytes");
+    let mut text = " ".repeat(MAX_STORE_BYTES);
+    text.push_str(r#"{"tokens": [], "nodes": []}"#);
+    std::fs::write(tokens.path(), text).unwrap();
+    match tokens.check("anything", 0) {
+        Err(Refused::Store(e)) => assert!(e.contains("bytes"), "{e}"),
+        other => panic!("{other:?}"),
     }
 }
