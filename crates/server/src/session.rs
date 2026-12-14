@@ -4464,19 +4464,9 @@ pub(crate) mod tests {
                 log,
                 ..rig.options(&ids)
             };
-            let (mut handle, _stop) = rig.connect(options, &leaf).await;
-            assert!(handle.authenticate_none("").await.unwrap().success());
-            let reply = handle
-                .global_request("config", &offering(r#"{"identity":[2]}"#))
-                .await
-                .unwrap();
-            answer(reply);
-            file.rewrite(
-                &serde_json::json!({"alice": {"certs": [{"dns": "other.example.org"}]}})
-                    .to_string(),
-            );
-            ids.reload().unwrap();
-            wait_closed(&handle).await;
+            let (handle, _stop) = certificate_session(&rig, options, &leaf).await;
+            unbind(&file, &ids);
+            closed_within(&handle, Duration::from_secs(1)).await;
             let want = format!(
                 "certificate {} for identity alice was revoked; closing",
                 leaf.fingerprint()
@@ -4505,6 +4495,15 @@ pub(crate) mod tests {
                 );
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
+        }
+
+        /// Rewrite the identities file so alice's certificate binds nothing, and reload it.
+        fn unbind(file: &File, ids: &Identities) {
+            file.rewrite(
+                &serde_json::json!({"alice": {"certs": [{"dns": "other.example.org"}]}})
+                    .to_string(),
+            );
+            ids.reload().unwrap();
         }
 
         /// A certificate session, signed in by `none` and configured with `identity` v2.
@@ -4652,11 +4651,7 @@ pub(crate) mod tests {
                 ..rig.options(&ids)
             };
             let (handle, _stop) = certificate_session(&rig, options, &leaf).await;
-            file.rewrite(
-                &serde_json::json!({"alice": {"certs": [{"dns": "other.example.org"}]}})
-                    .to_string(),
-            );
-            ids.reload().unwrap();
+            unbind(&file, &ids);
             closed_within(&handle, Duration::from_secs(1)).await;
             tokio::time::sleep(Duration::from_secs(3)).await;
             let lines = lines.lock().unwrap();
