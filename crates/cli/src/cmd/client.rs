@@ -131,6 +131,10 @@ pub struct ClientArgs {
     /// Ask the server for a QUIC data path; needs `--extended`.
     #[arg(long)]
     pub quic: bool,
+    /// The node's own admin listener (decision 0015 §2): a server's flag for now, refused here
+    /// until a client can be an admin target (crs-099z).
+    #[arg(long)]
+    pub admin_listen: Option<String>,
 }
 
 impl ClientArgs {
@@ -180,6 +184,12 @@ impl ClientArgs {
 
     /// `--vpn-route` without a way to carry the VPN (`--vpn-socks`, `--vpn-http` or
     /// `--vpn-tun-fd`), and `--vpn-tun-fd` beside the proxies: usage errors.
+    /// `--admin-listen` on a client (0017 §3.8: a node of either role): refused, with the
+    /// reason, while a client has no admin API to serve on it (crs-099z).
+    pub fn admin_listen_needs_an_admin_target(&self) -> Result<(), String> {
+        Ok(())
+    }
+
     pub fn vpn_flags_need_vpn_socks(&self) -> Result<(), String> {
         let proxies = self.vpn_socks.is_some() || self.vpn_http.is_some();
         if self.vpn_tun_fd.is_some() && proxies {
@@ -765,6 +775,21 @@ mod tests {
         let args = parse(&["http://x", "1"]).unwrap();
         assert!(!args.require_pq);
         assert!(args.extension_flags().is_empty());
+    }
+
+    /// crs-rdqf.9.5 (0015 §2, 0017 §3.8): `--admin-listen` is an extension flag on a client too,
+    /// and refused there with a reason that names the work that will let it, never taken and
+    /// ignored.
+    #[test]
+    fn admin_listen_on_a_client_is_refused_with_its_reason() {
+        let args = parse(&["--extended", "--admin-listen", "9443", "http://x", "1"]).unwrap();
+        assert_eq!(args.extension_flags(), ["--admin-listen"]);
+        let refused = args.admin_listen_needs_an_admin_target().unwrap_err();
+        assert!(refused.starts_with("flag --admin-listen "), "{refused}");
+        assert!(refused.contains("chisel server"), "{refused}");
+        assert!(refused.contains("crs-099z"), "{refused}");
+        let args = parse(&["http://x", "1"]).unwrap();
+        assert_eq!(args.admin_listen_needs_an_admin_target(), Ok(()));
     }
 
     /// crs-10g.10: `--quic` is an extension flag (decision 0008, amendment 1: off by default)
