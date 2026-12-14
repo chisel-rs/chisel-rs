@@ -4,11 +4,14 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/base64"
 	"encoding/pem"
 	"math/big"
 	"net"
+	"net/url"
 	"os"
 	"path/filepath"
 	"testing"
@@ -73,9 +76,12 @@ func NewTLSCerts(t testing.TB) *TLSCerts {
 
 type certSpec struct {
 	hosts  []string
+	uris   []string
 	usage  x509.ExtKeyUsage
 	isCA   bool
 	parent *certPair // nil: self-signed
+	// notAfter is the end of validity; zero: a day from now.
+	notAfter time.Time
 }
 
 type certPair struct {
@@ -101,6 +107,16 @@ func newCert(t testing.TB, s certSpec) *certPair {
 		NotAfter:              time.Now().Add(24 * time.Hour),
 		KeyUsage:              x509.KeyUsageDigitalSignature,
 		BasicConstraintsValid: true,
+	}
+	if !s.notAfter.IsZero() {
+		tpl.NotBefore, tpl.NotAfter = s.notAfter.Add(-time.Hour), s.notAfter
+	}
+	for _, u := range s.uris {
+		parsed, err := url.Parse(u)
+		if err != nil {
+			t.Fatalf("certificate URI %q: %v", u, err)
+		}
+		tpl.URIs = append(tpl.URIs, parsed)
 	}
 	if !s.isCA {
 		tpl.ExtKeyUsage = []x509.ExtKeyUsage{s.usage}
@@ -163,4 +179,72 @@ func writePEM(t testing.TB, path, typ string, der []byte) {
 func NewServerCert(t testing.TB, hosts ...string) (certPath, keyPath string) {
 	t.Helper()
 	return newCert(t, certSpec{hosts: hosts, usage: x509.ExtKeyUsageServerAuth}).write(t, t.TempDir(), "named")
+}
+
+// ClientCA is a CA made for one test that issues client certificates, for a server's
+// --tls-ca and the identities that bind its certificates (decision 0006 §11).
+type ClientCA struct {
+	Cert string // the CA certificate, for --tls-ca
+	pair *certPair
+	dir  string
+}
+
+// ClientCert is a client certificate and its key, for --tls-cert and --tls-key.
+type ClientCert struct {
+	Cert, Key string
+	// Fingerprint is SHA256:<base64> of its DER, as an identity's `fingerprint` pin and the
+	// server's Open line print it.
+	Fingerprint string
+}
+
+// Args returns extra followed by the client flags presenting this certificate.
+func (c ClientCert) Args(extra ...string) []string {
+	return append(extra, "--tls-cert", c.Cert, "--tls-key", c.Key)
+}
+
+// ClientCertSpec says what a client certificate carries.
+type ClientCertSpec struct {
+	URIs []string // URI SANs, such as a SPIFFE ID
+	DNS  []string // DNS SANs
+	// NotAfter is the end of its validity; zero: a day from now. A time in the past makes an
+	// expired certificate.
+	NotAfter time.Time
+}
+
+// NewClientCA makes a CA in the test's temp dir.
+func NewClientCA(t testing.TB) *ClientCA {
+	t.Helper()
+	dir := t.TempDir()
+	pair := newCert(t, certSpec{isCA: true})
+	cert, _ := pair.write(t, dir, "client-ca")
+	return &ClientCA{Cert: cert, pair: pair, dir: dir}
+}
+
+// Issue makes a clientAuth certificate signed by the CA.
+func (ca *ClientCA) Issue(t testing.TB, spec ClientCertSpec) ClientCert {
+	t.Helper()
+	return issueClientCert(t, ca.dir, certSpec{
+		hosts: spec.DNS, uris: spec.URIs, usage: x509.ExtKeyUsageClientAuth,
+		parent: ca.pair, notAfter: spec.NotAfter,
+	})
+}
+
+// NewSelfSignedClientCert makes a self-signed clientAuth certificate, the kind an identity
+// pins by fingerprint with no CA (decision 0006 §11.6b).
+func NewSelfSignedClientCert(t testing.TB) ClientCert {
+	t.Helper()
+	return issueClientCert(t, t.TempDir(), certSpec{usage: x509.ExtKeyUsageClientAuth})
+}
+
+func issueClientCert(t testing.TB, dir string, spec certSpec) ClientCert {
+	t.Helper()
+	pair := newCert(t, spec)
+	f, err := os.CreateTemp(dir, "client-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.Close()
+	cert, key := pair.write(t, dir, filepath.Base(f.Name()))
+	sum := sha256.Sum256(pair.der)
+	return ClientCert{Cert: cert, Key: key, Fingerprint: "SHA256:" + base64.RawStdEncoding.EncodeToString(sum[:])}
 }

@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use chisel_core::BUILD_VERSION;
 use chisel_core::admin;
+use chisel_core::control::{SHOWN_MAX, safe_text};
 use chisel_core::duration::{env_duration, format_duration};
 use chisel_core::extensions::{Answer, Capability, Extensions, Negotiation, Offer};
 use chisel_core::identities::{self, PeerCert};
@@ -627,17 +628,23 @@ async fn config_deadline(
 }
 
 /// Go's `Open (user=... addr=... remotes=...)` line, logged once a config is accepted. A key
-/// session adds `key=<fingerprint>` after the user (decision 0006 §5).
+/// session adds `key=<fingerprint>` after the user (decision 0006 §5); a certificate session
+/// `cert=<fingerprint>`, then the `uri=` or `dns=` that bound it, made safe (T-MTLS-7).
 fn open_line(
     user: Option<&User>,
     key: Option<&str>,
-    bound_sha256: Option<&str>,
+    cert: Option<&CertPrincipal>,
     addr: &str,
     remotes: &[Remote],
 ) -> String {
     let user = user.map_or("-", |u| u.name.as_str());
     let key = key.map_or(String::new(), |k| format!(" key={k}"));
-    let bound = bound_sha256.map_or(String::new(), |c| format!(" cert={c}"));
+    let bound = cert.map_or(String::new(), |c| {
+        let san = c.binding.san().map_or(String::new(), |(kind, name)| {
+            format!(" {kind}={}", safe_text(name, SHOWN_MAX))
+        });
+        format!(" cert={}{san}", c.fingerprint)
+    });
     let remotes: Vec<_> = remotes.iter().map(Remote::encode).collect();
     format!(
         "Open (user={user}{key}{bound} addr={addr} remotes={})",
@@ -857,7 +864,7 @@ impl ChiselHandler {
                     .as_ref()
                     .map(|p| p.fingerprint.as_str())
                     .filter(|k| !k.is_empty()),
-                self.cert_login.as_ref().map(|c| c.fingerprint.as_str()),
+                self.cert_login.as_ref(),
                 &self.peer,
                 &cfg.remotes
             )
@@ -2942,6 +2949,7 @@ struct QuicExit {
 pub(crate) mod tests {
     use super::*;
     use chisel_core::extensions::Capability;
+    use chisel_core::identities::CertBinding;
     use chisel_core::remote::decode_remote;
     use russh::client;
     use russh::keys::PublicKeyOrCertificate;
@@ -2993,22 +3001,66 @@ pub(crate) mod tests {
         );
     }
 
+    /// A certificate session's principal, bound by `binding`.
+    fn bound_by(binding: CertBinding) -> CertPrincipal {
+        CertPrincipal {
+            name: "alice".into(),
+            binding,
+            fingerprint: "SHA256:c".into(),
+        }
+    }
+
     /// Decision 0006 §11.5: a certificate session adds `cert=SHA256:…` after `key=`.
     #[test]
     fn open_line_names_the_key_and_the_certificate() {
+        let pinned = bound_by(CertBinding::Fingerprint("SHA256:c".into()));
         let line = |key, cert| open_line(None, key, cert, "a:1", &[]);
         assert_eq!(
             line(Some("SHA256:k"), None),
             "Open (user=- key=SHA256:k addr=a:1 remotes=)"
         );
         assert_eq!(
-            line(None, Some("SHA256:c")),
+            line(None, Some(&pinned)),
             "Open (user=- cert=SHA256:c addr=a:1 remotes=)"
         );
         assert_eq!(
-            line(Some("SHA256:k"), Some("SHA256:c")),
+            line(Some("SHA256:k"), Some(&pinned)),
             "Open (user=- key=SHA256:k cert=SHA256:c addr=a:1 remotes=)"
         );
+    }
+
+    /// T-MTLS-7 (decision 0006 §11.5): a certificate bound by a SAN adds the matched `uri=` or
+    /// `dns=` after `cert=`; a pin (fingerprint or SPKI) adds nothing past `cert=`.
+    #[test]
+    fn open_line_names_the_matched_uri_or_dns_name() {
+        let line = |binding| open_line(None, None, Some(&bound_by(binding)), "a:1", &[]);
+        assert_eq!(
+            line(CertBinding::Uri("spiffe://example.org/sa/alice".into())),
+            "Open (user=- cert=SHA256:c uri=spiffe://example.org/sa/alice addr=a:1 remotes=)"
+        );
+        assert_eq!(
+            line(CertBinding::Dns("alice.example.org".into())),
+            "Open (user=- cert=SHA256:c dns=alice.example.org addr=a:1 remotes=)"
+        );
+        assert_eq!(
+            line(CertBinding::Spki("SHA256:s".into())),
+            "Open (user=- cert=SHA256:c addr=a:1 remotes=)"
+        );
+    }
+
+    /// The SAN is certificate text: what would drive the terminal or hide text (an escape, a
+    /// bidi override, a line separator) is shown as `?`, and a long one is cut.
+    #[test]
+    fn open_line_makes_the_san_safe() {
+        let line = |binding| open_line(None, None, Some(&bound_by(binding)), "a:1", &[]);
+        assert_eq!(
+            line(CertBinding::Uri(
+                "spiffe://e/a\u{1b}[2J\u{202e}b\u{2028}".into()
+            )),
+            "Open (user=- cert=SHA256:c uri=spiffe://e/a?[2J?b? addr=a:1 remotes=)"
+        );
+        let long = CertBinding::Dns("a".repeat(500));
+        assert!(line(long).contains(&format!(" dns={}… addr=", "a".repeat(199))));
     }
 
     #[test]

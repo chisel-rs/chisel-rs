@@ -1,6 +1,14 @@
 # The extension suite (EXT=1, conformance/ext, decision 0005 §6): tests expected to pass.
 TestExtAdminNeedsExtended
 TestExtAdminPlanPushRollback
+TestExtCertBothFactorsCertificateAloneIsRefused
+TestExtCertBothFactorsKeyAloneIsRefused
+TestExtCertBothFactorsSignIn
+TestExtCertExpiredFailsTheHandshake
+TestExtCertIdentitySignsInByDNS
+TestExtCertIdentitySignsInByURI
+TestExtCertPinnedSelfSignedSignsIn
+TestExtCertUnpinnedSelfSignedFailsTheHandshake
 TestExtChainBehindAnHTTPProxy
 TestExtChainDeniedNextHopNamesTheHop
 TestExtChainFilePerHopAuthAndFingerprint
