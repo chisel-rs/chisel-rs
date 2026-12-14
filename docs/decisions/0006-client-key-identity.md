@@ -444,8 +444,9 @@ chisel's:
    CA does, and is the recommended emergency lever.
 2. **Short-lived certificates (recommended for rotation).** Issue for hours or days (SPIRE and
    cert-manager do), bind by URI SAN, and let expiry do the revoking. TLS checks validity only
-   at the handshake, so the server **closes a session at its certificate's `notAfter`**; the client
-   reconnects with its renewed certificate. Without this a connection outlives its certificate.
+   at the handshake, so the server **closes a session at its certificate's `notAfter`**, and from
+   that second admits nothing new on it and opens nothing towards it, even before it is closed; the
+   client reconnects with its renewed certificate. Without this a connection outlives its certificate.
 3. **CRL (override, for an existing PKI; decided: wanted, off by default).** `--tls-crl <file or dir>` (an extension flag, beside `--tls-ca`) gives
    rustls' `WebPkiClientVerifier` the CRLs, so a revoked certificate fails the handshake. CRLs
    are reloaded with the identities watcher; on a reload, sessions whose certificate serial is
