@@ -180,7 +180,7 @@ class Commands(unittest.TestCase):
         )
         self.assert_runs(
             cmds,
-            LOCKED + "cargo fmt --check",
+            LOCKED + "cargo fmt --all --check",
             LOCKED + f"cargo clippy {crates} --all-targets -- -D warnings",
             LOCKED + f"cargo test {crates}",
         )
@@ -214,7 +214,7 @@ class Commands(unittest.TestCase):
         cmds = commands("crates/tunnel/src/ssh.rs")
         self.assert_runs(
             cmds,
-            LOCKED + "cargo fmt --check",
+            LOCKED + "cargo fmt --all --check",
             LOCKED + "cargo clippy --all-targets -- -D warnings",
             LOCKED + "cargo test",
             LOCKED + "go -C conformance test ./...",
