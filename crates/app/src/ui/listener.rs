@@ -355,6 +355,7 @@ fn accept_websocket(
         .max_frame_size(Some(limits.max_frame_bytes));
     let access = shared.options.access;
     let idle = limits.idle_timeout;
+    let write = limits.write_timeout;
     tokio::spawn(async move {
         let Ok(upgraded) = hyper::upgrade::on(request).await else {
             return;
@@ -362,7 +363,7 @@ fn accept_websocket(
         let socket =
             WebSocketStream::from_raw_socket(TokioIo::new(upgraded), Role::Server, Some(config))
                 .await;
-        run_socket(socket, app, access, idle).await;
+        run_socket(socket, app, access, idle, write).await;
         drop(place);
     });
     let mut answer = status(StatusCode::SWITCHING_PROTOCOLS);
@@ -383,9 +384,15 @@ fn accept_websocket(
 }
 
 /// The socket: each text message a request, answered in order; after `watch`, the engine's
-/// events too. Pinged at half of `idle`, and closed once its client is silent for `idle`.
-async fn run_socket<S>(socket: WebSocketStream<S>, app: Arc<App>, access: Access, idle: Duration)
-where
+/// events too. Pinged at half of `idle`, and closed once its client is silent for `idle`. A
+/// message its client does not take within `write` closes it, unsent.
+async fn run_socket<S>(
+    socket: WebSocketStream<S>,
+    app: Arc<App>,
+    access: Access,
+    idle: Duration,
+    write: Duration,
+) where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
     let (mut out, mut incoming) = socket.split();
@@ -398,16 +405,16 @@ where
             message = incoming.next() => message,
             _ = ping.tick() => {
                 if heard.elapsed() >= idle {
-                    return close(&mut out, CloseCode::Away, "idle").await;
+                    return close(&mut out, CloseCode::Away, "idle", write).await;
                 }
-                if out.send(Message::Ping(Bytes::new())).await.is_err() {
+                if !send(&mut out, Message::Ping(Bytes::new()), write).await {
                     return;
                 }
                 continue;
             }
             Some(event) = next_event(&mut events) => {
                 let Ok(text) = serde_json::to_string(&event) else { continue };
-                if out.send(Message::Text(text.into())).await.is_err() {
+                if !send(&mut out, Message::Text(text.into()), write).await {
                     return;
                 }
                 continue;
@@ -423,7 +430,7 @@ where
                     events = Some(app.engine().events());
                 }
                 let text = serde_json::to_string(&response).unwrap_or_default();
-                if out.send(Message::Text(text.into())).await.is_err() {
+                if !send(&mut out, Message::Text(text.into()), write).await {
                     return;
                 }
                 continue;
@@ -435,21 +442,32 @@ where
             Some(Err(_)) => return,
         };
         let (code, reason) = refusal;
-        return close(&mut out, code, reason).await;
+        return close(&mut out, code, reason, write).await;
     }
 }
 
 /// Ends a socket with `code`: the close frame is sent, and whether it arrives is the client's.
-async fn close<S>(out: &mut S, code: CloseCode, reason: &'static str)
+async fn close<S>(out: &mut S, code: CloseCode, reason: &'static str, write: Duration)
 where
     S: futures_util::Sink<Message> + Unpin,
 {
-    let _ = out
-        .send(Message::Close(Some(CloseFrame {
-            code,
-            reason: reason.into(),
-        })))
-        .await;
+    let frame = CloseFrame {
+        code,
+        reason: reason.into(),
+    };
+    send(out, Message::Close(Some(frame)), write).await;
+}
+
+/// Sends `message` within `write`: false if the socket failed, or its client did not take the
+/// message in time, and so must be closed.
+async fn send<S>(out: &mut S, message: Message, write: Duration) -> bool
+where
+    S: futures_util::Sink<Message> + Unpin,
+{
+    matches!(
+        tokio::time::timeout(write, out.send(message)).await,
+        Ok(Ok(()))
+    )
 }
 
 async fn next_event(events: &mut Option<crate::engine::Events>) -> Option<crate::api::Event> {
