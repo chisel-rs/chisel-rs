@@ -21,7 +21,8 @@ npm run dev          # the shell at /, the catalogue at /catalogue.html
 npm run lint         # ESLint, then the design lint
 npm run check        # svelte-check, warnings fail
 npm test             # unit tests: tokens, contrast, lint, strings, components, shell
-npm run build        # static files in dist/
+npm run build        # static files in dist/: the control plane's page
+npm run build:node   # the same in dist-node/, built for a node's own UI (chisel ui)
 npm run test:e2e     # Playwright on the build: axe-core, keyboard, motion, text size, reflow
 npm run tokens       # rewrite src/lib/styles/tokens.css after changing src/lib/tokens
 ```
@@ -40,7 +41,7 @@ npm run tokens       # rewrite src/lib/styles/tokens.css after changing src/lib/
 | `src/lib/i18n/` | Every user-visible string, and `t()`. |
 | `src/lib/lint/` | The design lint. |
 | `src/catalogue/` | The living catalogue (`catalogue.html`). |
-| `src/app/` | The shell page (`index.html`), with sample content until the control plane's views (slice C4) replace it. |
+| `src/app/` | The shell page (`index.html`), with sample content until the control plane's views (slice C4) replace it, and its boot (`boot.ts`, B-559): the build decides which. The default build is the control plane's, which looks for no credential. `build:node` (`--mode node`) is a node's: it takes the launch credential out of the URL first, speaks `/api` and `/api/ws` with it, and without one says to open the launch URL again and calls nothing. |
 
 ## The rules the build enforces
 
