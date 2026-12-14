@@ -1272,13 +1272,7 @@ impl Archive {
     }
 
     fn lock_file(&self) -> Result<std::fs::File, Error> {
-        let mut builder = std::fs::DirBuilder::new();
-        #[cfg(unix)]
-        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-        builder
-            .recursive(true)
-            .create(&self.dir)
-            .map_err(archive_error)?;
+        fsperm::create_private_dir(&self.dir).map_err(archive_error)?;
         fsperm::private_options()
             .create(true)
             .truncate(false)

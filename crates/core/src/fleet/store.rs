@@ -8,6 +8,8 @@ use std::path::{Path, PathBuf};
 use jiff::Timestamp;
 use serde_json::{Map, Value, json};
 
+use crate::fsperm;
+
 /// The confirmed generations kept, the one in force included (0015 §8's `K`).
 pub const KEEP: usize = 5;
 
@@ -106,7 +108,7 @@ impl Store {
     pub fn open(dir: impl AsRef<Path>) -> Result<(Store, Option<RolledBack>), String> {
         let dir = dir.as_ref().to_owned();
         let failed = |e: std::io::Error| format!("generation store {}: {e}", dir.display());
-        private_dir().create(&dir).map_err(failed)?;
+        fsperm::create_private_dir(&dir).map_err(failed)?;
         check_private(&dir)?;
         for entry in std::fs::read_dir(&dir).map_err(failed)? {
             let entry = entry.map_err(failed)?;
@@ -196,7 +198,7 @@ impl Store {
         let failed = |e| self.failed(e);
         let tmp = self.dir.join(format!(".{}{TMP}", name(seq)));
         remove(&tmp).map_err(failed)?;
-        private_dir().create(&tmp).map_err(failed)?;
+        fsperm::create_private_dir(&tmp).map_err(failed)?;
         write_synced(&tmp.join(GENERATION), &generation.to_json()).map_err(failed)?;
         // The file's entry in its directory is on disk before the directory is named.
         sync_dir(&tmp).map_err(failed)?;
@@ -391,18 +393,9 @@ fn name(seq: u64) -> String {
     format!("gen-{seq}")
 }
 
-/// A directory private to its owner (`0700`), and its missing parents.
-fn private_dir() -> std::fs::DirBuilder {
-    let mut builder = std::fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-    builder
-}
-
 /// Refuse a store directory anyone but its owner can write, or that this user does not own:
-/// whoever can write it can put config in force. A `0700` [`private_dir`] does not change a
-/// directory that already exists.
+/// whoever can write it can put config in force. [`fsperm::create_private_dir`] does not
+/// change a directory that already exists.
 fn check_private(dir: &Path) -> Result<(), String> {
     #[cfg(unix)]
     {
@@ -414,7 +407,7 @@ fn check_private(dir: &Path) -> Result<(), String> {
         }
         // A file made here is this user's: the directory must be too.
         let probe = dir.join(format!(".owner{TMP}"));
-        let mine = crate::fsperm::private_options()
+        let mine = fsperm::private_options()
             .write(true)
             .create(true)
             .truncate(true)
@@ -435,7 +428,7 @@ fn check_private(dir: &Path) -> Result<(), String> {
 /// Write `value` to a new private file at `path`, on disk before this returns.
 fn write_synced(path: &Path, value: &Value) -> std::io::Result<()> {
     use std::io::Write;
-    let mut file = crate::fsperm::private_options()
+    let mut file = fsperm::private_options()
         .write(true)
         .create(true)
         .truncate(true)
