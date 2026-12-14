@@ -558,6 +558,7 @@ where
             joining: None,
             identity: None,
             identity_until: None,
+            identity_algorithm: None,
             conn_cert: peer_cert,
             cert_login: None,
             proxy_noted: false,
@@ -722,6 +723,33 @@ enum Phase {
     Refused,
 }
 
+/// The principal an extension sees for `identity` (0016 §4): a certificate login names the
+/// certificate (`x509`); a key login names its key, by the `algorithm` it signed in with, and
+/// the certificate that bound the identity too, if one did.
+#[cfg(feature = "ext")]
+fn extension_principal(
+    identity: &Principal,
+    algorithm: Option<&str>,
+    cert: Option<&str>,
+) -> chisel_core::ext::Principal {
+    use chisel_core::ext::{AuthMethod, Principal};
+    match (identity.key(), cert) {
+        (None, Some(cert)) => Principal::certificate(&identity.name, cert),
+        (key, cert) => {
+            let key = Principal::new(
+                &identity.name,
+                key.unwrap_or_default(),
+                algorithm.unwrap_or_default(),
+                AuthMethod::Key,
+            );
+            match cert {
+                Some(cert) => key.with_certificate(cert),
+                None => key,
+            }
+        }
+    }
+}
+
 struct ChiselHandler {
     /// Whether the session's key exchange has been logged (the initial one only).
     kex_logged: bool,
@@ -743,6 +771,9 @@ struct ChiselHandler {
     /// The end of the OpenSSH certificate the identity signed in by (decision 0015 §14.4): its
     /// admin grant ends there too.
     identity_until: Option<jiff::Timestamp>,
+    /// The algorithm of the key `identity`'s fingerprint names: the login key's, or for a
+    /// certificate login the CA's. `None` for a certificate-only login.
+    identity_algorithm: Option<String>,
     /// The client certificate the TLS layer verified on this connection (decision 0006 §11.2).
     conn_cert: Option<PeerCert>,
     /// What the certificate bound this session to, once it signed in by it.
@@ -1063,24 +1094,9 @@ impl ChiselHandler {
     /// sessions.
     #[cfg(feature = "ext")]
     fn ext_principal(&self) -> Option<chisel_core::ext::Principal> {
-        use chisel_core::ext::{AuthMethod, Principal};
-        let p = self.identity.as_ref()?;
+        let identity = self.identity.as_ref()?;
         let cert = self.cert_login.as_ref().map(|c| c.fingerprint.as_str());
-        let principal = match (p.key(), cert) {
-            (None, Some(cert)) => Principal::certificate(&p.name, cert),
-            (key, cert) => {
-                let key = Principal::new(
-                    &p.name,
-                    key.unwrap_or_default(),
-                    "ssh-ed25519",
-                    AuthMethod::Key,
-                );
-                match cert {
-                    Some(cert) => key.with_certificate(cert),
-                    None => key,
-                }
-            }
-        };
+        let principal = extension_principal(identity, self.identity_algorithm.as_deref(), cert);
         Some(principal.with_grants(
             self.acl().is_some_and(|u| !u.addrs.is_empty()),
             self.vpn_grant().is_some(),
@@ -2649,6 +2665,7 @@ impl Handler for ChiselHandler {
         if let Some(refused) = self.admin_listener_refuses(&principal, user) {
             return Ok(refused);
         }
+        self.identity_algorithm = Some(key.public_key.algorithm().as_str().to_owned());
         self.identity = Some(principal);
         Ok(self.login_accepted(user))
     }
@@ -2713,6 +2730,8 @@ impl Handler for ChiselHandler {
             chisel_core::fleet::cert::credential_id(certificate),
             principal.name
         );
+        // The session is held by the CA's key, which the principal's fingerprint names.
+        self.identity_algorithm = Some(certificate.signature_key().algorithm().as_str().to_owned());
         self.identity = Some(principal);
         self.identity_until = i64::try_from(certificate.valid_before())
             .ok()
