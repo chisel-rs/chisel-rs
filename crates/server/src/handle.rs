@@ -1223,29 +1223,31 @@ impl Server {
             let shutdown = async {
                 let _ = stopped.await;
             };
-            let serving = async {
-                let (halt, halted) = watch::channel(false);
-                let shutdown = async {
-                    shutdown.await;
-                    let _ = halt.send(true);
-                };
-                let main = session::serve(listener, &key, options, shutdown);
-                match own {
-                    None => main.await,
-                    Some((listener, options)) => {
-                        let halted = async move {
-                            let mut halted = halted;
-                            let _ = halted.wait_for(|h| *h).await;
-                        };
-                        let own = session::serve(listener, &key, options, halted);
-                        tokio::try_join!(main, own).map(|_| ())
-                    }
+            // The admin listener runs on its own: its failure stops it alone, never the main
+            // listener. A stop of the server stops it too.
+            let (halt, halted) = watch::channel(false);
+            let own = own.map(|(listener, options)| {
+                tokio::spawn(serve_admin_listener(listener, key.clone(), options, halted))
+            });
+            let shutdown = async {
+                shutdown.await;
+                let _ = halt.send(true);
+            };
+            let (result, graceful) = tokio::select! {
+                result = session::serve(listener, &key, options, shutdown) => {
+                    let graceful = result.is_ok();
+                    (result, graceful)
                 }
+                _ = killed.wait_for(|k| *k) => (Ok(()), false),
             };
-            let result = tokio::select! {
-                result = serving => result,
-                _ = killed.wait_for(|k| *k) => Ok(()),
-            };
+            if let Some(own) = own {
+                match graceful {
+                    true => {
+                        let _ = own.await;
+                    }
+                    false => own.abort(),
+                }
+            }
             if let Some(quic) = &quic {
                 quic.close();
             }
@@ -1291,6 +1293,13 @@ impl Server {
             self.log,
             "Admin listening on {proto}://{addr}: the admin API only, {reach}"
         );
+        if addr.ip().is_unspecified() {
+            info!(
+                self.log,
+                "Warning: the admin listener is on every address of this host, reachable from \
+                 the network: name one address, or keep it behind a firewall"
+            );
+        }
         Ok(Some((listener, addr)))
     }
 
@@ -1647,8 +1656,34 @@ fn admin_settings(config: &Config) -> Vec<&'static str> {
     .collect()
 }
 
+/// Serve the node's own admin listener until `halted` turns true. A failure (its accept
+/// failing, say, out of file descriptors) stops this listener only: it is logged and audited,
+/// and the main listener goes on.
+async fn serve_admin_listener(
+    listener: tokio::net::TcpListener,
+    key: Arc<HostKey>,
+    options: session::Options,
+    halted: watch::Receiver<bool>,
+) {
+    let (admin, log) = (options.admin.clone(), options.log.clone());
+    let halt = async move {
+        let mut halted = halted;
+        let _ = halted.wait_for(|h| *h).await;
+    };
+    if let Err(e) = session::serve(listener, &key, options, halt).await {
+        info!(
+            log,
+            "The admin listener stopped: {e}; the main listener goes on"
+        );
+        if let Some(admin) = admin {
+            admin.listener_stopped(&e);
+        }
+    }
+}
+
 /// `admin_listen` read strictly (0015 §2): a port alone, which binds loopback, or `HOST:PORT`
-/// with an IP literal (IPv6 in brackets) or a DNS name; the host and port to bind.
+/// with an IP literal, IPv6 in brackets; the host and port to bind. A name is refused: what it
+/// resolves to, and so what is exposed, could change under the operator.
 fn admin_listen_addr(value: &str) -> Result<(String, String), String> {
     let port = |p: &str| -> Result<String, String> {
         let valid = !p.is_empty() && p.len() <= 5 && p.bytes().all(|b| b.is_ascii_digit());
@@ -1667,20 +1702,7 @@ fn admin_listen_addr(value: &str) -> Result<(String, String), String> {
         return Ok((format!("[{host}]"), port(p)?));
     }
     let (host, p) = value.split_once(':').ok_or_else(bad)?;
-    let name = |h: &str| {
-        h.len() <= 253
-            && h.split('.').all(|label| {
-                (1..=63).contains(&label.len())
-                    && label
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-                    && !label.starts_with('-')
-                    && !label.ends_with('-')
-            })
-    };
-    if host.parse::<std::net::Ipv4Addr>().is_err() && !name(host) {
-        return Err(bad());
-    }
+    host.parse::<std::net::Ipv4Addr>().map_err(|_| bad())?;
     Ok((host.to_owned(), port(p)?))
 }
 

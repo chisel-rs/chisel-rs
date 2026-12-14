@@ -1,7 +1,7 @@
 //! One client connection: WebSocket upgrade, SSH server, `config` handshake, `chisel` channels.
 
 use std::net::{IpAddr, SocketAddr};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -54,7 +54,6 @@ pub async fn serve(
 ) -> Result<(), String> {
     let config = Arc::new(ssh_config(key, options.require_pq)?);
     let mut sessions = JoinSet::new();
-    let mut count = 0;
     let (stop, stopped) = tokio::sync::watch::channel(false);
     tokio::pin!(shutdown);
     loop {
@@ -68,8 +67,8 @@ pub async fn serve(
             }
             accepted = chisel_tunnel::tcp::accept(&listener) => {
                 let tcp = accepted.map_err(|e| e.to_string())?;
-                count += 1;
-                sessions.spawn(connection(config.clone(), tcp, options.clone(), count, stopped.clone()));
+                let id = options.session_ids.fetch_add(1, Ordering::Relaxed) + 1;
+                sessions.spawn(connection(config.clone(), tcp, options.clone(), id, stopped.clone()));
             }
             Some(_) = sessions.join_next() => {}
         }
@@ -187,6 +186,9 @@ pub struct Options {
     /// The node's own admin listener (`admin_listen`, 0015 §2): its sessions log in by key and
     /// may hold the admin API and nothing else. See [`Options::admin_only`].
     pub admin_only: bool,
+    /// The last session number given, shared by every listener of a node (its clones), so
+    /// `session#N` names one session in the log, the registry and the audit.
+    pub session_ids: Arc<AtomicU32>,
 }
 
 /// How a connection's TLS is terminated.
@@ -205,6 +207,9 @@ impl Options {
     /// listener; but no tunnels, VPN, offers, mappings, invites, QUIC, extensions of the
     /// extension API or decoy site, and `admin_only` refuses passwords, remotes, every
     /// channel but `admin@D` and plain HTTP.
+    ///
+    /// The rest is copied (`..self.clone()`): a field added to [`Options`] must be checked
+    /// here for the admin listener, and switched off unless the admin API needs it.
     pub(crate) fn admin_only(&self) -> Options {
         Options {
             admin_only: true,
@@ -277,6 +282,7 @@ impl Default for Options {
             log: crate::log::stderr(),
             sessions: Arc::default(),
             admin_only: false,
+            session_ids: Arc::default(),
         }
     }
 }
@@ -1125,6 +1131,7 @@ impl ChiselHandler {
             extensions: offered
                 .map(|e| e.capabilities.iter().map(|c| c.name).collect())
                 .unwrap_or_default(),
+            listener: crate::admin::Listener::of(self.options.admin_only),
             log: self.options.log.clone(),
         };
         self.admin = Some(crate::admin::Session::new(hub, peer, &grant));
@@ -1954,6 +1961,35 @@ impl ChiselHandler {
         self.refusal()
     }
 
+    /// On the admin listener (0015 §2), the refusal of a login by `principal` that holds no
+    /// live admin grant, logged and audited; `None` elsewhere, or for an admin. Such a login
+    /// could do nothing there but hold a session, so it never gets one.
+    fn admin_listener_refuses(&self, principal: &Principal, user: &str) -> Option<Auth> {
+        if !self.options.admin_only {
+            return None;
+        }
+        let why = match &self.options.admin {
+            None => "admin is not enabled",
+            Some(hub) => match hub.grant(Some(principal)) {
+                Err(why) => why,
+                Ok(_) if self.options.require_pq && !self.post_quantum_kex => {
+                    "the key exchange was not post-quantum"
+                }
+                Ok(_) => return None,
+            },
+        };
+        info!(
+            self.options.log,
+            "Login refused for identity {:?} ({}): the admin listener takes admins only: {why}",
+            principal.name,
+            self.peer
+        );
+        if let Some(hub) = &self.options.admin {
+            hub.refused_login(principal, &self.peer, why);
+        }
+        Some(self.login_refused(user))
+    }
+
     /// A login that succeeded clears its source and username (B-204).
     fn login_accepted(&self, user: &str) -> Auth {
         if let Some(throttle) = &self.options.throttle {
@@ -2156,10 +2192,14 @@ impl Handler for ChiselHandler {
                 partial_success: true,
             });
         }
-        self.identity = Some(Principal {
+        let principal = Principal {
             name: bound.name.clone(),
             fingerprint: String::new(),
-        });
+        };
+        if let Some(refused) = self.admin_listener_refuses(&principal, user) {
+            return Ok(refused);
+        }
+        self.identity = Some(principal);
         self.cert_login = Some(bound);
         Ok(self.login_accepted(user))
     }
@@ -2258,6 +2298,9 @@ impl Handler for ChiselHandler {
         }
         if let Err(refusal) = self.cert_factor(user, &principal) {
             return Ok(refusal);
+        }
+        if let Some(refused) = self.admin_listener_refuses(&principal, user) {
+            return Ok(refused);
         }
         self.identity = Some(principal);
         Ok(self.login_accepted(user))
