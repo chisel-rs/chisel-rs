@@ -393,3 +393,60 @@ fn pull_without_a_fetch_mechanism_is_refused_at_start_and_on_reload() {
     assert_eq!(node.hub.limits().pull, None, "the previous limits stay");
     let _ = std::fs::remove_file(&audit);
 }
+
+/// Let every task that can run do so, without moving the paused clock.
+async fn settle() {
+    for _ in 0..50 {
+        tokio::task::yield_now().await;
+    }
+}
+
+/// The trigger (0015 §11): the node pulls at once, then every `every`; the limits file is
+/// live, so a reload that drops `pull` stops the fetches and one that sets it again starts them
+/// within the shortest interval, at the interval it now names.
+#[tokio::test(start_paused = true)]
+async fn the_node_pulls_at_once_then_every_interval_and_follows_a_reload() {
+    let fake = Arc::new(Fake::default());
+    let every = |secs: &str| {
+        pulling("home", "alice", json!({}))["pull"]
+            .as_object()
+            .map(|p| {
+                let mut p = p.clone();
+                p.insert("every".into(), secs.into());
+                json!({ "pull": p })
+            })
+            .unwrap()
+    };
+    let node = puller("pull-every", &fleet(), &every("30s"), &fake);
+    let task = tokio::spawn(node.hub.clone().pull_every());
+    settle().await;
+    assert_eq!(fake.asked().len(), 1, "at once");
+    tokio::time::advance(Duration::from_secs(29)).await;
+    settle().await;
+    assert_eq!(fake.asked().len(), 1, "not before the interval");
+    tokio::time::advance(Duration::from_secs(1)).await;
+    settle().await;
+    assert_eq!(fake.asked().len(), 2, "after it");
+
+    let limits = node.limits.as_ref().unwrap().path().to_owned();
+    std::fs::write(&limits, "{}").unwrap();
+    node.hub.reload_limits().unwrap();
+    for _ in 0..20 {
+        tokio::time::advance(Duration::from_secs(30)).await;
+        settle().await;
+    }
+    assert_eq!(fake.asked().len(), 2, "no pull, no fetch");
+
+    std::fs::write(&limits, every("2m").to_string()).unwrap();
+    node.hub.reload_limits().unwrap();
+    tokio::time::advance(Duration::from_secs(30)).await;
+    settle().await;
+    assert_eq!(fake.asked().len(), 3, "pulling again");
+    tokio::time::advance(Duration::from_secs(119)).await;
+    settle().await;
+    assert_eq!(fake.asked().len(), 3, "at the new interval");
+    tokio::time::advance(Duration::from_secs(1)).await;
+    settle().await;
+    assert_eq!(fake.asked().len(), 4);
+    task.abort();
+}
