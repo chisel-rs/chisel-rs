@@ -54,6 +54,14 @@ class GuiWorkflow(unittest.TestCase):
         self.assertLess(gui.index("run: npm run build:node\n"), gui.index("run: npm run test:e2e:node\n"))
         self.assertLess(gui.index("rustup toolchain install"), gui.index("run: npm run test:e2e:node\n"))
 
+    def test_the_chisel_ui_binary_is_tested_with_its_frontend_embedded(self):
+        # Without CHISEL_UI_DIST, chisel-ui's tests can only check that it refuses to start; the
+        # GUI job has the node build, so it runs them against a running chisel-ui (crs-jnep.5).
+        gui = job(self.text, "gui")
+        self.assertIn("cargo test --locked -p chisel-rs-app --features ui --test chisel_ui", gui)
+        self.assertIn("CHISEL_UI_DIST: ${{ github.workspace }}/apps/gui/dist-node", gui)
+        self.assertLess(gui.index("run: npm run build:node\n"), gui.index("--test chisel_ui"))
+
     def test_the_gate_always_runs_and_is_not_required(self):
         gate = job(self.text, "gui-gate")
         self.assertEqual(sorted(needs(gate)), ["gui", "gui-changes"])
