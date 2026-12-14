@@ -1618,6 +1618,68 @@ enum VpnTarget {
     Hub(SocketAddr, HubFlow),
 }
 
+/// What a VPN flow registers with (crs-93d9): the [`vpn::Ticket`] it took before its policy
+/// read, and what re-judging it needs should a reload's sweep run before it registers.
+struct FlowAdmission {
+    flows: crate::vpn::LiveFlows,
+    ticket: crate::vpn::Ticket,
+    identities: Option<Arc<Identities>>,
+    name: String,
+    log: Logger,
+    id: u32,
+    who: String,
+}
+
+impl FlowAdmission {
+    /// Register the flow to `dst` (into `owner`'s offer for a hub flow) that `stream`
+    /// carries. If a reload's sweep ran after this flow read its policy, it may have missed
+    /// it: judge the flow again, by the same decision, against the grant current now, and
+    /// close and log it if refused, so no flow outlives a reload that refuses it.
+    fn register<S>(
+        self,
+        proto: Proto,
+        dst: SocketAddr,
+        owner: Option<&str>,
+        stream: S,
+    ) -> crate::vpn::Killable<S> {
+        let admitted = self.flows.admit(self.ticket, proto, dst, owner, stream);
+        if admitted.missed_sweep {
+            let grant = self
+                .identities
+                .as_ref()
+                .and_then(|ids| ids.vpn_grant(&self.name));
+            if let Some(closed) = self
+                .flows
+                .recheck(&admitted.stream, &self.name, grant.as_ref())
+            {
+                log_closed(&self.log, self.id, &self.who, &closed);
+            }
+        }
+        admitted.stream
+    }
+}
+
+/// The log line for a VPN flow that a reload closed, with its owner for a hub flow.
+fn log_closed(log: &Logger, id: u32, who: &str, closed: &crate::vpn::Closed) {
+    let (proto, dst) = (closed.proto, closed.dst);
+    match (&closed.owner, &closed.why) {
+        (Some(owner), why) => {
+            let owner = safe_text(owner, SHOWN_MAX);
+            let why = why
+                .as_ref()
+                .map_or("no vpn policy".into(), |d| d.to_string());
+            info!(
+                log,
+                "session#{id}: vpn: closed {proto} flow to {dst} for {who} via {owner}: no longer allowed by its policy (identities reload): {why}"
+            );
+        }
+        (None, _) => info!(
+            log,
+            "session#{id}: vpn: closed {proto} flow to {dst} for {who}: no longer allowed by its policy (identities reload)"
+        ),
+    }
+}
+
 impl ChiselHandler {
     /// Where a flow of this session goes (0013 §6): into an owned offer, to its owner, when the
     /// client has a `reach` rule for it, and otherwise by the server's egress under `allow`. An
@@ -1627,7 +1689,7 @@ impl ChiselHandler {
         &self,
         proto: Proto,
         data: &[u8],
-    ) -> Result<VpnTarget, ChannelOpenFailure> {
+    ) -> Result<(FlowAdmission, VpnTarget), ChannelOpenFailure> {
         let (id, who) = (self.id, self.who());
         if self.vpn_mtu.is_none() {
             debug!(
@@ -1639,6 +1701,8 @@ impl ChiselHandler {
         let dst = serde_json::from_slice::<vpn::FlowOpen>(data)
             .map_err(|e| prohibited(&format!("invalid vpn flow: {e}")))?
             .dst;
+        // Before the policy read, so a sweep between it and the registration is seen.
+        let admission = self.flow_admission();
         let grant = self.vpn_grant();
         let denied = |label: &str, why: &str| {
             let why = if why.is_empty() {
@@ -1662,7 +1726,7 @@ impl ChiselHandler {
                 }),
             };
             match offers.open_hub(grant, &origin, dst, proto).await {
-                Ok(flow) => return Ok(VpnTarget::Hub(dst, flow)),
+                Ok(flow) => return Ok((admission, VpnTarget::Hub(dst, flow))),
                 // Not an offered network: an ordinary flow, below.
                 Err(FlowError::NotOffered) => {}
                 Err(e) => {
@@ -1676,7 +1740,23 @@ impl ChiselHandler {
             denied("policy", &why);
             return Err(prohibited(&format!("vpn flow to {dst} not allowed")));
         }
-        Ok(VpnTarget::Egress(dst))
+        Ok((admission, VpnTarget::Egress(dst)))
+    }
+
+    /// The admission of a VPN flow of this session, its ticket taken now.
+    fn flow_admission(&self) -> FlowAdmission {
+        FlowAdmission {
+            flows: self.live_flows.clone(),
+            ticket: self.live_flows.ticket(),
+            identities: self.options.identities.clone(),
+            name: self
+                .identity
+                .as_ref()
+                .map_or_else(String::new, |p| p.name.clone()),
+            log: self.options.log.clone(),
+            id: self.id,
+            who: self.who(),
+        }
     }
 
     /// `vpn-tcp@D` (0007 §2.3, §4, §7): after setup, dial a destination the identity's live
@@ -1687,11 +1767,11 @@ impl ChiselHandler {
         data: &[u8],
         reply: server::ChannelOpenHandle,
     ) {
-        let dst = match self.vpn_flow_target(Proto::Tcp, data).await {
-            Ok(VpnTarget::Egress(dst)) => dst,
-            Ok(VpnTarget::Hub(dst, flow)) => {
+        let (admission, dst) = match self.vpn_flow_target(Proto::Tcp, data).await {
+            Ok((admission, VpnTarget::Egress(dst))) => (admission, dst),
+            Ok((admission, VpnTarget::Hub(dst, flow))) => {
                 return self
-                    .pipe_hub_flow(channel, reply, Proto::Tcp, dst, flow)
+                    .pipe_hub_flow(channel, reply, Proto::Tcp, dst, flow, admission)
                     .await;
             }
             Err(refusal) => return reply.reject(refusal).await,
@@ -1702,7 +1782,7 @@ impl ChiselHandler {
                 reply,
                 &dst.to_string(),
                 "vpn",
-                Some((Proto::Tcp, dst)),
+                Some((Proto::Tcp, dst, admission)),
             )
             .await
         {
@@ -1724,11 +1804,11 @@ impl ChiselHandler {
         data: &[u8],
         reply: server::ChannelOpenHandle,
     ) {
-        let dst = match self.vpn_flow_target(Proto::Udp, data).await {
-            Ok(VpnTarget::Egress(dst)) => dst,
-            Ok(VpnTarget::Hub(dst, flow)) => {
+        let (admission, dst) = match self.vpn_flow_target(Proto::Udp, data).await {
+            Ok((admission, VpnTarget::Egress(dst))) => (admission, dst),
+            Ok((admission, VpnTarget::Hub(dst, flow))) => {
                 return self
-                    .pipe_hub_flow(channel, reply, Proto::Udp, dst, flow)
+                    .pipe_hub_flow(channel, reply, Proto::Udp, dst, flow, admission)
                     .await;
             }
             Err(refusal) => return reply.reject(refusal).await,
@@ -1765,9 +1845,7 @@ impl ChiselHandler {
         reply.accept().await;
         #[cfg(test)]
         crate::vpn::gate::pass(dst).await;
-        let stream = self
-            .live_flows
-            .admit(Proto::Udp, dst, channel.into_stream());
+        let stream = admission.register(Proto::Udp, dst, None, channel.into_stream());
         self.spawn(async move {
             let counts = serve_udp_flow(stream, socket, limits).await;
             flows.fetch_sub(1, Ordering::SeqCst);
@@ -1790,6 +1868,7 @@ impl ChiselHandler {
         proto: Proto,
         dst: SocketAddr,
         flow: HubFlow,
+        admission: FlowAdmission,
     ) {
         let (id, log) = (self.id, self.options.log.clone());
         debug!(
@@ -1802,9 +1881,7 @@ impl ChiselHandler {
         let (conns, traffic) = (self.conns.clone(), self.traffic.clone());
         #[cfg(test)]
         crate::vpn::gate::pass(dst).await;
-        let mut channel = self
-            .live_flows
-            .admit_hub(proto, dst, &flow.owner, channel.into_stream());
+        let mut channel = admission.register(proto, dst, Some(&flow.owner), channel.into_stream());
         self.spawn(async move {
             let mut flow = flow;
             let report = |l: String| debug!(log, "session#{id}: vpn: {l}");
@@ -1829,10 +1906,9 @@ impl ChiselHandler {
         reply: server::ChannelOpenHandle,
         dest: &str,
         what: &'static str,
-        flow: Option<(Proto, SocketAddr)>,
+        flow: Option<(Proto, SocketAddr, FlowAdmission)>,
     ) -> bool {
         let (id, log) = (self.id, self.options.log.clone());
-        let live = self.live_flows.clone();
         let conn = match chisel_tunnel::tcp::connect_within(dest, self.options.dial_timeout).await {
             Ok(conn) => conn,
             Err(e) => {
@@ -1849,10 +1925,10 @@ impl ChiselHandler {
             let mut conn = conn;
             let report = |l: String| debug!(log, "session#{id}: {what}: {l}");
             match flow {
-                Some((proto, dst)) => {
+                Some((proto, dst, admission)) => {
                     #[cfg(test)]
                     crate::vpn::gate::pass(dst).await;
-                    let mut channel = live.admit(proto, dst, channel.into_stream());
+                    let mut channel = admission.register(proto, dst, None, channel.into_stream());
                     counted_pipe(&conns, &mut channel, &mut conn, Some(&traffic), report).await;
                 }
                 None => {
@@ -2157,21 +2233,7 @@ impl ChiselHandler {
             while changed.changed().await.is_ok() {
                 let grant = ids.vpn_grant(&principal.name);
                 for closed in flows.close_disallowed(&principal.name, grant.as_ref()) {
-                    let (proto, dst) = (closed.proto, closed.dst);
-                    match (&closed.owner, &closed.why) {
-                        (Some(owner), why) => {
-                            let owner = safe_text(owner, SHOWN_MAX);
-                            let why = why.as_ref().map_or("no vpn policy".into(), |d| d.to_string());
-                            info!(
-                                log,
-                                "session#{id}: vpn: closed {proto} flow to {dst} for {who} via {owner}: no longer allowed by its policy (identities reload): {why}"
-                            );
-                        }
-                        (None, _) => info!(
-                            log,
-                            "session#{id}: vpn: closed {proto} flow to {dst} for {who}: no longer allowed by its policy (identities reload)"
-                        ),
-                    }
+                    log_closed(&log, id, &who, &closed);
                 }
             }
         });
