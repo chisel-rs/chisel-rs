@@ -36,7 +36,7 @@ npm run tokens       # rewrite src/lib/styles/tokens.css after changing src/lib/
 | `src/lib/styles/` | `tokens.css`, generated from the tokens and checked byte for byte by a test, and `base.css`, the page defaults. |
 | `src/lib/components/` | The components, each with all its states. |
 | `src/lib/shell/` | The shell of 0010 §6.1: top bar, scope switcher, command palette, sections, status bar, and the phone's structured-form inspector. |
-| `src/lib/api/` | The control API of 0010 §4: its types and fixtures, generated from `crates/app` (do not edit), and the client every screen speaks, `ControlApi` (`invoke`, `on`, `hello` and `offers`, the event socket's states) over the web transport (`httpCommands`, `webSocketEvents`), which holds no token: the HttpOnly session cookie goes with every request. |
+| `src/lib/api/` | The control API of 0010 §4: its types and fixtures, generated from `crates/app` (do not edit), and the client every screen speaks, `ControlApi` (`invoke`, `on`, `hello` and `offers`, the event socket's states) over the web transport (`httpCommands`, `webSocketEvents`): on the control plane it holds no token, as the HttpOnly session cookie goes with every request; on a node's own UI it sends the per-launch credential `launchCredential` takes from the launch URL's fragment into `sessionStorage`, as a bearer header and an event-socket subprotocol (B-557). |
 | `src/lib/i18n/` | Every user-visible string, and `t()`. |
 | `src/lib/lint/` | The design lint. |
 | `src/catalogue/` | The living catalogue (`catalogue.html`). |
