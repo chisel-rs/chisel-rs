@@ -1650,7 +1650,7 @@ impl FlowAdmission {
         stream: S,
     ) -> crate::vpn::Killable<S> {
         #[cfg(test)]
-        crate::vpn::gate::pass(dst).await;
+        crate::vpn::gate::pass(dst, crate::vpn::gate::Stage::Register).await;
         let admitted = self.flows.admit(self.ticket, proto, dst, owner, stream);
         if admitted.missed_sweep {
             let grant = self
@@ -1918,6 +1918,10 @@ impl ChiselHandler {
         flow: Option<(Proto, SocketAddr, FlowAdmission)>,
     ) -> bool {
         let (id, log) = (self.id, self.options.log.clone());
+        #[cfg(test)]
+        if let Some((_, dst, _)) = &flow {
+            crate::vpn::gate::pass(*dst, crate::vpn::gate::Stage::Dial).await;
+        }
         let conn = match chisel_tunnel::tcp::connect_within(dest, self.options.dial_timeout).await {
             Ok(conn) => conn,
             Err(e) => {
@@ -5669,8 +5673,10 @@ pub(crate) mod tests {
         use super::*;
         use crate::identities::test_keys::*;
         use crate::identities::tests::File;
+        use crate::vpn::gate::Stage;
         use crate::vpn::tests::{ICMP, TestEgress, frames, ipv4, test_egress};
         use chisel_core::vpn;
+        use std::sync::atomic::AtomicUsize;
 
         const DOMAIN: &str = "jlcodesource.github.io";
 
@@ -7216,18 +7222,19 @@ pub(crate) mod tests {
             );
         }
 
-        /// Crs-93d9: open a flow with `open` while its destination `dst` is held at its
-        /// registration, run `reload` while it waits there, and let it register only once the
-        /// reload's sweep has logged `swept` (a witness flow it closed): the reload lands
-        /// between the flow's policy read and its registration.
+        /// Crs-93d9: open a flow with `open` while its destination `dst` is held at `stage`
+        /// (its registration, or its dial), run `reload` while it waits there, and let it go on
+        /// only once the reload's sweep has logged `swept` (a witness flow it closed): the
+        /// reload lands between the flow's policy read and that stage.
         async fn admitted_across_a_reload<S>(
             lines: &Arc<Mutex<Vec<String>>>,
+            stage: crate::vpn::gate::Stage,
             dst: std::net::SocketAddr,
             swept: &str,
             open: impl std::future::Future<Output = S>,
             reload: impl FnOnce(),
         ) -> S {
-            let mut gate = crate::vpn::gate::hold(dst);
+            let mut gate = crate::vpn::gate::hold(dst, stage);
             let steps = async move {
                 gate.reached().await;
                 reload();
@@ -7251,6 +7258,7 @@ pub(crate) mod tests {
             round_trip(&mut witness_stream, b"before").await;
             let mut stream = admitted_across_a_reload(
                 &lines,
+                Stage::Register,
                 late,
                 &format!("closed tcp flow to {witness} for alice"),
                 open_tcp(&handle, late),
@@ -7259,6 +7267,59 @@ pub(crate) mod tests {
             .await;
             assert!(ends(&mut stream).await, "the late egress flow stayed open");
             logged_once(&lines, &format!("vpn: closed tcp flow to {late} for alice")).await;
+        }
+
+        /// A listener that accepts and drops every connection, and how many it has accepted.
+        async fn counting_listener() -> (std::net::SocketAddr, Arc<AtomicUsize>) {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let accepted = Arc::new(AtomicUsize::new(0));
+            let count = accepted.clone();
+            tokio::spawn(async move {
+                while listener.accept().await.is_ok() {
+                    count.fetch_add(1, Ordering::SeqCst);
+                }
+            });
+            (addr, accepted)
+        }
+
+        /// Crs-93d9, review of PR 480: an egress TCP flow that a reload refuses after its
+        /// policy read but before its dial is refused and never connects to the destination
+        /// the reload just forbade, and the refusal is logged once.
+        #[tokio::test]
+        async fn a_reload_before_an_egress_flows_dial_refuses_it_unconnected() {
+            let witness = echo_server().await;
+            let (late, accepted) = counting_listener().await;
+            let (file, ids) = alice_may_reach("race-egress-dial", &["127.0.0.1/32"]);
+            let (log, lines) = captured();
+            let (options, _egress) = vpn_server(&ids, log);
+            let (handle, _stop) = set_up(options).await;
+            let mut witness_stream = open_tcp(&handle, witness).await;
+            round_trip(&mut witness_stream, b"before").await;
+            let opened = admitted_across_a_reload(
+                &lines,
+                Stage::Dial,
+                late,
+                &format!("closed tcp flow to {witness} for alice"),
+                handle.channel_open_custom(tcp_channel(), &flow_bytes(late)),
+                || reload_alice(&file, &ids, Some(&["10.0.0.0/8"])),
+            )
+            .await;
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert_eq!(
+                accepted.load(Ordering::SeqCst),
+                0,
+                "the refused flow connected to its destination"
+            );
+            assert_eq!(
+                refusal(opened),
+                (1, format!("vpn flow to {late} not allowed"))
+            );
+            let want = format!(
+                "vpn: Denied tcp flow to {late} for alice (key {}) (identities reload): no allow rule",
+                alice().fingerprint
+            );
+            logged_once(&lines, &want).await;
         }
 
         /// Crs-93d9: the same interleaving for a UDP egress flow.
@@ -7287,6 +7348,7 @@ pub(crate) mod tests {
             assert_eq!(next_datagram(&mut witness_stream).await, b"before");
             let mut stream = admitted_across_a_reload(
                 &lines,
+                Stage::Register,
                 late,
                 &format!("closed udp flow to {witness} for alice"),
                 open(late),
@@ -7310,6 +7372,7 @@ pub(crate) mod tests {
             let only_late = format!("127.0.0.1/32:{}/tcp", late.port());
             let mut stream = admitted_across_a_reload(
                 &lines,
+                Stage::Register,
                 late,
                 &format!("closed tcp flow to {witness} for alice"),
                 open_tcp(&handle, late),
@@ -7335,6 +7398,7 @@ pub(crate) mod tests {
             let late: std::net::SocketAddr = "10.8.2.5:9302".parse().unwrap();
             let mut near = admitted_across_a_reload(
                 &lines,
+                Stage::Register,
                 late,
                 &hub_closed("10.8.1.5:9301"),
                 open_tcp(&handle, late),
@@ -7354,6 +7418,7 @@ pub(crate) mod tests {
             let late: std::net::SocketAddr = "10.8.2.5:9304".parse().unwrap();
             let mut near = admitted_across_a_reload(
                 &lines,
+                Stage::Register,
                 late,
                 &hub_closed("10.8.1.5:9303"),
                 open_tcp(&handle, late),

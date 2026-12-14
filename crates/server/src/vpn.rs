@@ -195,9 +195,9 @@ impl LiveFlows {
     }
 }
 
-/// Test seam (crs-93d9): hold a flow to one destination just before it registers in
-/// [`LiveFlows`], so a test can land an identities reload between the flow's policy read and
-/// its registration. Keyed by destination, so tests running side by side do not meet.
+/// Test seam (crs-93d9): hold a flow to one destination at one [`Stage`](gate::Stage) of its
+/// admission, so a test can land an identities reload between the flow's policy read and that
+/// stage. Keyed by destination and stage, so tests running side by side do not meet.
 #[cfg(test)]
 pub(crate) mod gate {
     use std::collections::HashMap;
@@ -212,7 +212,18 @@ pub(crate) mod gate {
         release: oneshot::Receiver<()>,
     }
 
-    static GATES: LazyLock<Mutex<HashMap<SocketAddr, Waiting>>> = LazyLock::new(Default::default);
+    /// Where a flow is held.
+    #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+    pub enum Stage {
+        /// An egress TCP flow, just before it dials.
+        Dial,
+        /// Any flow, just before it registers in [`LiveFlows`](super::LiveFlows).
+        Register,
+    }
+
+    type Gates = HashMap<(SocketAddr, Stage), Waiting>;
+
+    static GATES: LazyLock<Mutex<Gates>> = LazyLock::new(Default::default);
 
     /// A held destination: the next flow to it waits at its registration until released.
     pub struct Gate {
@@ -220,15 +231,15 @@ pub(crate) mod gate {
         release: oneshot::Sender<()>,
     }
 
-    /// Hold the next flow to `dst`.
-    pub fn hold(dst: SocketAddr) -> Gate {
+    /// Hold the next flow to `dst` at `stage`.
+    pub fn hold(dst: SocketAddr, stage: Stage) -> Gate {
         let (reached_tx, reached) = oneshot::channel();
         let (release, release_rx) = oneshot::channel();
         let waiting = Waiting {
             reached: reached_tx,
             release: release_rx,
         };
-        GATES.lock().unwrap().insert(dst, waiting);
+        GATES.lock().unwrap().insert((dst, stage), waiting);
         Gate { reached, release }
     }
 
@@ -247,9 +258,9 @@ pub(crate) mod gate {
         }
     }
 
-    /// Where a flow to `dst` registers: wait there while a test holds `dst`.
-    pub async fn pass(dst: SocketAddr) {
-        let waiting = GATES.lock().unwrap().remove(&dst);
+    /// Where a flow to `dst` reaches `stage`: wait there while a test holds it.
+    pub async fn pass(dst: SocketAddr, stage: Stage) {
+        let waiting = GATES.lock().unwrap().remove(&(dst, stage));
         if let Some(waiting) = waiting {
             let _ = waiting.reached.send(());
             let _ = waiting.release.await;
