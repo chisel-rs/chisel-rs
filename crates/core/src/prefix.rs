@@ -83,7 +83,7 @@ impl Prefix {
         (self.len + 1..=width)
             .map(|len| {
                 // The half at `len` bits that does not hold `ip`: `ip`'s own, its last bit flipped.
-                let own = bits(ip) & Prefix { addr: ip, len }.mask();
+                let own = bits(ip) & netmask(width, len);
                 let sibling = own ^ (1u128 << (width - len));
                 Prefix::new(self.nth(sibling & !self.mask()), len)
             })
@@ -125,15 +125,19 @@ impl Prefix {
 
     /// The prefix's netmask, in the low bits for IPv4.
     fn mask(&self) -> u128 {
-        let width = Prefix::width(self.addr);
-        let all = if width == 32 {
-            u128::from(u32::MAX)
-        } else {
-            u128::MAX
-        };
-        let host = u32::from(width - self.len);
-        all.checked_shr(host).map_or(0, |m| m << host)
+        netmask(Prefix::width(self.addr), self.len)
     }
+}
+
+/// The netmask of `len` bits in an address `width` bits wide, in the low bits for IPv4.
+fn netmask(width: u8, len: u8) -> u128 {
+    let all = if width == 32 {
+        u128::from(u32::MAX)
+    } else {
+        u128::MAX
+    };
+    let host = u32::from(width - len);
+    all.checked_shr(host).map_or(0, |m| m << host)
 }
 
 impl FromStr for Prefix {
