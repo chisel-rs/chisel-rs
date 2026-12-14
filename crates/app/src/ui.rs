@@ -109,6 +109,9 @@ pub struct Limits {
     /// How long a WebSocket may go without a word from its client; the listener pings it at half
     /// that, so a live client's pongs keep it open, and closes it with 1001 after.
     pub idle_timeout: Duration,
+    /// How long the listener waits to hand a WebSocket message to a client that is not reading;
+    /// past it the socket is closed, the message unsent, and its place freed.
+    pub write_timeout: Duration,
 }
 
 impl Default for Limits {
@@ -125,6 +128,7 @@ impl Default for Limits {
             header_timeout: Duration::from_secs(10),
             body_timeout: Duration::from_secs(10),
             idle_timeout: Duration::from_secs(60),
+            write_timeout: Duration::from_secs(10),
         }
     }
 }

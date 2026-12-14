@@ -273,6 +273,18 @@ async fn websocket_answered(
     headers: &[(String, String)],
     limits: Option<usize>,
 ) -> Result<(Socket, tungstenite::http::Response<Option<Vec<u8>>>), Box<tungstenite::Error>> {
+    websocket_receiving(ui, headers, limits, None).await
+}
+
+/// Opens the WebSocket as [`websocket_answered`] does, over a connection whose receive buffer
+/// is `receive_buffer` bytes when given, so a client that stops reading stalls the listener's
+/// writes soon.
+async fn websocket_receiving(
+    ui: &Ui,
+    headers: &[(String, String)],
+    limits: Option<usize>,
+    receive_buffer: Option<u32>,
+) -> Result<(Socket, tungstenite::http::Response<Option<Vec<u8>>>), Box<tungstenite::Error>> {
     let mut request = tungstenite::http::Request::builder()
         .uri(format!("ws://{}/api/ws", ui.addr))
         .header("Connection", "Upgrade")
@@ -286,7 +298,14 @@ async fn websocket_answered(
         request = request.header(name.as_str(), value.as_str());
     }
     let request = request.body(()).unwrap();
-    let stream = TcpStream::connect(ui.addr).await.unwrap();
+    let stream = match receive_buffer {
+        None => TcpStream::connect(ui.addr).await.unwrap(),
+        Some(bytes) => {
+            let socket = tokio::net::TcpSocket::new_v4().unwrap();
+            socket.set_recv_buffer_size(bytes).unwrap();
+            socket.connect(ui.addr).await.unwrap()
+        }
+    };
     let config = limits.map(|n| {
         tungstenite::protocol::WebSocketConfig::default()
             .max_message_size(Some(n * 4))
@@ -1112,6 +1131,45 @@ async fn a_websocket_that_answers_pings_stays_open() {
     assert!(pings >= 2, "pinged {pings} times");
     let hello = ask(&mut socket, json!({"cmd": "hello"})).await;
     assert!(hello.get("ok").is_some(), "{hello}");
+}
+
+#[tokio::test]
+async fn a_websocket_whose_client_stops_reading_is_closed_and_its_place_freed() {
+    let limits = Limits {
+        max_connections: 1,
+        write_timeout: Duration::from_millis(300),
+        ..Limits::default()
+    };
+    let ui = serve(Access::Full, limits).await;
+    let (socket, _) = websocket_receiving(&ui, &ui.own(), None, Some(4096))
+        .await
+        .unwrap();
+    let (mut requests, answers) = socket.split();
+    // The client asks and asks and never reads an answer, so the listener's writes fill the
+    // buffers and wait.
+    let asking = tokio::spawn(async move {
+        let hello = json!({"v": 1, "id": 1, "cmd": "hello"}).to_string();
+        while requests
+            .send(Message::Text(hello.clone().into()))
+            .await
+            .is_ok()
+        {}
+    });
+    let freed = timeout(LONG, async {
+        loop {
+            if http(ui.addr, "GET", "/", &ui.own(), b"").await.status == 200 {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await;
+    asking.abort();
+    drop(answers);
+    assert!(
+        freed.is_ok(),
+        "the stalled socket was closed and its place taken by the next connection"
+    );
 }
 
 #[tokio::test]
