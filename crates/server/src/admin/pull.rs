@@ -7,11 +7,13 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use tokio::time::Instant;
+
 use chisel_core::admin::{AdminGrant, Code, Refusal};
 use chisel_core::control::safe_text;
 use chisel_core::fleet::bundle::Bundle;
 use chisel_core::fleet::canonical;
-use chisel_core::fleet::pull::{Answer, Have, MIN_EVERY, Pull, Sink, Wanted};
+use chisel_core::fleet::pull::{Answer, Have, Pull, Sink, Wanted};
 use chisel_core::fleet::release::{self, Form, Part};
 use chisel_core::fleet::store;
 use serde_json::{Value, json};
@@ -42,19 +44,35 @@ const FETCH_TIMEOUT: Duration = Duration::from_secs(60);
 const SHOWN_MAX: usize = 200;
 
 impl Hub {
-    /// Pull at once and then every `every`, until the task is dropped. The limits file is live:
-    /// without `pull` the node fetches nothing and looks again every [`MIN_EVERY`], and a new
-    /// interval counts from the next pull.
+    /// Pull at once and then every `every`, until the task is dropped. The limits file is live,
+    /// and a reload wakes the timer: the next pull is due `every` after the last one, at once if
+    /// that has passed; without `pull` the node fetches nothing, and setting it pulls at once.
     pub(crate) async fn pull_every(self: Arc<Self>) {
+        let mut last: Option<Instant> = None;
         loop {
-            let every = match self.limits().pull.as_ref().map(|p| p.every) {
-                Some(every) => {
-                    self.pull_once().await;
-                    every
+            let every = self.limits().pull.as_ref().map(|p| p.every);
+            let wait = match (every, last) {
+                (None, _) => {
+                    last = None;
+                    None
                 }
-                None => MIN_EVERY,
+                (Some(every), Some(at)) if at.elapsed() < every => Some(every - at.elapsed()),
+                (Some(_), _) => {
+                    self.pull_once().await;
+                    last = Some(Instant::now());
+                    continue;
+                }
             };
-            tokio::time::sleep(every).await;
+            let changed = self.limits_changed.notified();
+            match wait {
+                Some(wait) => {
+                    tokio::select! {
+                        () = tokio::time::sleep(wait) => {}
+                        () = changed => {}
+                    }
+                }
+                None => changed.await,
+            }
         }
     }
 

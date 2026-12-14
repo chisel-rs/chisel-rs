@@ -78,6 +78,8 @@ pub(crate) struct Hub {
     fetch: Option<Arc<dyn Fetch>>,
     /// What the pull audited last of a refusal it meets again every interval: audited once.
     pull_refused: Mutex<Option<String>>,
+    /// Told on every reload of the limits file, so the pull re-times at once.
+    limits_changed: tokio::sync::Notify,
     /// An apply, rollback or accept is running: one at a time (0015 §4).
     applying: AtomicBool,
     log: Logger,
@@ -128,6 +130,7 @@ impl Hub {
             freeze: settings.freeze,
             fetch: settings.fetch,
             pull_refused: Mutex::default(),
+            limits_changed: tokio::sync::Notify::new(),
             applying: AtomicBool::new(false),
             log: settings.log,
             #[cfg(test)]
@@ -186,6 +189,7 @@ impl Hub {
         };
         let limits = read_limits(path, self.fetch.is_some())?;
         *self.limits.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(limits);
+        self.limits_changed.notify_one();
         Ok(())
     }
 
