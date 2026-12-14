@@ -41,6 +41,8 @@ struct Node {
     /// `--admin-store` and `--admin-freeze-file`.
     store: String,
     freeze: Option<String>,
+    /// How it fetches under `pull`, kept for a restart.
+    fetch: Option<Arc<dyn chisel_core::fleet::pull::Fetch>>,
 }
 
 impl Drop for Node {
@@ -64,6 +66,16 @@ fn node(tag: &str, identities: &Value) -> Node {
 
 /// A node with `--admin-limits` holding `limits`, if given.
 fn limited(tag: &str, identities: &Value, limits: Option<&Value>) -> Node {
+    built(tag, identities, limits, None)
+}
+
+/// A node with `--admin-limits` holding `limits`, if given, that fetches through `fetch`.
+fn built(
+    tag: &str,
+    identities: &Value,
+    limits: Option<&Value>,
+    fetch: Option<Arc<dyn chisel_core::fleet::pull::Fetch>>,
+) -> Node {
     let file = File::new(&format!("admin-{tag}"), identities);
     let limits = limits.map(|l| File::new(&format!("admin-{tag}-limits"), l));
     let ids = Arc::new(
@@ -76,6 +88,7 @@ fn limited(tag: &str, identities: &Value, limits: Option<&Value>) -> Node {
     let freeze = format!("{}.freeze", file.path());
     let _ = std::fs::remove_file(&freeze);
     settings.freeze = Some(freeze);
+    settings.fetch = fetch.clone();
     let (store, freeze) = (settings.store.clone(), settings.freeze.clone());
     let hub = Hub::new(settings, ids.clone()).unwrap();
     Node {
@@ -86,6 +99,7 @@ fn limited(tag: &str, identities: &Value, limits: Option<&Value>) -> Node {
         audit,
         store,
         freeze,
+        fetch,
     }
 }
 
@@ -98,6 +112,7 @@ fn settings(audit: &str, limits: Option<&File>) -> Settings {
         limits: limits.map(|l| l.path().to_owned()),
         store: audit.replace(".admin-audit.jsonl", ".fleet.d"),
         freeze: None,
+        fetch: None,
         log: crate::log::stderr(),
     }
 }
@@ -800,6 +815,7 @@ fn restart(node: &Node) -> (Arc<Identities>, Arc<Hub>) {
     let mut settings = settings(&node.audit, node.limits.as_ref());
     settings.store.clone_from(&node.store);
     settings.freeze.clone_from(&node.freeze);
+    settings.fetch.clone_from(&node.fetch);
     let hub = Hub::new(settings, ids.clone()).unwrap();
     (ids, Arc::new(hub))
 }
@@ -1670,3 +1686,5 @@ async fn local_approval_holds_an_unchanged_release_too() {
     assert_eq!(entry["bundle"]["release"], 129, "{entry}");
     watching.abort();
 }
+
+mod pull;
