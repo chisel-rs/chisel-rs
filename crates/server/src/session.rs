@@ -1073,11 +1073,20 @@ impl ChiselHandler {
 impl ChiselHandler {
     /// Decision 0015 §4: the session's live admin grant, or why it may not have `admin`.
     fn admin_grant(&self) -> Result<admin::AdminGrant, &'static str> {
+        self.admin_grant_of(self.identity.as_ref())
+    }
+
+    /// `principal`'s live admin grant over this session, or why it has none: admin off, a
+    /// classical key exchange under `--require-pq`, no key login or no live grant.
+    fn admin_grant_of(
+        &self,
+        principal: Option<&Principal>,
+    ) -> Result<admin::AdminGrant, &'static str> {
         let hub = self.options.admin.as_ref().ok_or("admin is not enabled")?;
         if self.options.require_pq && !self.post_quantum_kex {
             return Err("the key exchange was not post-quantum");
         }
-        hub.grant(self.identity.as_ref())
+        hub.grant(principal)
     }
 
     /// 0015 §4: when `admin` was agreed, the answer carries the role and scopes; a refusal
@@ -1968,16 +1977,7 @@ impl ChiselHandler {
         if !self.options.admin_only {
             return None;
         }
-        let why = match &self.options.admin {
-            None => "admin is not enabled",
-            Some(hub) => match hub.grant(Some(principal)) {
-                Err(why) => why,
-                Ok(_) if self.options.require_pq && !self.post_quantum_kex => {
-                    "the key exchange was not post-quantum"
-                }
-                Ok(_) => return None,
-            },
-        };
+        let why = self.admin_grant_of(Some(principal)).err()?;
         info!(
             self.options.log,
             "Login refused for identity {:?} ({}): the admin listener takes admins only: {why}",
