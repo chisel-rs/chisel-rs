@@ -1002,9 +1002,9 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_hub_flow_with_a_reach_rule_reaches_the_owner_and_names_its_consumer() {
         let (offers, fake, _a) = offering(&[], 4);
-        let (origin, policy) = consumer("bob", &["lab -> 10.8.0.0/16:22/tcp"]);
+        let (origin, grant) = consumer("bob", &["lab -> 10.8.0.0/16:22/tcp"]);
         let mut flow = offers
-            .open_hub(&policy, &origin, sock("10.8.1.5:22"), Proto::Tcp)
+            .open_hub(&grant, &origin, sock("10.8.1.5:22"), Proto::Tcp)
             .await
             .unwrap();
         assert_eq!(
@@ -1043,10 +1043,10 @@ pub(crate) mod tests {
                 Proto::Tcp,
             ),
         ] {
-            let (origin, mut policy) = consumer("bob", &reach);
-            policy.policy.deny = rules(&deny);
+            let (origin, mut grant) = consumer("bob", &reach);
+            grant.policy.deny = rules(&deny);
             let e = offers
-                .open_hub(&policy, &origin, flow_dst, proto)
+                .open_hub(&grant, &origin, flow_dst, proto)
                 .await
                 .err();
             assert!(matches!(e, Some(FlowError::Denied(_))), "{reach:?} {e:?}");
@@ -1058,9 +1058,9 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_hub_flow_to_the_consumers_own_offer_is_refused() {
         let (offers, fake, _a) = offering(&[], 4);
-        let (origin, policy) = consumer("lab", &["lab -> 10.8.0.0/16"]);
+        let (origin, grant) = consumer("lab", &["lab -> 10.8.0.0/16"]);
         let e = offers
-            .open_hub(&policy, &origin, sock("10.8.1.5:22"), Proto::Tcp)
+            .open_hub(&grant, &origin, sock("10.8.1.5:22"), Proto::Tcp)
             .await
             .err();
         assert!(matches!(e, Some(FlowError::Denied(_))), "{e:?}");
@@ -1073,8 +1073,8 @@ pub(crate) mod tests {
     async fn a_hub_flow_fails_at_once_when_the_owner_is_away_and_leaves_other_flows_alone() {
         let (offers, fake, attached) = offering(&[], 4);
         offers.set_reserved(vec!["192.168.0.0/16".parse().unwrap()]);
-        let (origin, policy) = consumer("bob", &["* -> *"]);
-        let open = |dst: &'static str| offers.open_hub(&policy, &origin, sock(dst), Proto::Tcp);
+        let (origin, grant) = consumer("bob", &["* -> *"]);
+        let open = |dst: &'static str| offers.open_hub(&grant, &origin, sock(dst), Proto::Tcp);
         assert_eq!(open("8.8.8.8:53").await.err(), Some(FlowError::NotOffered));
         assert_eq!(
             open("192.168.1.1:22").await.err(),
@@ -1090,13 +1090,13 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn hub_flows_share_the_owners_flow_limit() {
         let (offers, _fake, _a) = offering(&["@local -> 10.8.0.0/16"], 1);
-        let (origin, policy) = consumer("bob", &["lab -> 10.8.0.0/16"]);
+        let (origin, grant) = consumer("bob", &["lab -> 10.8.0.0/16"]);
         let first = offers
-            .open_hub(&policy, &origin, sock("10.8.0.1:22"), Proto::Tcp)
+            .open_hub(&grant, &origin, sock("10.8.0.1:22"), Proto::Tcp)
             .await
             .unwrap();
         let e = offers
-            .open_hub(&policy, &origin, sock("10.8.0.2:22"), Proto::Tcp)
+            .open_hub(&grant, &origin, sock("10.8.0.2:22"), Proto::Tcp)
             .await
             .err();
         assert_eq!(e, Some(FlowError::Limit));
