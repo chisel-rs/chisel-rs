@@ -145,8 +145,9 @@ async fn a_profile_is_saved_listed_and_reloaded_without_its_secrets_in_the_file(
     assert_eq!(
         ok(&list)["profiles"][0]["secrets"],
         json!([
-            {"secret": {"kind": "auth"}, "saved": true, "session": false},
-            {"secret": {"kind": "header", "name": "X-Token"}, "saved": false, "session": true}
+            {"secret": {"kind": "auth"}, "saved": true, "session": false, "held": false},
+            {"secret": {"kind": "header", "name": "X-Token"}, "saved": false, "session": true,
+                "held": false}
         ])
     );
     let on_disk = dir.all_text();
