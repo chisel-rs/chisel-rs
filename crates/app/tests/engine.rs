@@ -278,6 +278,34 @@ async fn a_fingerprint_mismatch_is_refused_and_sent_as_a_typed_event() {
 }
 
 #[tokio::test]
+async fn a_link_lets_go_of_its_secrets_when_it_ends() {
+    let server = server().await;
+    let engine = Engine::new(fast());
+    let (profile, _) = profile(&server, echo().await);
+    engine.connect(&profile, &secrets()).await.unwrap();
+    connected(&engine).await;
+    assert!(engine.holds_secrets(), "a live link keeps what it reconnects with");
+    engine.disconnect().await;
+    assert!(!engine.holds_secrets(), "disconnected");
+    // A link that stops by itself (here at a refused host key) lets go too.
+    let mut events = engine.events();
+    let mut pinned_elsewhere = profile.clone();
+    pinned_elsewhere.fingerprint = "a".repeat(43) + "=";
+    engine.connect(&pinned_elsewhere, &secrets()).await.unwrap();
+    wait_for(&mut events, |e| {
+        matches!(client_status(e), Some(ClientStatus::Stopped { .. })).then_some(())
+    })
+    .await;
+    timeout(LONG, async {
+        while engine.holds_secrets() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("stopped, so its secrets are gone");
+}
+
+#[tokio::test]
 async fn an_unpinned_server_shows_its_fingerprint_to_confirm() {
     let server = server().await;
     let engine = Engine::new(fast());

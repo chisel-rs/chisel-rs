@@ -72,6 +72,50 @@ fn without_a_keychain_a_typed_secret_lives_for_the_session_only() {
 }
 
 #[test]
+fn without_a_keychain_every_write_is_refused() {
+    let secrets = Secrets::without_keychain();
+    for what in [
+        SecretKind::Auth,
+        SecretKind::Proxy,
+        SecretKind::Identity,
+        SecretKind::Header("X-Token".into()),
+    ] {
+        let id = id(what);
+        let refused = secrets.save(&id, Secret::new("pa55"));
+        assert!(
+            matches!(refused, Err(SecretError::Unavailable(_))),
+            "{refused:?}"
+        );
+        assert!(!secrets.is_saved(&id).unwrap());
+        assert!(!secrets.in_session(&id), "a refused save keeps no copy");
+    }
+}
+
+#[test]
+fn a_connection_takes_the_session_copies() {
+    let secrets = Secrets::without_keychain();
+    secrets.remember_for_session(&id(SecretKind::Auth), Secret::new("pa55"));
+    secrets.remember_for_session(
+        &id(SecretKind::Header("X-Token".into())),
+        Secret::new("t0ken"),
+    );
+    let taken = secrets.take_session(&profile());
+    let ids: Vec<&SecretId> = taken.iter().map(|(id, _)| id).collect();
+    assert_eq!(
+        ids,
+        [&id(SecretKind::Auth), &id(SecretKind::Header("X-Token".into()))]
+    );
+    assert!(!secrets.in_session(&id(SecretKind::Auth)));
+    assert!(secrets.resolve(&profile()).is_err(), "nothing is left behind");
+}
+
+#[test]
+fn a_secret_is_wiped_when_dropped() {
+    fn wiped_on_drop<T: zeroize::ZeroizeOnDrop>() {}
+    wiped_on_drop::<Secret>();
+}
+
+#[test]
 fn a_profile_resolves_to_every_secret_it_refers_to() {
     let secrets = Secrets::with_keychain(Arc::new(MemoryStore::default()));
     secrets

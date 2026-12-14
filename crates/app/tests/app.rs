@@ -287,6 +287,72 @@ async fn a_saved_profile_connects_and_a_changed_one_reconnects() {
 }
 
 #[tokio::test]
+async fn a_session_secret_lasts_only_as_long_as_its_connection() {
+    let mut config = server::Config::default();
+    config.key_seed = "chisel-app-endpoint-test".into();
+    config.auth = "alice:pa55word".into();
+    let server = server::Server::new(config).unwrap();
+    server.start("127.0.0.1", "0").await.unwrap();
+    let url = format!("http://{}", server.local_addr().unwrap());
+    let dir = TempDir::new("session");
+    let app = app(&dir, None);
+    let (local, target) = (free_port(), free_port());
+    call(
+        &app,
+        json!({"cmd": "profile.save",
+        "profile": profile(&url, server.fingerprint(), local, target)}),
+    )
+    .await;
+    for (secret, value) in [
+        (json!({"kind": "auth"}), "pa55word"),
+        (json!({"kind": "header", "name": "X-Token"}), "t0ken"),
+    ] {
+        call(
+            &app,
+            json!({"cmd": "secret.set", "profile": "office", "secret": secret,
+            "value": value, "keep": "session"}),
+        )
+        .await;
+    }
+    let connect = call(&app, json!({"cmd": "link.connect", "profile": "office"})).await;
+    assert_eq!(ok(&connect)["cmd"], "link.connect");
+    until_connected(&app).await;
+    // The connection took the typed secrets: none is kept beside it.
+    let list = call(&app, json!({"cmd": "profiles.list"})).await;
+    for state in ok(&list)["profiles"][0]["secrets"].as_array().unwrap() {
+        assert_eq!(state["session"], false, "{state}");
+    }
+    // A reconnect for a changed mapping is the same connection: it keeps its secrets.
+    let moved = free_port();
+    call(
+        &app,
+        json!({"cmd": "profile.save",
+        "profile": profile(&url, server.fingerprint(), moved, target)}),
+    )
+    .await;
+    timeout(LONG, async {
+        loop {
+            let list = call(&app, json!({"cmd": "mappings.list"})).await;
+            if list.to_string().contains(&format!("127.0.0.1:{moved}")) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the link carries the new mapping");
+    until_connected(&app).await;
+    // Once the connection ends, so do its secrets: the next connect asks again.
+    call(&app, json!({"cmd": "link.disconnect"})).await;
+    let again = call(&app, json!({"cmd": "link.connect", "profile": "office"})).await;
+    assert_eq!(refused(&again), "secret-required");
+    assert_eq!(
+        again["error"]["missing"],
+        json!([{"kind": "auth"}, {"kind": "header", "name": "X-Token"}])
+    );
+}
+
+#[tokio::test]
 async fn a_deleted_profile_takes_its_secrets_with_it() {
     let dir = TempDir::new("delete");
     let keychain = Arc::new(MemoryStore::default());
