@@ -5,6 +5,7 @@
 //! of another tenant, or one that does not parse, is `not-found`, like one that does not exist.
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use axum::Json;
 use axum::extract::{FromRequest, FromRequestParts, Path, Request, State};
@@ -19,6 +20,7 @@ use crate::audit;
 use crate::data::{
     self, AuditEvent, Lifetime, NewOperator, NewSession, Session, SessionKind, TenantScope,
 };
+use crate::export::{self, Bounds, Failed};
 use crate::frontend;
 use crate::guards::{self, PENDING_COOKIE, SESSION_COOKIE};
 use crate::ids::{CaId, FleetId, OperatorId, hex, random_bytes, secret, sha256_hex};
@@ -38,6 +40,8 @@ const BROWSER_LIFETIME: u64 = 7 * 24 * 3600;
 const STEP_UP: u64 = 15 * 60;
 /// The longest user agent kept for the audit and the CLI's prompt.
 const MAX_USER_AGENT: usize = 200;
+/// The audit rows an export reads at a time, so it holds the database only briefly.
+const EXPORT_PAGE: usize = 1000;
 
 type Shared = State<Arc<Inner>>;
 
@@ -1006,6 +1010,87 @@ pub(crate) async fn audit(State(inner): Shared, auth: Authed) -> ApiResult {
     Ok(Json(
         json!({"rows": rows, "head": {"seq": seq, "hash": hash}}),
     ))
+}
+
+/// The tenant's export (0023 §3), for its owner: a download of [`export::Document`], audited
+/// with its size and never its content. It is charged to a small bucket of its own besides the
+/// tenant's request rate, takes one of the service's few export places, and is given up past its
+/// size cap or its timeout.
+pub(crate) async fn export(State(inner): Shared, auth: Authed) -> Result<Response, ApiError> {
+    auth.require(Permission::Export)?;
+    let tenant = auth.scope.tenant();
+    inner.take(Kind::TenantExport, Subject::Tenant(tenant))?;
+    let place = inner.start_export()?;
+    let limits = &inner.config.limits;
+    let bounds = Bounds {
+        max_bytes: limits.max_export,
+        deadline: Instant::now() + Duration::from_secs(limits.export_timeout),
+        page: EXPORT_PAGE,
+    };
+    let now = inner.now();
+    let job = {
+        let inner = inner.clone();
+        let scope = auth.scope;
+        tokio::task::spawn_blocking(move || {
+            let _place = place;
+            export::write(inner.store.as_ref(), scope, now, &bounds)
+        })
+    };
+    let written = job.await.map_err(|e| {
+        eprintln!("control plane: export: {e}");
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            "internal error",
+        )
+    })?;
+    let refused = |code: &str| {
+        let mut event = auth.event("tenant.export", tenant.to_string());
+        event.result = format!("refused: {code}");
+        inner.store.audit(auth.scope, event, inner.now())
+    };
+    let bytes = match written {
+        Ok(bytes) => bytes,
+        Err(Failed::TooLarge) => {
+            refused("too-large")?;
+            return Err(ApiError::new(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "too-large",
+                "the export is larger than this service allows",
+            ));
+        }
+        Err(Failed::Timeout) => {
+            refused("timeout")?;
+            return Err(ApiError::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "timeout",
+                "the export took longer than this service allows",
+            ));
+        }
+        Err(Failed::Data(e)) => return Err(e.into()),
+    };
+    auth.audit(
+        &inner,
+        "tenant.export",
+        format!("{tenant} {} bytes", bytes.len()),
+    )?;
+    let name: String = tenant
+        .to_string()
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .collect();
+    let disposition = format!("attachment; filename=\"chisel-export-{name}.json\"");
+    let mut response = bytes.into_response();
+    let headers = response.headers_mut();
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    if let Ok(value) = HeaderValue::from_str(&disposition) {
+        headers.insert(header::CONTENT_DISPOSITION, value);
+    }
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(response)
 }
 
 /// Anything else: the frontend for a browser's GET, `not-found` for the API.

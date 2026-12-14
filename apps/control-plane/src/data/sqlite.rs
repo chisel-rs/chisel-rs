@@ -9,7 +9,8 @@ use ssh_key::{HashAlg, PublicKey};
 
 use super::{
     AuditEvent, AuditRow, Ca, Certified, Error, Fleet, LoginRecord, NewOperator, NewSession,
-    Operator, Result, Session, SessionKind, Storage, TenantScope,
+    Operator, Result, RevokedKeyId, Session, SessionKind, Snapshot, Storage, TenantRecord,
+    TenantScope,
 };
 use crate::audit;
 use crate::ids::{CaId, FleetId, OperatorId, SessionId, TenantId};
@@ -744,6 +745,120 @@ impl Storage for Sqlite {
             "SELECT seq, at, actor, action, object, source, result, prev_hash, hash FROM audit \
              WHERE tenant_id = ?1 ORDER BY seq",
             params![scope.tenant.to_string()],
+            |r| {
+                Ok(AuditRow {
+                    seq: r.get(0)?,
+                    at: r.get(1)?,
+                    event: AuditEvent {
+                        actor: r.get(2)?,
+                        action: r.get(3)?,
+                        object: r.get(4)?,
+                        source: r.get(5)?,
+                        result: r.get(6)?,
+                    },
+                    prev_hash: r.get(7)?,
+                    hash: r.get(8)?,
+                })
+            },
+        )
+    }
+
+    fn export_snapshot(&self, scope: TenantScope) -> Result<Snapshot> {
+        let mut conn = self.conn();
+        // One transaction: the sections and the audit's length are of one moment.
+        let tx = conn.transaction().map_err(storage)?;
+        let tenant = scope.tenant.to_string();
+        let (name, created) = tx
+            .query_row(
+                "SELECT name, created FROM tenants WHERE id = ?1",
+                params![tenant],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(storage)?
+            .ok_or(Error::NotFound)?;
+        let ids = all(
+            &tx,
+            "SELECT id FROM operators WHERE tenant_id = ?1 ORDER BY name",
+            params![tenant],
+            |r| id_of(r.get(0)?, OperatorId::parse),
+        )?;
+        let members = ids
+            .into_iter()
+            .map(|id| load_operator(&tx, scope.tenant, id))
+            .collect::<Result<_>>()?;
+        let cas = all(
+            &tx,
+            "SELECT id, public_key, fingerprint FROM cas WHERE tenant_id = ?1 ORDER BY created, id",
+            params![tenant],
+            |r| {
+                Ok(Ca {
+                    id: id_of(r.get(0)?, CaId::parse)?,
+                    public_key: r.get(1)?,
+                    fingerprint: r.get(2)?,
+                })
+            },
+        )?;
+        let revoked_key_ids = all(
+            &tx,
+            "SELECT key_id, created FROM revoked_key_ids WHERE tenant_id = ?1 ORDER BY key_id",
+            params![tenant],
+            |r| {
+                Ok(RevokedKeyId {
+                    key_id: r.get(0)?,
+                    created: r.get(1)?,
+                })
+            },
+        )?;
+        let fleets = all(
+            &tx,
+            "SELECT id, name, created FROM fleets WHERE tenant_id = ?1 ORDER BY name",
+            params![tenant],
+            |r| {
+                Ok(Fleet {
+                    id: id_of(r.get(0)?, FleetId::parse)?,
+                    name: r.get(1)?,
+                    created: r.get(2)?,
+                })
+            },
+        )?;
+        let audit_seq = tx
+            .query_row(
+                "SELECT COALESCE(MAX(seq), 0) FROM audit WHERE tenant_id = ?1",
+                params![tenant],
+                |r| r.get(0),
+            )
+            .map_err(storage)?;
+        tx.commit().map_err(storage)?;
+        Ok(Snapshot {
+            tenant: TenantRecord {
+                id: scope.tenant,
+                name,
+                created,
+            },
+            members,
+            cas,
+            revoked_key_ids,
+            fleets,
+            audit_seq,
+        })
+    }
+
+    fn audit_page(
+        &self,
+        scope: TenantScope,
+        after: u64,
+        through: u64,
+        limit: usize,
+    ) -> Result<Vec<AuditRow>> {
+        // SQLite's integers are signed: a bound past them is the end of the chain.
+        let through = i64::try_from(through).unwrap_or(i64::MAX);
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        all(
+            &self.conn(),
+            "SELECT seq, at, actor, action, object, source, result, prev_hash, hash FROM audit \
+             WHERE tenant_id = ?1 AND seq > ?2 AND seq <= ?3 ORDER BY seq LIMIT ?4",
+            params![scope.tenant.to_string(), after, through, limit],
             |r| {
                 Ok(AuditRow {
                     seq: r.get(0)?,

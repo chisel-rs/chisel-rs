@@ -66,6 +66,9 @@ pub(crate) fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|p| p.into_inner())
 }
 
+/// The seconds a client waits when every export place is taken.
+const EXPORT_RETRY: u64 = 10;
+
 /// What every request shares.
 pub(crate) struct Inner {
     pub config: Config,
@@ -85,6 +88,8 @@ pub(crate) struct Inner {
     pub sockets: Mutex<HashMap<SessionId, usize>>,
     /// The rate limits' buckets.
     pub limiter: Mutex<Limiter>,
+    /// The exports that may run at once, across every tenant.
+    pub exports: Arc<tokio::sync::Semaphore>,
 }
 
 impl Inner {
@@ -150,6 +155,16 @@ impl Inner {
             inner: self,
             buckets,
         })
+    }
+
+    /// A place for one export, held while it runs, or `rate-limited` while the service runs as
+    /// many as it allows: exports are the heaviest reads, so a few tenants exporting at once
+    /// cannot take every worker from the others.
+    pub fn start_export(&self) -> Result<tokio::sync::OwnedSemaphorePermit, ApiError> {
+        self.exports
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| ApiError::rate_limited(EXPORT_RETRY))
     }
 
     /// Runs `set_up` if `token` is the set-up token, and uses the token up only if it succeeds;
@@ -228,6 +243,7 @@ impl Service {
         config.limits.check().map_err(Error::Config)?;
         let pending = Pending::new(config.limits.pending, config.limits.pending_per_address);
         let limiter = Mutex::new(Limiter::new(config.limits.clone()));
+        let exports = Arc::new(tokio::sync::Semaphore::new(config.limits.exports));
         let inner = Inner {
             config,
             host,
@@ -238,6 +254,7 @@ impl Service {
             changes: tokio::sync::watch::channel(0).0,
             sockets: Mutex::default(),
             limiter,
+            exports,
         };
         Ok(Service {
             inner: Arc::new(inner),
@@ -311,6 +328,7 @@ impl Service {
             .route("/api/v1/fleets", get(api::fleets).post(api::create_fleet))
             .route("/api/v1/fleets/{id}", get(api::fleet))
             .route("/api/v1/audit", get(api::audit))
+            .route("/api/v1/export", get(api::export))
             .route("/api/v1/control", post(control::post))
             .route(
                 "/api/v1/control/events",

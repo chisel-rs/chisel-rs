@@ -103,10 +103,13 @@ pub enum Kind {
     /// Every signed-in REST request, `POST /api/v1/control` and message on an open event
     /// socket, by tenant.
     TenantApi,
+    /// Tenant exports (`GET /api/v1/export`), by tenant: a few, since each reads the whole
+    /// tenant.
+    TenantExport,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 9] = [
+    pub const ALL: [Kind; 10] = [
         Kind::Credentials,
         Kind::SignIn,
         Kind::TenantSignIn,
@@ -116,6 +119,7 @@ impl Kind {
         Kind::Events,
         Kind::TenantEvents,
         Kind::TenantApi,
+        Kind::TenantExport,
     ];
 
     /// Its name in `--limit NAME=BURST/PER_MINUTE`.
@@ -129,6 +133,7 @@ impl Kind {
             Kind::Events => "events",
             Kind::TenantEvents => "tenant-events",
             Kind::TenantApi => "tenant-api",
+            Kind::TenantExport => "tenant-export",
             Kind::Credentials => "credentials",
         }
     }
@@ -384,6 +389,7 @@ pub struct Limits {
     pub events: Rate,
     pub tenant_events: Rate,
     pub tenant_api: Rate,
+    pub tenant_export: Rate,
     pub credentials: Rate,
     /// The most buckets held at once.
     pub buckets: usize,
@@ -396,6 +402,12 @@ pub struct Limits {
     pub max_body: usize,
     /// The proxies whose `X-Forwarded-For` is believed.
     pub trusted_proxies: Vec<Cidr>,
+    /// The largest tenant export, in bytes; a larger one is refused.
+    pub max_export: usize,
+    /// The seconds an export may take before it is given up.
+    pub export_timeout: u64,
+    /// The most exports running at once, across every tenant.
+    pub exports: usize,
 }
 
 impl Default for Limits {
@@ -412,12 +424,17 @@ impl Default for Limits {
             events: Rate::new(20, 30),
             tenant_events: Rate::new(100, 120),
             tenant_api: Rate::new(1200, 1800),
+            // Each export reads the whole tenant: two at once, then one a minute.
+            tenant_export: Rate::new(2, 1),
             credentials: Rate::new(30, 30),
             buckets: 65_536,
             pending: 10_000,
             pending_per_address: 32,
             max_body: 64 * 1024,
             trusted_proxies: Vec::new(),
+            max_export: 64 * 1024 * 1024,
+            export_timeout: 30,
+            exports: 2,
         }
     }
 }
@@ -433,6 +450,7 @@ impl Limits {
             Kind::Events => self.events,
             Kind::TenantEvents => self.tenant_events,
             Kind::TenantApi => self.tenant_api,
+            Kind::TenantExport => self.tenant_export,
             Kind::Credentials => self.credentials,
         }
     }
@@ -447,6 +465,7 @@ impl Limits {
             Kind::Events => &mut self.events,
             Kind::TenantEvents => &mut self.tenant_events,
             Kind::TenantApi => &mut self.tenant_api,
+            Kind::TenantExport => &mut self.tenant_export,
             Kind::Credentials => &mut self.credentials,
         }
     }
@@ -471,6 +490,9 @@ impl Limits {
                 "buckets (at least 8), pending, pending per address and body size must be set"
                     .into(),
             );
+        }
+        if self.max_export == 0 || self.export_timeout == 0 || self.exports == 0 {
+            return Err("the export's size, timeout and number at once must be set".into());
         }
         Ok(())
     }
