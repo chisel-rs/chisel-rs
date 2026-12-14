@@ -633,7 +633,7 @@ acceptor, with the same host key, so the fleet file pins the node once and names
 one address may try or hold. It serves nothing else: a password login, a tunnel, any channel but
 `admin@D` and any plain HTTP request (even `/health`) are refused.
 
-**A node that is only a client** cannot be administered yet, and so takes no `--admin-listen` yet. It will serve the same channel, with the
+**A node that is only a client** cannot be administered yet, so `chisel client --admin-listen` is refused (crs-099z makes client nodes admin targets, and their listener reuses this one's acceptor). It will serve the same channel, with the
 same grant and audit, on a session it accepts or dials: [decision 0017](decisions/0017-role-symmetry.md)
 §3.8 and the beads after it. The wire types, the grant, the limits and the planner already live in the
 shared core crate (`chisel_core::fleet`, the generation store included), so a client node will bound,
