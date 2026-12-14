@@ -867,44 +867,55 @@ async fn connections_over_the_limit_are_closed_at_once() {
 }
 
 #[tokio::test]
-async fn failed_tokens_are_throttled_per_listener_and_missing_ones_are_not() {
+async fn wrong_tokens_are_throttled_and_the_right_one_always_passes() {
     let limits = Limits {
         failed_tokens: 3,
-        failed_token_refill: Duration::from_millis(400),
+        failed_token_refill: Duration::from_secs(60),
         ..Limits::default()
     };
     let ui = serve(Access::Full, limits).await;
-    let bare = without(&ui.own(), "Authorization");
+    // What any web page can send, with an <img src="http://127.0.0.1:PORT/?token=x">: the
+    // Host is right and a GET needs no Origin.
+    let page = vec![("Host".to_string(), ui.host())];
     for _ in 0..10 {
-        assert_eq!(http(ui.addr, "GET", "/", &bare, b"").await.status, 403);
+        let guess = http(ui.addr, "GET", "/?token=x", &page, b"").await;
+        assert!(matches!(guess.status, 403 | 429), "{}", guess.all());
     }
-    assert_eq!(
-        http(ui.addr, "GET", "/", &ui.own(), b"").await.status,
-        200,
-        "no token is no guess"
-    );
     let wrong = with(
         &ui.own(),
         "Authorization",
         &format!("Bearer {}", "f".repeat(64)),
     );
-    for _ in 0..3 {
-        assert_eq!(http(ui.addr, "GET", "/", &wrong, b"").await.status, 403);
-    }
-    let throttled = http(ui.addr, "GET", "/", &ui.own(), b"").await;
-    assert_eq!(
-        throttled.status,
-        429,
-        "not even the token is tried: {}",
-        throttled.all()
-    );
+    let throttled = http(ui.addr, "GET", "/", &wrong, b"").await;
+    assert_eq!(throttled.status, 429, "{}", throttled.all());
     assert!(
         throttled.header("retry-after").is_some(),
         "{}",
         throttled.all()
     );
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    assert_eq!(http(ui.addr, "GET", "/", &ui.own(), b"").await.status, 200);
+    let bare = without(&ui.own(), "Authorization");
+    assert_eq!(
+        http(ui.addr, "GET", "/", &bare, b"").await.status,
+        403,
+        "no token is no guess, and is refused as ever"
+    );
+
+    // The bucket is empty, and the right token still passes, in each of its forms.
+    let bearer = http(ui.addr, "GET", "/", &ui.own(), b"").await;
+    assert_eq!(bearer.status, 200, "the bearer: {}", bearer.all());
+    let url = ui.launch.url().to_string();
+    let target = &url[url.find(&ui.host()).unwrap() + ui.host().len()..];
+    let swap = http(ui.addr, "GET", target, &page, b"").await;
+    assert_eq!(swap.status, 303, "the launch URL: {}", swap.all());
+    let cookie = swap.header("set-cookie").unwrap();
+    let cookie = cookie.split(';').next().unwrap();
+    let jar = with(&page, "Cookie", cookie);
+    let page_view = http(ui.addr, "GET", "/", &jar, b"").await;
+    assert_eq!(page_view.status, 200, "the cookie: {}", page_view.all());
+    let own = with(&jar, "Origin", &ui.origin());
+    let mut socket = websocket(&ui, &own, None).await.unwrap();
+    let hello = ask(&mut socket, json!({"cmd": "hello"})).await;
+    assert!(hello.get("ok").is_some(), "the socket: {hello}");
 }
 
 // --- secrets and the token stay put ---
