@@ -344,7 +344,12 @@ async fn enrol(node: &Node, accept: &Accept, token: &Token) -> (Result<Joined, S
                 Err("refused at sign-in".into())
             };
             assert_eq!(dial.url, token.url);
-            assert_eq!(dial.fingerprint, token.fingerprint);
+            // The client pins Go's padded base64; the token names the fleet file's form.
+            let pin = token.fingerprint.trim_start_matches("SHA256:");
+            assert_eq!(
+                dial.fingerprint,
+                format!("{pin}{}", "=".repeat((4 - pin.len() % 4) % 4))
+            );
             async move { out }
         })
         .await;
