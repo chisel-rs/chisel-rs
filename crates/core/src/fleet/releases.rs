@@ -296,11 +296,28 @@ fn leaf(entry_salt: &[u8; 32], view: &View, rollout: &Rollout) -> Result<Digest,
     release::leaf(entry_salt, view, rollout).map_err(|e| Error::Invalid(e.to_string()))
 }
 
-/// The root over `nodes`' leaves, in node-id order.
+/// The root over the leaves, in node-id order.
 fn root(leaves: &[Digest]) -> Result<Digest, Error> {
-    release::tree(leaves)
-        .map(|(root, _)| root)
-        .ok_or_else(|| Error::Invalid("a release needs at least one node".into()))
+    release::root(leaves).ok_or_else(|| Error::Invalid("a release needs at least one node".into()))
+}
+
+/// The bytes every signature on `header` covers.
+fn signed_bytes(header: &Header) -> Result<Vec<u8>, Error> {
+    header
+        .signed_bytes()
+        .map_err(|e| Error::Invalid(e.to_string()))
+}
+
+/// Refused unless `model` is the revision `header` was compiled from.
+fn same_model(header: &Header, model: &Model) -> Result<(), Error> {
+    let ours = model.hash();
+    if header.model != ours {
+        return Err(Error::ModelMismatch {
+            ours,
+            theirs: header.model.clone(),
+        });
+    }
+    Ok(())
 }
 
 /// The planned signers, checked and sorted.
@@ -431,12 +448,7 @@ pub fn verify(
     max_changed: usize,
 ) -> Result<Summary, Error> {
     let header = &record.header;
-    if header.model != model.hash() {
-        return Err(Error::ModelMismatch {
-            ours: model.hash(),
-            theirs: header.model.clone(),
-        });
-    }
+    same_model(header, model)?;
     if header.fleet != model.fleet() {
         return Err(Error::Mismatch("the release is of another fleet".into()));
     }
@@ -550,10 +562,7 @@ pub async fn sign(
             "the header has {MAX_SIGNATURES} signatures already"
         )));
     }
-    let message = record
-        .header
-        .signed_bytes()
-        .map_err(|e| Error::Invalid(e.to_string()))?;
+    let message = signed_bytes(&record.header)?;
     let signed = signer
         .sign_release(record.header.clone(), domain)
         .await
@@ -592,9 +601,7 @@ fn held(header: &Header) -> Result<Vec<String>, Error> {
             "a signature on the header is not in a release namespace".into(),
         ));
     }
-    let message = header
-        .signed_bytes()
-        .map_err(|e| Error::Invalid(e.to_string()))?;
+    let message = signed_bytes(header)?;
     let keys: Vec<String> = header.signatures.iter().map(|s| s.key.clone()).collect();
     let signers = bundle::signers(&header.signatures, &namespace, &message, &keys, 1)
         .map_err(|e| Error::Mismatch(format!("the header's signatures: {e}")))?;
@@ -609,9 +616,7 @@ fn held(header: &Header) -> Result<Vec<String>, Error> {
 /// to the signed root through its proof alone. Gives the signers among `trusted`.
 pub fn check_proof(part: &Part, domain: &str, trusted: &[String]) -> Result<Vec<String>, Error> {
     let header = &part.header;
-    let message = header
-        .signed_bytes()
-        .map_err(|e| Error::Invalid(e.to_string()))?;
+    let message = signed_bytes(header)?;
     let signers = bundle::signers(
         &header.signatures,
         &release::namespace(domain),
@@ -721,12 +726,7 @@ impl Record {
     /// names no other node's view; it is what the node is sent, and what proves to a third
     /// party what it was told.
     pub fn prove(&self, model: &Model, id: &str) -> Result<Part, Error> {
-        if self.header.model != model.hash() {
-            return Err(Error::ModelMismatch {
-                ours: model.hash(),
-                theirs: self.header.model.clone(),
-            });
-        }
+        same_model(&self.header, model)?;
         let position = self
             .nodes
             .keys()
@@ -744,8 +744,8 @@ impl Record {
             ));
         }
         let leaves: Vec<Digest> = self.nodes.values().map(|e| e.leaf).collect();
-        let (_, mut proofs) = release::tree(&leaves)
-            .ok_or_else(|| Error::Invalid("a release needs at least one node".into()))?;
+        let proof = release::proof(&leaves, position)
+            .ok_or_else(|| Error::Invalid("the node is not in this release".into()))?;
         Ok(Part {
             header: self.header.clone(),
             own: Some(Own {
@@ -753,7 +753,7 @@ impl Record {
                 salt: entry.salt,
                 rollout: entry.rollout.clone(),
             }),
-            proof: proofs.swap_remove(position),
+            proof,
         })
     }
 

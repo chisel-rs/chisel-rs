@@ -228,16 +228,65 @@ pub fn root_of(leaf: &Digest, proof: &[Step]) -> Digest {
     })
 }
 
+/// Where RFC 6962 splits `count` leaves: at the largest power of two below the count.
+fn split(count: usize) -> usize {
+    count.next_power_of_two() / 2
+}
+
+/// The root over `leaves`, in their order, without building any proof; `None` for no leaves.
+pub fn root(leaves: &[Digest]) -> Option<Digest> {
+    match leaves {
+        [] => None,
+        [leaf] => Some(*leaf),
+        _ => {
+            let (left, right) = leaves.split_at(split(leaves.len()));
+            Some(inner(&root(left)?, &root(right)?))
+        }
+    }
+}
+
+/// The proof of the leaf at `index` alone, from the leaf up; `None` past the last leaf.
+pub fn proof(leaves: &[Digest], index: usize) -> Option<Vec<Step>> {
+    if index >= leaves.len() {
+        return None;
+    }
+    if leaves.len() == 1 {
+        return Some(Vec::new());
+    }
+    let at = split(leaves.len());
+    let (left, right) = leaves.split_at(at);
+    let (mut steps, step) = if index < at {
+        let hash = root(right)?;
+        (
+            proof(left, index)?,
+            Step {
+                side: Side::Right,
+                hash,
+            },
+        )
+    } else {
+        let hash = root(left)?;
+        (
+            proof(right, index - at)?,
+            Step {
+                side: Side::Left,
+                hash,
+            },
+        )
+    };
+    steps.push(step);
+    Some(steps)
+}
+
 /// The root over `leaves`, in their order, and each leaf's proof; `None` for no leaves.
 pub fn tree(leaves: &[Digest]) -> Option<(Digest, Vec<Vec<Step>>)> {
     match leaves {
         [] => None,
         [leaf] => Some((*leaf, vec![Vec::new()])),
         _ => {
-            // RFC 6962: split at the largest power of two below the count.
-            let split = leaves.len().next_power_of_two() / 2;
-            let (left, mut proofs) = tree(&leaves[..split])?;
-            let (right, right_proofs) = tree(&leaves[split..])?;
+            let (left, right) = leaves.split_at(split(leaves.len()));
+            let (left, mut proofs) = tree(left)?;
+            let (right, right_proofs) = tree(right)?;
             for proof in &mut proofs {
                 proof.push(Step {
                     side: Side::Right,
