@@ -22,6 +22,33 @@ fn chisel_bounded_env(args: &[&str], env: &[(&str, &str)]) -> Output {
         Duration::from_secs(60),
     )
 }
+/// crs-8yvw: a child that writes more than a pipe holds still finishes at once, with all of
+/// its output. `run_bounded` read the pipes only after the child exited, so a child blocked
+/// writing to a full pipe never exited: the client's usage text (13.6 KiB) hung until the
+/// bound killed it whenever the kernel shrank new pipes to 8 KiB.
+#[cfg(unix)]
+#[test]
+fn a_bounded_run_collects_more_than_a_pipe_holds() {
+    let started = std::time::Instant::now();
+    let o = common::run_bounded(
+        "sh",
+        &[
+            "-c",
+            "head -c 200000 /dev/zero >&2; head -c 200000 /dev/zero; echo",
+        ],
+        &[],
+        Duration::from_secs(10),
+    );
+    assert_eq!(o.status.code(), Some(0), "{:?}", o.status);
+    assert_eq!(o.stderr.len(), 200_000);
+    assert_eq!(o.stdout.len(), 200_001);
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        started.elapsed()
+    );
+}
+
 fn out(o: &Output) -> String {
     String::from_utf8_lossy(&o.stdout).into_owned()
 }
