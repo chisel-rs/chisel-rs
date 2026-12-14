@@ -21,7 +21,7 @@ from contextlib import redirect_stdout
 
 from script_module import load_script
 from workflow_jobs import (ROOT, STATUS_FUNCTIONS, condition, filter_env, gate_problems, jobs,
-                           needs, top, workflow)
+                           needs, runs_off_linux, top, workflow)
 
 SCRIPT = ROOT / "scripts" / "ci-gate"
 ORCHESTRATION = ROOT / "docs" / "orchestration.md"
@@ -40,9 +40,6 @@ PARTS = [
      {"unit", "build", "smoke", "suite"}),
     ("checks.yml", "deny-changes", "deny-gate", "Deny gate", {"deny"}),
 ]
-
-# A macOS or Windows runner label: windows-latest, macos-15-intel, macos-latest.
-RUNNER_NOT_LINUX = r"\b(windows|macos)-[\w.]+"
 
 _script = []
 
@@ -136,9 +133,8 @@ class Workflows(unittest.TestCase):
         for name, c, g, check, real, text in self.each():
             with self.subTest(part=check):
                 for job_id in real:
-                    body = "\n".join(l for l in jobs(text)[job_id].splitlines()
-                                     if not l.lstrip().startswith("#"))
-                    self.assertNotRegex(body, RUNNER_NOT_LINUX, f"{check} waits for {job_id}")
+                    self.assertFalse(runs_off_linux(jobs(text)[job_id]),
+                                     f"{check} waits for {job_id}")
 
     def test_the_rulesets_require_every_gate(self):
         docs = ORCHESTRATION.read_text()

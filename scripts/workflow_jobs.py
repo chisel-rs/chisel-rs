@@ -113,3 +113,10 @@ def gate_problems(text, gate_needs, name="gate"):
     if "ci-gate verdict" not in gate:
         problems.append("does not run `ci-gate verdict`")
     return problems
+
+
+def runs_off_linux(job_text):
+    """Whether a job runs on a macOS or Windows runner (windows-latest, macos-15-intel), in its
+    `runs-on` or its matrix; comments are not read (crs-c0dy)."""
+    body = "\n".join(l for l in job_text.splitlines() if not l.lstrip().startswith("#"))
+    return re.search(r"\b(windows|macos)-[\w.]+", body) is not None

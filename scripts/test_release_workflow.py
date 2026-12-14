@@ -8,7 +8,7 @@ images, upstream credentials) and must only ever create a DRAFT release.
 import re
 import unittest
 
-from workflow_jobs import FORK_GUARD, ROOT, all_workflows, job, needs, workflow
+from workflow_jobs import FORK_GUARD, ROOT, all_workflows, job, needs, runs_off_linux, workflow
 from workflow_steps import steps
 
 
@@ -211,9 +211,14 @@ class NoUpstreamPublishing(unittest.TestCase):
 
 class RustCiPerOs(unittest.TestCase):
     def test_builds_and_tests_on_windows_and_macos(self):
+        """The `os` job (Rust) and `ci-test-os` (upstream Go) run on both, and report: they
+        are not gated (crs-c0dy, test_ci_gate)."""
         text = workflow("rust.yml")
-        self.assertIn("windows-latest", text)
-        self.assertIn("macos-latest", text)
+        for name in ("os", "ci-test-os"):
+            body = job(text, name)
+            self.assertTrue(runs_off_linux(body), name)
+            self.assertIn("windows-latest", body)
+            self.assertIn("macos-latest", body)
 
 
 class RusshSuite(unittest.TestCase):
