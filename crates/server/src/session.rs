@@ -1376,10 +1376,16 @@ impl ChiselHandler {
         self.options.identities.as_ref()?.vpn_grant(name)
     }
 
-    /// The shared evaluator's answer for this session's `proto` flow to `dst`, against the
-    /// identity's live `vpn` entry and the global lists (0013 §10); the reason if refused.
-    fn vpn_decide(&self, dst: SocketAddr, proto: Proto) -> Result<(), String> {
-        let (Some(principal), Some(grant)) = (&self.identity, self.vpn_grant()) else {
+    /// The shared evaluator's answer for this session's `proto` flow to `dst`, against
+    /// `grant`, the identity's live `vpn` entry and the global lists (0013 §10); the reason if
+    /// refused.
+    fn vpn_decide(
+        &self,
+        grant: Option<&VpnGrant>,
+        dst: SocketAddr,
+        proto: Proto,
+    ) -> Result<(), String> {
+        let (Some(principal), Some(grant)) = (&self.identity, grant) else {
             return Err("no allow rule".into());
         };
         grant
@@ -1634,14 +1640,17 @@ impl FlowAdmission {
     /// Register the flow to `dst` (into `owner`'s offer for a hub flow) that `stream`
     /// carries. If a reload's sweep ran after this flow read its policy, it may have missed
     /// it: judge the flow again, by the same decision, against the grant current now, and
-    /// close and log it if refused, so no flow outlives a reload that refuses it.
-    fn register<S>(
+    /// close and log it if refused, so no flow outlives a reload that refuses it. The one
+    /// place a flow registers, and so where a test holds it (`vpn::gate`).
+    async fn register<S>(
         self,
         proto: Proto,
         dst: SocketAddr,
         owner: Option<&str>,
         stream: S,
     ) -> crate::vpn::Killable<S> {
+        #[cfg(test)]
+        crate::vpn::gate::pass(dst).await;
         let admitted = self.flows.admit(self.ticket, proto, dst, owner, stream);
         if admitted.missed_sweep {
             let grant = self
@@ -1736,7 +1745,7 @@ impl ChiselHandler {
                 }
             }
         }
-        if let Err(why) = self.vpn_decide(dst, proto) {
+        if let Err(why) = self.vpn_decide(grant.as_ref(), dst, proto) {
             denied("policy", &why);
             return Err(prohibited(&format!("vpn flow to {dst} not allowed")));
         }
@@ -1843,9 +1852,9 @@ impl ChiselHandler {
             self.who()
         );
         reply.accept().await;
-        #[cfg(test)]
-        crate::vpn::gate::pass(dst).await;
-        let stream = admission.register(Proto::Udp, dst, None, channel.into_stream());
+        let stream = admission
+            .register(Proto::Udp, dst, None, channel.into_stream())
+            .await;
         self.spawn(async move {
             let counts = serve_udp_flow(stream, socket, limits).await;
             flows.fetch_sub(1, Ordering::SeqCst);
@@ -1879,9 +1888,9 @@ impl ChiselHandler {
         );
         reply.accept().await;
         let (conns, traffic) = (self.conns.clone(), self.traffic.clone());
-        #[cfg(test)]
-        crate::vpn::gate::pass(dst).await;
-        let mut channel = admission.register(proto, dst, Some(&flow.owner), channel.into_stream());
+        let mut channel = admission
+            .register(proto, dst, Some(&flow.owner), channel.into_stream())
+            .await;
         self.spawn(async move {
             let mut flow = flow;
             let report = |l: String| debug!(log, "session#{id}: vpn: {l}");
@@ -1926,9 +1935,9 @@ impl ChiselHandler {
             let report = |l: String| debug!(log, "session#{id}: {what}: {l}");
             match flow {
                 Some((proto, dst, admission)) => {
-                    #[cfg(test)]
-                    crate::vpn::gate::pass(dst).await;
-                    let mut channel = admission.register(proto, dst, None, channel.into_stream());
+                    let mut channel = admission
+                        .register(proto, dst, None, channel.into_stream())
+                        .await;
                     counted_pipe(&conns, &mut channel, &mut conn, Some(&traffic), report).await;
                 }
                 None => {
