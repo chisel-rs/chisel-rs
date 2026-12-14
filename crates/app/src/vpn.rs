@@ -7,10 +7,13 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
-use chisel_rs::client::vpn::Route;
+use chisel_rs::client;
+use chisel_rs::client::vpn::{L3Mode, Offer, OfferError, OfferStatus, Route, VpnError};
 
-use crate::api::{SkipReason, SkippedRoute};
-use crate::profile::{ProfileError, Vpn};
+use crate::api::{
+    OfferDecision, OfferState, SkipReason, SkippedRoute, SplitDns, VpnReply, VpnState,
+};
+use crate::profile::{Profile, ProfileError, Vpn, VpnMode};
 
 /// The most routes a plan asks for: cutting a network out of a wide one splits it, one
 /// prefix per bit between them.
@@ -193,4 +196,134 @@ impl std::fmt::Display for Net {
         };
         write!(f, "{addr}/{}", self.len)
     }
+}
+
+/// Why streams are carried when packets were asked for: the in-process engine has no packet
+/// device (decision 0010 §4, engine hosts), so the library's `auto` falls back.
+pub const FALLBACK: &str = "packets need a packet device, and this engine runs the VPN in \
+    userspace: it carries streams (the system VPN comes with the daemon)";
+
+/// The VPN of a link of `profile` (none: no link) run by `client`, which a `probe` link only
+/// uses to learn the server's key.
+pub(crate) fn reply(
+    profile: Option<&Profile>,
+    client: Option<&client::Client>,
+    probe: bool,
+) -> VpnReply {
+    let Some(profile) = profile else {
+        return VpnReply::default();
+    };
+    let off = VpnReply {
+        profile: Some(profile.id.clone()),
+        asked: profile.vpn.as_ref().map(|v| v.mode).unwrap_or_default(),
+        ..VpnReply::default()
+    };
+    let Some(settings) = profile.vpn.as_ref().filter(|v| v.on && !probe) else {
+        return off;
+    };
+    let mut reply = VpnReply {
+        socks: settings.socks.clone(),
+        offers: settings
+            .offers
+            .iter()
+            .map(|o| offer_state(o, None))
+            .collect(),
+        ..off
+    };
+    let plan = match plan(settings) {
+        Ok(plan) => plan,
+        Err(e) => {
+            reply.state = VpnState::Failed;
+            reply.reason = Some(e.to_string());
+            return reply;
+        }
+    };
+    reply.skipped = plan.skipped;
+    if !plan.everything && plan.ask.is_empty() {
+        reply.state = VpnState::NothingToRoute;
+        return reply;
+    }
+    let Some(client) = client else {
+        reply.state = VpnState::Connecting;
+        return reply;
+    };
+    match client.vpn() {
+        None => reply.state = VpnState::Connecting,
+        Some(Ok(setup)) => {
+            reply.state = VpnState::On;
+            let mode = if setup.mode == L3Mode::L3 {
+                VpnMode::Packets
+            } else {
+                VpnMode::Streams
+            };
+            reply.mode = Some(mode);
+            if settings.mode == VpnMode::Packets && mode == VpnMode::Streams {
+                reply.fallback = Some(FALLBACK.into());
+            }
+            reply.address4 = setup.address4.map(|a| a.to_string());
+            reply.address6 = setup.address6.map(|a| a.to_string());
+            reply.mtu = u32::try_from(setup.mtu).ok();
+            reply.routes = setup.routes.iter().map(ToString::to_string).collect();
+            reply.dns = setup.dns.iter().map(ToString::to_string).collect();
+            reply.split = setup
+                .split
+                .iter()
+                .map(|(domain, resolvers)| SplitDns {
+                    domain: domain.clone(),
+                    resolvers: resolvers.iter().map(ToString::to_string).collect(),
+                })
+                .collect();
+        }
+        Some(Err(e)) => {
+            reply.state = match e {
+                VpnError::NotNegotiated => VpnState::Unavailable,
+                VpnError::Refused(_) => VpnState::Refused,
+                _ => VpnState::Failed,
+            };
+            reply.reason = Some(e.to_string());
+        }
+    }
+    let decided = client.offers();
+    reply.offers = settings
+        .offers
+        .iter()
+        .map(|o| offer_state(o, decided.as_ref()))
+        .collect();
+    reply
+}
+
+/// The offer `written` in a profile, with what the server `decided` on the connection's offers.
+fn offer_state(written: &str, decided: Option<&Result<OfferStatus, OfferError>>) -> OfferState {
+    let parsed: Option<chisel_core::offers::Offer> = written.parse().ok();
+    let mut state = OfferState {
+        offer: written.into(),
+        network: parsed
+            .as_ref()
+            .map_or_else(|| written.into(), |o| o.net.to_string()),
+        real: parsed
+            .as_ref()
+            .filter(|o| o.is_translated())
+            .map(|o| o.real_net().to_string()),
+        state: OfferDecision::Pending,
+        code: None,
+        reason: None,
+    };
+    let offer: Option<Offer> = written.parse().ok();
+    match (decided, offer) {
+        (Some(Ok(status)), Some(offer)) => {
+            if status.accepted.contains(&offer) {
+                state.state = OfferDecision::Accepted;
+            } else if let Some(refused) = status.refused.iter().find(|r| r.offer == offer) {
+                state.state = OfferDecision::Refused;
+                state.code = Some(refused.code.clone());
+                state.reason = Some(refused.reason.clone());
+            }
+        }
+        (Some(Err(e)), _) => {
+            state.state = OfferDecision::Refused;
+            state.reason = Some(e.to_string());
+        }
+        _ => {}
+    }
+    state
 }

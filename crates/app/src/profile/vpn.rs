@@ -45,8 +45,13 @@ impl Vpn {
         if !self.on {
             return Ok(None);
         }
+        let plan = crate::vpn::plan(self)?;
+        if !plan.everything && plan.ask.is_empty() {
+            // Every route is left out: asking for none would ask for everything.
+            return Ok(None);
+        }
         let mut config = VpnConfig::default();
-        config.routes = self.routes(&self.include)?;
+        config.routes = plan.ask;
         config.l3 = match self.mode {
             VpnMode::Streams => L3Preference::Off,
             // Packets when they can be had, else streams, saying so: never nothing.

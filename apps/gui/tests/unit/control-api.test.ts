@@ -37,6 +37,8 @@ const COMMANDS: Record<Request["cmd"], true> = {
   "secret.forget": true,
   "link.connect": true,
   "link.disconnect": true,
+  "vpn.get": true,
+  "vpn.set": true,
 };
 const EVENTS: Record<Event["event"], true> = {
   status: true,
@@ -48,6 +50,7 @@ const EVENTS: Record<Event["event"], true> = {
   "node.report": true,
   rollout: true,
   release: true,
+  vpn: true,
 };
 
 const sorted = (names: Iterable<string>) => [...new Set(names)].sort();

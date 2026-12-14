@@ -27,7 +27,9 @@
     { "name": "set a secret", "json": {"v": 1, "id": 26, "cmd": "secret.set", "profile": "office", "secret": {"kind": "auth"}, "value": "pa55word", "keep": "keychain"} },
     { "name": "forget a secret", "json": {"v": 1, "id": 27, "cmd": "secret.forget", "profile": "office", "secret": {"kind": "header", "name": "X-Token"}} },
     { "name": "connect", "json": {"v": 1, "id": 28, "cmd": "link.connect", "profile": "office"} },
-    { "name": "disconnect", "json": {"v": 1, "id": 29, "cmd": "link.disconnect"} }
+    { "name": "disconnect", "json": {"v": 1, "id": 29, "cmd": "link.disconnect"} },
+    { "name": "the VPN", "json": {"v": 1, "id": 30, "cmd": "vpn.get"} },
+    { "name": "turn the VPN on", "json": {"v": 1, "id": 31, "cmd": "vpn.set", "profile": "office", "vpn": {"on": true, "mode": "packets", "include": [], "exclude": ["10.20.9.0/24"], "offers": ["192.168.1.0/24=10.201.1.0/24"], "socks": "127.0.0.1:1080"}} }
   ],
   "responses": [
     {
@@ -303,6 +305,8 @@
     { "name": "forget a secret", "json": {"v": 1, "id": 27, "ok": {"cmd": "secret.forget", "secret": {"kind": "header", "name": "X-Token"}, "saved": false, "session": false, "held": false}} },
     { "name": "connect", "json": {"v": 1, "id": 28, "ok": {"cmd": "link.connect", "client": {"state": "connecting"}, "server": null}} },
     { "name": "disconnect", "json": {"v": 1, "id": 29, "ok": {"cmd": "link.disconnect", "client": {"state": "stopped", "error": null}, "server": null}} },
+    { "name": "the VPN", "json": {"v": 1, "id": 30, "ok": {"cmd": "vpn.get", "profile": "office", "state": "on", "reason": null, "asked": "packets", "mode": "streams", "fallback": "packets need a packet device, and this engine runs the VPN in userspace: it carries streams (the system VPN comes with the daemon)", "address4": "100.64.0.7", "address6": null, "mtu": 1400, "routes": ["10.0.0.0/9", "10.128.0.0/10"], "skipped": [{"network": "10.20.9.0/24", "overlaps": "0.0.0.0/0", "reason": {"kind": "excluded"}}, {"network": "10.201.1.0/24", "overlaps": "0.0.0.0/0", "reason": {"kind": "own-network", "offer": "192.168.1.0/24=10.201.1.0/24"}}, {"network": "192.168.1.0/24", "overlaps": "0.0.0.0/0", "reason": {"kind": "own-network", "offer": "192.168.1.0/24=10.201.1.0/24"}}], "dns": ["10.20.0.53"], "split": [{"domain": "office.example", "resolvers": ["10.20.0.53"]}], "socks": "127.0.0.1:1080", "offers": [{"offer": "192.168.1.0/24=10.201.1.0/24", "network": "10.201.1.0/24", "real": "192.168.1.0/24", "state": "accepted"}]}} },
+    { "name": "turn the VPN on", "json": {"v": 1, "id": 31, "ok": {"cmd": "vpn.set", "profile": "office", "state": "connecting", "reason": null, "asked": "packets", "mode": null, "fallback": null, "address4": null, "address6": null, "mtu": null, "routes": [], "skipped": [], "dns": [], "split": [], "socks": "127.0.0.1:1080", "offers": [{"offer": "192.168.1.0/24=10.201.1.0/24", "network": "10.201.1.0/24", "real": "192.168.1.0/24", "state": "pending"}]}} },
     { "name": "a refusal naming the secrets to ask for", "json": {"v": 1, "id": 28, "error": {"code": "secret-required", "text": "the profile needs secrets that are not saved: ask for them, then connect again", "missing": [{"kind": "auth"}, {"kind": "header", "name": "X-Token"}]}} }
   ],
   "events": [
@@ -383,7 +387,8 @@
           "approvals": [{ "group": "spokes", "needed": 1, "signers": ["SHA256:bobkey"] }], "halt": null
         }
       }
-    }
+    },
+    { "name": "the VPN changed", "json": {"v": 1, "event": "vpn", "profile": "office", "state": "refused", "reason": "vpn-setup refused: vpn not allowed for this user", "asked": "streams", "mode": null, "fallback": null, "address4": null, "address6": null, "mtu": null, "routes": [], "skipped": [], "dns": [], "split": [], "socks": null, "offers": [{"offer": "10.9.0.0/16", "network": "10.9.0.0/16", "state": "refused", "code": "overlap", "reason": "the range is offered by another client"}]} }
   ],
   "decoding": [
     {
