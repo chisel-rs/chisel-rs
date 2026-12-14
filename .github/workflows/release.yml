@@ -130,7 +130,8 @@ jobs:
           package-manager-cache: false
       - name: Build the web UI's frontend
         working-directory: apps/gui
-        run: npm ci && npm run build:node
+        # No package's install script runs here: the build needs none.
+        run: npm ci --ignore-scripts && npm run build:node
       - name: Build chisel-ui
         env:
           CHISEL_BUILD_VERSION: ${{ env.VERSION }}

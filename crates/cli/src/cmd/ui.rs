@@ -89,7 +89,7 @@ fn is_executable(_: &std::fs::Metadata) -> bool {
 /// The exit code to hand back: the child's, or on Unix 128 plus the signal that ended it.
 fn exit_code(status: ExitStatus) -> u8 {
     if let Some(code) = status.code() {
-        return code as u8;
+        return narrow(code);
     }
     #[cfg(unix)]
     {
@@ -99,6 +99,16 @@ fn exit_code(status: ExitStatus) -> u8 {
         }
     }
     1
+}
+
+/// `code` as a process exit code of one byte: its low byte, except that a failure whose low byte
+/// is 0 (256, or a Windows NTSTATUS such as 0xC0000100) is 1, never success.
+fn narrow(code: i32) -> u8 {
+    match (code, code as u8) {
+        (0, _) => 0,
+        (_, 0) => 1,
+        (_, low) => low,
+    }
 }
 
 #[cfg(test)]
