@@ -14,9 +14,9 @@ use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use super::{
-    AuditSink, BoxFuture, Breaker, Capability, Counters, Decision, ExtChannel, Extension,
-    ExtensionInfo, MAX_REQUESTS, OnDisable, PolicyStore, Principal, Refusal, RefusalCode, Reply,
-    Role, SessionCtx, SessionFacts, contain,
+    AuditSink, AuthMethod, BoxFuture, Breaker, Capability, Counters, Decision, ExtChannel,
+    Extension, ExtensionInfo, MAX_REQUESTS, OnDisable, PolicyStore, Principal, Refusal,
+    RefusalCode, Reply, Role, SessionCtx, SessionFacts, contain,
 };
 use russh::GlobalRequestReply;
 use serde_json::Value;
@@ -634,12 +634,18 @@ impl Who {
     fn declined(&self, log: &Logger, name: &str, reason: &str) {
         let id = self.id;
         match &self.principal {
-            Some(p) => info!(
-                log,
-                "session#{id}: extension {name} not agreed for {} (key {}): {reason}",
-                p.identity(),
-                p.fingerprint()
-            ),
+            Some(p) => {
+                let factor = match p.auth_method() {
+                    AuthMethod::Certificate => "certificate",
+                    _ => "key",
+                };
+                info!(
+                    log,
+                    "session#{id}: extension {name} not agreed for {} ({factor} {}): {reason}",
+                    p.identity(),
+                    p.fingerprint()
+                );
+            }
             None => info!(
                 log,
                 "session#{id}: extension {name} not agreed for a session without a key: {reason}"
