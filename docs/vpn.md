@@ -258,6 +258,17 @@ ask for less.
   the server cannot sign in elsewhere as it.
 - **Revocation.** Remove the key (or its `vpn` entry) from the identities file and reload. Sessions
   of a removed key close at once; a narrower `allow` applies to the next flow.
+- **The global policy file.** `--vpn-policy FILE` holds the operator's lists for every identity, as
+  `from -> to` rules. A `deny` rule whose `from` names the identity (by name, or by its pool address)
+  wins over its own `allow` and `reach`, and an `allow` list, when the file has one, must cover a flow
+  as well. They hold through another client's offer and for discovery as they do for egress. The file
+  is reloaded with the identities: a flow it no longer allows is closed. Design: decision 0013 §10.
+- **L3 mode.** Every packet is judged against `allow` and its source address checked against the
+  identity's own, and the server sends a client packets only as replies to its flows (§10).
+- **The TUN helper.** A server or client that is not root opens its TUN through `chisel-tun-helper`,
+  which serves only the users named with `--allow-user` or `--allow-uid` (checked by the kernel's peer
+  credentials), touches only interfaces with its own prefix, and forwards or masquerades only with
+  `--allow-nat` ([vpn-helper.md](vpn-helper.md#who-may-use-it)).
 
 ## 8. Names in offered networks
 
@@ -368,7 +379,11 @@ without discovery.
   (decision 0014).
 - **Who sees it.** Only a consumer whose `reach` rule for the offerer says `"discovery": true`
   (`{"reach": [{"from": "lab", "to": "192.168.1.0/24", "discovery": true}]}`), and only for the hosts
-  that rule covers: a `deny` entry hides the host it names. The consumer runs
+  that rule covers: a `deny` entry hides the host it names, and so does the global policy file
+  (§7): a global `deny` that names the consumer, or a global `allow` list that leaves the host out.
+  An answer that names no host (only PTR, SRV or TXT records) reaches only a consumer who may see
+  **every** host of the offer, so one allowed a part of it never learns the services announced in
+  the rest; it still gets the answers that name a host in its part. The consumer runs
   `--vpn-discover ADDR`, the address of the local interface to put the answers on and to hear local
   queries on. The server's hub re-checks every frame, so a client that lies about what it relays gets
   nothing across. The emitter also drops an answer naming an address outside its granted routes.
