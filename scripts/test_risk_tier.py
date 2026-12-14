@@ -224,6 +224,35 @@ class Commands(unittest.TestCase):
         self.assertEqual([c for c in cmds if "ratchet" in c], [LOCKED + "make ratchet"])
         self.assert_does_not_run(cmds, "upstream/chisel", "vendor/russh")
 
+    def test_the_rust_checks_run_as_ci_runs_them(self):
+        """fmt over every package, vendor/russh included (PR 489 reached CI with a rustfmt diff
+        there); rustdoc with -D warnings (PR 493); tests that do not stop at the first failing
+        binary (PR 495)."""
+        for path, only in (("crates/tunnel/src/ssh.rs", ""),
+                           ("crates/server/src/watch.rs",
+                            " -p chisel-rs -p chisel-rs-app -p chisel-rs-client"
+                            " -p chisel-rs-ext-example -p chisel-rs-server")):
+            cmds = commands(path)
+            with self.subTest(path=path):
+                self.assertIn(LOCKED + "cargo fmt --all --check", cmds)
+                self.assertNotIn(LOCKED + "cargo fmt --check", cmds)
+                self.assertIn(LOCKED + "make doc", cmds)
+                # The feature builds stay as CI writes them (FeatureBuilds); the suite does not.
+                self.assertIn(LOCKED + f"cargo test{only} --no-fail-fast", cmds)
+                self.assertNotIn(LOCKED + f"cargo test{only}", cmds)
+
+    def test_make_doc_is_cis_rustdoc(self):
+        makefile = (ROOT / "Makefile").read_text()
+        self.assertIn("\tRUSTDOCFLAGS='-D warnings' cargo doc --no-deps --workspace --all-features\n",
+                      makefile.split("\ndoc:\n")[1])
+        self.assertIn("- run: make doc", (ROOT / ".github/workflows/rust.yml").read_text())
+
+    def test_agents_md_lists_the_same_rust_checks(self):
+        agents = (ROOT / "AGENTS.md").read_text()
+        for needle in ("cargo fmt --all --check", "make doc", "cargo test --no-fail-fast"):
+            self.assertIn(needle, agents)
+        self.assertNotIn("`cargo fmt --check && ", agents)
+
     def test_t3_adds_the_suites_outside_the_workspace_that_changed(self):
         for path, needle in (
             ("upstream/chisel/main.go", "go -C upstream/chisel test ./..."),
