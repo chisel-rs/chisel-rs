@@ -6,10 +6,11 @@
 
 use std::future::Future;
 use std::io::{self, Read, Write};
-use std::net::Shutdown;
+use std::net::{IpAddr, Shutdown};
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 use std::path::Path;
+use std::time::Duration;
 
 use chisel_core::prefix::Prefix;
 
@@ -17,6 +18,10 @@ use super::tun::recv_with_fd;
 
 /// The longest command or reply line, newline included.
 const MAX_LINE: usize = 256;
+
+/// How long one command may take, from sending it to its reply: the helper answers at once
+/// unless `ip` hangs, and a helper that has stopped answering must not hang the VPN.
+const DEADLINE: Duration = Duration::from_secs(15);
 
 /// A connection to the TUN helper. Each call is one command and waits for its reply.
 #[derive(Debug)]
@@ -32,31 +37,53 @@ impl TunHelper {
 
     /// A helper over an already connected stream.
     pub fn from_stream(stream: UnixStream) -> TunHelper {
-        TunHelper { stream }
+        TunHelper { stream }.with_deadline(DEADLINE)
+    }
+
+    /// The same connection, with each command bounded by `deadline` (both its write and its
+    /// reply) in place of the default.
+    pub fn with_deadline(self, deadline: Duration) -> TunHelper {
+        // Setting a nonzero timeout on a connected socket cannot fail.
+        let _ = self.stream.set_read_timeout(Some(deadline));
+        let _ = self.stream.set_write_timeout(Some(deadline));
+        self
     }
 
     /// Have the helper create the TUN `name` with `mtu`, up, and return its descriptor.
     pub fn open_tun(&mut self, name: &str, mtu: usize) -> io::Result<OwnedFd> {
-        self.command(&format!("open-tun {name} {mtu}"))?
+        self.command(&format!("open-tun {name} {mtu}"), true)?
             .ok_or_else(|| io::Error::other("the TUN helper sent no descriptor"))
+    }
+
+    /// Give the TUN `name` the host address `addr` (`/32` or `/128`).
+    pub fn add_addr(&mut self, name: &str, addr: IpAddr) -> io::Result<()> {
+        self.command(&format!("addr {name} {}", Prefix::host(addr)), false)
+            .map(drop)
     }
 
     /// Route `prefix` through the TUN `name`.
     pub fn add_route(&mut self, name: &str, prefix: Prefix) -> io::Result<()> {
-        self.command(&format!("route-add {name} {prefix}"))
+        self.command(&format!("route-add {name} {prefix}"), false)
+            .map(drop)
+    }
+
+    /// Remove the route to `prefix` this connection added through the TUN `name`.
+    pub fn del_route(&mut self, name: &str, prefix: Prefix) -> io::Result<()> {
+        self.command(&format!("route-del {name} {prefix}"), false)
             .map(drop)
     }
 
     /// Switch the TUN's own IPv4 forwarding (the helper needs `--allow-nat`).
     pub fn forward(&mut self, name: &str, on: bool) -> io::Result<()> {
         let on = if on { "on" } else { "off" };
-        self.command(&format!("forward {name} {on}")).map(drop)
+        self.command(&format!("forward {name} {on}"), false)
+            .map(drop)
     }
 
     /// Masquerade traffic from `prefix` that came in on the TUN as it leaves through `oif` (the
     /// helper needs `--allow-nat` and `--nat-out`).
     pub fn nat(&mut self, name: &str, prefix: Prefix, oif: &str) -> io::Result<()> {
-        self.command(&format!("nat {name} {prefix} {oif}"))
+        self.command(&format!("nat {name} {prefix} {oif}"), false)
             .map(drop)
     }
 
@@ -78,9 +105,10 @@ impl TunHelper {
         })
     }
 
-    /// Send `line` and read the reply; the descriptor that came with it, if any. An `err`
-    /// reply is an error with the helper's reason.
-    fn command(&mut self, line: &str) -> io::Result<Option<OwnedFd>> {
+    /// Send `line` and read the reply; the descriptor that came with it, if `takes_fd`. An
+    /// `err` reply is an error with the helper's reason. `SCM_RIGHTS` is taken once: more than
+    /// one descriptor, or one with a reply that carries none, is an error, and none is kept.
+    fn command(&mut self, line: &str, takes_fd: bool) -> io::Result<Option<OwnedFd>> {
         if line.contains(['\n', '\r']) || line.len() >= MAX_LINE {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -89,14 +117,20 @@ impl TunHelper {
         }
         self.stream.write_all(format!("{line}\n").as_bytes())?;
         // A descriptor arrives with the first byte of its reply, so read byte by byte.
-        let (mut reply, mut fd) = (Vec::new(), None);
+        let (mut reply, mut fds) = (Vec::new(), Vec::new());
         loop {
             let mut byte = [0u8; 1];
             let (n, got) = recv_with_fd(&self.stream, &mut byte)?;
             if n == 0 {
                 return Err(io::ErrorKind::UnexpectedEof.into());
             }
-            fd = fd.or(got);
+            fds.extend(got);
+            if fds.len() > usize::from(takes_fd) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("the TUN helper sent a descriptor {line:?} does not take"),
+                ));
+            }
             if byte[0] == b'\n' {
                 break;
             }
@@ -109,7 +143,7 @@ impl TunHelper {
             }
         }
         match String::from_utf8_lossy(&reply).as_ref() {
-            "ok" => Ok(fd),
+            "ok" => Ok(fds.pop()),
             other => Err(io::Error::other(match other.strip_prefix("err ") {
                 Some(why) => format!("the TUN helper refused {line:?}: {why}"),
                 None => format!("the TUN helper answered {other:?}"),
@@ -125,7 +159,14 @@ fn until_closed(stream: &mut impl Read) {
         match stream.read(&mut buf) {
             Ok(0) => return,
             Ok(_) => {}
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            // Interrupted, or the command deadline the duplicate shares: not a close.
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::Interrupted
+                        | io::ErrorKind::WouldBlock
+                        | io::ErrorKind::TimedOut
+                ) => {}
             Err(_) => return,
         }
     }
@@ -186,15 +227,18 @@ mod tests {
     #[test]
     fn an_address_and_a_route_removal_are_one_command_each() {
         let (mut h, said) = helper(b"ok\n", vec![], false);
-        h.add_addr("chisel-vpn", "100.64.0.7".parse().unwrap()).unwrap();
+        h.add_addr("chisel-vpn", "100.64.0.7".parse().unwrap())
+            .unwrap();
         drop(h);
         assert_eq!(said.join().unwrap(), "addr chisel-vpn 100.64.0.7/32");
         let (mut h, said) = helper(b"ok\n", vec![], false);
-        h.add_addr("chisel-vpn", "fd64::7".parse().unwrap()).unwrap();
+        h.add_addr("chisel-vpn", "fd64::7".parse().unwrap())
+            .unwrap();
         drop(h);
         assert_eq!(said.join().unwrap(), "addr chisel-vpn fd64::7/128");
         let (mut h, said) = helper(b"ok\n", vec![], false);
-        h.del_route("chisel-vpn", "10.0.0.0/8".parse().unwrap()).unwrap();
+        h.del_route("chisel-vpn", "10.0.0.0/8".parse().unwrap())
+            .unwrap();
         drop(h);
         assert_eq!(said.join().unwrap(), "route-del chisel-vpn 10.0.0.0/8");
     }
@@ -204,7 +248,9 @@ mod tests {
     #[test]
     fn a_descriptor_with_a_reply_that_carries_none_is_refused() {
         let (mut h, said) = helper(b"ok\n", vec![a_descriptor()], false);
-        let e = h.add_route("chisel-vpn", "10.0.0.0/8".parse().unwrap()).unwrap_err();
+        let e = h
+            .add_route("chisel-vpn", "10.0.0.0/8".parse().unwrap())
+            .unwrap_err();
         drop(h);
         said.join().unwrap();
         assert!(e.to_string().contains("descriptor"), "{e}");
@@ -240,10 +286,19 @@ mod tests {
         let (ours, _theirs) = UnixStream::pair().unwrap();
         let mut h = TunHelper::from_stream(ours).with_deadline(Duration::from_millis(300));
         let started = Instant::now();
-        let e = h.add_route("chisel-vpn", "10.0.0.0/8".parse().unwrap()).unwrap_err();
-        assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
+        let e = h
+            .add_route("chisel-vpn", "10.0.0.0/8".parse().unwrap())
+            .unwrap_err();
         assert!(
-            matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut),
+            started.elapsed() < Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
+        assert!(
+            matches!(
+                e.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+            ),
             "{e:?}"
         );
     }
@@ -255,10 +310,16 @@ mod tests {
         let (ours, theirs) = UnixStream::pair().unwrap();
         let h = TunHelper::from_stream(ours).with_deadline(Duration::from_millis(100));
         let closed = h.closed().unwrap();
-        let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
         rt.block_on(async {
             let early = tokio::time::timeout(Duration::from_millis(500), closed).await;
-            assert!(early.is_err(), "the watch ended at the deadline, not at the close");
+            assert!(
+                early.is_err(),
+                "the watch ended at the deadline, not at the close"
+            );
         });
         drop(theirs);
         drop(h);

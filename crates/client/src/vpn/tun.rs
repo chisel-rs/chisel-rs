@@ -38,13 +38,14 @@ use tokio::task::JoinHandle;
 
 use super::gso::{self, VNET_HDR_LEN, VnetHdr};
 
-/// Receive up to `buf.len()` bytes from `socket` and the descriptor that came with them, if
-/// any (`SCM_RIGHTS`): how the TUN helper hands a TUN over ([`super::TunHelper`]). Every
-/// descriptor that came is taken, so none leaks; the first is kept.
+/// Receive up to `buf.len()` bytes from `socket` and the descriptors that came with them
+/// (`SCM_RIGHTS`): how the TUN helper hands a TUN over ([`super::TunHelper`]). Every
+/// descriptor that came is taken into an `OwnedFd`, so none leaks, and the caller decides how
+/// many it accepts.
 pub(super) fn recv_with_fd(
     socket: &UnixStream,
     buf: &mut [u8],
-) -> io::Result<(usize, Option<OwnedFd>)> {
+) -> io::Result<(usize, Vec<OwnedFd>)> {
     let mut control = [0u64; 16];
     let mut iov = libc::iovec {
         iov_base: buf.as_mut_ptr().cast(),
@@ -67,7 +68,7 @@ pub(super) fn recv_with_fd(
             return Err(error);
         }
     };
-    let mut first = None;
+    let mut fds = Vec::new();
     // SAFETY: the kernel filled `control` with the headers CMSG_NXTHDR walks, and each SCM_RIGHTS descriptor is new and owned by this process, taken once.
     unsafe {
         let mut cmsg = libc::CMSG_FIRSTHDR(&msg);
@@ -76,8 +77,7 @@ pub(super) fn recv_with_fd(
                 let bytes = (*cmsg).cmsg_len as usize - libc::CMSG_LEN(0) as usize;
                 let data = libc::CMSG_DATA(cmsg).cast::<RawFd>();
                 for i in 0..bytes / std::mem::size_of::<RawFd>() {
-                    let fd = OwnedFd::from_raw_fd(std::ptr::read_unaligned(data.add(i)));
-                    first.get_or_insert(fd);
+                    fds.push(OwnedFd::from_raw_fd(std::ptr::read_unaligned(data.add(i))));
                 }
             }
             cmsg = libc::CMSG_NXTHDR(&msg, cmsg);
@@ -86,7 +86,7 @@ pub(super) fn recv_with_fd(
     if msg.msg_flags & libc::MSG_CTRUNC != 0 {
         return Err(io::Error::other("descriptors were truncated"));
     }
-    Ok((n, first))
+    Ok((n, fds))
 }
 /// Send `bytes` on `socket` with `fds` as one `SCM_RIGHTS` message: a test's stand-in for the
 /// TUN helper's side.
@@ -113,7 +113,11 @@ pub(super) fn send_with_fds(socket: &UnixStream, bytes: &[u8], fds: &[RawFd]) ->
             (*cmsg).cmsg_level = libc::SOL_SOCKET;
             (*cmsg).cmsg_type = libc::SCM_RIGHTS;
             (*cmsg).cmsg_len = libc::CMSG_LEN(len) as _;
-            std::ptr::copy_nonoverlapping(fds.as_ptr(), libc::CMSG_DATA(cmsg).cast::<RawFd>(), fds.len());
+            std::ptr::copy_nonoverlapping(
+                fds.as_ptr(),
+                libc::CMSG_DATA(cmsg).cast::<RawFd>(),
+                fds.len(),
+            );
         }
     }
     // SAFETY: `msg` points at `iov` and `control`, both live through the call.
