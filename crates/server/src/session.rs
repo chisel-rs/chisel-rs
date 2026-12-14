@@ -6324,6 +6324,8 @@ pub(crate) mod tests {
                 handle: client::Handle<Client>,
                 path: Path,
                 lines: Arc<Mutex<Vec<String>>>,
+                file: File,
+                ids: Arc<Identities>,
                 _stop: tokio::sync::oneshot::Sender<()>,
                 _egress: TestEgress,
                 _device: Option<chisel_tunnel::packet_device::DeviceEnd>,
@@ -6333,7 +6335,7 @@ pub(crate) mod tests {
             /// `setup`; with `l3`, the server has the L3 mode on a test device and alice asks
             /// for it.
             async fn session(tag: &str, l3: bool) -> Session {
-                let (_file, ids) = pooled(tag);
+                let (file, ids) = pooled(tag);
                 let (log, lines) = captured();
                 let (mut options, egress) = vpn_server(&ids, log.clone());
                 options.quic = Some(
@@ -6382,6 +6384,8 @@ pub(crate) mod tests {
                     handle,
                     path: Path::new(conn),
                     lines,
+                    file,
+                    ids,
                     _stop: stop,
                     _egress: egress,
                     _device: device,
@@ -6524,6 +6528,40 @@ pub(crate) mod tests {
                     }
                 })
                 .await;
+                assert_eq!(soon(s.path.open_lane(&name)).await.err(), no_such_lane());
+            }
+
+            /// A reload that no longer allows a `vpn-udp@D` flow closes its lane with it: the
+            /// lane carries no more datagrams, and a new lane for the flow is refused (B-569,
+            /// T-QUIC-10).
+            #[tokio::test]
+            async fn a_reload_that_revokes_a_vpn_udp_flow_closes_its_lane() {
+                let s = session("vpn-udp-revoked", false).await;
+                let target = udp_echo_server().await;
+                let channel = s
+                    .handle
+                    .channel_open_custom(udp_channel(), &flow_bytes(target)[..])
+                    .await
+                    .unwrap();
+                let name = lane_name(channel.id().into());
+                let mut lane = flow_lane(&s, &channel).await.unwrap();
+                let frame = datagrams(&[b"before"]);
+                assert_eq!(lane.send(&frame), Sent::Sent);
+                assert_eq!(soon(lane.recv()).await.unwrap(), frame);
+                reload_alice(&s.file, &s.ids, Some(&["10.0.0.0/8"]));
+                let closed = format!("vpn: closed udp flow to {target} for alice");
+                assert!(
+                    logged(&s.lines, &closed).await,
+                    "{:#?}",
+                    s.lines.lock().unwrap()
+                );
+                let after = datagrams(&[b"after"]);
+                let _ = lane.send(&after);
+                let echoed = tokio::time::timeout(Duration::from_millis(500), lane.recv()).await;
+                assert!(
+                    !matches!(echoed, Ok(Some(_))),
+                    "the revoked flow's lane still carried {echoed:?}"
+                );
                 assert_eq!(soon(s.path.open_lane(&name)).await.err(), no_such_lane());
             }
 
