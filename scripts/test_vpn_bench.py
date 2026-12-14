@@ -607,6 +607,10 @@ class Workflow(unittest.TestCase):
         self.assertIn("--headscale", self.TEXT)
         self.assertIn("--tailscale-dir", self.TEXT)
 
+    def test_it_installs_iperf3_for_the_udp_rows(self):
+        install = self.TEXT.split("Install the contenders")[1].split("- name:")[0]
+        self.assertIn("iperf3", install)
+
     def test_it_runs_as_root_on_a_hosted_runner_and_keeps_the_results(self):
         self.assertIn("runs-on: ubuntu-24.04", self.TEXT)
         self.assertIn("sudo", self.TEXT)
