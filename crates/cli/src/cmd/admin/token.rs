@@ -26,6 +26,15 @@ pub fn run(args: &AdminArgs, out: &mut dyn Write) -> Result<u8, String> {
         return Err("not a token operation".into());
     };
     let shown = |e: std::io::Error| e.to_string();
+    let need = |v: &Option<String>, flag: &str| {
+        v.clone()
+            .ok_or_else(|| format!("chisel admin token needs {flag}"))
+    };
+    // Every operation acts within the fleet file's fleet.
+    let fleet = || -> Result<String, String> {
+        let path = need(&args.fleet, "--fleet <file>")?;
+        Ok(FleetFile::load(std::path::Path::new(&path))?.fleet)
+    };
     match op {
         TokenOp::Create {
             node,
@@ -36,14 +45,9 @@ pub fn run(args: &AdminArgs, out: &mut dyn Write) -> Result<u8, String> {
             fingerprint,
             out: file,
         } => {
-            let need = |v: &Option<String>, flag: &str| {
-                v.clone()
-                    .ok_or_else(|| format!("chisel admin token create needs {flag}"))
-            };
-            let fleet_path = need(&args.fleet, "--fleet <file>")?;
+            let fleet = fleet()?;
             let domain = need(&args.extension_domain, "--extension-domain <domain>")?;
             let key = load_key(&need(&args.key, "--key <file>")?)?;
-            let fleet = FleetFile::load(std::path::Path::new(&fleet_path))?.fleet;
             let role = match role {
                 Some(r) => JoinRole::parse(r)?,
                 None => JoinRole::Reader,
@@ -71,7 +75,7 @@ pub fn run(args: &AdminArgs, out: &mut dyn Write) -> Result<u8, String> {
             });
             if let Err(e) = written {
                 // A token that never reached its file can never be used: take it back.
-                let _ = Tokens::new(tokens).revoke(&made.id);
+                let _ = Tokens::new(tokens).revoke(&fleet, &made.id);
                 return Err(e);
             }
             writeln!(
@@ -87,7 +91,7 @@ pub fn run(args: &AdminArgs, out: &mut dyn Write) -> Result<u8, String> {
             Ok(0)
         }
         TokenOp::Revoke { target, tokens } => {
-            let any = Tokens::new(tokens).revoke(target)?;
+            let any = Tokens::new(tokens).revoke(&fleet()?, target)?;
             writeln!(
                 out,
                 "{}",
@@ -117,7 +121,7 @@ pub fn run(args: &AdminArgs, out: &mut dyn Write) -> Result<u8, String> {
             Ok(0)
         }
         TokenOp::Accept { node, tokens } => {
-            let any = Tokens::new(tokens).accept(node)?;
+            let any = Tokens::new(tokens).accept(&fleet()?, node)?;
             writeln!(
                 out,
                 "{}",

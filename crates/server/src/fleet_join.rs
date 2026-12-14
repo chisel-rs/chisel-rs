@@ -37,8 +37,8 @@ use crate::log::info;
 
 /// How many enrolment attempts one source address may make in a minute.
 pub(crate) const ATTEMPTS_PER_MINUTE: u32 = 10;
-/// The most source addresses the rate limit remembers; a new one past it is refused.
-const MAX_SOURCES: usize = 4096;
+/// The most sources the rate limit remembers; past it the oldest is forgotten.
+pub(crate) const MAX_SOURCES: usize = 4096;
 const WINDOW: Duration = Duration::from_secs(60);
 /// The longest refusal reason or peer text logged.
 const MAX_LOGGED: usize = 256;
@@ -223,16 +223,22 @@ impl Accept {
         Ok(())
     }
 
-    /// One more attempt from `peer`'s address: whether it is within the rate.
-    fn within_rate(&self, peer: &str) -> bool {
+    /// One more attempt from `peer`'s source (its IPv4 address, or its IPv6 /64): whether it
+    /// is within the rate. A full table forgets its oldest source, so new ones still get in.
+    pub(crate) fn within_rate(&self, peer: &str) -> bool {
         let mut attempts = self.attempts.lock().unwrap_or_else(|e| e.into_inner());
         let now = Instant::now();
-        if attempts.len() >= MAX_SOURCES {
-            attempts.retain(|_, (_, start)| now.duration_since(*start) < WINDOW);
-        }
-        let source = address(peer);
+        let source = rate_source(peer);
         if attempts.len() >= MAX_SOURCES && !attempts.contains_key(&source) {
-            return false;
+            attempts.retain(|_, (_, start)| now.duration_since(*start) < WINDOW);
+            if attempts.len() >= MAX_SOURCES
+                && let Some(oldest) = attempts
+                    .iter()
+                    .min_by_key(|(_, (_, start))| *start)
+                    .map(|(k, _)| k.clone())
+            {
+                attempts.remove(&oldest);
+            }
         }
         let (count, start) = attempts.entry(source).or_insert((0, now));
         if now.duration_since(*start) >= WINDOW {
@@ -242,15 +248,37 @@ impl Accept {
         *count <= ATTEMPTS_PER_MINUTE
     }
 
+    /// A `chisel-join` sign-in from `peer`, when invites may also claim it: rate-limited
+    /// first, then `None` if `invites` is set and the store does not know `secret` (the invite
+    /// check's), else whether the token opens an enrolment.
+    pub fn sign_in(&self, secret: &str, peer: &str, invites: bool) -> Option<bool> {
+        if !invites {
+            return Some(self.check(secret, peer));
+        }
+        if !self.within_rate(peer) {
+            return Some(self.rate_limited(peer));
+        }
+        self.knows(secret).then(|| self.admit(secret, peer))
+    }
+
+    fn rate_limited(&self, peer: &str) -> bool {
+        let reason = "too many enrolment attempts from this address";
+        self.refuse(peer, "rate-limited", reason, None)
+    }
+
     /// The sign-in check: whether `secret` opens a pending token for an enrolment from `peer`.
     /// The token stays pending until the request arrives.
     pub fn check(&self, secret: &str, peer: &str) -> bool {
+        if !self.within_rate(peer) {
+            return self.rate_limited(peer);
+        }
+        self.admit(secret, peer)
+    }
+
+    /// [`Accept::check`] past the rate limit.
+    fn admit(&self, secret: &str, peer: &str) -> bool {
         if let Err((code, reason)) = self.admissible(peer) {
             return self.refuse(peer, code, &reason, None);
-        }
-        if !self.within_rate(peer) {
-            let reason = "too many enrolment attempts from this address";
-            return self.refuse(peer, "rate-limited", reason, None);
         }
         match self.tokens.check(secret, now()) {
             Ok(_) => true,
@@ -323,6 +351,18 @@ impl Accept {
     }
 }
 
+/// The rate limit's key for `peer`: its IPv4 address, or its IPv6 /64, which one host often
+/// holds whole.
+fn rate_source(peer: &str) -> String {
+    match peer.parse::<SocketAddr>().map(|a| a.ip()) {
+        Ok(IpAddr::V6(ip)) => {
+            let s = ip.segments();
+            format!("{:x}:{:x}:{:x}:{:x}::/64", s[0], s[1], s[2], s[3])
+        }
+        _ => address(peer),
+    }
+}
+
 /// The address part of a peer's `ip:port`, as the audit records it.
 fn address(peer: &str) -> String {
     match peer.parse::<SocketAddr>() {
@@ -374,6 +414,8 @@ pub struct NodeJoin {
     pub max_grant_days: u32,
     /// `--admin-audit`.
     pub audit: String,
+    /// `--identities`: a local identity named like the joined grant would shadow it.
+    pub identities: String,
     /// The node's host public key line: what the accepting side pins.
     pub host_key: String,
 }
@@ -409,6 +451,7 @@ impl NodeJoin {
             limits: Some(config.admin_limits.clone()).filter(|l| !l.is_empty()),
             max_grant_days: config.admin_max_grant,
             audit: crate::handle::admin_audit(config),
+            identities: config.identities.clone(),
             host_key,
         }))
     }
@@ -419,9 +462,11 @@ impl NodeJoin {
     }
 
     /// Enrols this node with the token `text` (read from a file or standard input, never argv),
-    /// dialling with `dial`. The token is checked against the trust anchor first, and nothing is
-    /// sent unless it holds; a token this node already joined with is not sent again. The join
-    /// or its refusal is audited, with the token's id and never its secret.
+    /// dialling with `dial`. A node that already holds a valid joined grant for its fleet and
+    /// anchor keeps it and does not look at the token, so a restart with a spent or expired
+    /// token in its unit still starts joined. Otherwise the token is checked against the trust
+    /// anchor first, and nothing is sent unless it holds. The join or its refusal is audited,
+    /// with the token's id and never its secret.
     pub async fn enrol<F, Fut>(&self, text: &str, dial: F) -> Result<Joined, String>
     where
         F: FnOnce(Dial) -> Fut,
@@ -460,28 +505,24 @@ impl NodeJoin {
         F: FnOnce(Dial) -> Fut,
         Fut: Future<Output = Result<Vec<u8>, String>>,
     {
+        let anchor = read_anchor(&read_bounded(&self.trust, MAX_ANCHOR_BYTES)?)
+            .map_err(|e| format!("--fleet-trust {}: {e}", self.trust))?;
+        if let Some(joined) = self.still_joined(&anchor) {
+            return Ok((joined, false));
+        }
         if text.len() > MAX_TOKEN_BYTES {
             return Err(format!(
                 "an enrolment token is at most {MAX_TOKEN_BYTES} bytes"
             ));
         }
-        let anchor = read_anchor(&read_bounded(&self.trust, MAX_ANCHOR_BYTES)?)
-            .map_err(|e| format!("--fleet-trust {}: {e}", self.trust))?;
         let token = Token::parse(text)?;
         token.verify(&anchor, &self.fleet, now())?;
+        self.check_unshadowed()?;
         let limits = match &self.limits {
             // Only the join keys are read here: the hub refuses a `pull` it cannot act on.
             Some(path) => crate::admin::read_limits(path, true)?,
             None => Limits::default(),
         };
-        if let Ok(bytes) = read_bounded(&self.joined_file(), MAX_JOINED_BYTES)
-            && let Ok(joined) = Joined::parse(bytes.as_bytes())
-            && joined.token == token.id()
-            && joined.fleet == token.fleet
-            && joined.key == token.signer
-        {
-            return Ok((joined, false));
-        }
         let request = JoinRequest {
             fleet: token.fleet.clone(),
             node: token.node.clone(),
@@ -508,6 +549,42 @@ impl NodeJoin {
         Ok((joined, true))
     }
 }
+
+impl NodeJoin {
+    /// The joined grant already written, if it is for this fleet and `anchor` and not yet
+    /// expired.
+    fn still_joined(&self, anchor: &russh::keys::PublicKey) -> Option<Joined> {
+        let bytes = read_bounded(&self.joined_file(), MAX_JOINED_BYTES).ok()?;
+        let joined = Joined::parse(bytes.as_bytes()).ok()?;
+        (joined.fleet == self.fleet
+            && joined.signer() == fingerprint(anchor)
+            && joined.not_after > jiff::Timestamp::now())
+        .then_some(joined)
+    }
+
+    /// Refuses the join when a local identity already has the joined grant's name: the local
+    /// one would win, and the grant would never be used.
+    fn check_unshadowed(&self) -> Result<(), String> {
+        if self.identities.is_empty() {
+            return Ok(());
+        }
+        let name = format!("fleet-{}", self.fleet);
+        let text = read_bounded(&self.identities, MAX_IDENTITIES_BYTES)?;
+        let local: serde_json::Map<String, Value> = serde_json::from_str(&text)
+            .map_err(|e| format!("--identities {}: {e}", self.identities))?;
+        if local.contains_key(&name) {
+            return Err(format!(
+                "the identities file {} already has an identity {name:?}, which would shadow \
+                 the joined grant: rename or remove it to join fleet {:?}",
+                self.identities, self.fleet
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// The largest identities file read for the shadow check.
+const MAX_IDENTITIES_BYTES: usize = 16 << 20;
 
 /// A host key pin as a client's `fingerprint` takes it: a fleet file's `SHA256:<unpadded>` is
 /// Go's padded base64; any other form is the client's to check.

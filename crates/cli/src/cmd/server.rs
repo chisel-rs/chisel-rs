@@ -632,12 +632,27 @@ fn read_join_token(path: &str) -> Result<String, String> {
 }
 
 /// `--fleet-join-token`: enrols this node with the token's accepting node before the server
-/// starts, so it starts with the joined grant (decision 0015 §14).
+/// starts, so it starts with the joined grant (decision 0015 §14). A node already joined keeps
+/// its grant whatever the token says now; a refused enrolment is logged (and audited by
+/// [`chisel_rs::server::NodeJoin::enrol`]) and the node starts without the grant. Only a
+/// setting that cannot work stops the start.
 async fn enrol(config: &Config, path: &str) -> Result<(), String> {
     let join = chisel_rs::server::NodeJoin::from_config(config)
         .map_err(|e| e.to_string())?
         .ok_or("flag --fleet-join-token requires --fleet-join")?;
-    let text = read_join_token(path)?;
+    let not_joined = |e: &str| {
+        chisel_core::log::print_stamped(&format!(
+            "Not joined to fleet {}: {e}; starting without the joined grant",
+            join.fleet
+        ));
+    };
+    let text = match read_join_token(path) {
+        Ok(text) => text,
+        Err(e) => {
+            not_joined(&e);
+            return Ok(());
+        }
+    };
     let joined = join
         .enrol(&text, |dial| async move {
             let mut client = chisel_rs::client::Config::default();
@@ -654,14 +669,17 @@ async fn enrol(config: &Config, path: &str) -> Result<(), String> {
                 .await
                 .map_err(|e| e.to_string())
         })
-        .await?;
-    chisel_core::log::print_stamped(&format!(
-        "Joined fleet {} as {} ({}, until {})",
-        joined.fleet,
-        joined.node,
-        joined.role.as_str(),
-        joined.not_after
-    ));
+        .await;
+    match joined {
+        Ok(joined) => chisel_core::log::print_stamped(&format!(
+            "Joined fleet {} as {} ({}, until {})",
+            joined.fleet,
+            joined.node,
+            joined.role.as_str(),
+            joined.not_after
+        )),
+        Err(e) => not_joined(&e),
+    }
     Ok(())
 }
 

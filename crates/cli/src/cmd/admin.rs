@@ -173,7 +173,7 @@ pub enum TokenOp {
         #[arg(long)]
         out: String,
     },
-    /// Revokes a node's pending tokens, or one token by its id.
+    /// Revokes a node's pending tokens, or one token by its id, in the --fleet file's fleet.
     Revoke {
         target: String,
         #[arg(long)]
@@ -184,7 +184,7 @@ pub enum TokenOp {
         #[arg(long)]
         tokens: String,
     },
-    /// Accepts a node held by --fleet-join-confirm.
+    /// Accepts a node of the --fleet file's fleet held by --fleet-join-confirm.
     Accept {
         node: String,
         #[arg(long)]

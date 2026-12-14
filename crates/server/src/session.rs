@@ -2237,17 +2237,20 @@ impl Handler for ChiselHandler {
         if user == chisel_core::join::JOIN_USER
             && (self.options.joins.is_some() || self.options.fleet_joins.is_some())
         {
-            let fleet_check = |fleet: &crate::fleet_join::Accept| {
-                fleet
+            let invite = |joins: &crate::join::Joins| {
+                joins
                     .check(password, &self.peer)
-                    .then(|| Joining::Fleet(password.to_owned()))
+                    .then(|| Joining::Invite(password.to_owned()))
             };
             let joining = match (&self.options.fleet_joins, &self.options.joins) {
-                (Some(fleet), None) => fleet_check(fleet),
-                (Some(fleet), Some(_)) if fleet.knows(password) => fleet_check(fleet),
-                (_, Some(joins)) => joins
-                    .check(password, &self.peer)
-                    .then(|| Joining::Invite(password.to_owned())),
+                (Some(fleet), joins) => {
+                    match fleet.sign_in(password, &self.peer, joins.is_some()) {
+                        Some(true) => Some(Joining::Fleet(password.to_owned())),
+                        Some(false) => None,
+                        None => joins.as_deref().and_then(invite),
+                    }
+                }
+                (None, Some(joins)) => invite(joins),
                 (None, None) => None,
             };
             let accepted = joining.is_some();

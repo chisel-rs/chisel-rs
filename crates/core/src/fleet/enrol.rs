@@ -49,6 +49,8 @@ pub const MAX_ANCHOR_BYTES: usize = 16 * 1024;
 pub const JOINED_FILE: &str = "joined.fleet.json";
 /// The most tokens and nodes one store holds: bounds the work of every check.
 pub const MAX_ENTRIES: usize = 4096;
+/// The largest token store read.
+pub const MAX_STORE_BYTES: usize = 4 << 20;
 /// How long a used, revoked or expired token is kept, so that a replay is refused as what it
 /// is rather than as unknown.
 const KEEP_AFTER_EXPIRY: u64 = 24 * 60 * 60;
@@ -265,6 +267,9 @@ impl Token {
         }
         if self.expires <= now {
             return Err("the token has expired".into());
+        }
+        if self.expires - now > MAX_TTL.as_secs() {
+            return Err("the token lives longer than 24 hours".into());
         }
         Ok(())
     }
@@ -560,13 +565,25 @@ impl Tokens {
     /// The store as it is now; a missing file holds nothing.
     fn read(&self) -> Result<StoreFile, String> {
         let shown = self.path.display();
-        let bytes = match std::fs::read(&self.path) {
-            Ok(bytes) => bytes,
+        let mut bytes = Vec::new();
+        let read = std::fs::File::open(&self.path).and_then(|file| {
+            std::io::Read::read_to_end(
+                &mut std::io::Read::take(file, MAX_STORE_BYTES as u64 + 1),
+                &mut bytes,
+            )
+        });
+        match read {
+            Ok(_) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 return Ok(StoreFile::default());
             }
             Err(e) => return Err(format!("{shown}: {e}")),
-        };
+        }
+        if bytes.len() > MAX_STORE_BYTES {
+            return Err(format!(
+                "token store {shown} is longer than {MAX_STORE_BYTES} bytes"
+            ));
+        }
         let file: StoreFile = serde_json::from_slice(&bytes)
             .map_err(|e| format!("invalid token store {shown}: {e}"))?;
         if file.tokens.len() > MAX_ENTRIES || file.nodes.len() > MAX_ENTRIES {
@@ -652,13 +669,16 @@ impl Tokens {
         Ok(made)
     }
 
-    /// Revokes the pending tokens of `node`, or the token whose id is `node`; whether there
-    /// was one.
-    pub fn revoke(&self, node: &str) -> Result<bool, String> {
+    /// Revokes the pending tokens of node `node` of `fleet`, or that fleet's token whose id is
+    /// `node`; whether there was one.
+    pub fn revoke(&self, fleet: &str, node: &str) -> Result<bool, String> {
         self.locked(0, |file| {
             let mut any = false;
             for entry in &mut file.tokens {
-                if entry.state == State::Pending && (entry.node == node || entry.id == node) {
+                if entry.state == State::Pending
+                    && entry.fleet == fleet
+                    && (entry.node == node || entry.id == node)
+                {
                     entry.state = State::Revoked;
                     any = true;
                 }
@@ -697,7 +717,12 @@ impl Tokens {
                     claim.node, claim.fleet
                 )));
             }
-            let joined = file.nodes.iter().filter(|n| n.fleet == claim.fleet).count();
+            // The node's own record, from an earlier join, is replaced, so it takes no slot.
+            let joined = file
+                .nodes
+                .iter()
+                .filter(|n| n.fleet == claim.fleet && n.node != claim.node)
+                .count();
             if rules.max_nodes.is_some_and(|max| joined >= max) {
                 return Err(Refused::Full);
             }
@@ -740,14 +765,14 @@ impl Tokens {
             .collect())
     }
 
-    /// Accepts the pending node `node`; whether there was one.
-    pub fn accept(&self, node: &str) -> Result<bool, String> {
+    /// Accepts the pending node `node` of `fleet`; whether there was one.
+    pub fn accept(&self, fleet: &str, node: &str) -> Result<bool, String> {
         self.locked(0, |file| {
             let mut any = false;
             for record in file
                 .nodes
                 .iter_mut()
-                .filter(|n| n.node == node && n.pending)
+                .filter(|n| n.fleet == fleet && n.node == node && n.pending)
             {
                 record.pending = false;
                 any = true;
