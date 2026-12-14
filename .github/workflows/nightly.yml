@@ -218,7 +218,7 @@ jobs:
       - name: Install the contenders
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq wireguard-tools openvpn openssh-server
+          sudo apt-get install -y -qq wireguard-tools openvpn openssh-server iperf3
           sudo modprobe wireguard || true
       - name: Download Tailscale and headscale
         run: |
