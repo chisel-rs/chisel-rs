@@ -347,13 +347,7 @@ impl Tun {
     /// opened with `IFF_VNET_HDR`; if so, the device carries offloaded frames, so they are
     /// never read as plain packets. A test double is a datagram socket (plain packets).
     pub fn from_fd(name: &str, mtu: usize, fd: OwnedFd) -> io::Result<Tun> {
-        // SAFETY: plain fcntl calls on a descriptor we own.
-        let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) };
-        if flags < 0
-            || unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0
-        {
-            return Err(io::Error::last_os_error());
-        }
+        non_blocking(&fd)?;
         // A descriptor that is no TUN at all (a test double's socket) carries plain packets.
         let vnet = match tun_flags(&fd) {
             None => false,
@@ -455,13 +449,7 @@ impl Tun {
     /// Move packets between the TUN and `end` until the tasks are dropped, the TUN fails or
     /// the other end of the queues is gone.
     fn pump(self, end: DeviceEnd) -> io::Result<TunTasks> {
-        // SAFETY: the descriptor is owned by `OwnedFd`, which `AsyncFd` keeps open and
-        // unchanged until it is dropped.
-        let fd = unsafe {
-            AsyncFd::register_with_interest(self.fd, Interest::READABLE | Interest::WRITABLE)
-        }
-        .map_err(|e| e.into_parts().1)?;
-        let fd = Arc::new(fd);
+        let fd = Arc::new(Device::register(self.fd)?);
         let held = fd.clone();
         let DeviceEnd {
             to_tunnel,
@@ -474,8 +462,9 @@ impl Tun {
                 let mut buf = vec![0u8; 65536 + VNET_HDR_LEN];
                 // A read of 0 is the end: after `TunTasks::drop` the descriptor is
                 // `/dev/null`, which reads 0 at once, so reading on would spin unaborted.
-                while let Ok(n @ 1..) =
-                    ready(&fd, Interest::READABLE, |raw| read(raw, &mut buf)).await
+                while let Ok(n @ 1..) = fd
+                    .ready(Interest::READABLE, |raw| read(raw, &mut buf))
+                    .await
                 {
                     let packets = if vnet {
                         // A frame that cannot be split is dropped, as a packet the engine
@@ -498,7 +487,8 @@ impl Tun {
                 return;
             }
             while let Some(packet) = from_tunnel.recv().await {
-                if ready(&fd, Interest::WRITABLE, |raw| write(raw, &packet))
+                if fd
+                    .ready(Interest::WRITABLE, |raw| write(raw, &packet))
                     .await
                     .is_err()
                 {
@@ -522,37 +512,87 @@ pub struct TunTasks {
     /// Keeps the descriptor number ours until this is dropped, so `drop` can release the
     /// device through it however the tasks have fared. Only its number is used, so an unwind
     /// cannot leave it half-changed: `AssertUnwindSafe` keeps the type `UnwindSafe`.
-    held: std::panic::AssertUnwindSafe<Arc<AsyncFd<OwnedFd>>>,
+    held: std::panic::AssertUnwindSafe<Arc<Device>>,
 }
 
-impl Drop for TunTasks {
-    /// Stop the tasks and release the device now. An abort only takes effect when the runtime
-    /// next runs the tasks, and until then they keep the descriptor, so a reopen of the same
-    /// device would answer busy. Pointing the descriptor number at `/dev/null` closes the TUN
-    /// itself here and then; the tasks, which `held` keeps clear of a reused number, fail on
-    /// their next call, or are gone.
-    fn drop(&mut self) {
-        self.reader.abort();
-        self.writer.abort();
+/// The TUN's descriptor, and the calls in flight on it (crs-siln). A read or write holds
+/// `calls` shared for as long as it is in the kernel, which is short: the descriptor does not
+/// block. The release takes it exclusively, so it never points the number elsewhere while a
+/// call still holds the device, which would keep the device attached past the drop.
+#[derive(Debug)]
+struct Device {
+    fd: AsyncFd<OwnedFd>,
+    calls: std::sync::RwLock<()>,
+}
+
+impl Device {
+    /// The TUN `fd`, registered with the runtime for reading and writing. It is made
+    /// non-blocking here, whoever opened it: a call in flight then never waits in the kernel,
+    /// so [`release`](Self::release), which waits for those calls, never waits long.
+    fn register(fd: OwnedFd) -> io::Result<Device> {
+        non_blocking(&fd)?;
+        // SAFETY: the descriptor is owned by `OwnedFd`, which `AsyncFd` keeps open and
+        // unchanged until it is dropped.
+        let fd =
+            unsafe { AsyncFd::register_with_interest(fd, Interest::READABLE | Interest::WRITABLE) }
+                .map_err(|e| e.into_parts().1)?;
+        Ok(Device {
+            fd,
+            calls: std::sync::RwLock::new(()),
+        })
+    }
+
+    /// Run `op` on the descriptor once it is ready for `interest`, again after each spurious
+    /// wake-up; `op` runs as a call in flight.
+    async fn ready<T>(
+        &self,
+        interest: Interest,
+        mut op: impl FnMut(RawFd) -> io::Result<T>,
+    ) -> io::Result<T> {
+        loop {
+            let mut guard = self.fd.ready(interest).await?;
+            let call = self.calls.read().unwrap_or_else(|e| e.into_inner());
+            let done = guard.try_io(|inner| op(inner.as_raw_fd()));
+            drop(call);
+            if let Ok(result) = done {
+                return result;
+            }
+        }
+    }
+
+    /// Release the device now: once no call is in flight, point the descriptor number at
+    /// `/dev/null`, which closes the TUN here and then. Later calls fail, or read end-of-file.
+    fn release(&self) {
+        let _quiet = self.calls.write().unwrap_or_else(|e| e.into_inner());
         // SAFETY: a plain `open`; the result is checked, and `dup2` replaces the descriptor
-        // number of an `OwnedFd` that `held` keeps open and that nothing else closes.
+        // number of an `OwnedFd` that this keeps open and that nothing else closes.
         unsafe {
             let null = libc::open(c"/dev/null".as_ptr(), libc::O_RDWR | libc::O_CLOEXEC);
             if null >= 0 {
-                libc::dup2(null, self.held.as_raw_fd());
+                libc::dup2(null, self.fd.as_raw_fd());
                 libc::close(null);
             }
         }
     }
 }
 
+impl Drop for TunTasks {
+    /// Stop the tasks and release the device now. An abort only takes effect when the runtime
+    /// next runs the tasks, and until then they keep the descriptor, so a reopen of the same
+    /// device would answer busy. `Device::release` closes the TUN itself here and then, once
+    /// no call is in flight on it (crs-siln); the tasks, which `held` keeps clear of a reused
+    /// number, fail on their next call, or are gone.
+    fn drop(&mut self) {
+        self.reader.abort();
+        self.writer.abort();
+        self.held.release();
+    }
+}
+
 /// Write what the stack sends to a device that takes offloaded frames: up to
 /// [`WRITE_BATCH`] packets at a time, merged into frames. A kernel that refuses a large frame
 /// gets its packets one at a time from then on.
-async fn write_frames(
-    fd: &AsyncFd<OwnedFd>,
-    mut from_tunnel: tokio::sync::mpsc::Receiver<Vec<u8>>,
-) {
+async fn write_frames(fd: &Device, mut from_tunnel: tokio::sync::mpsc::Receiver<Vec<u8>>) {
     let mut batch = Vec::with_capacity(WRITE_BATCH);
     let mut merge = true;
     while from_tunnel.recv_many(&mut batch, WRITE_BATCH).await > 0 {
@@ -563,13 +603,14 @@ async fn write_frames(
             gso::unmerged(packets)
         };
         for frame in frames {
-            match ready(fd, Interest::WRITABLE, |raw| write(raw, &frame)).await {
+            match fd.ready(Interest::WRITABLE, |raw| write(raw, &frame)).await {
                 Ok(_) => {}
                 Err(e) if e.raw_os_error() == Some(libc::EINVAL) && is_gso(&frame) => {
                     merge = false;
                     for packet in gso::split_frame(&frame).unwrap_or_default() {
                         let plain = gso::unmerged(vec![packet]).remove(0);
-                        if ready(fd, Interest::WRITABLE, |raw| write(raw, &plain))
+                        if fd
+                            .ready(Interest::WRITABLE, |raw| write(raw, &plain))
                             .await
                             .is_err()
                         {
@@ -588,19 +629,16 @@ fn is_gso(frame: &[u8]) -> bool {
     VnetHdr::parse(frame).is_some_and(|h| h.gso_type != gso::GSO_NONE)
 }
 
-/// Run `op` on the descriptor once it is ready for `interest`, again after each spurious
-/// wake-up.
-async fn ready<T>(
-    fd: &AsyncFd<OwnedFd>,
-    interest: Interest,
-    mut op: impl FnMut(RawFd) -> io::Result<T>,
-) -> io::Result<T> {
-    loop {
-        let mut guard = fd.ready(interest).await?;
-        if let Ok(result) = guard.try_io(|inner| op(inner.as_raw_fd())) {
-            return result;
-        }
+/// Set `O_NONBLOCK` on `fd`.
+fn non_blocking(fd: &OwnedFd) -> io::Result<()> {
+    // SAFETY: plain fcntl calls on a descriptor the caller owns.
+    let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) };
+    if flags < 0
+        || unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0
+    {
+        return Err(io::Error::last_os_error());
     }
+    Ok(())
 }
 
 fn read(fd: RawFd, buf: &mut [u8]) -> io::Result<usize> {
@@ -999,11 +1037,7 @@ mod tests {
     /// here, so a reader that spins fails the test instead of hanging it.
     #[test]
     fn a_reader_that_reads_end_of_file_stops() {
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .unwrap();
+        let rt = two_workers();
         let ended = rt.block_on(async {
             let (kernel, ours) = std::os::unix::net::UnixStream::pair().unwrap();
             let tun = Tun::from_fd("tun7", 1400, OwnedFd::from(ours)).unwrap();
@@ -1015,6 +1049,113 @@ mod tests {
         });
         rt.shutdown_background();
         assert!(matches!(ended, Ok(None)), "the reader ended: {ended:?}");
+    }
+
+    /// A runtime of two workers that a test can shut down in the background, so a task that
+    /// never yields fails the test instead of hanging it.
+    fn two_workers() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    /// crs-siln: the release must not race a call still in the kernel on the old descriptor.
+    /// `dup2` over the number while a read or write is in flight leaves that call holding the
+    /// device, so a reopen right after the drop answered busy (about once in 45 runs). Here a
+    /// call is held in flight: the drop must wait for it, and then release the device at once.
+    #[test]
+    fn the_release_waits_for_a_call_in_flight_on_the_device() {
+        use std::io::Read;
+        use std::sync::mpsc;
+        let rt = two_workers();
+        let (mut kernel, ours) = std::os::unix::net::UnixStream::pair().unwrap();
+        let tun = Tun::from_fd("tun7", 1400, OwnedFd::from(ours)).unwrap();
+        let (_device, end) = packet_device(8);
+        let tasks = rt.block_on(async { tun.pump(end) }).unwrap();
+        let device = Arc::clone(&tasks.held);
+        let (entered, in_call) = mpsc::channel();
+        let (finish, go) = mpsc::channel::<()>();
+        // The held call borrows it from a task on another thread.
+        let go = std::sync::Mutex::new(go);
+        let call = rt.spawn(async move {
+            device
+                .ready(Interest::WRITABLE, |_| {
+                    entered.send(()).unwrap();
+                    let _ = go.lock().unwrap().recv_timeout(Duration::from_secs(5));
+                    Ok(())
+                })
+                .await
+        });
+        in_call
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the call started");
+        let released = std::thread::spawn(move || drop(tasks));
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(
+            !released.is_finished(),
+            "the device was released under a call in flight"
+        );
+        finish.send(()).unwrap();
+        released.join().unwrap();
+        let done = rt.block_on(async { tokio::time::timeout(Duration::from_secs(5), call).await });
+        assert!(matches!(done, Ok(Ok(Ok(())))), "{done:?}");
+        kernel
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        assert_eq!(
+            kernel.read(&mut [0u8; 1]).unwrap(),
+            0,
+            "the device is released once the call is done"
+        );
+        rt.shutdown_background();
+    }
+
+    /// crs-siln review: the release waits for calls in flight, so no call may block in the
+    /// kernel. The device makes its descriptor non-blocking itself, whoever handed it over.
+    #[test]
+    fn a_registered_device_never_blocks_a_call() {
+        let rt = two_workers();
+        let (_kernel, ours) = std::os::unix::net::UnixStream::pair().unwrap();
+        ours.set_nonblocking(false).unwrap();
+        let device = rt
+            .block_on(async { Device::register(OwnedFd::from(ours)) })
+            .unwrap();
+        // SAFETY: a plain fcntl on a descriptor the device keeps open.
+        let flags = unsafe { libc::fcntl(device.fd.as_raw_fd(), libc::F_GETFL) };
+        assert_ne!(flags & libc::O_NONBLOCK, 0, "flags {flags:#x}");
+        rt.shutdown_background();
+    }
+
+    /// crs-siln review: a reader parked waiting for a packet holds no call in flight (it waits
+    /// for readiness, outside the lock), so the drop releases the device at once.
+    #[test]
+    fn a_release_with_the_reader_parked_completes_at_once() {
+        use std::io::Read;
+        let rt = two_workers();
+        let (mut kernel, ours) = std::os::unix::net::UnixStream::pair().unwrap();
+        let tun = Tun::from_fd("tun7", 1400, OwnedFd::from(ours)).unwrap();
+        let (_device, end) = packet_device(8);
+        let tasks = rt.block_on(async { tun.pump(end) }).unwrap();
+        // Long enough for the reader to find nothing and park.
+        std::thread::sleep(Duration::from_millis(100));
+        let released = std::thread::spawn(move || drop(tasks));
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !released.is_finished() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(released.is_finished(), "the drop waited on a parked reader");
+        released.join().unwrap();
+        kernel
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        assert_eq!(
+            kernel.read(&mut [0u8; 1]).unwrap(),
+            0,
+            "the device is released"
+        );
+        rt.shutdown_background();
     }
 
     /// The real device's name and the right to attach it, or `None` (the test skips) without

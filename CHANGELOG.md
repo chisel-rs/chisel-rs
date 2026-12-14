@@ -10,6 +10,7 @@ This is the changelog of chisel-rs, the Rust port. The history of the upstream G
 
 ### Fixes
 
+- Dropping a TUN's tasks (`TunTasks`) releases the device only once no read or write is still in the kernel on it, so the device can be opened again at once; before, a call in flight could keep it attached and a reopen answered busy, about once in 45.
 - `chisel server --quic --port 0` lets the UDP side pick the port and binds TCP to the same number, so the server starts on Windows, whose per-protocol port reservations refused the UDP twin of a TCP-chosen port (os error 10013). A named port is bound as before. (B-410)
 
 ### Extension API (`ext` feature, experimental, off by default)

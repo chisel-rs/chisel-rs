@@ -2,7 +2,7 @@
 #   <path> <count> <test fn that exercises it>
 crates/cli/src/cmd/control/windows.rs 14 control_pipe_speaks_json_lines
 crates/cli/tests/logging.rs 1 tls_handshake_errors_reach_the_sink_without_a_prefix
-crates/client/src/vpn/tun.rs 20 a_real_tun_carries_packets_both_ways
+crates/client/src/vpn/tun.rs 21 a_real_tun_carries_packets_both_ways
 crates/core/src/errno.rs 1 format_message_asks_for_us_english
 crates/core/tests/fleet_releases_scale.rs 5 a_50000_node_release_is_built_signed_kept_and_proved_within_budget
 crates/tun-helper/src/fdpass.rs 8 a_descriptor_crosses_a_socketpair_with_its_message
