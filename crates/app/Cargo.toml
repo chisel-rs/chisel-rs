@@ -15,8 +15,13 @@ publish = false
 name = "chisel_app"
 
 [dependencies]
+chisel-core.workspace = true
+# The embedding API (decision 0004) the engine manager drives: client and server, not the CLI.
+chisel-rs = { path = "../cli", default-features = false, features = ["client", "server"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json.workspace = true
 # The frontend's TypeScript types are generated from these Rust types (decision 0010 §14), so
 # the two cannot drift; serde-compat (its default) reads the serde attributes.
 ts-rs = "12.0.1"
+# Secrets are wiped from memory when dropped (decision 0010 §12).
+zeroize = "1.9.2"
