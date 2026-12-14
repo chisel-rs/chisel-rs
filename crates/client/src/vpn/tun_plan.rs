@@ -41,13 +41,7 @@ impl std::error::Error for TunPlanError {}
 /// The plan for `setup`, given the addresses the client's own transports use (`transport`):
 /// no route into the TUN holds one of them.
 pub fn tun_plan(setup: &VpnSetup, transport: &[IpAddr]) -> Result<TunPlan, TunPlanError> {
-    let addresses = [
-        setup.address4.map(IpAddr::V4),
-        setup.address6.map(IpAddr::V6),
-    ]
-    .into_iter()
-    .flatten()
-    .collect();
+    let addresses = setup.addresses().collect();
     let mut routes: Vec<Prefix> = setup.routes.iter().map(|r| r.prefix()).collect();
     let mut kept_out = Vec::new();
     for &ip in transport {

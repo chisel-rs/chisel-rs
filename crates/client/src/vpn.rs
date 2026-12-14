@@ -305,6 +305,13 @@ pub struct VpnSetup {
 }
 
 impl VpnSetup {
+    /// The client's granted addresses on the VPN, IPv4 first.
+    pub fn addresses(&self) -> impl Iterator<Item = IpAddr> + use<> {
+        [self.address4.map(IpAddr::V4), self.address6.map(IpAddr::V6)]
+            .into_iter()
+            .flatten()
+    }
+
     /// The resolvers to ask for `host`: those of the longest `split` suffix it is at or under,
     /// else `dns`.
     pub fn resolvers_for(&self, host: &str) -> &[IpAddr] {
@@ -591,13 +598,7 @@ impl Vpn {
             Ok(setup) => setup,
             Err(e) => return fail(e),
         };
-        let addresses: Vec<IpAddr> = [
-            setup.address4.map(IpAddr::V4),
-            setup.address6.map(IpAddr::V6),
-        ]
-        .into_iter()
-        .flatten()
-        .collect();
+        let addresses: Vec<IpAddr> = setup.addresses().collect();
         if !addresses.is_empty() {
             info!(self.log, "VPN: addresses {}", list(&addresses));
         }

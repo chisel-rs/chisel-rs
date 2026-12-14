@@ -3,7 +3,6 @@
 //! behind the device lowers its path MTU. A lost lane drops packets until the session ends:
 //! the mode never changes mid-session (§3).
 
-use std::net::IpAddr;
 use std::time::Instant;
 
 use chisel_core::log::Logger;
@@ -29,11 +28,7 @@ pub(super) async fn open(quic: Option<QuicSlot>) -> Result<Lane, String> {
 /// client's own addresses, from a granted route or an ICMP error (which routers on the way send
 /// from their own address).
 fn admits(packet: &Parsed, setup: &VpnSetup) -> bool {
-    let ours = [
-        setup.address4.map(IpAddr::V4),
-        setup.address6.map(IpAddr::V6),
-    ];
-    ours.contains(&Some(packet.dst))
+    setup.addresses().any(|ours| ours == packet.dst)
         && (packet.is_icmp_error() || setup.routes.iter().any(|r| r.0.contains(packet.src)))
         && Protocols::default().check(packet).is_ok()
 }
