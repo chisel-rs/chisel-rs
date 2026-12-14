@@ -17,7 +17,6 @@ use chisel_core::fleet::limits::Ceiling;
 use chisel_core::fleet::push::{
     Admin, Failure, Outcome, PushEvent, PushOptions, PushReport, Signer, Waves,
 };
-use chisel_core::fleet::releases::Error as ReleaseError;
 use chisel_core::fleet::topology::{Describe, Fleet, NodeState};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -122,12 +121,12 @@ pub enum Request {
 }
 
 impl Request {
-    /// Whether it changes what nodes run or what the admin keeps: a push, a rollback, an adopt
-    /// (which changes the drift record), or a release build or signature (which change the
-    /// archive). Once started, one of these runs to its end, and only one runs at a time. Asked
-    /// only by the control socket's server, which is unix-only.
+    /// Whether it is exclusive: it changes what nodes run or what the admin keeps (a push, a
+    /// rollback, an adopt, which changes the drift record, or a release build or signature,
+    /// which change the archive). Once started, one of these runs to its end, and only one runs
+    /// at a time. Asked only by the control socket's server, which is unix-only.
     #[cfg(unix)]
-    pub fn changes_nodes(&self) -> bool {
+    pub fn exclusive(&self) -> bool {
         matches!(
             self,
             Request::Push { .. }
@@ -227,14 +226,6 @@ impl Reply {
                 text: safe_text(text, MAX_TEXT),
             }),
             ..Reply::default()
-        }
-    }
-
-    /// The reply to release request `cmd`: done, or failed with the release error's code.
-    pub fn of_release(cmd: &str, ran: Result<Value, ReleaseError>) -> Reply {
-        match ran {
-            Ok(result) => Reply::done(cmd, Status::Ok, result),
-            Err(e) => Reply::failed(Some(cmd), e.code(), &e.to_string()),
         }
     }
 
@@ -365,18 +356,7 @@ impl Ops {
     pub async fn run(&self, request: Request, events: &mpsc::Sender<Value>) -> Reply {
         let cmd = request.cmd();
         if request.is_release() {
-            let ran = match &self.releases {
-                Some(desk) => desk.run(&request).await,
-                None => None,
-            };
-            return Reply::of_release(
-                cmd,
-                ran.unwrap_or_else(|| {
-                    Err(ReleaseError::Invalid(
-                        "no release desk here: give --model <dir> and --archive <dir>".into(),
-                    ))
-                }),
-            );
+            return super::release::answer(self.releases.as_ref(), &request).await;
         }
         let ran = match request {
             Request::Describe { node } => self.describe(node.as_deref()).await,

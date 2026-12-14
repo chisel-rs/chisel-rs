@@ -17,7 +17,7 @@ use chisel_core::fleet::push::Signer;
 use chisel_core::fleet::releases::{self, Archive, Error, Options, Record, Summary};
 use serde_json::{Value, json};
 
-use super::ops::{MAX_TEXT, Request};
+use super::ops::{MAX_TEXT, Reply, Request, Status};
 
 /// The model and archive releases are made from, and the key that signs them.
 pub struct Desk {
@@ -212,6 +212,22 @@ impl Desk {
             }));
         }
         Ok(json!({"releases": releases}))
+    }
+}
+
+/// The reply to a release request, run on `desk`, the same for the CLI and the socket; with no
+/// desk here, an error saying how to give one.
+pub async fn answer(desk: Option<&Desk>, request: &Request) -> Reply {
+    let cmd = request.cmd();
+    let ran = match desk {
+        Some(desk) => desk.run(request).await,
+        None => Some(Err(Error::Invalid(
+            "no release desk here: give --model <dir> and --archive <dir>".into(),
+        ))),
+    };
+    match ran.unwrap_or_else(|| Err(Error::Invalid(format!("{cmd} is not a release request")))) {
+        Ok(result) => Reply::done(cmd, Status::Ok, result),
+        Err(e) => Reply::failed(Some(cmd), e.code(), &e.to_string()),
     }
 }
 

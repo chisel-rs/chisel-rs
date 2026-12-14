@@ -4,9 +4,10 @@
 //!
 //! Bounded: a request line is at most [`Bounds::MAX_LINE`] bytes (a longer one is refused and
 //! the connection closed, since nothing after it can be trusted to start a line), a client
-//! waits at most its request's timeout (`watch` excepted: it ends with its connection), a push,
-//! rollback or adopt runs to its end and records what it did whatever becomes of its client, at
-//! most [`Bounds::MAX_OPS`] operations run at once and one push, rollback or adopt among them,
+//! waits at most its request's timeout (`watch` excepted: it ends with its connection), an
+//! exclusive request (a push, rollback, adopt, or release build or sign) runs to its end and
+//! records what it did whatever becomes of its client, at most [`Bounds::MAX_OPS`] operations
+//! run at once and one exclusive request among them,
 //! at most [`Bounds::MAX_WATCHES`] watches run apart from them, a request past any of these is
 //! `busy`, a connection is closed after [`Bounds::READ_IDLE`] without a request and dropped once
 //! a line has waited [`Bounds::WRITE_IDLE`] to be read, and at most [`MAX_CONNECTIONS`]
@@ -195,8 +196,8 @@ struct Permits {
 }
 
 /// The request on `line` and the permits it runs under, or the reply refusing it: a line that
-/// is not a request is `bad-request`; one past the operation or watch limit, or a push, rollback
-/// or adopt while another runs, is `busy`.
+/// is not a request is `bad-request`; one past the operation or watch limit, or an exclusive
+/// request while another runs, is `busy`.
 fn admit(line: &[u8], bounds: &Bounds) -> Result<(Request, Permits), Reply> {
     let request = serde_json::from_slice::<Request>(line)
         .map_err(|e| Reply::failed(None, "bad-request", &e.to_string()))?;
@@ -213,9 +214,10 @@ fn admit(line: &[u8], bounds: &Bounds) -> Result<(Request, Permits), Reply> {
             .try_acquire_owned()
             .map_err(|_| busy(format!("{} operations are running", bounds.max_ops)))?,
     };
-    let lock = if request.changes_nodes() {
+    let lock = if request.exclusive() {
         let held = bounds.push.clone().try_acquire_owned();
-        Some(held.map_err(|_| busy("a push, rollback or adopt is running".to_owned()))?)
+        let running = "a push, rollback, adopt, or release build or sign is running";
+        Some(held.map_err(|_| busy(running.to_owned()))?)
     } else {
         None
     };
@@ -262,7 +264,7 @@ where
     let limit = bounds.timeout_for(&request);
     let (tx, mut rx) = mpsc::channel::<Value>(256);
     let mut running = Running {
-        keeps_going: request.changes_nodes(),
+        keeps_going: request.exclusive(),
         task: tokio::spawn({
             let ops = ops.clone();
             async move {

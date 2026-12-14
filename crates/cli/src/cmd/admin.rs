@@ -27,7 +27,6 @@ use std::time::Duration;
 use chisel_core::duration::parse_duration;
 use chisel_core::fleet::limits::Limits;
 use chisel_core::fleet::push::KeySigner;
-use chisel_core::fleet::releases::Error as ReleaseError;
 use chisel_core::fleet::topology::Fleet;
 use chisel_rs::client::fleet::{FleetAdmin, load_key};
 use clap::{Args, Subcommand};
@@ -212,13 +211,7 @@ fn run_or_fail(args: AdminArgs) -> Result<u8, String> {
     }
     if request.is_release() {
         let desk = desk(&args)?;
-        let reply = runtime()?.block_on(async {
-            let ran = desk.run(&request).await;
-            Reply::of_release(
-                request.cmd(),
-                ran.unwrap_or_else(|| Err(ReleaseError::Invalid("not a release request".into()))),
-            )
-        });
+        let reply = runtime()?.block_on(release::answer(Some(&desk), &request));
         show_reply(&reply, args.json);
         return finish(&args, &reply);
     }
