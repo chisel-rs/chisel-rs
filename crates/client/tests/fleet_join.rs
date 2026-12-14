@@ -212,3 +212,181 @@ async fn a_used_token_is_refused_to_a_second_node_and_audited() {
         "no secret is audited"
     );
 }
+
+/// A certificate for `subject`, by `ca`, a host certificate naming `principal`, valid from a
+/// minute ago for a day.
+fn host_certificate(ca: &PrivateKey, subject: &russh::keys::PublicKey, principal: &str) -> String {
+    use russh::keys::ssh_key::certificate::{Builder, CertType};
+    let start = now() - 60;
+    let mut builder =
+        Builder::new([3u8; 16], subject.key_data().clone(), start, start + 86_400).unwrap();
+    builder
+        .cert_type(CertType::Host)
+        .unwrap()
+        .serial(3)
+        .unwrap();
+    builder.key_id("e2e").unwrap();
+    builder.valid_principal(principal).unwrap();
+    builder.sign(ca).unwrap().to_openssh().unwrap()
+}
+
+/// The host public key of a server started from `seed`.
+fn host_key(seed: &str) -> russh::keys::PublicKey {
+    chisel_core::keys::PrivateKey::from_seed(seed.as_bytes())
+        .host_key()
+        .ssh_key()
+        .public_key()
+        .clone()
+}
+
+/// An accepting server that takes certificates from `ca`, presenting its own host certificate
+/// from `presented_by`; and a node of fleet `home` anchoring `ca`, with its certificate.
+struct CertWorld {
+    dir: std::path::PathBuf,
+    ca: PrivateKey,
+    hub: chisel_server::Server,
+    _hub_ids: TempFile,
+}
+
+impl CertWorld {
+    async fn new(tag: &str, presented_by: Option<&PrivateKey>) -> CertWorld {
+        let dir =
+            std::env::temp_dir().join(format!("chisel-fleet-cert-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let ca = ed25519();
+        let path = |name: &str| dir.join(name).to_str().unwrap().to_owned();
+        let seed = format!("fleet-cert-hub-{tag}");
+        std::fs::write(path("ca.pub"), ca.public_key().to_openssh().unwrap()).unwrap();
+        std::fs::write(
+            path("host-cert.pub"),
+            host_certificate(presented_by.unwrap_or(&ca), &host_key(&seed), "home"),
+        )
+        .unwrap();
+        let hub_ids = TempFile::new(&format!("cert-{tag}-hub.json"), "{}");
+        let mut config = chisel_server::Config::default();
+        config.key_seed = seed;
+        config.extended = true;
+        config.extension_domain = DOMAIN.into();
+        config.identities = hub_ids.path().to_owned();
+        config.fleet_tokens = path("tokens.json");
+        config.fleet_accept_auto_join = true;
+        config.fleet_join_credentials = vec!["cert".into()];
+        config.fleet_join_ca = path("ca.pub");
+        config.fleet_join_host_cert = path("host-cert.pub");
+        let hub = chisel_server::Server::new(config).unwrap();
+        hub.start("127.0.0.1", "0").await.unwrap();
+        CertWorld {
+            dir,
+            ca,
+            hub,
+            _hub_ids: hub_ids,
+        }
+    }
+
+    fn path(&self, name: &str) -> String {
+        self.dir.join(name).to_str().unwrap().to_owned()
+    }
+
+    fn node_config(&self, node: &str) -> chisel_server::Config {
+        let seed = format!("fleet-cert-node-{node}");
+        let anchor = self.path("anchor.pub");
+        let ca = self.ca.public_key().to_openssh().unwrap();
+        std::fs::write(&anchor, format!("cert-authority {ca}\n")).unwrap();
+        let cert = self.path(&format!("{node}-cert.pub"));
+        let principal = format!("home/{node}");
+        std::fs::write(
+            &cert,
+            host_certificate(&self.ca, &host_key(&seed), &principal),
+        )
+        .unwrap();
+        let ids = self.path(&format!("{node}-identities.json"));
+        std::fs::write(&ids, "{}").unwrap();
+        let mut config = chisel_server::Config::default();
+        config.key_seed = seed;
+        config.extended = true;
+        config.extension_domain = DOMAIN.into();
+        config.identities = ids;
+        config.admin = true;
+        config.admin_name = node.into();
+        config.admin_store = self.path(&format!("{node}.d"));
+        config.fleet_join = "home".into();
+        config.fleet_trust = anchor;
+        config.fleet_join_cert = cert;
+        config.fleet_join_url = url(&self.hub);
+        config
+    }
+}
+
+impl Drop for CertWorld {
+    fn drop(&mut self) {
+        self.hub.close();
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// What the CLI does with a certificate `Dial`: a client that signs in as `chisel-join` by the
+/// node's host key and its certificate, and reports the host key it reached.
+fn cert_dial(
+    config: &chisel_server::Config,
+) -> impl FnOnce(Dial) -> std::pin::Pin<Box<dyn Future<Output = Result<(Vec<u8>, String), String>>>>
+{
+    let key = chisel_core::keys::PrivateKey::from_seed(config.key_seed.as_bytes())
+        .host_key()
+        .ssh_key()
+        .clone();
+    move |dial: Dial| {
+        Box::pin(async move {
+            let mut client = chisel_client::Config::default();
+            client.server = dial.url.clone();
+            client.extended = true;
+            client.extension_domain = dial.domain.clone();
+            chisel_client::Client::new(client)
+                .map_err(|e| e.to_string())?
+                .join_fleet_certified(&dial.payload, key, dial.certificate.as_deref().unwrap())
+                .await
+                .map_err(|e| e.to_string())
+        })
+    }
+}
+
+use std::future::Future;
+
+/// §14.3 credential 2 end to end, with real (ECDSA) host keys: the node signs in by its host
+/// certificate, the accepting server checks it and answers with its own, and the node checks
+/// that against the CA and the key it reached before it writes the CA grant.
+#[tokio::test]
+async fn a_node_joins_by_certificate_end_to_end() {
+    let world = CertWorld::new("joins", None).await;
+    let config = world.node_config("edge-1");
+    let join = NodeJoin::from_config(&config).unwrap().unwrap();
+    let joined = join.enrol_by_certificate(cert_dial(&config)).await.unwrap();
+    assert!(joined.ca);
+    assert_eq!(joined.node, "edge-1");
+    let hub_audit = audit(&format!("{}.admin-audit.jsonl", world.path("tokens.json")));
+    let ok: Vec<_> = hub_audit
+        .iter()
+        .filter(|e| e["op"] == "join" && e["result"] == "ok")
+        .collect();
+    assert_eq!(ok.len(), 1, "{hub_audit:?}");
+    assert_eq!(ok[0]["credential"], "cert");
+    // The node starts with the grant.
+    let node = chisel_server::Server::new(config).unwrap();
+    node.close();
+}
+
+/// An accepting server whose host certificate is from another CA is not the fleet's: the node
+/// joins nothing.
+#[tokio::test]
+async fn a_node_refuses_an_accepting_server_from_another_ca() {
+    let impostor = ed25519();
+    let world = CertWorld::new("impostor", Some(&impostor)).await;
+    let config = world.node_config("edge-2");
+    let join = NodeJoin::from_config(&config).unwrap().unwrap();
+    let error = join
+        .enrol_by_certificate(cert_dial(&config))
+        .await
+        .unwrap_err();
+    assert!(error.contains("host certificate"), "{error}");
+    assert!(!std::path::Path::new(&join.joined_file()).exists());
+}

@@ -65,6 +65,10 @@ fn settings(dir: &Dir, accept: bool) -> AcceptSettings {
         credentials: Credentials::default(),
         confirm: false,
         domain: DOMAIN.into(),
+        ca: String::new(),
+        host_cert: String::new(),
+        krl: String::new(),
+        host_key: String::new(),
         log: crate::log::stderr(),
     }
 }
@@ -329,6 +333,9 @@ impl Node {
             audit: self.dir.path("admin-audit.jsonl"),
             identities: self.identities.path().to_owned(),
             host_key: phone().line.clone(),
+            cert: String::new(),
+            url: String::new(),
+            domain: String::new(),
         }
     }
 
@@ -705,3 +712,5 @@ async fn a_grant_the_limits_have_ended_reads_a_fresh_token() {
     assert!(dialled, "the ended grant does not hold the token back");
     assert_eq!(renewed.unwrap().token, fresh.id());
 }
+
+mod cert;
