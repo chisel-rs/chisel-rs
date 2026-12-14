@@ -1408,7 +1408,7 @@ impl ChiselHandler {
                 .unwrap_or_default();
             let offerers: Vec<(&str, &vpn::VpnPolicy)> =
                 offerers.iter().map(|(n, p)| (n.as_str(), p)).collect();
-            g.policy.split_dns(&offerers, &g.global)
+            g.policy.split_dns(&g.consumer(name), &offerers, &g.global)
         };
         let requested = serde_json::from_slice::<vpn::SetupRequest>(payload)
             .ok()
@@ -1661,7 +1661,7 @@ impl ChiselHandler {
                     IpAddr::V6(_) => IpAddr::V6(a.v6),
                 }),
             };
-            match offers.open_hub(&grant.policy, &origin, dst, proto).await {
+            match offers.open_hub(grant, &origin, dst, proto).await {
                 Ok(flow) => return Ok(VpnTarget::Hub(dst, flow)),
                 // Not an offered network: an ordinary flow, below.
                 Err(FlowError::NotOffered) => {}
@@ -7012,6 +7012,130 @@ pub(crate) mod tests {
                 !all.iter().any(|l| l.contains("closed tcp flow")),
                 "{all:#?}"
             );
+        }
+
+        /// [`alice_in_labs_offer`] under the global policy file `global` (0013 §10), which the
+        /// test may rewrite and reload.
+        async fn alice_in_labs_offer_under(
+            tag: &str,
+            global: &str,
+        ) -> (
+            File,
+            File,
+            Arc<Identities>,
+            Arc<crate::offer_flows::tests::Fake>,
+            Arc<Mutex<Vec<String>>>,
+            client::Handle<Client>,
+            tokio::sync::oneshot::Sender<()>,
+        ) {
+            let file = File::new(
+                &format!("session-vpn-{tag}"),
+                &serde_json::json!({"alice": {"keys": [alice().line], "vpn": {
+                    "allow": ["10.0.0.0/8"],
+                    "reach": [{"from": "lab", "to": "10.8.0.0/16"}]}}}),
+            );
+            let policy = File::policy(&format!("session-vpn-{tag}-global"), global);
+            let ids = file.load_with_policy(&policy);
+            let (offers, fake, attached) = crate::offer_flows::tests::offering(&[], 8);
+            std::mem::forget(attached);
+            let (log, lines) = captured();
+            let (mut options, _egress) = vpn_server(&ids, log);
+            options.vpn_offers = Some(Arc::new(offers));
+            let (handle, stop) = set_up(options).await;
+            (file, policy, ids, fake, lines, handle, stop)
+        }
+
+        /// Crs-fu28, 0013 §10 (T-RVPN-10): a global deny that matches the consumer refuses a
+        /// hub flow, as it refuses the same destination by egress; the owner is never asked.
+        #[tokio::test]
+        async fn a_global_deny_refuses_a_new_hub_flow() {
+            let (_file, _policy, _ids, fake, lines, handle, _stop) = alice_in_labs_offer_under(
+                "hub-global-deny",
+                r#"{"deny": [{"from": "alice", "to": "10.8.1.5/32"}]}"#,
+            )
+            .await;
+            let opened = handle
+                .channel_open_custom(tcp_channel(), &flow("10.8.1.5:22"))
+                .await;
+            assert_eq!(
+                refusal(opened),
+                (1, "vpn flow to 10.8.1.5:22 not allowed".into())
+            );
+            assert!(fake.opened.lock().unwrap().is_empty());
+            let want = "Denied tcp flow to 10.8.1.5:22 for alice";
+            assert!(logged(&lines, want).await, "{:#?}", lines.lock().unwrap());
+            assert!(
+                lines
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|l| l.contains("global deny[0]")),
+                "{:#?}",
+                lines.lock().unwrap()
+            );
+        }
+
+        /// Crs-fu28: a reload that adds a global deny closes a live hub flow it covers, and
+        /// names the global rule.
+        #[tokio::test]
+        async fn a_reload_that_adds_a_global_deny_closes_the_hub_flow() {
+            let (_file, policy, ids, fake, lines, handle, _stop) =
+                alice_in_labs_offer_under("hub-global-reload", "{}").await;
+            let (mut near, _far) = hub_flow(&handle, &fake, "10.8.1.5:22").await;
+            policy.rewrite(r#"{"deny": ["10.8.1.5/32"]}"#);
+            ids.reload().unwrap();
+            assert!(
+                ends(&mut near).await,
+                "the globally denied hub flow stayed open"
+            );
+            let want = format!("{}: global deny[0]", hub_closed("10.8.1.5:22"));
+            assert!(logged(&lines, &want).await, "{:#?}", lines.lock().unwrap());
+        }
+
+        /// Crs-fu28: a global deny's `from` names the consumer, never the owner: one that
+        /// matches only the owner leaves the hub flow alone.
+        #[tokio::test]
+        async fn a_global_deny_from_the_owner_does_not_refuse_the_consumer() {
+            let (_file, _policy, _ids, fake, _lines, handle, _stop) = alice_in_labs_offer_under(
+                "hub-global-owner",
+                r#"{"deny": [{"from": "lab", "to": "10.8.0.0/16"}]}"#,
+            )
+            .await;
+            let (mut near, mut far) = hub_flow(&handle, &fake, "10.8.1.5:22").await;
+            round_trip_via(&mut near, &mut far, b"carried").await;
+        }
+
+        /// Crs-fu28, 0013 §10 step 4: a global allow list gates hub flows as it gates egress,
+        /// matched against the consumer: a flow outside it is refused, one inside it routed.
+        #[tokio::test]
+        async fn a_global_allow_list_gates_hub_flows_by_the_consumer() {
+            let (_file, _policy, _ids, fake, _lines, handle, _stop) = alice_in_labs_offer_under(
+                "hub-global-allow",
+                r#"{"allow": [{"from": "alice", "to": "10.8.1.0/24"}]}"#,
+            )
+            .await;
+            let outside = handle
+                .channel_open_custom(tcp_channel(), &flow("10.8.2.5:22"))
+                .await;
+            assert_eq!(
+                refusal(outside),
+                (1, "vpn flow to 10.8.2.5:22 not allowed".into())
+            );
+            assert!(fake.opened.lock().unwrap().is_empty());
+            let (mut near, mut far) = hub_flow(&handle, &fake, "10.8.1.5:22").await;
+            round_trip_via(&mut near, &mut far, b"inside").await;
+        }
+
+        /// Write `text` at `near` and read it at `far`.
+        async fn round_trip_via<A, B>(near: &mut A, far: &mut B, text: &[u8])
+        where
+            A: AsyncWriteExt + Unpin,
+            B: AsyncReadExt + Unpin,
+        {
+            near.write_all(text).await.unwrap();
+            let mut got = vec![0u8; text.len()];
+            far.read_exact(&mut got).await.unwrap();
+            assert_eq!(got, text);
         }
 
         /// §7: the same policy check as TCP flows, logged as a UDP flow.

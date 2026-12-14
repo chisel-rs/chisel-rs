@@ -118,7 +118,8 @@ impl LiveFlows {
 
     /// Close every flow that `grant` (`None`: no VPN access at all) of the identity `name`
     /// does not allow, and say which, each once: an egress flow by `allow`, its own entry and
-    /// the global lists together; a hub flow by `reach` and `deny`, as its admission was.
+    /// the global lists together; a hub flow by `reach` and `deny` and the global lists, as
+    /// its admission was.
     /// Closing only signals the flow; nothing here waits for it to drain.
     pub fn close_disallowed(&self, name: &str, grant: Option<&VpnGrant>) -> Vec<Closed> {
         let mut closed = Vec::new();
@@ -127,7 +128,10 @@ impl LiveFlows {
                 None => g
                     .policy
                     .decide(&g.consumer(name), &g.global, flow.dst, flow.proto),
-                Some(owner) => g.policy.decide_reach(owner, flow.dst, flow.proto),
+                Some(owner) => {
+                    g.policy
+                        .decide_reach(&g.consumer(name), &g.global, owner, flow.dst, flow.proto)
+                }
             });
             let why = match verdict {
                 Some(Ok(())) => continue,

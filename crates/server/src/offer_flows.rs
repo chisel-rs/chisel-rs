@@ -16,11 +16,11 @@ use chisel_core::offers::Route;
 use chisel_core::policy::{self, Consumer, Lists, Rule};
 use chisel_core::prefix::Prefix;
 use chisel_core::redact::constant_time_eq;
-use chisel_core::vpn::VpnPolicy;
 use chisel_tunnel::socks;
 use russh::ChannelOpenFailure;
 use tokio::io::{AsyncRead, AsyncWrite};
 
+use crate::identities::VpnGrant;
 use crate::vpn::Offers;
 
 /// A channel to a client, whatever carries it.
@@ -458,14 +458,16 @@ impl Offers {
             .await
     }
 
-    /// Open a `proto` flow to `dst` for the VPN client `origin`, whose policy is `policy`
+    /// Open a `proto` flow to `dst` for the VPN client `origin`, under its grant `grant`
     /// (0013 §6): the destination must lie in an owned offer, the client must have a `reach`
-    /// rule for its owner, and the owner is never the client itself. Anything else fails, and
+    /// rule for its owner that no deny, its own or the global one, overrides, the global allow
+    /// list (when there is one) must let the client reach it, and the owner is never the
+    /// client itself. Anything else fails, and
     /// is never sent to the server's own egress; [`FlowError::NotOffered`] is the caller's cue
     /// that the flow is an ordinary one.
     pub async fn open_hub(
         &self,
-        policy: &VpnPolicy,
+        grant: &VpnGrant,
         origin: &Origin,
         dst: SocketAddr,
         proto: Proto,
@@ -474,8 +476,15 @@ impl Offers {
         if owner == origin.via {
             return Err(FlowError::Denied("it is the client's own offer".into()));
         }
-        policy
-            .decide_reach(&owner, dst, proto)
+        grant
+            .policy
+            .decide_reach(
+                &grant.consumer(&origin.via),
+                &grant.global,
+                &owner,
+                dst,
+                proto,
+            )
             .map_err(|denial| FlowError::Denied(denial.to_string()))?;
         self.open_to(&owner, proto, Dial::Addr(dst), Some(origin.clone()))
             .await
@@ -972,16 +981,20 @@ pub(crate) mod tests {
     }
 
     /// A consumer VPN client `who`, at pool address `10.99.0.7`, whose `reach` rules are `reach`.
-    fn consumer(who: &str, reach: &[&str]) -> (Origin, VpnPolicy) {
+    fn consumer(who: &str, reach: &[&str]) -> (Origin, VpnGrant) {
         let origin = Origin {
             via: who.into(),
             address: Some("10.99.0.7".parse().unwrap()),
         };
-        let policy = VpnPolicy {
-            reach: rules(reach),
-            ..VpnPolicy::default()
+        let grant = VpnGrant {
+            policy: VpnPolicy {
+                reach: rules(reach),
+                ..VpnPolicy::default()
+            },
+            addresses: None,
+            global: Default::default(),
         };
-        (origin, policy)
+        (origin, grant)
     }
 
     /// 0013 §6: a client with a `reach` rule for the offerer reaches the offer through the
@@ -989,9 +1002,9 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_hub_flow_with_a_reach_rule_reaches_the_owner_and_names_its_consumer() {
         let (offers, fake, _a) = offering(&[], 4);
-        let (origin, policy) = consumer("bob", &["lab -> 10.8.0.0/16:22/tcp"]);
+        let (origin, grant) = consumer("bob", &["lab -> 10.8.0.0/16:22/tcp"]);
         let mut flow = offers
-            .open_hub(&policy, &origin, sock("10.8.1.5:22"), Proto::Tcp)
+            .open_hub(&grant, &origin, sock("10.8.1.5:22"), Proto::Tcp)
             .await
             .unwrap();
         assert_eq!(
@@ -1030,10 +1043,10 @@ pub(crate) mod tests {
                 Proto::Tcp,
             ),
         ] {
-            let (origin, mut policy) = consumer("bob", &reach);
-            policy.deny = rules(&deny);
+            let (origin, mut grant) = consumer("bob", &reach);
+            grant.policy.deny = rules(&deny);
             let e = offers
-                .open_hub(&policy, &origin, flow_dst, proto)
+                .open_hub(&grant, &origin, flow_dst, proto)
                 .await
                 .err();
             assert!(matches!(e, Some(FlowError::Denied(_))), "{reach:?} {e:?}");
@@ -1045,9 +1058,9 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_hub_flow_to_the_consumers_own_offer_is_refused() {
         let (offers, fake, _a) = offering(&[], 4);
-        let (origin, policy) = consumer("lab", &["lab -> 10.8.0.0/16"]);
+        let (origin, grant) = consumer("lab", &["lab -> 10.8.0.0/16"]);
         let e = offers
-            .open_hub(&policy, &origin, sock("10.8.1.5:22"), Proto::Tcp)
+            .open_hub(&grant, &origin, sock("10.8.1.5:22"), Proto::Tcp)
             .await
             .err();
         assert!(matches!(e, Some(FlowError::Denied(_))), "{e:?}");
@@ -1060,8 +1073,8 @@ pub(crate) mod tests {
     async fn a_hub_flow_fails_at_once_when_the_owner_is_away_and_leaves_other_flows_alone() {
         let (offers, fake, attached) = offering(&[], 4);
         offers.set_reserved(vec!["192.168.0.0/16".parse().unwrap()]);
-        let (origin, policy) = consumer("bob", &["* -> *"]);
-        let open = |dst: &'static str| offers.open_hub(&policy, &origin, sock(dst), Proto::Tcp);
+        let (origin, grant) = consumer("bob", &["* -> *"]);
+        let open = |dst: &'static str| offers.open_hub(&grant, &origin, sock(dst), Proto::Tcp);
         assert_eq!(open("8.8.8.8:53").await.err(), Some(FlowError::NotOffered));
         assert_eq!(
             open("192.168.1.1:22").await.err(),
@@ -1077,13 +1090,13 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn hub_flows_share_the_owners_flow_limit() {
         let (offers, _fake, _a) = offering(&["@local -> 10.8.0.0/16"], 1);
-        let (origin, policy) = consumer("bob", &["lab -> 10.8.0.0/16"]);
+        let (origin, grant) = consumer("bob", &["lab -> 10.8.0.0/16"]);
         let first = offers
-            .open_hub(&policy, &origin, sock("10.8.0.1:22"), Proto::Tcp)
+            .open_hub(&grant, &origin, sock("10.8.0.1:22"), Proto::Tcp)
             .await
             .unwrap();
         let e = offers
-            .open_hub(&policy, &origin, sock("10.8.0.2:22"), Proto::Tcp)
+            .open_hub(&grant, &origin, sock("10.8.0.2:22"), Proto::Tcp)
             .await
             .err();
         assert_eq!(e, Some(FlowError::Limit));

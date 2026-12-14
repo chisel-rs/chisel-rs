@@ -263,10 +263,19 @@ rather than hairpinned back.
 **The offerer sees** `Src` as B's pool address and `Via` as B's identity, never B's real network
 address (0007 §3); a client's source list (§10) matches on those.
 
+**Global lists** (crs-fu28). A hub flow passes §10's evaluation like any other flow, with one
+twist in whom a rule's `from` names. In B's own entry, `reach` and `deny` name the **offerer**:
+a `reach` rule says which owners B may reach, and a `deny` rule in it which owners' offers it may
+not. In the global policy file, `deny` and `allow` name the **consumer**, B, by identity or pool
+address, as they do for egress. So an operator's global deny holds through the hub exactly as it
+does for egress (deny wins, T-RVPN-10). A global allow list, when there is one, must also let B
+reach the destination, as §10 step 4 says for every grant. A global rule whose `from` names only
+the offerer does not apply to B's flow.
+
 **Reload** (crs-2hc2). As for egress flows (0007 §7), an identities reload applies to the hub
-flows already open: each is re-checked against the consumer's new `reach` and `deny` rules by the
-function that admitted it, and closed at both ends if it would now be refused. A hub flow is
-never re-checked against `allow`, since `allow` never admitted it.
+flows already open: each is re-checked against the consumer's new `reach` and `deny` rules and
+the new global lists, by the function that admitted it, and closed at both ends if it would now
+be refused. A hub flow is never re-checked against `allow`, since `allow` never admitted it.
 
 **Not in v1:** ICMP and the packet channel (`vpn-packets@D`). A reverse VPN carries TCP and UDP.
 Ping to an offered host is out, since the proxies cannot carry it anyway; it would be a reverse
