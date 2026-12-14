@@ -103,6 +103,12 @@
   --admin-freeze-file FILE
                  While FILE exists the node refuses every apply and rollback; reads go
                  on. Requires --admin.
+  --admin-listen [HOST:]PORT
+                 A listener of the node's own that serves the admin API and nothing
+                 else (no tunnels, passwords or plain HTTP), for when no server or
+                 direct path reaches the node. PORT alone binds loopback; name a host
+                 to expose it. The same keys, grants, limits and audit as --admin,
+                 which it implies.
 
   --require-pq   Offer only hybrid post-quantum key exchange: in SSH
                  mlkem768x25519-sha256, in TLS (--tls-key, --tls-cert, --tls-domain)

@@ -37,6 +37,10 @@
     chisel server --extended --extension-domain example.org \
       --identities identities.json --admin --admin-store fleet.d \
       --admin-freeze-file admin.freeze
+  Serve the admin API on a port of the node's own too, for an admin with no
+  other way in (a port alone is loopback; give HOST:PORT to expose it):
+    chisel server --extended --extension-domain example.org \
+      --identities identities.json --admin-listen 10.0.0.5:9443
   More: https://github.com/chisel-rs/chisel-rs/blob/main/docs/fleet.md
 
   Security: use --fingerprint on the client to be sure it is your server.

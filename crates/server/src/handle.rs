@@ -797,6 +797,8 @@ pub struct Server {
     mappings: Option<Arc<crate::mappings::Hub>>,
     /// The node admin API: `Some` with `admin`.
     admin: Option<Arc<crate::admin::Hub>>,
+    /// `admin_listen`, read at load: the host and port of the node's own admin listener.
+    admin_listen: Option<(String, String)>,
     /// The VPN address pool and resolvers: `Some` with `vpn`.
     vpn: Option<VpnAddressing>,
     /// What the offer proxies, as `@local`, may reach.
@@ -813,6 +815,8 @@ pub struct Server {
 
 struct Running {
     addr: SocketAddr,
+    /// The node's own admin listener's address (`admin_listen`).
+    admin_addr: Option<SocketAddr>,
     /// The offer proxies' addresses (0013 §5): SOCKS5, HTTP.
     offer_proxies: (Option<SocketAddr>, Option<SocketAddr>),
     /// [`Server::shutdown`]: the graceful stop.
@@ -898,6 +902,10 @@ impl Server {
         } else if config.identities.is_empty() {
             return Err(Error::Extension("admin requires identities".into()));
         }
+        let admin_listen = non_empty(&config.admin_listen)
+            .map(admin_listen_addr)
+            .transpose()
+            .map_err(|e| Error::Extension(format!("admin_listen: {e}")))?;
         let identities = load_identities(
             &config,
             &users,
@@ -947,6 +955,7 @@ impl Server {
             mappings,
             joins,
             admin,
+            admin_listen,
             vpn,
             offer_local: offer_local(&config.vpn_offer_local)?,
             offer_consumers: load_consumers(&config.vpn_offer_consumers, &config.vpn_offer_local)?,
@@ -1074,6 +1083,17 @@ impl Server {
         };
         let proto = if tls.is_some() { "https" } else { "http" };
         info!(self.log, "Listening on {proto}://{host}:{port}{extra}");
+        let own = match self.bind_admin_listener(proto).await {
+            Ok(own) => own,
+            Err(e) => {
+                stop_watchers();
+                if let Some(quic) = &quic {
+                    quic.close();
+                }
+                return Err(Error::Listen(e));
+            }
+        };
+        let admin_addr = own.as_ref().map(|(_, addr)| *addr);
         if let Some(vpn) = &self.vpn {
             info!(
                 self.log,
@@ -1129,7 +1149,7 @@ impl Server {
         }
         if let Some(admin) = &self.admin {
             let (socks, http) = offer_proxies;
-            let listen = [Some(addr), socks, http];
+            let listen = [Some(addr), admin_addr, socks, http];
             admin.serving(
                 listen.iter().flatten().map(ToString::to_string).collect(),
                 self.vpn
@@ -1179,6 +1199,8 @@ impl Server {
             ext: Some(self.ext_host.clone()),
             mappings: self.mappings.clone(),
             joins: self.joins.clone(),
+            // One throttle for every listener: a source's failures and its unauthenticated
+            // connections count the same wherever it connects.
             throttle: self.config.extended.then(|| {
                 crate::throttle::Throttle::new(
                     self.config.login_throttle,
@@ -1189,6 +1211,7 @@ impl Server {
             sessions: self.sessions.clone(),
             ..session::Options::from_env(&|k| std::env::var(k).ok())
         };
+        let own = own.map(|(listener, _)| (listener, options.admin_only()));
         let (stop, stopped) = oneshot::channel();
         let (kill, mut killed) = watch::channel(false);
         let key = self.key.clone();
@@ -1200,8 +1223,27 @@ impl Server {
             let shutdown = async {
                 let _ = stopped.await;
             };
+            let serving = async {
+                let (halt, halted) = watch::channel(false);
+                let shutdown = async {
+                    shutdown.await;
+                    let _ = halt.send(true);
+                };
+                let main = session::serve(listener, &key, options, shutdown);
+                match own {
+                    None => main.await,
+                    Some((listener, options)) => {
+                        let halted = async move {
+                            let mut halted = halted;
+                            let _ = halted.wait_for(|h| *h).await;
+                        };
+                        let own = session::serve(listener, &key, options, halted);
+                        tokio::try_join!(main, own).map(|_| ())
+                    }
+                }
+            };
             let result = tokio::select! {
-                result = session::serve(listener, &key, options, shutdown) => result,
+                result = serving => result,
                 _ = killed.wait_for(|k| *k) => Ok(()),
             };
             if let Some(quic) = &quic {
@@ -1221,11 +1263,35 @@ impl Server {
         });
         *self.lock() = Some(Running {
             addr,
+            admin_addr,
             offer_proxies,
             stop: Some(stop),
             kill,
         });
         Ok(())
+    }
+
+    /// Bind the node's own admin listener (`admin_listen`, 0015 §2), if set: the listener and
+    /// its address. A port alone was read as loopback; any other address is logged as
+    /// reachable from the network.
+    async fn bind_admin_listener(
+        &self,
+        proto: &str,
+    ) -> std::io::Result<Option<(tokio::net::TcpListener, SocketAddr)>> {
+        let Some((host, port)) = &self.admin_listen else {
+            return Ok(None);
+        };
+        let listener = bind(host, port).await?;
+        let addr = listener.local_addr()?;
+        let reach = match addr.ip().is_loopback() {
+            true => "loopback only",
+            false => "reachable from the network",
+        };
+        info!(
+            self.log,
+            "Admin listening on {proto}://{addr}: the admin API only, {reach}"
+        );
+        Ok(Some((listener, addr)))
     }
 
     /// Keep the registry's reserved prefixes (0013 §8) those the identities' `offer` rules name
@@ -1327,7 +1393,7 @@ impl Server {
 
     /// The address of the node's own admin listener (`admin_listen`), once started.
     pub fn admin_local_addr(&self) -> Option<SocketAddr> {
-        None
+        self.lock().as_ref().and_then(|r| r.admin_addr)
     }
 
     /// What the server is doing now (decision 0010 §4): idle until [`Server::start`], then
@@ -1574,10 +1640,48 @@ fn admin_settings(config: &Config) -> Vec<&'static str> {
         (!config.admin_limits.is_empty(), "admin_limits"),
         (!config.admin_store.is_empty(), "admin_store"),
         (!config.admin_freeze_file.is_empty(), "admin_freeze_file"),
+        (!config.admin_listen.is_empty(), "admin_listen"),
     ]
     .into_iter()
     .filter_map(|(set, name)| set.then_some(name))
     .collect()
+}
+
+/// `admin_listen` read strictly (0015 §2): a port alone, which binds loopback, or `HOST:PORT`
+/// with an IP literal (IPv6 in brackets) or a DNS name; the host and port to bind.
+fn admin_listen_addr(value: &str) -> Result<(String, String), String> {
+    let port = |p: &str| -> Result<String, String> {
+        let valid = !p.is_empty() && p.len() <= 5 && p.bytes().all(|b| b.is_ascii_digit());
+        match valid && p.parse::<u32>().is_ok_and(|n| n <= 65535) {
+            true => Ok(p.to_owned()),
+            false => Err(format!("{value:?} is not a port, or a host and port")),
+        }
+    };
+    if !value.contains(':') {
+        return Ok(("127.0.0.1".into(), port(value)?));
+    }
+    let bad = || format!("{value:?} is not a port, or a host and port");
+    if let Some(rest) = value.strip_prefix('[') {
+        let (host, p) = rest.split_once("]:").ok_or_else(bad)?;
+        host.parse::<std::net::Ipv6Addr>().map_err(|_| bad())?;
+        return Ok((format!("[{host}]"), port(p)?));
+    }
+    let (host, p) = value.split_once(':').ok_or_else(bad)?;
+    let name = |h: &str| {
+        h.len() <= 253
+            && h.split('.').all(|label| {
+                (1..=63).contains(&label.len())
+                    && label
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                    && !label.starts_with('-')
+                    && !label.ends_with('-')
+            })
+    };
+    if host.parse::<std::net::Ipv4Addr>().is_err() && !name(host) {
+        return Err(bad());
+    }
+    Ok((host.to_owned(), port(p)?))
 }
 
 /// A setting that is not empty (Go treats an empty flag or env value as unset).

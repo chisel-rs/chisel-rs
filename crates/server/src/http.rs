@@ -231,7 +231,7 @@ fn tls_for(addr: &str) -> Result<(TlsConnector, ServerName<'static>), String> {
 
 /// Answers a non-chisel request: the backend if configured, else `/health`, `/version`, 404.
 pub async fn serve_plain<S>(
-    mut stream: S,
+    stream: S,
     head: Head,
     backend: Option<&Backend>,
     peer: Option<IpAddr>,
@@ -244,14 +244,44 @@ where
     if let Some(backend) = backend {
         return proxy(stream, &head, backend, peer, request, log).await;
     }
-    let (code, status, body) = match head.path() {
+    let answer = match head.path() {
         "/health" => (200, "200 OK", "OK\n"),
         "/version" => (200, "200 OK", BUILD_VERSION),
-        _ => (404, "404 Not Found", "Not found"),
+        _ => NOT_FOUND,
     };
+    answer_plain(stream, &head, answer, request).await
+}
+
+/// The answer to a path the server does not serve.
+const NOT_FOUND: (u16, &str, &str) = (404, "404 Not Found", "Not found");
+
+/// Answers every plain request with 404: the node's own admin listener (0015 §2) serves no
+/// health check, version or decoy, so it tells a scanner nothing.
+pub async fn not_found<S>(
+    stream: S,
+    head: &Head,
+    request: Option<&RequestLog>,
+) -> Result<(), String>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    answer_plain(stream, head, NOT_FOUND, request).await
+}
+
+/// Writes a plain answer the server makes itself, `(code, status line, body)`, reads off the
+/// request's body and closes.
+async fn answer_plain<S>(
+    mut stream: S,
+    head: &Head,
+    (code, status, body): (u16, &str, &str),
+    request: Option<&RequestLog>,
+) -> Result<(), String>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     let resp = text_response(status, "", body);
     respond(&mut stream, resp.as_bytes(), (code, body.len()), request).await?;
-    discard_body(&mut stream, &head).await;
+    discard_body(&mut stream, head).await;
     stream.shutdown().await.map_err(|e| e.to_string())
 }
 

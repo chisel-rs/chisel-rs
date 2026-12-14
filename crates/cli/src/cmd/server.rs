@@ -246,6 +246,7 @@ impl ServerArgs {
             (self.admin_limits.is_some(), "--admin-limits"),
             (self.admin_store.is_some(), "--admin-store"),
             (self.admin_freeze_file.is_some(), "--admin-freeze-file"),
+            (self.admin_listen.is_some(), "--admin-listen"),
             (self.require_pq, "--require-pq"),
         ]);
         used.extend(self.quic_flags());
@@ -440,7 +441,10 @@ fn config(
     }
     config.vpn = args.vpn;
     config.require_pq = args.require_pq;
-    config.admin = args.admin || env("CHISEL_ADMIN").is_some_and(|v| is_on(&v));
+    // `--admin-listen` implies `--admin` (0015 §2).
+    config.admin =
+        args.admin || args.admin_listen.is_some() || env("CHISEL_ADMIN").is_some_and(|v| is_on(&v));
+    config.admin_listen = args.admin_listen.clone().unwrap_or_default();
     config.admin_name = args.admin_name.clone().unwrap_or_default();
     if let Some(days) = args.admin_max_grant {
         config.admin_max_grant = days;
