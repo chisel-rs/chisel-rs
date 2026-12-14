@@ -164,8 +164,7 @@ certificate, after it. As built:
   the identities file's, with their own consequence ("what the extensions do").
 - **The library escapes extension names in its start errors** (`{:?}`): an embedder may pass settings keys and
   enabled names unchecked, and they must not carry a control character into the log.
-- **Not built here:** an extension's own flags through the registry (0016 §8, `--vpn-l2-taps`); until then an
-  extension takes everything from its settings object. A follow-on bead.
+- **Not built here:** an extension's own flags through the registry (0016 §8, `--vpn-l2-taps`); built in A13.
 
 ## A10. The conformance lane: what step 9 settled (crs-heam)
 
@@ -215,3 +214,23 @@ certificate, after it. As built:
 - **On a dialer `close_session` means a reconnect**, paced by the client's backoff, which resets only after a
   session stayed up 5 s. To stay down, the extension declines its next offer, or the embedder calls
   `disable_extension` or closes the client.
+
+## A13. An extension's own flags (crs-ljgs)
+
+- **`Extension::flags() -> Vec<Flag>`**, defaulted to none, declares them: `Flag::text`, `Flag::switch` and
+  `Flag::list`, each `name` and `help` line, any of them `.secret()`. Additive, with a default: `API_LEVEL` stays.
+- **Namespaced: `--<capability>-<name>`** on both `chisel server` and `chisel client` (0017), so `taps` of `vpn-l2`
+  is `--vpn-l2-taps`. `run_with` checks the registry before anything else: a name that is not a short lowercase
+  identifier, or a full name that is a built-in flag of either command or another extension's (`a-b` + `c` and
+  `a` + `b-c`), refuses the binary. So none shadows another, and an undeclared one stays `unknown flag`.
+- **The value reaches `init`** in the settings object, under the flag's `name`, over the settings file's entry:
+  text as a string, a switch as `true`, a list as an array of strings. Nothing else is new for the extension.
+- **The checks are the CLI's**, as usage errors: an own flag needs `--extended` and its extension enabled
+  (`flag --x-y needs --extension x`); a value is at most 4096 bytes, a list at most 64 values, and no value holds a
+  control character. An error shows the value escaped and cut to 64 characters; a secret's is never shown.
+- **A secret on the command line is warned about**, since `ps` shows it to every user of the machine. It can be
+  set from `CHISEL_EXT_<CAPABILITY>_<NAME>` (dashes as underscores) instead, or in the settings file or the
+  config file; neither of those is warned about. The warning never holds the value.
+- **The config file can set them**, as any flag, under the command's section.
+- **Help:** `server` and `client` help list the registered flags, with their extension, after the built-in ones.
+- **Without the `ext` feature** nothing can be registered, so there are no own flags (A9 unchanged).

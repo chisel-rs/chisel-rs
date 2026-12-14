@@ -175,7 +175,7 @@ func TestExtApiSettingsReachTheExtension(t *testing.T) {
 	srv.WaitLog(t, "extension example not agreed for a session without a key: closed for maintenance", 5*time.Second)
 }
 
-// An extension's own flag reaches it as its settings do (amendment A12): `--example-decline`
+// An extension's own flag reaches it as its settings do (amendment A13): `--example-decline`
 // sets the example's `decline`, over the settings file's, and the server logs its reason.
 func TestExtApiOwnFlagReachesTheExtension(t *testing.T) {
 	harness.RequireCombo(t, "rust", "rust")
