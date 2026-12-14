@@ -451,6 +451,77 @@ mod tests {
         );
     }
 
+    /// Whether `session` may open a channel of type `typ` with `data`.
+    async fn opens(session: &Session, typ: &str, data: &[u8]) -> bool {
+        session.channel_open_custom(typ, data).await.is_ok()
+    }
+
+    /// crs-rdqf.9.5 (0015 §2): a session on the node's own admin listener agrees `admin` and
+    /// opens `admin@D`, and nothing else: no tunnel, no SOCKS session, no VPN channel, where the
+    /// same key on the main listener gets the tunnel and the SOCKS session.
+    #[tokio::test]
+    async fn a_session_on_the_admin_listener_opens_admin_and_no_tunnel_socks_or_vpn() {
+        let domain = "jlcodesource.github.io";
+        let key = chisel_test_keys::ed25519();
+        let ops = serde_json::json!({"ops": {
+            "keys": [key.public_key().to_openssh().unwrap()],
+            "remotes": ["*"],
+            "admin": {"role": "reader"},
+        }});
+        let ids = chisel_test_keys::TempFile::new("identities.json", &ops.to_string());
+        let mut config = chisel_server::Config::default();
+        config.key_seed = "admin-listen-channels".into();
+        config.extended = true;
+        config.extension_domain = domain.into();
+        config.identities = ids.path().to_owned();
+        config.admin = true;
+        config.socks5 = true;
+        config.admin_listen = "127.0.0.1:0".into();
+        let server = chisel_server::Server::new(config).unwrap();
+        server.start("127.0.0.1", "0").await.unwrap();
+        let target = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = target.local_addr().unwrap().to_string();
+        let admin = FleetAdmin::new(key, domain).unwrap();
+        let log = admin.log.clone();
+        let identity = Reloaded::fixed("admin key", admin.identity.clone(), log.clone());
+        let offers = Offers::new(domain);
+        let pin = server.fingerprint();
+        let vpn = chisel_core::vpn::wire_name(chisel_core::vpn::PACKETS, domain);
+        let admin_channel = format!("{}@{domain}", admin::CHANNEL);
+        let main = server.local_addr().unwrap();
+        let own = server.admin_local_addr().unwrap();
+        for (addr, admin_only) in [(main, false), (own, true)] {
+            let url = parse_server_url(&format!("http://{addr}")).unwrap();
+            let opts = Options {
+                log: &log,
+                identity: Some(&identity),
+                fingerprint: pin,
+                extensions: Some(&offers.target),
+                ..Options::default()
+            };
+            let Ok(session) =
+                connect::bare_session(&url, opts, connect::dial_tcp(&url, opts)).await
+            else {
+                panic!("signs in at {addr}");
+            };
+            let offer = Offer::of(&offers.target.capabilities);
+            let agreed = connect::send_config(&session, &[], Some((&offers.target, &offer)), &log)
+                .await
+                .unwrap();
+            assert!(agreed.version(admin::CAPABILITY.name).is_some(), "{addr}");
+            let tunnel = opens(&session, "chisel", target.as_bytes()).await;
+            let socks = opens(&session, "chisel", b"socks").await;
+            let packets = opens(&session, &vpn, &[]).await;
+            let admin = opens(&session, &admin_channel, &[]).await;
+            let got = (tunnel, socks, packets, admin);
+            match admin_only {
+                false => assert_eq!(got, (true, true, false, true), "main listener"),
+                true => assert_eq!(got, (false, false, false, true), "admin listener"),
+            }
+        }
+        server.close();
+    }
+
     #[tokio::test]
     async fn an_answer_over_the_cap_is_refused_at_its_length_header() {
         let (mut node, mut admin) = tokio::io::duplex(64);
