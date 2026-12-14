@@ -10,6 +10,7 @@ mod admin;
 mod audit;
 mod discovery_hub;
 mod env;
+mod fleet_join;
 #[cfg(feature = "ext")]
 mod ext;
 mod handle;
