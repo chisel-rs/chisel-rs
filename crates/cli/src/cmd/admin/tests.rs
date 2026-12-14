@@ -866,20 +866,34 @@ async fn a_watch_ends_when_its_peer_goes_away() {
     }
     drop((lines, write));
     // Its slot comes back: the one operation the bounds allow can run again.
+    let describe = r#"{"cmd":"fleet.describe","node":"a"}"#;
+    let reply = until_not_busy(&s.ops, &bounds, describe, "the watch still holds its slot").await;
+    assert_eq!(reply["status"], "ok", "{reply}");
+}
+
+/// The first answer to `line` on a fresh connection once it is not `busy`, asking again every
+/// 50 ms for 5 seconds at most; past that, `what` is what went wrong.
+async fn until_not_busy(ops: &Arc<Ops>, bounds: &Arc<Bounds>, line: &str, what: &str) -> Value {
     let started = std::time::Instant::now();
     loop {
-        let (mut lines, mut write) = connect(&s.ops, &bounds);
-        send(&mut write, r#"{"cmd":"fleet.describe","node":"a"}"#).await;
-        let reply = next(&mut lines).await.unwrap();
-        if reply["status"] == "ok" {
-            break;
+        let (mut lines, mut write) = connect(ops, bounds);
+        send(&mut write, line).await;
+        let first = next(&mut lines).await.unwrap();
+        if first["error"]["code"] != "busy" {
+            return first;
         }
-        assert_eq!(reply["error"]["code"], "busy", "{reply}");
-        assert!(
-            started.elapsed() < Duration::from_secs(5),
-            "the watch still holds its slot"
-        );
+        assert!(started.elapsed() < Duration::from_secs(5), "{what}");
         tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// Waits for `check` to hold, asking again every 20 ms for 5 seconds at most; past that, `what`
+/// is what went wrong.
+async fn eventually(what: &str, mut check: impl FnMut() -> bool) {
+    let started = std::time::Instant::now();
+    while !check() {
+        assert!(started.elapsed() < Duration::from_secs(5), "{what}");
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
 
@@ -907,21 +921,12 @@ async fn a_push_runs_to_its_end_and_records_every_node_after_its_client_goes_awa
     hold_c.add_permits(1);
 
     let drift = s.ops.fleet().drift_file().unwrap();
-    let started = std::time::Instant::now();
     for name in NAMES {
         let applied = s.fake.nodes.lock().unwrap()[name].applied.clone();
         assert!(applied.is_some(), "{name} applied");
-        loop {
-            let recorded = drift.get(name).unwrap().and_then(|p| p.bundle);
-            if recorded.map(|d| d.to_string()) == applied {
-                break;
-            }
-            assert!(
-                started.elapsed() < Duration::from_secs(5),
-                "{name} has the push in force and it was never recorded"
-            );
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+        let recorded = || drift.get(name).unwrap().and_then(|p| p.bundle);
+        let what = format!("{name} has the push in force and it was never recorded");
+        eventually(&what, || recorded().map(|d| d.to_string()) == applied).await;
     }
     // And the push lock is free again: the next push runs.
     let (mut lines, mut write) = connect(&s.ops, &bounds);
@@ -1010,21 +1015,10 @@ async fn a_client_that_stops_reading_is_dropped_and_its_watch_ends() {
     let (_stalled, mut write) = connect_with(&s.ops, &bounds, 64);
     send(&mut write, r#"{"cmd":"fleet.watch","interval":"1h"}"#).await;
     tokio::time::sleep(Duration::from_millis(100)).await;
-    let started = std::time::Instant::now();
-    loop {
-        let (mut lines, mut write) = connect(&s.ops, &bounds);
-        send(&mut write, r#"{"cmd":"fleet.watch","interval":"1h"}"#).await;
-        let first = next(&mut lines).await.unwrap();
-        if first["event"]["event"] == "node" {
-            break;
-        }
-        assert_eq!(first["error"]["code"], "busy", "{first}");
-        assert!(
-            started.elapsed() < Duration::from_secs(5),
-            "the stalled client still holds the watch"
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    let watch = r#"{"cmd":"fleet.watch","interval":"1h"}"#;
+    let what = "the stalled client still holds the watch";
+    let first = until_not_busy(&s.ops, &bounds, watch, what).await;
+    assert_eq!(first["event"]["event"], "node", "{first}");
 }
 
 #[tokio::test]
