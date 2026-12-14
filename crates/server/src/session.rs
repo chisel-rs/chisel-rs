@@ -3146,6 +3146,30 @@ pub(crate) mod tests {
         }
     }
 
+    /// Ask for the session's QUIC endpoint by `request` and attach to it on localhost; the
+    /// connection is ready for streams once this returns.
+    pub(crate) async fn attach_quic<H: client::Handler>(
+        handle: &client::Handle<H>,
+        request: &str,
+    ) -> chisel_tunnel::quic::Connection {
+        let endpoint = match handle.global_request(request, b"").await.unwrap() {
+            GlobalRequestReply::Success(p) => chisel_core::quic::Endpoint::decode(&p).unwrap(),
+            other => panic!("{other:?}"),
+        };
+        let port: u16 = endpoint.addr.trim_start_matches(':').parse().unwrap();
+        let conn = chisel_tunnel::quic::connect(
+            ([127, 0, 0, 1], port).into(),
+            &endpoint.cert_sha256,
+            &endpoint.token_bytes().unwrap(),
+            false,
+        )
+        .await
+        .unwrap();
+        // The server takes the attach in after the client has its answer.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        conn
+    }
+
     /// A client that asks for the endpoint but never says it serves streams, as one from
     /// before reverse remotes went over QUIC does, is opened SSH channels: it would never
     /// accept a QUIC stream, and the tunnel would wait for ever.
@@ -3183,25 +3207,7 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert!(matches!(reply, GlobalRequestReply::Success(_)), "{reply:?}");
-        let endpoint = match handle
-            .global_request("quic-endpoint@chisel.test", b"")
-            .await
-            .unwrap()
-        {
-            GlobalRequestReply::Success(p) => chisel_core::quic::Endpoint::decode(&p).unwrap(),
-            other => panic!("{other:?}"),
-        };
-        let port: u16 = endpoint.addr.trim_start_matches(':').parse().unwrap();
-        let _conn = chisel_tunnel::quic::connect(
-            ([127, 0, 0, 1], port).into(),
-            &endpoint.cert_sha256,
-            &endpoint.token_bytes().unwrap(),
-            false,
-        )
-        .await
-        .unwrap();
-        // The server takes the attach in after the client has its answer.
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        let _conn = attach_quic(&handle, "quic-endpoint@chisel.test").await;
         let _local = TcpStream::connect(("127.0.0.1", local)).await.unwrap();
         let dest = tokio::time::timeout(Duration::from_secs(5), opened.recv())
             .await
@@ -4831,25 +4837,7 @@ pub(crate) mod tests {
             let leaf = rig.leaf_until(DNS, seconds_from_now(3600));
             let (clock, step) = stepped();
             let (handle, _stop) = quic_session(&rig, quic_options(&rig, &ids, clock), &leaf).await;
-            let endpoint = match handle
-                .global_request(&quic_endpoint_request(), b"")
-                .await
-                .unwrap()
-            {
-                GlobalRequestReply::Success(p) => chisel_core::quic::Endpoint::decode(&p).unwrap(),
-                other => panic!("{other:?}"),
-            };
-            let port: u16 = endpoint.addr.trim_start_matches(':').parse().unwrap();
-            let conn = chisel_tunnel::quic::connect(
-                ([127, 0, 0, 1], port).into(),
-                &endpoint.cert_sha256,
-                &endpoint.token_bytes().unwrap(),
-                false,
-            )
-            .await
-            .unwrap();
-            // The server takes the attach in after the client has its answer.
-            tokio::time::sleep(Duration::from_millis(500)).await;
+            let conn = attach_quic(&handle, &quic_endpoint_request()).await;
             let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let dest = target.local_addr().unwrap().to_string();
             assert!(
