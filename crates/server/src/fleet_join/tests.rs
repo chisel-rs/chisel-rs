@@ -65,6 +65,10 @@ fn settings(dir: &Dir, accept: bool) -> AcceptSettings {
         credentials: Credentials::default(),
         confirm: false,
         domain: DOMAIN.into(),
+        ca: String::new(),
+        host_cert: String::new(),
+        krl: String::new(),
+        host_key: String::new(),
         log: crate::log::stderr(),
     }
 }
@@ -274,6 +278,11 @@ struct Node {
 }
 
 fn node(tag: &str, anchor: &TestKey, limits: &Value) -> Node {
+    node_with(tag, anchor, limits, None)
+}
+
+/// [`node`], with the node's own `--fleet-krl` at `krl` in its directory, if given.
+fn node_with(tag: &str, anchor: &TestKey, limits: &Value, krl: Option<&str>) -> Node {
     let dir = Dir::new(&format!("node-{tag}"));
     let identities = File::new(
         &format!("fleet-join-{tag}"),
@@ -286,6 +295,7 @@ fn node(tag: &str, anchor: &TestKey, limits: &Value) -> Node {
         file: format!("{store}/{JOINED_FILE}"),
         fleet: Some("home".into()),
         trust: Some(dir.path("anchor.pub")),
+        krl: krl.map(|name| dir.path(name)),
     };
     let ids = Arc::new(
         Identities::load_joined(
@@ -329,6 +339,9 @@ impl Node {
             audit: self.dir.path("admin-audit.jsonl"),
             identities: self.identities.path().to_owned(),
             host_key: phone().line.clone(),
+            cert: String::new(),
+            url: String::new(),
+            domain: String::new(),
         }
     }
 
@@ -542,6 +555,7 @@ async fn the_joined_grant_goes_with_the_nodes_consent() {
         file: node.joined_file(),
         fleet: None,
         trust: None,
+        krl: None,
     };
     let ids = Identities::load_joined(
         node.identities.path(),
@@ -705,3 +719,5 @@ async fn a_grant_the_limits_have_ended_reads_a_fresh_token() {
     assert!(dialled, "the ended grant does not hold the token back");
     assert_eq!(renewed.unwrap().token, fresh.id());
 }
+
+mod cert;

@@ -203,6 +203,15 @@ pub struct ServerArgs {
     /// line; requires --fleet-join.
     #[arg(long)]
     pub fleet_join_token: Option<String>,
+    /// Enrol at start by this node's host certificate from the fleet CA (principal
+    /// `<fleet>/<node>`) instead of a token; requires --fleet-join and --fleet-join-url
+    /// ($CHISEL_FLEET_JOIN_CERT).
+    #[arg(long)]
+    pub fleet_join_cert: Option<String>,
+    /// The accepting node a certificate enrolment dials; requires --fleet-join-cert
+    /// ($CHISEL_FLEET_JOIN_URL).
+    #[arg(long)]
+    pub fleet_join_url: Option<String>,
     /// The token store of the node that takes enrolments (`chisel admin token`); requires
     /// --extension-domain.
     #[arg(long)]
@@ -222,6 +231,19 @@ pub struct ServerArgs {
     /// Hold each joined node until `chisel admin token accept`; requires --fleet-tokens.
     #[arg(long)]
     pub fleet_join_confirm: bool,
+    /// The fleet CA public key that node certificates must be signed by, for `cert`
+    /// enrolments; never the bundle-signing key; requires --fleet-tokens.
+    #[arg(long)]
+    pub fleet_join_ca: Option<String>,
+    /// This node's own host certificate from the fleet CA (principal `<fleet>`), sent to
+    /// enrolling nodes; requires --fleet-join-ca.
+    #[arg(long)]
+    pub fleet_join_host_cert: Option<String>,
+    /// An OpenSSH KRL of revoked certificates, read at every check: node certificates where
+    /// enrolments are taken, admin login certificates on a joined node; unreadable refuses
+    /// every certificate; requires --fleet-tokens or --fleet-join.
+    #[arg(long)]
+    pub fleet_krl: Option<String>,
     /// Serve a QUIC data path on the UDP port with the TCP port's number; requires --extended
     /// and --extension-domain.
     #[arg(long)]
@@ -290,6 +312,8 @@ impl ServerArgs {
             (self.fleet_join.is_some(), "--fleet-join"),
             (self.fleet_trust.is_some(), "--fleet-trust"),
             (self.fleet_join_token.is_some(), "--fleet-join-token"),
+            (self.fleet_join_cert.is_some(), "--fleet-join-cert"),
+            (self.fleet_join_url.is_some(), "--fleet-join-url"),
             (self.fleet_tokens.is_some(), "--fleet-tokens"),
             (self.fleet_accept_auto_join, "--fleet-accept-auto-join"),
             (self.fleet_max_nodes.is_some(), "--fleet-max-nodes"),
@@ -299,6 +323,12 @@ impl ServerArgs {
                 "--fleet-join-credentials",
             ),
             (self.fleet_join_confirm, "--fleet-join-confirm"),
+            (self.fleet_join_ca.is_some(), "--fleet-join-ca"),
+            (
+                self.fleet_join_host_cert.is_some(),
+                "--fleet-join-host-cert",
+            ),
+            (self.fleet_krl.is_some(), "--fleet-krl"),
             (self.require_pq, "--require-pq"),
         ]);
         used.extend(self.quic_flags());
@@ -510,6 +540,8 @@ fn config(
     config.admin_freeze_file = args.admin_freeze_file.clone().unwrap_or_default();
     config.fleet_join = or_env(&args.fleet_join, "CHISEL_FLEET_JOIN");
     config.fleet_trust = or_env(&args.fleet_trust, "CHISEL_FLEET_TRUST");
+    config.fleet_join_cert = or_env(&args.fleet_join_cert, "CHISEL_FLEET_JOIN_CERT");
+    config.fleet_join_url = or_env(&args.fleet_join_url, "CHISEL_FLEET_JOIN_URL");
     // Consenting to join a fleet is consenting to its admin API (§14.1).
     config.admin |= !config.fleet_join.is_empty();
     config.fleet_tokens = args.fleet_tokens.clone().unwrap_or_default();
@@ -518,6 +550,9 @@ fn config(
     config.fleet_join_from = args.fleet_join_from.clone();
     config.fleet_join_credentials = args.fleet_join_credentials.clone();
     config.fleet_join_confirm = args.fleet_join_confirm;
+    config.fleet_join_ca = args.fleet_join_ca.clone().unwrap_or_default();
+    config.fleet_join_host_cert = args.fleet_join_host_cert.clone().unwrap_or_default();
+    config.fleet_krl = args.fleet_krl.clone().unwrap_or_default();
     config.quic = args.quic;
     config.quic_advertise = args.quic_advertise.clone().unwrap_or_default();
     config.vpn_pool = args.vpn_pool.clone();
@@ -569,8 +604,10 @@ pub fn run(args: ServerArgs) -> Result<(), String> {
         let _tun = tun_device(args.vpn_tun_fd, &mut config)?;
         // Held while the server runs: the helper removes its routes and rules when it goes.
         let mut l3 = l3_helper(args.vpn_helper.as_deref(), &mut config)?;
-        if let Some(path) = args.fleet_join_token.as_deref() {
-            enrol(&config, path).await?;
+        match join_credential(&args, &config)? {
+            Some(JoinCredential::Token(path)) => enrol(&config, &path).await?,
+            Some(JoinCredential::Certificate) => enrol_by_certificate(&config).await?,
+            None => {}
         }
         let server = Server::new(config).map_err(|e| e.to_string())?;
         if let Some(l3) = l3.as_mut() {
@@ -640,29 +677,18 @@ async fn enrol(config: &Config, path: &str) -> Result<(), String> {
     let join = chisel_rs::server::NodeJoin::from_config(config)
         .map_err(|e| e.to_string())?
         .ok_or("flag --fleet-join-token requires --fleet-join")?;
-    let not_joined = |e: &str| {
-        chisel_core::log::print_stamped(&format!(
-            "Not joined to fleet {}: {e}; starting without the joined grant",
-            join.fleet
-        ));
-    };
     let text = match read_join_token(path) {
         Ok(text) => text,
         Err(e) => {
-            not_joined(&e);
+            chisel_core::log::print_stamped(&not_joined(&join.fleet, &e));
             return Ok(());
         }
     };
     let joined = join
         .enrol(&text, |dial| async move {
-            let mut client = chisel_rs::client::Config::default();
-            client.server = dial.url.clone();
+            let mut client = join_client(config, &dial);
             client.fingerprint = dial.fingerprint.clone();
             client.auth = format!("{}:{}", chisel_core::join::JOIN_USER, dial.secret());
-            client.extended = true;
-            client.extension_domain = dial.domain.clone();
-            client.tls.ca = config.tls.ca.clone();
-            client.require_pq = config.require_pq;
             chisel_rs::client::Client::new(client)
                 .map_err(|e| e.to_string())?
                 .join_fleet(&dial.payload)
@@ -670,17 +696,97 @@ async fn enrol(config: &Config, path: &str) -> Result<(), String> {
                 .map_err(|e| e.to_string())
         })
         .await;
-    match joined {
-        Ok(joined) => chisel_core::log::print_stamped(&format!(
+    report(&join.fleet, joined);
+    Ok(())
+}
+
+/// How this node enrols at start (decision 0015 §14.3): by the token file of
+/// `--fleet-join-token` or by the certificate of `--fleet-join-cert`.
+#[derive(Debug, PartialEq)]
+enum JoinCredential {
+    Token(String),
+    Certificate,
+}
+
+/// The one enrolment credential given, if any: a token and a certificate together are refused,
+/// so a node never falls back from one to the other.
+fn join_credential(args: &ServerArgs, config: &Config) -> Result<Option<JoinCredential>, String> {
+    match (
+        args.fleet_join_token.as_deref(),
+        config.fleet_join_cert.is_empty(),
+    ) {
+        (Some(_), false) => Err(
+            "enrol by one credential: give --fleet-join-token or --fleet-join-cert, not both"
+                .into(),
+        ),
+        (Some(path), true) => Ok(Some(JoinCredential::Token(path.to_owned()))),
+        (None, false) => Ok(Some(JoinCredential::Certificate)),
+        (None, true) => Ok(None),
+    }
+}
+
+/// `--fleet-join-cert`: enrols this node by its host certificate from the fleet CA before the
+/// server starts (decision 0015 §14.3, credential 2), signing in with its own host key. As
+/// [`enrol`], a refused enrolment is logged (and audited by
+/// [`chisel_rs::server::NodeJoin::enrol_by_certificate`]) and the node starts without the grant.
+async fn enrol_by_certificate(config: &Config) -> Result<(), String> {
+    let join = chisel_rs::server::NodeJoin::from_config(config)
+        .map_err(|e| e.to_string())?
+        .ok_or("flag --fleet-join-cert requires --fleet-join")?;
+    // The key `Server::new` loads: the certificate is for it.
+    let key = chisel_core::keys::server_key(
+        Some(config.key_file.as_str()).filter(|k| !k.is_empty()),
+        Some(config.key_seed.as_str()).filter(|k| !k.is_empty()),
+        &|_| None,
+    )
+    .map_err(|e| format!("server: {e}"))?
+    .ssh_key()
+    .clone();
+    let joined = join
+        .enrol_by_certificate(|dial| async move {
+            let certificate = dial
+                .certificate
+                .as_deref()
+                .ok_or("no certificate to send")?;
+            chisel_rs::client::Client::new(join_client(config, &dial))
+                .map_err(|e| e.to_string())?
+                .join_fleet_certified(&dial.payload, key, certificate)
+                .await
+                .map_err(|e| e.to_string())
+        })
+        .await;
+    report(&join.fleet, joined);
+    Ok(())
+}
+
+/// The client an enrolment dials `dial` with, under this server's TLS and PQ settings.
+fn join_client(config: &Config, dial: &chisel_rs::server::Dial) -> chisel_rs::client::Config {
+    let mut client = chisel_rs::client::Config::default();
+    client.server = dial.url.clone();
+    client.extended = true;
+    client.extension_domain = dial.domain.clone();
+    client.tls.ca = config.tls.ca.clone();
+    client.require_pq = config.require_pq;
+    client
+}
+
+/// Logs an enrolment's outcome: the grant this node starts with, or why it starts without one.
+fn report(fleet: &str, joined: Result<chisel_core::fleet::enrol::Joined, String>) {
+    chisel_core::log::print_stamped(&match joined {
+        Ok(joined) => format!(
             "Joined fleet {} as {} ({}, until {})",
             joined.fleet,
             joined.node,
             joined.role.as_str(),
             joined.not_after
-        )),
-        Err(e) => not_joined(&e),
-    }
-    Ok(())
+        ),
+        Err(e) => not_joined(fleet, &e),
+    });
+}
+
+/// The log line of an enrolment that did not happen.
+fn not_joined(fleet: &str, why: &str) -> String {
+    format!("Not joined to fleet {fleet}: {why}; starting without the joined grant")
 }
 
 /// The L3 device's name when the server opens it through the TUN helper (`--vpn-helper`).
@@ -1473,6 +1579,123 @@ mod tests {
         let audit = std::fs::read_to_string(at("identities.json.admin-audit.jsonl")).unwrap();
         assert!(audit.contains("\"refused\""), "{audit}");
         assert!(audit.contains("expired"), "{audit}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Decision 0015 §14.3, credential 2: the certificate flags are extension flags passed to
+    /// the config; `$CHISEL_FLEET_JOIN_CERT` and `$CHISEL_FLEET_JOIN_URL` are read.
+    #[test]
+    fn fleet_certificate_flags_are_extension_flags_passed_to_the_config() {
+        let args = ServerArgs {
+            fleet_join: Some("home".into()),
+            fleet_trust: Some("ca.pub".into()),
+            fleet_join_cert: Some("node-cert.pub".into()),
+            fleet_join_url: Some("https://hub.example.org".into()),
+            fleet_tokens: Some("tokens.json".into()),
+            fleet_join_ca: Some("fleet-ca.pub".into()),
+            fleet_join_host_cert: Some("host-cert.pub".into()),
+            fleet_krl: Some("fleet.krl".into()),
+            ..ServerArgs::default()
+        };
+        let flags = args.extension_flags();
+        for flag in [
+            "--fleet-join-cert",
+            "--fleet-join-url",
+            "--fleet-join-ca",
+            "--fleet-join-host-cert",
+            "--fleet-krl",
+        ] {
+            assert!(flags.contains(&flag), "{flag}: {flags:?}");
+        }
+        let config = config_of(&args);
+        assert_eq!(config.fleet_join_cert, "node-cert.pub");
+        assert_eq!(config.fleet_join_url, "https://hub.example.org");
+        assert_eq!(config.fleet_join_ca, "fleet-ca.pub");
+        assert_eq!(config.fleet_join_host_cert, "host-cert.pub");
+        assert_eq!(config.fleet_krl, "fleet.krl");
+        let env = super::config(
+            &ServerArgs::default(),
+            std::time::Duration::ZERO,
+            &|k| match k {
+                "CHISEL_FLEET_JOIN_CERT" => Some("node-cert.pub".to_owned()),
+                "CHISEL_FLEET_JOIN_URL" => Some("https://hub.example.org".to_owned()),
+                _ => None,
+            },
+        );
+        assert_eq!(env.fleet_join_cert, "node-cert.pub");
+        assert_eq!(env.fleet_join_url, "https://hub.example.org");
+    }
+
+    /// A node enrols by one credential: a token and a certificate together are refused, as is
+    /// neither when one is needed.
+    #[test]
+    fn a_node_enrols_by_one_credential() {
+        let both = ServerArgs {
+            fleet_join_token: Some("token.txt".into()),
+            fleet_join_cert: Some("node-cert.pub".into()),
+            ..ServerArgs::default()
+        };
+        let err = super::join_credential(&both, &config_of(&both)).unwrap_err();
+        assert!(err.contains("one"), "{err}");
+        let cert = ServerArgs {
+            fleet_join_cert: Some("node-cert.pub".into()),
+            ..ServerArgs::default()
+        };
+        assert_eq!(
+            super::join_credential(&cert, &config_of(&cert)),
+            Ok(Some(super::JoinCredential::Certificate))
+        );
+        let token = ServerArgs {
+            fleet_join_token: Some("token.txt".into()),
+            ..ServerArgs::default()
+        };
+        assert_eq!(
+            super::join_credential(&token, &config_of(&token)),
+            Ok(Some(super::JoinCredential::Token("token.txt".into())))
+        );
+        let none = ServerArgs::default();
+        assert_eq!(super::join_credential(&none, &config_of(&none)), Ok(None));
+    }
+
+    /// Decision 0015 §14.3, credential 2: a refused certificate enrolment (a certificate from
+    /// another CA than the anchor) is logged and audited, and the node starts without the
+    /// grant rather than not at all.
+    #[tokio::test]
+    async fn a_refused_certificate_enrolment_does_not_stop_the_start() {
+        let dir =
+            std::env::temp_dir().join(format!("chisel-enrol-cert-start-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let at = |name: &str| dir.join(name).to_str().unwrap().to_owned();
+        let (ca, stranger) = (chisel_test_keys::ed25519(), chisel_test_keys::ed25519());
+        let ca_line = ca.public_key().to_openssh().unwrap();
+        std::fs::write(at("anchor.pub"), format!("cert-authority {ca_line}")).unwrap();
+        std::fs::write(at("identities.json"), "{}").unwrap();
+        let host = chisel_core::keys::PrivateKey::from_seed(b"enrol-cert-start").host_key();
+        let cert = chisel_test_keys::host_certificate(
+            &stranger,
+            host.ssh_key().public_key(),
+            "home/edge-1",
+        );
+        std::fs::write(at("edge-1-cert.pub"), cert).unwrap();
+        let mut config = Config::default();
+        config.key_seed = "enrol-cert-start".into();
+        config.extended = true;
+        config.extension_domain = "example.org".into();
+        config.identities = at("identities.json");
+        config.admin = true;
+        config.admin_store = at("fleet.d");
+        config.fleet_join = "home".into();
+        config.fleet_trust = at("anchor.pub");
+        config.fleet_join_cert = at("edge-1-cert.pub");
+        config.fleet_join_url = "http://127.0.0.1:9".into();
+        super::enrol_by_certificate(&config)
+            .await
+            .expect("the start goes on");
+        let audit = std::fs::read_to_string(at("identities.json.admin-audit.jsonl")).unwrap();
+        assert!(audit.contains("\"refused\""), "{audit}");
+        assert!(audit.contains("\"cert\""), "{audit}");
+        assert!(!std::path::Path::new(&at("fleet.d/joined.fleet.json")).exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

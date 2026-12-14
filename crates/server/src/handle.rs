@@ -168,8 +168,13 @@ pub struct Config {
     /// `joined.fleet.json` in the admin store; without this setting it is dropped.
     pub fleet_join: String,
     /// The trust anchor file: the fleet admin's public key, the only key a token may be signed
-    /// by. Needs `fleet_join`.
+    /// by, or `cert-authority <key>` for a fleet CA (§14.3, credential 2). Needs `fleet_join`.
     pub fleet_trust: String,
+    /// A certificate join: the node's host certificate from the fleet CA, principal
+    /// `<fleet>/<node>`. Needs `fleet_join` and `fleet_join_url`.
+    pub fleet_join_cert: String,
+    /// The accepting node a certificate join dials. Needs `fleet_join_cert`.
+    pub fleet_join_url: String,
     /// The accepting side's token store (`chisel admin token`); empty: no enrolment is taken.
     /// An extension setting with a wire name (`fleet-join@D`).
     pub fleet_tokens: String,
@@ -179,9 +184,17 @@ pub struct Config {
     pub fleet_max_nodes: usize,
     /// The source ranges enrolments may come from (CIDR); empty: any. Needs `fleet_tokens`.
     pub fleet_join_from: Vec<String>,
-    /// The credential types taken: `token` (the default) or `cert` (crs-rdqf.9.2). Needs
-    /// `fleet_tokens`.
+    /// The credential types taken: `token` (the default) or `cert`, which needs
+    /// `fleet_join_ca` and `fleet_join_host_cert`. Needs `fleet_tokens`.
     pub fleet_join_credentials: Vec<String>,
+    /// The fleet CA's public key file, read at every certificate join. Needs `fleet_tokens`.
+    pub fleet_join_ca: String,
+    /// This server's own host certificate from the fleet CA (principal `<fleet>` for each fleet
+    /// it serves), sent to a joining node so it can check this server. Needs `fleet_tokens`.
+    pub fleet_join_host_cert: String,
+    /// The fleet CA's key revocation list (OpenSSH's KRL), read at every certificate join; one
+    /// that cannot be read refuses every certificate join. Needs `fleet_tokens`.
+    pub fleet_krl: String,
     /// Hold each joined node as pending until `chisel admin token accept`. Needs
     /// `fleet_tokens`.
     pub fleet_join_confirm: bool,
@@ -258,11 +271,16 @@ impl std::fmt::Debug for Config {
             .field("admin_freeze_file", &self.admin_freeze_file)
             .field("fleet_join", &self.fleet_join)
             .field("fleet_trust", &self.fleet_trust)
+            .field("fleet_join_cert", &self.fleet_join_cert)
+            .field("fleet_join_url", &self.fleet_join_url)
             .field("fleet_tokens", &self.fleet_tokens)
             .field("fleet_accept_auto_join", &self.fleet_accept_auto_join)
             .field("fleet_max_nodes", &self.fleet_max_nodes)
             .field("fleet_join_from", &self.fleet_join_from)
             .field("fleet_join_credentials", &self.fleet_join_credentials)
+            .field("fleet_join_ca", &self.fleet_join_ca)
+            .field("fleet_join_host_cert", &self.fleet_join_host_cert)
+            .field("fleet_krl", &self.fleet_krl)
             .field("fleet_join_confirm", &self.fleet_join_confirm)
             .field("quic", &self.quic)
             .field("quic_advertise", &self.quic_advertise);
@@ -330,11 +348,16 @@ impl Default for Config {
             admin_listen: String::new(),
             fleet_join: String::new(),
             fleet_trust: String::new(),
+            fleet_join_cert: String::new(),
+            fleet_join_url: String::new(),
             fleet_tokens: String::new(),
             fleet_accept_auto_join: false,
             fleet_max_nodes: 0,
             fleet_join_from: Vec::new(),
             fleet_join_credentials: Vec::new(),
+            fleet_join_ca: String::new(),
+            fleet_join_host_cert: String::new(),
+            fleet_krl: String::new(),
             fleet_join_confirm: false,
             #[cfg(feature = "ext")]
             extensions: Vec::new(),
@@ -973,7 +996,7 @@ impl Server {
         let mappings = mappings_hub(&config, audit.clone());
         let joins = joins(&config, identities.as_ref(), &log)?;
         let admin = admin_hub(&config, &key, identities.as_ref(), &log)?;
-        let fleet_joins = fleet_accept(&config, &log)?;
+        let fleet_joins = fleet_accept(&config, &key, &log)?;
         let backend = non_empty(&config.backend)
             .map(http::Backend::parse)
             .transpose()
@@ -1649,11 +1672,7 @@ fn load_identities(
         ext,
         config.admin.then_some(crate::identities::AdminLoad {
             max_days: config.admin_max_grant,
-            joined: Some(crate::identities::JoinedSource {
-                file: format!("{}/{}", admin_store(config), JOINED_FILE),
-                fleet: non_empty(&config.fleet_join).map(str::to_owned),
-                trust: non_empty(&config.fleet_trust).map(str::to_owned),
-            }),
+            joined: Some(joined_source(config)),
         }),
     )
     .map(|i| Some(Arc::new(i)))
@@ -1705,12 +1724,25 @@ pub(crate) fn admin_store(config: &Config) -> String {
     }
 }
 
+/// Where a node finds its joined grant, and what it must match (decision 0015 §14.4).
+pub(crate) fn joined_source(config: &Config) -> crate::identities::JoinedSource {
+    crate::identities::JoinedSource {
+        file: format!("{}/{}", admin_store(config), JOINED_FILE),
+        fleet: non_empty(&config.fleet_join).map(str::to_owned),
+        trust: non_empty(&config.fleet_trust).map(str::to_owned),
+        krl: non_empty(&config.fleet_krl).map(str::to_owned),
+    }
+}
+
 /// The auto-join settings of `config` that are set, by field name (decision 0015 §14).
 fn fleet_settings(config: &Config) -> Vec<&'static str> {
     let mut set = vec![
         (!config.fleet_join.is_empty(), "fleet_join"),
         (!config.fleet_trust.is_empty(), "fleet_trust"),
+        (!config.fleet_join_cert.is_empty(), "fleet_join_cert"),
+        (!config.fleet_join_url.is_empty(), "fleet_join_url"),
         (!config.fleet_tokens.is_empty(), "fleet_tokens"),
+        (!config.fleet_krl.is_empty(), "fleet_krl"),
     ];
     set.extend(fleet_accept_settings(config));
     set.into_iter()
@@ -1719,7 +1751,7 @@ fn fleet_settings(config: &Config) -> Vec<&'static str> {
 }
 
 /// The accepting side's settings apart from `fleet_tokens`: each needs it.
-fn fleet_accept_settings(config: &Config) -> [(bool, &'static str); 5] {
+fn fleet_accept_settings(config: &Config) -> [(bool, &'static str); 7] {
     [
         (config.fleet_accept_auto_join, "fleet_accept_auto_join"),
         (config.fleet_max_nodes != 0, "fleet_max_nodes"),
@@ -1729,6 +1761,11 @@ fn fleet_accept_settings(config: &Config) -> [(bool, &'static str); 5] {
             "fleet_join_credentials",
         ),
         (config.fleet_join_confirm, "fleet_join_confirm"),
+        (!config.fleet_join_ca.is_empty(), "fleet_join_ca"),
+        (
+            !config.fleet_join_host_cert.is_empty(),
+            "fleet_join_host_cert",
+        ),
     ]
 }
 
@@ -1740,6 +1777,12 @@ pub(crate) fn check_fleet_settings(config: &Config) -> Result<(), String> {
     {
         return Err(format!("{name} requires fleet_tokens"));
     }
+    if !config.fleet_krl.is_empty()
+        && config.fleet_tokens.is_empty()
+        && config.fleet_join.is_empty()
+    {
+        return Err("fleet_krl requires fleet_tokens or fleet_join".into());
+    }
     if !config.fleet_join.is_empty() {
         if !config.admin {
             return Err("fleet_join requires admin".into());
@@ -1750,12 +1793,30 @@ pub(crate) fn check_fleet_settings(config: &Config) -> Result<(), String> {
     } else if !config.fleet_trust.is_empty() {
         return Err("fleet_trust requires fleet_join".into());
     }
+    match (
+        config.fleet_join_cert.is_empty(),
+        config.fleet_join_url.is_empty(),
+    ) {
+        (false, _) if config.fleet_join.is_empty() => {
+            return Err("fleet_join_cert requires fleet_join".into());
+        }
+        (false, true) => return Err("fleet_join_cert requires fleet_join_url".into()),
+        (true, false) => return Err("fleet_join_url requires fleet_join_cert".into()),
+        _ => {}
+    }
+    let certs = crate::fleet_join::Credentials::parse(&config.fleet_join_credentials)?.cert;
+    if certs && (config.fleet_join_ca.is_empty() || config.fleet_join_host_cert.is_empty()) {
+        return Err(
+            "fleet_join_credentials cert requires fleet_join_ca and fleet_join_host_cert".into(),
+        );
+    }
     Ok(())
 }
 
 /// The accepting side of auto-join, with `fleet_tokens`; its audit sits beside the store.
 fn fleet_accept(
     config: &Config,
+    key: &HostKey,
     log: &Logger,
 ) -> Result<Option<Arc<crate::fleet_join::Accept>>, Error> {
     let Some(tokens) = non_empty(&config.fleet_tokens) else {
@@ -1788,6 +1849,14 @@ fn fleet_accept(
         credentials,
         confirm: config.fleet_join_confirm,
         domain: config.extension_domain.clone(),
+        ca: config.fleet_join_ca.clone(),
+        host_cert: config.fleet_join_host_cert.clone(),
+        krl: config.fleet_krl.clone(),
+        host_key: key
+            .ssh_key()
+            .public_key()
+            .to_openssh()
+            .map_err(|e| Error::Key(e.to_string()))?,
         log: log.clone(),
     })
     .map(|accept| Some(Arc::new(accept)))
@@ -2347,6 +2416,118 @@ mod tests {
             ..admin
         };
         assert_eq!(refused(trust_only), "fleet_trust requires fleet_join");
+    }
+
+    /// 0015 §14.3, credential 2: a node's certificate needs the accepting node's URL and the
+    /// consent to join, and the URL needs the certificate; taking certificates needs the fleet
+    /// CA and the accepting node's own host certificate, and the CA settings need the store.
+    #[test]
+    fn fleet_certificate_settings_need_their_partners() {
+        let refused = |config: Config| match Server::new(config) {
+            Err(super::Error::Extension(e)) => e,
+            Err(e) => panic!("{e}"),
+            Ok(_) => panic!("accepted"),
+        };
+        let ids = crate::identities::tests::File::new("fleet-cert-config", &serde_json::json!({}));
+        let domain = Config {
+            key_seed: "fleet".into(),
+            extended: true,
+            extension_domain: "example.org".into(),
+            ..Config::default()
+        };
+        let joining = Config {
+            admin: true,
+            identities: ids.path().to_owned(),
+            fleet_join: "home".into(),
+            fleet_trust: "ca.pub".into(),
+            ..domain.clone()
+        };
+        let cert = Config {
+            fleet_join_cert: "node-cert.pub".into(),
+            ..joining.clone()
+        };
+        assert_eq!(
+            refused(cert.clone()),
+            "fleet_join_cert requires fleet_join_url"
+        );
+        assert_eq!(
+            refused(Config {
+                fleet_join_url: "https://hub.example.org".into(),
+                ..joining
+            }),
+            "fleet_join_url requires fleet_join_cert"
+        );
+        assert_eq!(
+            refused(Config {
+                admin: false,
+                identities: String::new(),
+                fleet_join: String::new(),
+                fleet_trust: String::new(),
+                fleet_join_url: "https://hub.example.org".into(),
+                ..cert
+            }),
+            "fleet_join_cert requires fleet_join"
+        );
+        for (name, config) in [
+            (
+                "fleet_join_ca",
+                Config {
+                    fleet_join_ca: "fleet-ca.pub".into(),
+                    ..domain.clone()
+                },
+            ),
+            (
+                "fleet_join_host_cert",
+                Config {
+                    fleet_join_host_cert: "host-cert.pub".into(),
+                    ..domain.clone()
+                },
+            ),
+        ] {
+            assert_eq!(refused(config), format!("{name} requires fleet_tokens"));
+        }
+        let taking = Config {
+            fleet_tokens: "tokens.json".into(),
+            fleet_join_credentials: vec!["cert".into()],
+            fleet_join_ca: "fleet-ca.pub".into(),
+            ..domain
+        };
+        assert_eq!(
+            refused(taking),
+            "fleet_join_credentials cert requires fleet_join_ca and fleet_join_host_cert"
+        );
+    }
+
+    /// 0015 §14.6, §17: a joining node may have its own `fleet_krl`, consulted at every admin
+    /// certificate login, so it needs `fleet_join` (or `fleet_tokens`) and reaches the
+    /// joined grant's source.
+    #[test]
+    fn a_joining_node_takes_its_own_krl() {
+        let joining = Config {
+            key_seed: "fleet".into(),
+            extended: true,
+            extension_domain: "example.org".into(),
+            admin: true,
+            identities: "identities.json".into(),
+            fleet_join: "home".into(),
+            fleet_trust: "ca.pub".into(),
+            fleet_krl: "fleet.krl".into(),
+            ..Config::default()
+        };
+        assert_eq!(super::check_fleet_settings(&joining), Ok(()));
+        assert_eq!(
+            super::joined_source(&joining).krl.as_deref(),
+            Some("fleet.krl")
+        );
+        let alone = Config {
+            fleet_join: String::new(),
+            fleet_trust: String::new(),
+            ..joining
+        };
+        assert_eq!(
+            super::check_fleet_settings(&alone),
+            Err("fleet_krl requires fleet_tokens or fleet_join".into())
+        );
     }
 
     /// 0015 §2: `--admin` is an extension setting with wire names, for key identities only,

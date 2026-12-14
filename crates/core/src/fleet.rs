@@ -2,10 +2,12 @@
 
 pub mod bundle;
 pub mod canonical;
+pub mod cert;
 pub mod compile;
 pub mod drift;
 pub mod enrol;
 pub mod index;
+pub mod krl;
 pub mod limits;
 pub mod model;
 pub mod plan;

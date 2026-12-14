@@ -44,7 +44,7 @@ pub const MAX_TOKEN_BYTES: usize = 8 * 1024;
 /// The largest joined file the node reads.
 pub const MAX_JOINED_BYTES: usize = 64 * 1024;
 /// The largest trust anchor file the node reads.
-pub const MAX_ANCHOR_BYTES: usize = 16 * 1024;
+pub const MAX_ANCHOR_BYTES: usize = super::cert::MAX_CERTIFICATE_BYTES;
 /// The joined grant's file, in the node's admin store (0015 §15).
 pub const JOINED_FILE: &str = "joined.fleet.json";
 /// The most tokens and nodes one store holds: bounds the work of every check.
@@ -323,6 +323,10 @@ pub struct JoinAnswer {
     pub fleet: String,
     pub node: String,
     pub state: String,
+    /// A certificate join's answer: the accepting side's own host certificate from the fleet
+    /// CA (principal `<fleet>`), by which the node checks the key it reached (§14.3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cert: Option<String>,
 }
 
 impl JoinRequest {
@@ -359,23 +363,23 @@ impl JoinAnswer {
         if !["joined", "pending"].contains(&answer.state.as_str()) {
             return Err("invalid answer from the accepting node: unknown state".into());
         }
+        if let Some(cert) = &answer.cert {
+            plain("cert", cert)
+                .map_err(|e| format!("invalid answer from the accepting node: {e}"))?;
+        }
         Ok(answer)
     }
 }
 
-/// The node's trust anchor (`--fleet-trust`): one public key line, nothing else.
+/// The node's trust anchor (`--fleet-trust`) for a token join: the admin's public key line,
+/// read as [`super::cert::read_trust`] reads every anchor. A fleet CA signs no token.
 pub fn read_anchor(text: &str) -> Result<PublicKey, String> {
-    if text.len() > MAX_ANCHOR_BYTES {
-        return Err(format!(
-            "a trust anchor is at most {MAX_ANCHOR_BYTES} bytes"
-        ));
+    match super::cert::read_trust(text)? {
+        super::cert::Trust::Key(key) => Ok(key),
+        super::cert::Trust::Ca(_) => {
+            Err("the trust anchor is a fleet CA, which signs no enrolment token".into())
+        }
     }
-    let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
-    let line = lines.next().ok_or("the trust anchor file holds no key")?;
-    if lines.next().is_some() {
-        return Err("the trust anchor file holds more than one line".into());
-    }
-    PublicKey::from_openssh(line).map_err(|e| format!("the trust anchor is not a public key: {e}"))
 }
 
 /// Why the store refused a secret (audited by its [`Refused::code`]).
@@ -513,7 +517,7 @@ pub struct NodeRecord {
     pub address: String,
     /// Unix seconds.
     pub joined: u64,
-    /// The token it joined with.
+    /// The token it joined with, or the certificate's id ([`super::cert::credential_id`]).
     pub token: String,
     /// Held until a person accepts it (`--fleet-join-confirm`).
     pub pending: bool,
@@ -544,6 +548,37 @@ impl StoreFile {
             State::Pending => Ok(i),
         }
     }
+}
+
+/// Records the node of `claim`, joined with `credential`, if `rules` leave room: its own
+/// record from an earlier join is replaced, so it takes no slot.
+fn record_node(
+    file: &mut StoreFile,
+    claim: &Claim,
+    rules: &Rules,
+    credential: &str,
+    now: u64,
+) -> Result<(), Refused> {
+    let joined = file
+        .nodes
+        .iter()
+        .filter(|n| n.fleet == claim.fleet && n.node != claim.node)
+        .count();
+    if rules.max_nodes.is_some_and(|max| joined >= max) {
+        return Err(Refused::Full);
+    }
+    file.nodes
+        .retain(|n| !(n.fleet == claim.fleet && n.node == claim.node));
+    file.nodes.push(NodeRecord {
+        fleet: claim.fleet.clone(),
+        node: claim.node.clone(),
+        key: claim.key.clone(),
+        address: claim.address.clone(),
+        joined: now,
+        token: credential.to_owned(),
+        pending: rules.confirm,
+    });
+    Ok(())
 }
 
 /// The accepting node's token store (`--fleet-tokens`), written by `chisel admin token` and
@@ -717,33 +752,30 @@ impl Tokens {
                     claim.node, claim.fleet
                 )));
             }
-            // The node's own record, from an earlier join, is replaced, so it takes no slot.
-            let joined = file
-                .nodes
-                .iter()
-                .filter(|n| n.fleet == claim.fleet && n.node != claim.node)
-                .count();
-            if rules.max_nodes.is_some_and(|max| joined >= max) {
-                return Err(Refused::Full);
-            }
             let consumed = Consumed {
                 id: entry.id.clone(),
                 role: entry.role,
                 pending: rules.confirm,
             };
+            record_node(file, claim, rules, &consumed.id, now)?;
             file.tokens[i].state = State::Used;
-            file.nodes
-                .retain(|n| !(n.fleet == claim.fleet && n.node == claim.node));
-            file.nodes.push(NodeRecord {
-                fleet: claim.fleet.clone(),
-                node: claim.node.clone(),
-                key: claim.key.clone(),
-                address: claim.address.clone(),
-                joined: now,
-                token: consumed.id.clone(),
-                pending: rules.confirm,
-            });
             Ok(consumed)
+        })
+    }
+
+    /// Records the node of `claim`, joined by a certificate whose id is `credential`, under the
+    /// same rules as a token join: room under `max_nodes` (its own earlier record takes no
+    /// slot), and pending with `confirm`. Whether it is pending.
+    pub fn admit(
+        &self,
+        claim: &Claim,
+        rules: &Rules,
+        credential: &str,
+        now: u64,
+    ) -> Result<bool, Refused> {
+        self.locked(now, |file| {
+            record_node(file, claim, rules, credential, now)?;
+            Ok(rules.confirm)
         })
     }
 
@@ -805,6 +837,23 @@ pub struct Joined {
     pub token: String,
     /// The accepting node it joined through.
     pub endpoint: String,
+    /// The anchor is a fleet CA (§14.3, credential 2): `key` is the CA, whose admin principal
+    /// logs in by certificate, and the grant has no signers. Absent in a token join's file.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ca: bool,
+}
+
+/// What a certificate join is made of (§14.3, credential 2): the node's fleet and name from its
+/// certificate, the CA, the certificate's id and the accepting node.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Certified {
+    pub fleet: String,
+    pub node: String,
+    /// The CA's public key line.
+    pub ca: String,
+    /// [`super::cert::credential_id`]: serial, key id and CA, never anything secret.
+    pub credential: String,
+    pub endpoint: String,
 }
 
 impl Joined {
@@ -823,6 +872,32 @@ impl Joined {
             joined: now,
             token: token.id(),
             endpoint: token.url.clone(),
+            ca: false,
+        }
+    }
+
+    /// What a certificate join (`certified`) grants on a node with `limits` and
+    /// `--admin-max-grant` `max_grant_days`, at `now`: `join_role`, as no token asks for less,
+    /// for the CA.
+    pub fn certified(
+        certified: &Certified,
+        limits: &Limits,
+        max_grant_days: u32,
+        now: Timestamp,
+    ) -> Joined {
+        let days = limits.join_days().min(max_grant_days);
+        Joined {
+            source: "join".into(),
+            fleet: certified.fleet.clone(),
+            node: certified.node.clone(),
+            key: certified.ca.clone(),
+            role: limits.join_role,
+            scopes: limits.join_scopes(),
+            not_after: now + days_of(days),
+            joined: now,
+            token: certified.credential.clone(),
+            endpoint: certified.endpoint.clone(),
+            ca: true,
         }
     }
 
@@ -840,7 +915,8 @@ impl Joined {
 
     /// The grant as the node's `limits` allow it now: the role no higher than `join_role`,
     /// the scopes within `join_scopes` and the §7 scopes, the end no later than
-    /// `join_max_days` and `max_grant_days` after the join, and the §7 approvals floor.
+    /// `join_max_days` and `max_grant_days` after the join, and the §7 approvals floor. A CA
+    /// grant has no signers: a certificate gives a login, never a bundle signature (§14.6).
     pub fn grant(&self, limits: &Limits, _now: Timestamp) -> AdminGrant {
         let end = self.joined + days_of(limits.join_days());
         let allowed = limits.join_scopes();
@@ -853,7 +929,11 @@ impl Joined {
                 .cloned()
                 .collect(),
             not_after: Some(self.not_after.min(end)),
-            signers: vec![self.signer()],
+            signers: if self.ca {
+                Vec::new()
+            } else {
+                vec![self.signer()]
+            },
             approvals: limits.approvals,
         }
     }
