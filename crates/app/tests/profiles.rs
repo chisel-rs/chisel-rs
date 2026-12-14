@@ -384,11 +384,15 @@ fn a_node_config_is_imported_as_a_profile_and_its_secrets_are_left_out() {
 
 #[test]
 fn an_import_accepts_dashes_or_underscores() {
-    let config = json!({"client": {"server": "http://h:1", "remotes": ["3000"], "tls_skip_verify": true, "require-pq": true}});
-    let profile = import_node_config(config.to_string().as_bytes(), "a", "A")
-        .unwrap()
-        .profile;
-    assert!(profile.tls.skip_verify && profile.require_pq);
+    let config = json!({"client": {"server": "http://h:1", "remotes": ["3000"],
+        "tls_skip_verify": true, "require_pq": true, "extended": true}});
+    let imported = import_node_config(config.to_string().as_bytes(), "a", "A").unwrap();
+    assert!(imported.profile.require_pq && imported.profile.extended);
+    assert_eq!(
+        imported.skipped_settings,
+        ["tls-skip-verify"],
+        "named in its dashed form"
+    );
 }
 
 #[test]
