@@ -55,8 +55,8 @@ pub fn host_certificate(ca: &PrivateKey, subject: &PublicKey, principal: &str) -
     certificate(ca, subject, CertType::Host, principal)
 }
 
-/// A certificate of `kind` for `subject`, by `ca`, naming `principal`, valid from a minute ago
-/// for an hour.
+/// A certificate of `kind` for `subject`, by `ca`, naming `principal`, with a random non-zero
+/// serial, valid from a minute ago for an hour.
 fn certificate(ca: &PrivateKey, subject: &PublicKey, kind: CertType, principal: &str) -> String {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -71,6 +71,8 @@ fn certificate(ca: &PrivateKey, subject: &PublicKey, kind: CertType, principal: 
     .expect("a builder");
     builder
         .cert_type(kind)
+        // A serial, as a KRL revokes none by serial 0 and a fleet refuses it (0015 §14.10).
+        .and_then(|b| b.serial(u64::from_le_bytes(random_bytes()[..8].try_into().unwrap()) | 1))
         .and_then(|b| b.key_id("chisel-rs test certificate"))
         .and_then(|b| b.valid_principal(principal))
         .expect("certificate fields");
