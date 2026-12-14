@@ -36,12 +36,30 @@ pub fn run_bounded(
         .stderr(Stdio::piped())
         .spawn()
         .expect("run the binary");
+    // Drained while it runs: a process that writes more than the pipe holds (a usage text,
+    // in a pipe the kernel shrank to a page or two once the user's pipes passed
+    // pipe-user-pages-soft) would otherwise block on the write until it is killed.
+    let drain = |pipe: Option<Box<dyn std::io::Read + Send>>| {
+        let mut pipe = pipe.expect("a piped stream");
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            let _ = pipe.read_to_end(&mut bytes);
+            bytes
+        })
+    };
+    let stdout = drain(child.stdout.take().map(|p| Box::new(p) as _));
+    let stderr = drain(child.stderr.take().map(|p| Box::new(p) as _));
     let deadline = Instant::now() + within;
     while child.try_wait().expect("poll the binary").is_none() && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(50));
     }
     let _ = child.kill();
-    child.wait_with_output().expect("collect the output")
+    let status = child.wait().expect("reap the binary");
+    Output {
+        status,
+        stdout: stdout.join().expect("read stdout"),
+        stderr: stderr.join().expect("read stderr"),
+    }
 }
 
 /// A port the kernel just handed out and released. Only as good as the next `bind`: whoever
