@@ -61,6 +61,8 @@ END = "<!-- VPNBENCH:END -->"
 NS_CLIENT, NS_SERVER = "vb-client", "vb-server"
 SERVER_IP, CLIENT_IP = "10.99.0.1", "10.99.0.2"
 PEER_PORT = 7000
+# A reverse remote's listeners on the server side (crs-y8to).
+REVERSE_PORT, REVERSE_SOCKS_PORT = 7002, 1082
 # The TUN mode: the peer's second address, which only the VPN reaches (routing the server's
 # own address into the device would loop the carrier into itself), the client's fixed address,
 # the device and the descriptor the client gets it on.
@@ -373,16 +375,33 @@ def measure(via, target, duration, pings, wait, probe=0.3):
 # ---- the contenders' command lines -------------------------------------------------------
 
 
-def chisel_commands(binary, kind, server_ip, domain, identities=None, identity=None, variant=""):
+def chisel_commands(
+    binary, kind, server_ip, domain, identities=None, identity=None, variant="", tls=None
+):
     """(server argv, client argv) of a chisel contender.
 
-    kind: "ws" (a forwarded port), "socks" (a SOCKS remote), "vpn-socks" (VPN userspace mode),
+    kind: "ws" (a forwarded port), "socks" (a SOCKS remote), "reverse-ws" and "reverse-socks"
+    (the same reversed: the server listens, the client dials), "wss" (a forwarded port over TLS,
+    `tls` being the server's (key, certificate)), "vpn-socks" (VPN userspace mode),
     "vpn-tun" (VPN over a TUN device), "vpn-l3" (its L3 mode, a TUN at each end), "quic-ws" or "quic-socks" (the QUIC data path).
     variant: "" (as it is), "ext" (--extended, no other change), "require-pq" or "classical"
     (--extended, run with the classical build)."""
     url = f"http://{server_ip}:8080"
     server = [binary, "server", "--port", "8080"]
     client = [binary, "client"]
+    if kind == "wss":
+        if not tls:
+            raise ValueError("wss needs the server's key and certificate")
+        key, cert = tls
+        server += ["--tls-key", key, "--tls-cert", cert]
+        client += ["--tls-ca", cert]
+        return server, client + [f"https://{server_ip}:8080", f"127.0.0.1:7001:{server_ip}:{PEER_PORT}"]
+    if kind == "reverse-ws":
+        return server + ["--reverse"], client + [
+            url, f"R:127.0.0.1:{REVERSE_PORT}:127.0.0.1:{PEER_PORT}"
+        ]
+    if kind == "reverse-socks":
+        return server + ["--reverse"], client + [url, f"R:127.0.0.1:{REVERSE_SOCKS_PORT}:socks"]
     quic = kind.startswith("quic-") or kind == "vpn-l3"
     carrier = kind.removeprefix("quic-")
     if quic or carrier.startswith("vpn-") or variant:
@@ -715,6 +734,8 @@ class Tunnel:
     target: tuple
     t0: float
     pids: list = field(default_factory=list)
+    # The namespace it is measured from: the client's, but the server's for a reverse link.
+    ns: str = NS_CLIENT
     undo: Callable = lambda: None
     # A chisel tunnel's client, so its handshake can be timed from fresh starts.
     client: object = None
@@ -749,6 +770,18 @@ class Env:
 
 def peer_target():
     return (SERVER_IP, PEER_PORT)
+
+
+# The links measured from the server's namespace: a reverse remote listens there, and reaches
+# the peer beside the client, so the measured path crosses the link once (crs-y8to).
+MEASURED_FROM = {"reverse-ws": NS_SERVER, "reverse-socks": NS_SERVER}
+
+
+def peer_spawns():
+    """(namespace, argv) of the peers: one behind the server, and one beside the client for the
+    reverse links."""
+    argv = [sys.executable, HERE, "peer", "--port", str(PEER_PORT)]
+    return [(NS_SERVER, argv), (NS_CLIENT, argv)]
 
 
 # What the VPN modes with a TUN reach (the other carriers reach the server's own address), and
@@ -801,8 +834,12 @@ def chisel_contender(binary_attr, kind, variant=""):
             public = Path(identity + ".pub").read_text().strip()
             fixed = identities_json(public, peer, **TUN_ADDRESSES.get(kind, {}))
             Path(identities).write_text(json.dumps(fixed))
+        tls = None
+        if kind == "wss":
+            key, cert = tls_cert(env)
+            tls = (str(key), str(cert))
         server, client = chisel_commands(
-            binary, kind, SERVER_IP, env.domain, identities, identity, variant
+            binary, kind, SERVER_IP, env.domain, identities, identity, variant, tls
         )
         helper = start_tun_helper(env) if (kind, variant) == ("vpn-tun", "helper") else None
         server, client = with_tuns(kind, variant, server, client, helper)
@@ -814,8 +851,12 @@ def chisel_contender(binary_attr, kind, variant=""):
             raise RuntimeError("the chisel server did not listen")
         t0 = time.time()
         c = env.procs.spawn(NS_CLIENT, client, f"{tag}-client")
-        if kind in ("ws", "quic-ws"):
+        if kind in ("ws", "quic-ws", "wss"):
             via, target = ("direct", None), ("127.0.0.1", 7001)
+        elif kind == "reverse-ws":
+            via, target = ("direct", None), ("127.0.0.1", REVERSE_PORT)
+        elif kind == "reverse-socks":
+            via, target = ("socks", ("127.0.0.1", REVERSE_SOCKS_PORT)), ("127.0.0.1", PEER_PORT)
         elif kind in TUN_PEERS:
             via, target = ("direct", None), (TUN_PEERS[kind], PEER_PORT)
         else:
@@ -830,6 +871,11 @@ def chisel_contender(binary_attr, kind, variant=""):
                 "check": lambda: quic_state(read_log(log)),
                 "quic": True,
             }
+        ns = MEASURED_FROM.get(kind, NS_CLIENT)
+        if ns != NS_CLIENT:
+            # Fresh-start handshakes relaunch the client where it is measured from, which for a
+            # reverse link is the other side: its connect time alone is reported.
+            return Tunnel(via, target, t0, [s.pid, c.pid], ns=ns)
         return Tunnel(
             via, target, t0, [s.pid, c.pid], client=c, client_argv=client, client_log=log, **quic
         )
@@ -952,6 +998,17 @@ def start_wireguard(env):
     return Tunnel(("direct", None), ("10.100.0.1", PEER_PORT), time.time())
 
 
+def tls_cert(env):
+    """The chisel server's TLS key and certificate, for its address (crs-y8to)."""
+    key, cert = env.work / "tls.key", env.work / "tls.crt"
+    run("openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
+        "-nodes", "-keyout", str(key), "-out", str(cert), "-subj", "/CN=chisel bench",
+        "-addext", f"subjectAltName=IP:{SERVER_IP}",
+        # An end-entity certificate: rustls refuses a CA one as the server's (CaUsedAsEndEntity).
+        "-addext", "basicConstraints=critical,CA:FALSE", "-days", "2")
+    return key, cert
+
+
 def openssl_cert(env, name):
     key, cert = env.work / f"{name}.key", env.work / f"{name}.crt"
     run("openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
@@ -1032,6 +1089,12 @@ def chisel_rs_contenders():
         for variant in ["", *TUN_VARIANTS.get(kind, []), *ext, "require-pq", "classical"]:
             name = f"chisel-rs {label}" + (f" +{variant}" if variant else "")
             out.append(Contender(name, chisel_contender("chisel_rs", kind, variant), needs))
+    # The other link types are measured as they come, without key exchange variants.
+    for label, kind, needs in (
+        ("reverse ws", "reverse-ws", ()), ("reverse socks", "reverse-socks", ()),
+        ("wss", "wss", ("openssl",)),
+    ):
+        out.append(Contender(f"chisel-rs {label}", chisel_contender("chisel_rs", kind), needs))
     return out
 
 
@@ -1039,6 +1102,8 @@ def contenders():
     return chisel_rs_contenders() + [
         Contender("go chisel ws", chisel_contender("chisel_go", "ws")),
         Contender("go chisel socks", chisel_contender("chisel_go", "socks")),
+        Contender("go chisel reverse ws", chisel_contender("chisel_go", "reverse-ws")),
+        Contender("go chisel wss", chisel_contender("chisel_go", "wss"), ("openssl",)),
         Contender("wireguard (kernel)", start_wireguard, ("wg",)),
         Contender("openvpn udp", start_openvpn("udp"), ("openvpn", "openssl")),
         Contender("openvpn tcp", start_openvpn("tcp"), ("openvpn", "openssl")),
@@ -1056,13 +1121,13 @@ def contenders():
 
 
 def in_ns(tunnel, command, options, failed):
-    """Run this script's `command` against the tunnel's peer from inside the client namespace
-    and return the JSON it prints; `options` end the command line."""
+    """Run this script's `command` against the tunnel's peer from inside the namespace it is
+    measured from and return the JSON it prints; `options` end the command line."""
     kind, proxy = tunnel.via
     argv = [sys.executable, HERE, command, "--target", f"{tunnel.target[0]}:{tunnel.target[1]}"]
     if kind == "socks":
         argv += ["--socks", f"{proxy[0]}:{proxy[1]}"]
-    r = run(*ns_argv(NS_CLIENT, argv + options), check=False)
+    r = run(*ns_argv(tunnel.ns, argv + options), check=False)
     if r.returncode != 0:
         raise RuntimeError((r.stderr.strip().splitlines() or [failed])[-1])
     return json.loads(r.stdout)
@@ -1176,8 +1241,10 @@ def run_all(args):
             headscale=args.headscale, tailscale_dir=args.tailscale_dir,
             flame=vpn_flame.Recorder(args.flame) if args.flame else None,
         )
-        procs.spawn(NS_SERVER, [sys.executable, HERE, "peer", "--port", str(PEER_PORT)], "peer")
+        for ns, argv in peer_spawns():
+            procs.spawn(ns, argv, f"peer-{ns}")
         wait_listen(NS_SERVER, SERVER_IP, PEER_PORT)
+        wait_listen(NS_CLIENT, "127.0.0.1", PEER_PORT)
         env.keep = list(procs.items)
         results[profile] = {}
         for c in contenders():
