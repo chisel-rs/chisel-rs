@@ -1613,7 +1613,7 @@ async fn serve_stdio(
                 // A stdio connection opens as soon as there is a session, before QUIC can
                 // have attached; unlike a socket's, it would never move to it.
                 settle(&mut slot, &mut quic, wait).await;
-                open_tunnel(&mut slot, &quic, wait, &dest).await
+                open_tunnel(&mut slot, &quic, wait, &dest, &log).await
             };
             pipe_remote_with(
                 open,
@@ -1684,7 +1684,7 @@ async fn serve_udp(
     let limits = chisel_tunnel::udp::Limits::from_env(&|k| std::env::var(k).ok());
     let dest = format!("{dest}/udp");
     let result = chisel_tunnel::udp::listen(socket, limits, || async {
-        open_tunnel(&mut slot.clone(), &quic, wait, &dest)
+        open_tunnel(&mut slot.clone(), &quic, wait, &dest, &log)
             .await
             .map_err(|e| match e {
                 Unopened::NoTunnel => std::io::Error::other("no SSH connection"),
@@ -1708,10 +1708,12 @@ async fn serve_udpsocks(
     listener: TcpListener,
     name: String,
 ) {
-    let lines: chisel_tunnel::Log = Arc::new(move |line| info!(log, "tun: proxy#{name}: {line}"));
+    let for_lines = log.clone();
+    let lines: chisel_tunnel::Log =
+        Arc::new(move |line| info!(for_lines, "tun: proxy#{name}: {line}"));
     chisel_tunnel::serve_udpsocks(listener, lines, move |dest| {
-        let (mut slot, quic) = (slot.clone(), quic.clone());
-        async move { open_socks(&mut slot, &quic, wait, dest).await }
+        let (mut slot, quic, log) = (slot.clone(), quic.clone(), log.clone());
+        async move { open_socks(&mut slot, &quic, wait, dest, &log).await }
     })
     .await;
 }
@@ -1724,6 +1726,7 @@ async fn open_socks(
     quic: &QuicSlot,
     wait: Duration,
     dest: &str,
+    log: &Logger,
 ) -> Result<Box<dyn Duplex>, chisel_tunnel::OpenFailure> {
     let path = quic.borrow().path();
     if let Some(opened) = open_over(path, dest).await {
@@ -1739,7 +1742,7 @@ async fn open_socks(
         .channel_open_custom("chisel", dest.as_bytes())
         .await
         .map_err(chisel_tunnel::OpenFailure::from)?;
-    Ok(Box::new(chan.into_stream()))
+    Ok(crate::lanes::channel_stream(chan, dest, quic, log))
 }
 
 /// Accepts local connections and tunnels each through a `chisel` channel, dropping a
@@ -1793,7 +1796,7 @@ async fn serve_accepted<A, F>(
         let log = log.clone();
         let traffic = traffic.clone();
         tokio::spawn(async move {
-            let open = open_tunnel(&mut slot, &quic, wait, &dest);
+            let open = open_tunnel(&mut slot, &quic, wait, &dest, &log);
             pipe_remote(
                 conn,
                 open,
@@ -1810,21 +1813,22 @@ async fn serve_accepted<A, F>(
 pub(crate) type QuicSlot = watch::Receiver<QuicState>;
 
 /// A new tunnel to `dest`, or UDP flow when it ends in `/udp`: on the attached QUIC connection
-/// when there is one ([`open_over`]), else a `chisel` channel. An exit side that refuses is
-/// final, as it is over SSH.
+/// when there is one ([`open_over`]), else a `chisel` channel, which a UDP flow then gives a
+/// datagram lane once QUIC attaches (0018 §7). An exit side that refuses is final, as it is
+/// over SSH.
 async fn open_tunnel(
     slot: &mut Slot,
     quic: &QuicSlot,
     wait: Duration,
     dest: &str,
+    log: &Logger,
 ) -> Result<Box<dyn Duplex>, Unopened> {
     let path = quic.borrow().path();
     if let Some(opened) = open_over(path, dest).await {
         return opened.map_err(Unopened::Refused);
     }
-    Ok(Box::new(
-        open_channel(slot, wait, dest).await?.into_stream(),
-    ))
+    let channel = open_channel(slot, wait, dest).await?;
+    Ok(crate::lanes::channel_stream(channel, dest, quic, log))
 }
 
 /// A proxy connection's `chisel` channel to `dest`: Go's `pipeRemote` waits up to `wait` for the
@@ -1928,7 +1932,8 @@ mod tests {
         conn.close(0u32.into(), b"gone");
         let (_quic_tx, quic) = watch::channel(QuicState::Up(chisel_tunnel::quic::Path::new(conn)));
         let (_live, mut slot) = watch::channel(None);
-        let opened = open_tunnel(&mut slot, &quic, Duration::ZERO, "x:1").await;
+        let log = crate::log::stderr();
+        let opened = open_tunnel(&mut slot, &quic, Duration::ZERO, "x:1", log).await;
         assert!(matches!(opened, Err(Unopened::NoTunnel)));
     }
 
@@ -1967,7 +1972,7 @@ mod tests {
         let path = chisel_tunnel::quic::Path::new(conn);
         let (_quic_tx, quic) = watch::channel(QuicState::Up(path));
         let (_live, mut slot) = watch::channel(None);
-        open_socks(&mut slot, &quic, Duration::ZERO, dest)
+        open_socks(&mut slot, &quic, Duration::ZERO, dest, crate::log::stderr())
             .await
             .err()
             .unwrap()

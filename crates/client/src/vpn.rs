@@ -71,6 +71,7 @@ use chisel_core::vpn::{
     CAPABILITY, FlowOpen, PACKETS, Prefix, SETUP, SetupReply, SetupRequest, TCP, UDP, list,
     wire_name,
 };
+use chisel_tunnel::flow_lanes::{Framing, Laned};
 pub use chisel_tunnel::packet_device::{DeviceEnd, PacketDevice, packet_device};
 use chisel_tunnel::packets;
 use chisel_tunnel::quic_flows::Lane;
@@ -427,12 +428,17 @@ pub(crate) struct Vpn {
     log: Logger,
 }
 
+/// A `vpn-udp@D` flow's stream, with its datagram lanes.
+pub(crate) type UdpFlow = Laned<russh::ChannelStream<russh::client::Msg>>;
+
 /// What a flow needs from the connection it opens on.
 #[derive(Clone)]
 struct Flows {
     session: Arc<Session>,
     domain: String,
     routes: Vec<Prefix>,
+    /// The connection's QUIC slot, which gives `vpn-udp@D` flows their lanes (0018 §7).
+    quic: Option<QuicSlot>,
 }
 
 impl fmt::Debug for Flows {
@@ -619,6 +625,7 @@ impl Vpn {
                 session: session.clone(),
                 domain: domain.to_owned(),
                 routes: setup.routes.iter().map(|r| r.0).collect(),
+                quic: lane_quic.clone(),
             }));
         }
         self.consume_discovery(&session, domain, &setup);
@@ -706,12 +713,19 @@ impl Vpn {
     }
 
     /// A UDP flow to `dst`: a `vpn-udp@D` channel, whose stream carries datagrams framed by
-    /// [`encode_datagram`](chisel_core::vpn::encode_datagram) both ways.
-    pub(crate) async fn udp(
-        &self,
-        dst: SocketAddr,
-    ) -> io::Result<russh::ChannelStream<russh::client::Msg>> {
-        self.open_flow(UDP, dst).await
+    /// [`encode_datagram`](chisel_core::vpn::encode_datagram) both ways, on the channel and on
+    /// the datagram lanes it gains (0018 §7).
+    pub(crate) async fn udp(&self, dst: SocketAddr) -> io::Result<UdpFlow> {
+        let (channel, quic) = self.open_channel(UDP, dst).await?;
+        let number = channel.id().into();
+        let stream = channel.into_stream();
+        Ok(crate::lanes::with_lanes(
+            stream,
+            number,
+            Framing::U16,
+            quic,
+            &self.log,
+        ))
     }
 
     /// A `vpn-tcp@D` flow to `host` (an address or a name, [`Vpn::resolve`]d) and `port`: what
@@ -778,12 +792,22 @@ impl Vpn {
             })
     }
 
-    /// A `kind` flow channel to `dst` on the current connection, to a granted route only.
+    /// A `kind` flow's stream to `dst` on the current connection, to a granted route only.
     async fn open_flow(
         &self,
         kind: &str,
         dst: SocketAddr,
     ) -> io::Result<russh::ChannelStream<russh::client::Msg>> {
+        Ok(self.open_channel(kind, dst).await?.0.into_stream())
+    }
+
+    /// A `kind` flow channel to `dst` on the current connection, to a granted route only, and
+    /// the connection's QUIC slot.
+    async fn open_channel(
+        &self,
+        kind: &str,
+        dst: SocketAddr,
+    ) -> io::Result<(russh::Channel<russh::client::Msg>, Option<QuicSlot>)> {
         let Some(flows) = self.flows.borrow().clone() else {
             let why = match self.state() {
                 Some(Err(e)) => format!("no VPN: {e}"),
@@ -808,7 +832,7 @@ impl Vpn {
             .channel_open_custom(wire_name(kind, &flows.domain), &open[..])
             .await
             .map_err(|e| open_error(&e))?;
-        Ok(channel.into_stream())
+        Ok((channel, flows.quic))
     }
 
     /// The connection ended.

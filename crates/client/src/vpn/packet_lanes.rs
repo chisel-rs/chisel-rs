@@ -4,59 +4,17 @@
 
 use chisel_core::log::Logger;
 use chisel_core::vpn::PACKETS;
-use chisel_tunnel::quic::OpenError;
 use chisel_tunnel::quic_flows::Lane;
 use tokio::sync::mpsc;
 
 use crate::connect::QuicSlot;
-use crate::log::{debug, info};
-use crate::quic::DEADLINE;
-
-/// Opens the packet channel's lane on each QUIC connection `quic` attaches, and hands it to
-/// `lanes`. Ends with the server's refusal text when it refuses one, or with `None` once
-/// nothing takes lanes or the session's QUIC slot is gone.
-pub(super) async fn watch(
-    mut quic: QuicSlot,
-    lanes: mpsc::Sender<Lane>,
-    log: &Logger,
-) -> Option<String> {
-    loop {
-        let path = quic.borrow_and_update().path();
-        if let Some(path) = path {
-            // A server that never answers gives way to the next path.
-            let opened = tokio::time::timeout(DEADLINE, path.open_lane(PACKETS)).await;
-            let opened = opened.unwrap_or_else(|_| Err(OpenError::Transport("timed out".into())));
-            match opened {
-                Ok(lane) => {
-                    if lanes.send(lane).await.is_err() {
-                        return None;
-                    }
-                    info!(log, "VPN: packet channel: QUIC datagram lane up");
-                }
-                Err(OpenError::Refused(why)) => {
-                    info!(
-                        log,
-                        "VPN: packet channel: QUIC datagram lane refused ({why:?}): \
-                         packets stay on the SSH channel"
-                    );
-                    return Some(why);
-                }
-                Err(OpenError::Transport(why)) => {
-                    debug!(log, "VPN: packet channel: QUIC datagram lane: {why}");
-                }
-            }
-        }
-        if quic.changed().await.is_err() {
-            return None;
-        }
-    }
-}
+use crate::lanes::watch;
 
 /// [`watch`] for as long as the packet channel is served: it never ends. Without QUIC there
 /// is nothing to watch, and the channel carries every packet.
 pub(super) async fn serve(quic: Option<QuicSlot>, lanes: mpsc::Sender<Lane>, log: &Logger) {
     if let Some(quic) = quic {
-        watch(quic, lanes, log).await;
+        watch(quic, PACKETS, lanes, log).await;
     }
     std::future::pending().await
 }
@@ -131,7 +89,8 @@ mod tests {
         let (listener, _events) = listener(Answer::Accept);
         let (state, slot) = watch::channel(State::Pending);
         let (tx, mut lanes) = mpsc::channel(1);
-        let watcher = tokio::spawn(async move { watch(slot, tx, crate::log::stderr()).await });
+        let watcher =
+            tokio::spawn(async move { watch(slot, PACKETS, tx, crate::log::stderr()).await });
         state.send_replace(State::Up(soon(path(&listener, 1)).await));
         let first = soon(lanes.recv()).await.expect("a lane once QUIC is up");
         state.send_replace(State::Down);
@@ -148,7 +107,7 @@ mod tests {
         let (listener, _events) = listener(Answer::Refuse("no such lane for this session"));
         let (_state, slot) = watch::channel(State::Up(soon(path(&listener, 1)).await));
         let (tx, mut lanes) = mpsc::channel(1);
-        let refused = soon(watch(slot, tx, crate::log::stderr())).await;
+        let refused = soon(watch(slot, PACKETS, tx, crate::log::stderr())).await;
         assert_eq!(refused.as_deref(), Some("no such lane for this session"));
         assert!(soon(lanes.recv()).await.is_none(), "no lane was handed on");
     }
@@ -175,7 +134,7 @@ mod tests {
         let (_state, slot) = watch::channel(State::Up(soon(path(&listener, 1)).await));
         let (tx, _lanes) = mpsc::channel(1);
         let (log, lines) = captured();
-        soon(watch(slot, tx, &log)).await;
+        soon(watch(slot, PACKETS, tx, &log)).await;
         let lines = lines.lock().unwrap();
         assert!(
             lines
@@ -193,7 +152,8 @@ mod tests {
         let (answering, _events) = listener(Answer::Accept);
         let (state, slot) = watch::channel(State::Up(soon(path(&silent, 1)).await));
         let (tx, mut lanes) = mpsc::channel(1);
-        let watcher = tokio::spawn(async move { watch(slot, tx, crate::log::stderr()).await });
+        let watcher =
+            tokio::spawn(async move { watch(slot, PACKETS, tx, crate::log::stderr()).await });
         state.send_replace(State::Up(soon(path(&answering, 1)).await));
         assert!(
             soon(lanes.recv()).await.is_some(),

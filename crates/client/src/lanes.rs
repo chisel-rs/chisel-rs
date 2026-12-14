@@ -3,6 +3,131 @@
 //! packet channel's lane is `vpn-packets`; a datagram flow's (a UDP remote, a SOCKS UDP
 //! association, a `vpn-udp@D` flow) is `flow/<n>`, n the client's number for its channel.
 
+use chisel_core::log::Logger;
+use chisel_core::vpn::PACKETS;
+use chisel_tunnel::flow_lanes::{Framing, Laned, lane_name};
+use chisel_tunnel::quic::{Duplex, OpenError};
+use chisel_tunnel::quic_flows::Lane;
+use tokio::sync::mpsc;
+
+use crate::connect::QuicSlot;
+use crate::log::{debug, info};
+use crate::quic::DEADLINE;
+
+/// Opens the lane `name` on each QUIC connection `quic` attaches, and hands it to `lanes`.
+/// Ends with the server's refusal text when it refuses one (a refusal is final), or with
+/// `None` once the channel that takes the lanes has ended or the session's QUIC slot is gone.
+pub(crate) async fn watch(
+    mut quic: QuicSlot,
+    name: &str,
+    lanes: mpsc::Sender<Lane>,
+    log: &Logger,
+) -> Option<String> {
+    let packets = name == PACKETS;
+    loop {
+        let path = quic.borrow_and_update().path();
+        if let Some(path) = path {
+            // A server that never answers gives way to the next path.
+            let opened = tokio::time::timeout(DEADLINE, path.open_lane(name)).await;
+            let opened = opened.unwrap_or_else(|_| Err(OpenError::Transport("timed out".into())));
+            match opened {
+                Ok(lane) => {
+                    if lanes.send(lane).await.is_err() {
+                        return None;
+                    }
+                    if packets {
+                        info!(log, "VPN: packet channel: QUIC datagram lane up");
+                    } else {
+                        debug!(log, "tun: {name}: QUIC datagram lane up");
+                    }
+                }
+                // The text is quoted, so a server cannot write lines of its own into the log.
+                Err(OpenError::Refused(why)) => {
+                    if packets {
+                        info!(
+                            log,
+                            "VPN: packet channel: QUIC datagram lane refused ({why:?}): \
+                             packets stay on the SSH channel"
+                        );
+                    } else {
+                        debug!(
+                            log,
+                            "tun: {name}: QUIC datagram lane refused ({why:?}): \
+                             datagrams stay on the SSH channel"
+                        );
+                    }
+                    return Some(why);
+                }
+                Err(OpenError::Transport(why)) => {
+                    debug!(log, "tun: {name}: QUIC datagram lane: {why}");
+                }
+            }
+        }
+        tokio::select! {
+            changed = quic.changed() => if changed.is_err() {
+                return None;
+            },
+            () = lanes.closed() => return None,
+        }
+    }
+}
+
+/// The framing of a channel to `dest` that is a datagram flow: a UDP remote's gob stream, or a
+/// SOCKS UDP association's frames; `None` for any other channel.
+pub(crate) fn framing_for(dest: &str) -> Option<Framing> {
+    if dest == chisel_tunnel::SOCKS_UDP_DESTINATION {
+        Some(Framing::U32)
+    } else if dest.ends_with("/udp") {
+        Some(Framing::Gob)
+    } else {
+        None
+    }
+}
+
+/// A datagram flow's `stream`, on the channel this end numbered `channel`, with the lanes that
+/// `quic` gives it from now on (0018 §7). Without QUIC it has none, and carries everything on
+/// the channel.
+pub(crate) fn with_lanes<S>(
+    stream: S,
+    channel: u32,
+    framing: Framing,
+    quic: Option<QuicSlot>,
+    log: &Logger,
+) -> Laned<S> {
+    let (to_flow, lanes) = mpsc::channel(1);
+    if let Some(quic) = quic {
+        let log = log.clone();
+        tokio::spawn(async move { watch(quic, &lane_name(channel), to_flow, &log).await });
+    }
+    Laned::new(stream, framing, lanes)
+}
+
+/// The stream of a `chisel` channel to `dest`: with lanes when it is a datagram flow (the SOCKS
+/// exit's ready marker stays on the channel), as it is otherwise.
+pub(crate) fn channel_stream(
+    channel: russh::Channel<russh::client::Msg>,
+    dest: &str,
+    quic: &QuicSlot,
+    log: &Logger,
+) -> Box<dyn Duplex> {
+    let Some(framing) = framing_for(dest) else {
+        return Box::new(channel.into_stream());
+    };
+    let number = channel.id().into();
+    let ready = match framing {
+        Framing::U32 => chisel_tunnel::socks_udp::READY.len(),
+        _ => 0,
+    };
+    let stream = with_lanes(
+        channel.into_stream(),
+        number,
+        framing,
+        Some(quic.clone()),
+        log,
+    );
+    Box::new(stream.with_preambles(ready, 0))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -101,9 +226,8 @@ mod tests {
     async fn the_lane_watch_ends_with_its_flow() {
         let (_state, slot) = watch::channel(State::Down);
         let (lanes, flow) = mpsc::channel(1);
-        let watching = tokio::spawn(async move {
-            watch(slot, "flow/7", lanes, crate::log::stderr()).await
-        });
+        let watching =
+            tokio::spawn(async move { watch(slot, "flow/7", lanes, crate::log::stderr()).await });
         drop(flow);
         assert_eq!(soon(watching).await.unwrap(), None);
     }
