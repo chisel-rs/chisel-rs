@@ -436,6 +436,11 @@ impl Ops {
         events: &mpsc::Sender<Value>,
     ) -> Result<(Status, Value), String> {
         self.pinned(desired.keys().chain(request.repush.iter()))?;
+        if let Some(name) = request.repush.iter().find(|n| !desired.contains_key(*n)) {
+            return Err(format!(
+                "--repush {name:?}: not in the desired file, so nothing would be pushed to it"
+            ));
+        }
         let mut options = self.options();
         if let Some(spec) = &request.waves {
             options.waves = Waves::parse(spec)?;

@@ -255,8 +255,12 @@ impl Admin for FleetAdmin {
 
 /// The admin's key from the file at `path`: an unencrypted OpenSSH ed25519 key, private to
 /// its owner, as a client's `--identity` (decision 0006 §3). It signs in to the nodes and signs
-/// their bundles.
+/// their bundles, so unlike `--identity` it is never taken inline, where the process list and
+/// the shell's history would show it.
 pub fn load_key(path: &str) -> Result<PrivateKey, String> {
+    if path.trim_start().starts_with("-----BEGIN") {
+        return Err("the admin key is read from a file, never given inline".into());
+    }
     crate::identity::load(path).map(|key| (*key).clone())
 }
 
