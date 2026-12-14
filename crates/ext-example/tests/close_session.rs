@@ -6,51 +6,17 @@
 mod common;
 
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use chisel_core::ext::{RefusalCode, SessionCtx, SessionFacts};
 use chisel_ext_example::Example;
-use chisel_server::{Config, Server};
-use common::{Client, DOMAIN, configure, connect, start};
-use russh::client;
+use chisel_server::Server;
+use common::{agreed, audit_lines, eventually, serve_watched};
 use serde_json::{Value, json};
 
 /// A started server running `Example` with `settings`, auditing to `audit`.
 async fn serve(settings: Value, audit: &str) -> (Server, Arc<Example>) {
-    let example = Arc::new(Example::new());
-    let mut config = Config::default();
-    config.extended = true;
-    config.extension_domain = DOMAIN.into();
-    config.extensions.push(example.clone());
-    config.enabled_extensions = vec!["example".into()];
-    config.extension_settings.insert("example".into(), settings);
-    config.audit = audit.into();
-    (start(config).await, example)
-}
-
-/// A session that agreed the example; the example keeps the last one's context.
-async fn agreed(server: &Server) -> client::Handle<Client> {
-    let handle = connect(server).await;
-    let answer = configure(&handle, json!({"example": [1]})).await;
-    assert_eq!(answer["Accept"], json!({"example": 1}));
-    handle
-}
-
-/// Wait up to five seconds for `done`.
-async fn eventually(what: &str, done: impl Fn() -> bool) {
-    let started = Instant::now();
-    while !done() {
-        assert!(started.elapsed() < Duration::from_secs(5), "never: {what}");
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-}
-
-fn audit_lines(audit: &chisel_test_keys::TempFile) -> Vec<Value> {
-    std::fs::read_to_string(audit.path())
-        .unwrap()
-        .lines()
-        .map(|l| serde_json::from_str(l).unwrap())
-        .collect()
+    serve_watched(settings, |c| c.audit = audit.into()).await
 }
 
 #[tokio::test]
@@ -65,7 +31,7 @@ async fn close_session_closes_that_session_only_and_is_audited() {
     eventually("the session closes", || handle.is_closed()).await;
     eventually("session_closed", || example.closed() == 1).await;
     assert!(!other.is_closed(), "another session carries on");
-    let lines = audit_lines(&audit);
+    let lines = audit_lines(audit.path());
     let line = lines
         .iter()
         .find(|l| l["op"] == "close-session")
@@ -97,7 +63,7 @@ async fn close_session_is_refused_once_the_extensions_part_is_over() {
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert!(!handle.is_closed(), "the session it kept stays open");
     assert!(
-        !audit_lines(&audit)
+        !audit_lines(audit.path())
             .iter()
             .any(|l| l["op"] == "close-session"),
         "a refused close is not audited as one"
