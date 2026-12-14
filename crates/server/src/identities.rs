@@ -1914,6 +1914,17 @@ pub(crate) mod tests {
             registered: &[Arc<dyn Extension>],
             enabled: &[Arc<dyn Extension>],
         ) -> Result<(Arc<Identities>, ExtPolicy), String> {
+            open_global_admin(file, global, registered, enabled, None)
+        }
+
+        /// [`open_global`] for a node with a fleet admin (`admin`), whose config is pushable.
+        fn open_global_admin(
+            file: &File,
+            global: &File,
+            registered: &[Arc<dyn Extension>],
+            enabled: &[Arc<dyn Extension>],
+            admin: Option<AdminLoad>,
+        ) -> Result<(Arc<Identities>, ExtPolicy), String> {
             let policy = ExtPolicy::new(registered, enabled);
             let ids = Identities::load_ext(
                 file.path(),
@@ -1922,7 +1933,7 @@ pub(crate) mod tests {
                 None,
                 Some(global.path()),
                 policy.clone(),
-                None,
+                admin,
             )?;
             Ok((Arc::new(ids), policy))
         }
@@ -1940,20 +1951,11 @@ pub(crate) mod tests {
             let global = File::policy("ext-gpush-policy", &global_with("g1"));
             let fleet = Arc::new(Fleet::default());
             let on: Vec<Arc<dyn Extension>> = vec![fleet.clone()];
-            let policy = ExtPolicy::new(&on, &on);
-            let ids = Identities::load_ext(
-                file.path(),
-                Arc::default(),
-                crate::log::stderr(),
-                None,
-                Some(global.path()),
-                policy.clone(),
-                Some(AdminLoad {
-                    max_days: 30,
-                    joined: None,
-                }),
-            )
-            .unwrap();
+            let admin = AdminLoad {
+                max_days: 30,
+                joined: None,
+            };
+            let (ids, policy) = open_global_admin(&file, &global, &on, &on, Some(admin)).unwrap();
             let pushable = ids.pushable();
             assert_eq!(
                 pushable.config["policy"],
