@@ -306,6 +306,15 @@ async fn a_link_lets_go_of_its_secrets_when_it_ends() {
     })
     .await
     .expect("stopped, so its secrets are gone");
+    assert_eq!(
+        engine.connected_profile(),
+        None,
+        "a stopped link is gone, its client with it"
+    );
+    assert!(matches!(
+        engine.status().client,
+        Some(ClientStatus::Stopped { error: Some(_) })
+    ));
 }
 
 /// A server anyone may use, so a full connect to it would open a session.

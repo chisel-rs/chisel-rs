@@ -437,10 +437,11 @@ async fn a_session_secret_lasts_only_as_long_as_its_connection() {
     let connect = call(&app, json!({"cmd": "link.connect", "profile": "office"})).await;
     assert_eq!(ok(&connect)["cmd"], "link.connect");
     until_connected(&app).await;
-    // The connection took the typed secrets: none is kept beside it.
+    // The connection took the typed secrets: none is kept beside it, and the link holds each.
     let list = call(&app, json!({"cmd": "profiles.list"})).await;
     for state in ok(&list)["profiles"][0]["secrets"].as_array().unwrap() {
         assert_eq!(state["session"], false, "{state}");
+        assert_eq!(state["held"], true, "{state}");
     }
     // A reconnect for a changed mapping is the same connection: it keeps its secrets.
     let moved = free_port();
@@ -454,6 +455,10 @@ async fn a_session_secret_lasts_only_as_long_as_its_connection() {
     until_connected(&app).await;
     // Once the connection ends, so do its secrets: the next connect asks again.
     call(&app, json!({"cmd": "link.disconnect"})).await;
+    let list = call(&app, json!({"cmd": "profiles.list"})).await;
+    for state in ok(&list)["profiles"][0]["secrets"].as_array().unwrap() {
+        assert_eq!(state["held"], false, "{state}");
+    }
     let again = call(&app, json!({"cmd": "link.connect", "profile": "office"})).await;
     assert_eq!(refused(&again), "secret-required");
     assert_eq!(
@@ -497,6 +502,7 @@ async fn a_node_config_is_imported_and_exported_without_secrets() {
     )
     .await;
     assert_eq!(ok(&imported)["skipped_secrets"], json!(["auth"]));
+    assert_eq!(ok(&imported)["skipped_settings"], json!([]));
     let exported = call(&app, json!({"cmd": "profile.export", "profile": "office"})).await;
     let text = ok(&exported)["config"].as_str().unwrap().to_owned();
     assert!(

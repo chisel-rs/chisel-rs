@@ -368,13 +368,17 @@ fn a_node_config_is_imported_as_a_profile_and_its_secrets_are_left_out() {
     config["client"]["identity"] = json!("/home/alice/.ssh/chisel");
     let imported = import_node_config(config.to_string().as_bytes(), "office", "Office").unwrap();
     assert_eq!(imported.skipped_secrets, ["auth", "identity"]);
+    // A local file an import names is the user's to choose: left out, and named.
+    assert_eq!(imported.skipped_settings, ["tls-ca"]);
     let profile = imported.profile;
     assert_eq!(profile.server, "https://chisel.example.com");
     assert_eq!(profile.user, None);
+    let mut expected = GOLDEN["node_config"].clone();
+    expected["client"].as_object_mut().unwrap().remove("tls-ca");
     assert_eq!(
         export_node_config(&profile),
-        GOLDEN["node_config"],
-        "export and import are inverse"
+        expected,
+        "export and import are inverse, but for what the import left out"
     );
 }
 
@@ -385,6 +389,44 @@ fn an_import_accepts_dashes_or_underscores() {
         .unwrap()
         .profile;
     assert!(profile.tls.skip_verify && profile.require_pq);
+}
+
+#[test]
+fn an_import_never_lowers_tls_or_names_a_local_file() {
+    let config = json!({"client": {"server": "https://chisel.example.com",
+        "tls-skip-verify": true, "tls-ca": "/etc/shadow", "tls_cert": "/home/u/.ssh/id",
+        "tls-key": "/home/u/.ssh/id", "sni": "chisel.internal"}});
+    let imported = import_node_config(config.to_string().as_bytes(), "office", "Office").unwrap();
+    let tls = &imported.profile.tls;
+    assert!(!tls.skip_verify, "verification stays on");
+    assert_eq!(
+        (tls.ca.as_str(), tls.cert.as_str(), tls.key.as_str()),
+        ("", "", "")
+    );
+    assert_eq!(
+        tls.server_name, "chisel.internal",
+        "a name is no file and no weakening"
+    );
+    assert_eq!(
+        imported.skipped_settings,
+        ["tls-ca", "tls-cert", "tls-key", "tls-skip-verify"],
+        "each named, for the user to set deliberately"
+    );
+    let off = json!({"client": {"server": "https://chisel.example.com", "tls-skip-verify": false}});
+    let imported = import_node_config(off.to_string().as_bytes(), "office", "Office").unwrap();
+    assert!(
+        imported.skipped_settings.is_empty(),
+        "nothing lowered, nothing named"
+    );
+}
+
+#[test]
+fn a_refusal_never_shows_the_credentials_in_a_url() {
+    let mut profile = Profile::new("office", "Office", "https://chisel.example.com");
+    profile.proxy = "http://bob:s3cret@proxy.example.com\u{7}:3128".into();
+    let err = profile.to_client_config(&[]).unwrap_err().to_string();
+    assert!(err.contains("proxy"), "{err}");
+    assert!(!err.contains("s3cret") && !err.contains("bob"), "{err}");
 }
 
 #[test]
