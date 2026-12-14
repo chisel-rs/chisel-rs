@@ -31,11 +31,7 @@ impl Files {
     }
 
     fn lines(&self) -> Vec<Value> {
-        std::fs::read_to_string(self.audit.path())
-            .unwrap()
-            .lines()
-            .map(|l| serde_json::from_str(l).unwrap())
-            .collect()
+        common::audit_lines(self.audit.path())
     }
 }
 

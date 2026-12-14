@@ -286,3 +286,37 @@ async fn the_clients_audit_events_go_to_its_log() {
     })
     .await;
 }
+
+/// `close_session` on the dialer closes its session like any other close, so the client
+/// reconnects after its backoff (0016 §6.7). To stay down, the extension declines the next
+/// offer, or the embedder disables it or closes the client.
+#[tokio::test]
+async fn close_session_on_the_dialer_reconnects_after_the_backoff() {
+    let (acceptor, dialer) = (Arc::new(Example::new()), Arc::new(Example::new()));
+    let server = server_with(acceptor, true, json!({})).await;
+    let lines = Arc::new(Mutex::new(Vec::new()));
+    let seen = lines.clone();
+    let mut config = client_config(&server, dialer.clone(), json!({}));
+    config.log = Some(LogSink::new(move |record| {
+        seen.lock().unwrap().push(record.line());
+    }));
+    let client = Client::new(config).unwrap();
+    client.start().await.unwrap();
+    let first = wait_for("on_negotiated", || dialer.session()).await;
+    first.close_session("grant gone").expect("its own session");
+    wait_for("session_closed", || (dialer.closed() == 1).then_some(())).await;
+    wait_for("a new session", || {
+        (dialer.negotiated().len() == 2).then_some(())
+    })
+    .await;
+    let lines = lines.lock().unwrap().clone();
+    let closed = lines
+        .iter()
+        .position(|l| l.contains("extension example: closed the session: grant gone"))
+        .unwrap_or_else(|| panic!("no close line: {lines:#?}"));
+    assert!(
+        lines[closed..].iter().any(|l| l.contains("Retrying in")),
+        "the reconnect waits out the backoff: {lines:#?}"
+    );
+    client.close();
+}

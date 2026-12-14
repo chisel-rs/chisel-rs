@@ -5,12 +5,15 @@
 #![allow(dead_code)]
 
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use chisel_server::{Config, Server};
 use russh::client;
 use russh::keys::PublicKeyOrCertificate;
 use russh::server::GlobalRequestReply;
 use serde_json::{Value, json};
+
+use chisel_ext_example::Example;
 use tokio::net::TcpStream;
 
 pub const DOMAIN: &str = "example.org";
@@ -101,4 +104,46 @@ pub async fn echo(
 
 pub fn failed(reply: &GlobalRequestReply) -> bool {
     matches!(reply, GlobalRequestReply::Failure(_))
+}
+
+/// A started server running its own `Example` with `settings`, and the example itself to watch.
+pub async fn serve_watched(
+    settings: Value,
+    tune: impl FnOnce(&mut Config),
+) -> (Server, Arc<Example>) {
+    let example = Arc::new(Example::new());
+    let mut config = Config::default();
+    config.extended = true;
+    config.extension_domain = DOMAIN.into();
+    config.extensions.push(example.clone());
+    config.enabled_extensions = vec!["example".into()];
+    config.extension_settings.insert("example".into(), settings);
+    tune(&mut config);
+    (start(config).await, example)
+}
+
+/// A session that agreed the example (version 1).
+pub async fn agreed(server: &Server) -> client::Handle<Client> {
+    let handle = connect(server).await;
+    let answer = configure(&handle, json!({"example": [1]})).await;
+    assert_eq!(answer["Accept"], json!({"example": 1}));
+    handle
+}
+
+/// Wait up to five seconds for `done`.
+pub async fn eventually(what: &str, done: impl Fn() -> bool) {
+    let started = Instant::now();
+    while !done() {
+        assert!(started.elapsed() < Duration::from_secs(5), "never: {what}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// The JSON lines of an audit file.
+pub fn audit_lines(path: &str) -> Vec<Value> {
+    std::fs::read_to_string(path)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
 }

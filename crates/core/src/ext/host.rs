@@ -103,6 +103,8 @@ struct Part {
     channels: Arc<AtomicUsize>,
     /// Its requests the peer has not answered.
     requests: Arc<AtomicUsize>,
+    /// Why the extension closed the session with `close_session`, once it did.
+    close: Arc<watch::Sender<Option<String>>>,
 }
 
 impl Part {
@@ -112,6 +114,7 @@ impl Part {
             ended: watch::Sender::new(false),
             channels: Arc::default(),
             requests: Arc::default(),
+            close: Arc::new(watch::Sender::new(None)),
         }
     }
 }
@@ -127,6 +130,7 @@ pub(super) struct Outbound {
     all_channels: Arc<AtomicUsize>,
     max_channels: usize,
     timeout: Duration,
+    close: Arc<watch::Sender<Option<String>>>,
 }
 
 impl fmt::Debug for Outbound {
@@ -145,6 +149,24 @@ fn over_limit(why: &str) -> Refusal {
 }
 
 impl Outbound {
+    /// Ask the session's supervisor to close the session, for `reason` (already cleaned).
+    /// Only while the session runs the extension: not before it agreed it, nor once its part
+    /// is over or the extension is disabled (0016 §6.7).
+    pub(super) fn close_session(&self, reason: &str) -> Result<(), Refusal> {
+        let agreed = *self.agreement.borrow() == Agreement::Agreed;
+        if !agreed || self.entry.why_off.get().is_some() {
+            return Err(unavailable("the session does not run the extension"));
+        }
+        self.close.send_if_modified(|close| {
+            let first = close.is_none();
+            if first {
+                *close = Some(reason.to_owned());
+            }
+            first
+        });
+        Ok(())
+    }
+
     /// The SSH name to send `local` and `payload` under, once the session agreed the
     /// extension.
     async fn wire(&self, local: &str, payload: &[u8]) -> Result<String, Refusal> {
@@ -271,9 +293,13 @@ impl Host {
         }
     }
 
-    /// Hand every session's context the live sections in `policy`.
+    /// Hand every session's context the live sections in `policy`, and tell its loader when
+    /// an extension is disabled, so a reload no longer calls it.
     #[must_use]
     pub fn with_policy(mut self, policy: Arc<PolicyStore>) -> Host {
+        for entry in &self.entries {
+            policy.track_off(entry.cap.name(), entry.off.subscribe());
+        }
         self.policy = policy;
         self
     }
@@ -353,6 +379,7 @@ impl Host {
                 all_channels: self.channels.clone(),
                 max_channels: self.max_channels,
                 timeout: self.request_timeout,
+                close: part.close.clone(),
             })
     }
 
@@ -781,6 +808,25 @@ impl Session {
                 link.close().await;
             }
         }));
+        for agreed in &self.agreed {
+            let (mut close, link) = (agreed.part.close.subscribe(), self.link.clone());
+            let (log, id, name) = (
+                self.log.clone(),
+                self.id,
+                agreed.entry.cap.name().to_owned(),
+            );
+            jobs.push(Box::pin(async move {
+                let reason = match close.wait_for(Option::is_some).await {
+                    Ok(reason) => reason.clone().unwrap_or_default(),
+                    Err(_) => return,
+                };
+                info!(
+                    log,
+                    "session#{id}: extension {name}: closed the session: {reason}"
+                );
+                link.close().await;
+            }));
+        }
         for agreed in &self.agreed {
             let (mut off, link) = (agreed.entry.off.subscribe(), self.link.clone());
             let agreed = agreed.clone();

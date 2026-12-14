@@ -4,48 +4,16 @@
 
 mod common;
 
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use chisel_ext_example::Example;
-use chisel_server::{Config, Server};
-use common::{Client, DOMAIN, configure, connect, echo, failed, start};
+use chisel_server::Server;
+use common::{agreed, configure, connect, echo, eventually, failed, serve_watched};
 use russh::server::GlobalRequestReply;
-use russh::{ChannelMsg, ChannelOpenFailure, client};
-use serde_json::{Value, json};
+use russh::{ChannelMsg, ChannelOpenFailure};
+use serde_json::json;
 
 const ECHO: &str = "example-echo@example.org";
 const STREAM: &str = "example-stream@example.org";
-
-/// A started server running `Example` with `settings`, and the example itself to watch.
-async fn serve(settings: Value, tune: impl FnOnce(&mut Config)) -> (Server, Arc<Example>) {
-    let example = Arc::new(Example::new());
-    let mut config = Config::default();
-    config.extended = true;
-    config.extension_domain = DOMAIN.into();
-    config.extensions.push(example.clone());
-    config.enabled_extensions = vec!["example".into()];
-    config.extension_settings.insert("example".into(), settings);
-    tune(&mut config);
-    (start(config).await, example)
-}
-
-/// A session that agreed the example.
-async fn agreed(server: &Server) -> client::Handle<Client> {
-    let handle = connect(server).await;
-    let answer = configure(&handle, json!({"example": [1]})).await;
-    assert_eq!(answer["Accept"], json!({"example": 1}));
-    handle
-}
-
-/// Wait up to five seconds for `done`.
-async fn eventually(what: &str, done: impl Fn() -> bool) {
-    let started = Instant::now();
-    while !done() {
-        assert!(started.elapsed() < Duration::from_secs(5), "never: {what}");
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
-}
 
 async fn assert_agrees_nothing(server: &Server) {
     let handle = connect(server).await;
@@ -61,7 +29,7 @@ fn info(server: &Server) -> chisel_core::ext::ExtensionInfo {
 
 #[tokio::test]
 async fn a_disabled_extension_is_not_agreed_by_new_sessions() {
-    let (server, _) = serve(json!({}), |_| {}).await;
+    let (server, _) = serve_watched(json!({}), |_| {}).await;
     server.disable_extension("example").expect("disables");
     assert_agrees_nothing(&server).await;
     server.disable_extension("example").expect("twice is fine");
@@ -69,7 +37,7 @@ async fn a_disabled_extension_is_not_agreed_by_new_sessions() {
 
 #[tokio::test]
 async fn disabling_what_is_not_running_is_an_error() {
-    let (server, _) = serve(json!({}), |c| c.enabled_extensions.clear()).await;
+    let (server, _) = serve_watched(json!({}), |c| c.enabled_extensions.clear()).await;
     for name in ["example", "nope"] {
         let e = server.disable_extension(name).expect_err(name);
         assert!(e.to_string().contains(name), "{e}");
@@ -78,7 +46,7 @@ async fn disabling_what_is_not_running_is_an_error() {
 
 #[tokio::test]
 async fn disabling_closes_the_sessions_that_agreed_it_by_default() {
-    let (server, example) = serve(json!({}), |_| {}).await;
+    let (server, example) = serve_watched(json!({}), |_| {}).await;
     let handle = agreed(&server).await;
     let other = connect(&server).await;
     configure(&other, json!({})).await;
@@ -91,7 +59,7 @@ async fn disabling_closes_the_sessions_that_agreed_it_by_default() {
 
 #[tokio::test]
 async fn an_extension_may_keep_its_sessions_when_disabled() {
-    let (server, example) = serve(json!({"keep_session": true}), |_| {}).await;
+    let (server, example) = serve_watched(json!({"keep_session": true}), |_| {}).await;
     let handle = agreed(&server).await;
     server.disable_extension("example").unwrap();
     eventually("session_closed", || example.closed() == 1).await;
@@ -116,7 +84,7 @@ async fn an_extension_may_keep_its_sessions_when_disabled() {
 #[tokio::test]
 async fn a_channel_that_ignores_cancelled_is_dropped_after_the_grace_period() {
     let grace = Duration::from_millis(400);
-    let (server, example) = serve(json!({"keep_session": true}), |c| {
+    let (server, example) = serve_watched(json!({"keep_session": true}), |c| {
         c.extension_grace_period = grace;
     })
     .await;
@@ -137,7 +105,7 @@ async fn a_channel_that_ignores_cancelled_is_dropped_after_the_grace_period() {
 
 #[tokio::test]
 async fn a_session_that_ends_tells_the_extension_once() {
-    let (server, example) = serve(json!({}), |_| {}).await;
+    let (server, example) = serve_watched(json!({}), |_| {}).await;
     let handle = agreed(&server).await;
     assert_eq!(example.closed(), 0);
     assert_eq!(info(&server).sessions(), 1);
@@ -161,7 +129,7 @@ async fn panic_in_a_request(server: &Server) {
 
 #[tokio::test]
 async fn a_panicking_request_closes_its_session_and_no_other() {
-    let (server, example) = serve(json!({"panic": true}), |_| {}).await;
+    let (server, example) = serve_watched(json!({"panic": true}), |_| {}).await;
     let bystander = agreed(&server).await;
     panic_in_a_request(&server).await;
     eventually("session_closed", || example.closed() == 1).await;
@@ -171,7 +139,7 @@ async fn a_panicking_request_closes_its_session_and_no_other() {
 
 #[tokio::test]
 async fn a_panicking_channel_handler_closes_its_session() {
-    let (server, _) = serve(json!({"panic": true}), |_| {}).await;
+    let (server, _) = serve_watched(json!({"panic": true}), |_| {}).await;
     let handle = agreed(&server).await;
     let _channel = handle.channel_open_custom(STREAM, b"panic").await;
     eventually("the session closes", || handle.is_closed()).await;
@@ -179,7 +147,7 @@ async fn a_panicking_channel_handler_closes_its_session() {
 
 #[tokio::test]
 async fn a_panicking_accept_closes_its_session() {
-    let (server, _) = serve(json!({"panic_accept": true}), |_| {}).await;
+    let (server, _) = serve_watched(json!({"panic_accept": true}), |_| {}).await;
     let handle = connect(&server).await;
     let _ = handle
         .global_request(
@@ -192,7 +160,7 @@ async fn a_panicking_accept_closes_its_session() {
 
 #[tokio::test]
 async fn the_third_panic_disables_the_extension() {
-    let (server, _) = serve(json!({"panic": true}), |_| {}).await;
+    let (server, _) = serve_watched(json!({"panic": true}), |_| {}).await;
     for _ in 0..2 {
         panic_in_a_request(&server).await;
     }
@@ -207,7 +175,7 @@ async fn the_third_panic_disables_the_extension() {
 
 #[tokio::test]
 async fn extensions_lists_what_is_registered() {
-    let (server, _) = serve(json!({}), |_| {}).await;
+    let (server, _) = serve_watched(json!({}), |_| {}).await;
     let listed = info(&server);
     assert_eq!(listed.name(), "example");
     assert_eq!(listed.versions(), [1, 2]);
@@ -217,7 +185,7 @@ async fn extensions_lists_what_is_registered() {
     assert!(!info(&server).enabled());
     assert!(info(&server).disabled().is_some());
 
-    let (server, _) = serve(json!({}), |c| c.enabled_extensions.clear()).await;
+    let (server, _) = serve_watched(json!({}), |c| c.enabled_extensions.clear()).await;
     let listed = info(&server);
     assert!(!listed.enabled());
     assert_eq!(listed.disabled(), None);
