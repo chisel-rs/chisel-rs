@@ -461,7 +461,10 @@ impl Tun {
             AsyncFd::register_with_interest(self.fd, Interest::READABLE | Interest::WRITABLE)
         }
         .map_err(|e| e.into_parts().1)?;
-        let fd = Arc::new(fd);
+        let fd = Arc::new(Device {
+            fd,
+            calls: std::sync::RwLock::new(()),
+        });
         let held = fd.clone();
         let DeviceEnd {
             to_tunnel,
@@ -474,8 +477,9 @@ impl Tun {
                 let mut buf = vec![0u8; 65536 + VNET_HDR_LEN];
                 // A read of 0 is the end: after `TunTasks::drop` the descriptor is
                 // `/dev/null`, which reads 0 at once, so reading on would spin unaborted.
-                while let Ok(n @ 1..) =
-                    ready(&fd, Interest::READABLE, |raw| read(raw, &mut buf)).await
+                while let Ok(n @ 1..) = fd
+                    .ready(Interest::READABLE, |raw| read(raw, &mut buf))
+                    .await
                 {
                     let packets = if vnet {
                         // A frame that cannot be split is dropped, as a packet the engine
@@ -498,7 +502,8 @@ impl Tun {
                 return;
             }
             while let Some(packet) = from_tunnel.recv().await {
-                if ready(&fd, Interest::WRITABLE, |raw| write(raw, &packet))
+                if fd
+                    .ready(Interest::WRITABLE, |raw| write(raw, &packet))
                     .await
                     .is_err()
                 {
@@ -522,37 +527,71 @@ pub struct TunTasks {
     /// Keeps the descriptor number ours until this is dropped, so `drop` can release the
     /// device through it however the tasks have fared. Only its number is used, so an unwind
     /// cannot leave it half-changed: `AssertUnwindSafe` keeps the type `UnwindSafe`.
-    held: std::panic::AssertUnwindSafe<Arc<AsyncFd<OwnedFd>>>,
+    held: std::panic::AssertUnwindSafe<Arc<Device>>,
 }
 
-impl Drop for TunTasks {
-    /// Stop the tasks and release the device now. An abort only takes effect when the runtime
-    /// next runs the tasks, and until then they keep the descriptor, so a reopen of the same
-    /// device would answer busy. Pointing the descriptor number at `/dev/null` closes the TUN
-    /// itself here and then; the tasks, which `held` keeps clear of a reused number, fail on
-    /// their next call, or are gone.
-    fn drop(&mut self) {
-        self.reader.abort();
-        self.writer.abort();
+/// The TUN's descriptor, and the calls in flight on it (crs-siln). A read or write holds
+/// `calls` shared for as long as it is in the kernel, which is short: the descriptor does not
+/// block. The release takes it exclusively, so it never points the number elsewhere while a
+/// call still holds the device, which would keep the device attached past the drop.
+#[derive(Debug)]
+struct Device {
+    fd: AsyncFd<OwnedFd>,
+    calls: std::sync::RwLock<()>,
+}
+
+impl Device {
+    /// Run `op` on the descriptor once it is ready for `interest`, again after each spurious
+    /// wake-up; `op` runs as a call in flight.
+    async fn ready<T>(
+        &self,
+        interest: Interest,
+        mut op: impl FnMut(RawFd) -> io::Result<T>,
+    ) -> io::Result<T> {
+        loop {
+            let mut guard = self.fd.ready(interest).await?;
+            let call = self.calls.read().unwrap_or_else(|e| e.into_inner());
+            let done = guard.try_io(|inner| op(inner.as_raw_fd()));
+            drop(call);
+            if let Ok(result) = done {
+                return result;
+            }
+        }
+    }
+
+    /// Release the device now: once no call is in flight, point the descriptor number at
+    /// `/dev/null`, which closes the TUN here and then. Later calls fail, or read end-of-file.
+    fn release(&self) {
+        let _quiet = self.calls.write().unwrap_or_else(|e| e.into_inner());
         // SAFETY: a plain `open`; the result is checked, and `dup2` replaces the descriptor
-        // number of an `OwnedFd` that `held` keeps open and that nothing else closes.
+        // number of an `OwnedFd` that this keeps open and that nothing else closes.
         unsafe {
             let null = libc::open(c"/dev/null".as_ptr(), libc::O_RDWR | libc::O_CLOEXEC);
             if null >= 0 {
-                libc::dup2(null, self.held.as_raw_fd());
+                libc::dup2(null, self.fd.as_raw_fd());
                 libc::close(null);
             }
         }
     }
 }
 
+impl Drop for TunTasks {
+    /// Stop the tasks and release the device now. An abort only takes effect when the runtime
+    /// next runs the tasks, and until then they keep the descriptor, so a reopen of the same
+    /// device would answer busy. [`Device::release`] closes the TUN itself here and then, once
+    /// no call is in flight on it (crs-siln); the tasks, which `held` keeps clear of a reused
+    /// number, fail on their next call, or are gone.
+    fn drop(&mut self) {
+        self.reader.abort();
+        self.writer.abort();
+        self.held.release();
+    }
+}
+
 /// Write what the stack sends to a device that takes offloaded frames: up to
 /// [`WRITE_BATCH`] packets at a time, merged into frames. A kernel that refuses a large frame
 /// gets its packets one at a time from then on.
-async fn write_frames(
-    fd: &AsyncFd<OwnedFd>,
-    mut from_tunnel: tokio::sync::mpsc::Receiver<Vec<u8>>,
-) {
+async fn write_frames(fd: &Device, mut from_tunnel: tokio::sync::mpsc::Receiver<Vec<u8>>) {
     let mut batch = Vec::with_capacity(WRITE_BATCH);
     let mut merge = true;
     while from_tunnel.recv_many(&mut batch, WRITE_BATCH).await > 0 {
@@ -563,13 +602,14 @@ async fn write_frames(
             gso::unmerged(packets)
         };
         for frame in frames {
-            match ready(fd, Interest::WRITABLE, |raw| write(raw, &frame)).await {
+            match fd.ready(Interest::WRITABLE, |raw| write(raw, &frame)).await {
                 Ok(_) => {}
                 Err(e) if e.raw_os_error() == Some(libc::EINVAL) && is_gso(&frame) => {
                     merge = false;
                     for packet in gso::split_frame(&frame).unwrap_or_default() {
                         let plain = gso::unmerged(vec![packet]).remove(0);
-                        if ready(fd, Interest::WRITABLE, |raw| write(raw, &plain))
+                        if fd
+                            .ready(Interest::WRITABLE, |raw| write(raw, &plain))
                             .await
                             .is_err()
                         {
@@ -586,21 +626,6 @@ async fn write_frames(
 /// `frame` leads with a header that asks for segmentation.
 fn is_gso(frame: &[u8]) -> bool {
     VnetHdr::parse(frame).is_some_and(|h| h.gso_type != gso::GSO_NONE)
-}
-
-/// Run `op` on the descriptor once it is ready for `interest`, again after each spurious
-/// wake-up.
-async fn ready<T>(
-    fd: &AsyncFd<OwnedFd>,
-    interest: Interest,
-    mut op: impl FnMut(RawFd) -> io::Result<T>,
-) -> io::Result<T> {
-    loop {
-        let mut guard = fd.ready(interest).await?;
-        if let Ok(result) = guard.try_io(|inner| op(inner.as_raw_fd())) {
-            return result;
-        }
-    }
 }
 
 fn read(fd: RawFd, buf: &mut [u8]) -> io::Result<usize> {
