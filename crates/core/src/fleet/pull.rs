@@ -2,6 +2,8 @@
 //! `pull` also fetches its bundle, and treats what it gets exactly like a pushed one. Pure: a
 //! server node and a client node read the setting alike (decision 0017).
 
+use std::future::Future;
+use std::pin::Pin;
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -94,4 +96,28 @@ fn is_fingerprint(text: &str) -> bool {
                 .bytes()
                 .all(|c| c.is_ascii_alphanumeric() || c == b'+' || c == b'/')
     })
+}
+
+/// What a node asks the admin side for: the newest document for its id in its fleet.
+#[derive(Debug, Clone, Copy)]
+pub struct Wanted<'a> {
+    /// The node's own id, its host-key fingerprint.
+    pub node: &'a str,
+    pub fleet: &'a str,
+    pub endpoint: &'a str,
+    /// The endpoint's pinned host key: a fetch that cannot authenticate it fetches nothing.
+    pub fingerprint: &'a str,
+    /// The most bytes the node reads: a fetch stops there, and the node refuses more anyway.
+    pub max_bytes: usize,
+}
+
+/// A fetch in flight: `Some` document, `None` when the endpoint has nothing for the node, or
+/// why it could not be asked.
+pub type Fetched<'a> = Pin<Box<dyn Future<Output = Result<Option<Vec<u8>>, String>> + Send + 'a>>;
+
+/// How a node fetches its document (decision 0021 §5: stores, mirrors and `fleet-fetch@D`). The
+/// result is untrusted: the node checks it as it would a pushed one, so a fetch decides only
+/// what is offered, never what is applied.
+pub trait Fetch: Send + Sync {
+    fn fetch<'a>(&'a self, wanted: Wanted<'a>) -> Fetched<'a>;
 }

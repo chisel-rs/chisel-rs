@@ -1544,6 +1544,8 @@ fn admin_hub(
             None => format!("{}.fleet.d", config.identities),
         },
         freeze: non_empty(&config.admin_freeze_file).map(str::to_owned),
+        // The fetch mechanism (stores, mirrors, `fleet-fetch@D`) is crs-rdqf.14's.
+        fetch: None,
         log: log.clone(),
     };
     crate::admin::Hub::new(settings, identities.clone())
