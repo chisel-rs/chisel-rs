@@ -1020,10 +1020,11 @@ pub(crate) async fn audit(State(inner): Shared, auth: Authed) -> ApiResult {
 /// tenant's request rate, takes one of the service's few export places, and is given up past its
 /// size cap or its timeout.
 pub(crate) async fn export(State(inner): Shared, auth: Authed) -> Result<Response, ApiError> {
-    auth.require(Permission::Export)?;
+    auth.require_fresh(Permission::Export, inner.now())?;
     let tenant = auth.scope.tenant();
-    inner.take(Kind::TenantExport, Subject::Tenant(tenant))?;
+    // A place first: a busy service turns the export away without spending the tenant's bucket.
     let place = inner.start_export()?;
+    inner.take(Kind::TenantExport, Subject::Tenant(tenant))?;
     let limits = &inner.config.limits;
     let bounds = Bounds {
         max_bytes: limits.max_export,
@@ -1035,7 +1036,6 @@ pub(crate) async fn export(State(inner): Shared, auth: Authed) -> Result<Respons
         let inner = inner.clone();
         let scope = auth.scope;
         tokio::task::spawn_blocking(move || {
-            let _place = place;
             export::write(inner.store.as_ref(), scope, now, &bounds)
         })
     };
@@ -1043,7 +1043,7 @@ pub(crate) async fn export(State(inner): Shared, auth: Authed) -> Result<Respons
         .await
         .map_err(|e| ApiError::internal(format_args!("export: {e}")))?;
     let refusal = match written {
-        Ok(bytes) => return export_reply(&inner, &auth, bytes),
+        Ok(bytes) => return export_reply(&inner, &auth, bytes, place),
         Err(Failed::Data(e)) => return Err(e.into()),
         Err(Failed::TooLarge) => ApiError::new(
             StatusCode::PAYLOAD_TOO_LARGE,
@@ -1063,7 +1063,12 @@ pub(crate) async fn export(State(inner): Shared, auth: Authed) -> Result<Respons
 }
 
 /// A made export: audited with its size, and sent as a private download.
-fn export_reply(inner: &Inner, auth: &Authed, bytes: Vec<u8>) -> Result<Response, ApiError> {
+fn export_reply(
+    inner: &Inner,
+    auth: &Authed,
+    bytes: Vec<u8>,
+    place: tokio::sync::OwnedSemaphorePermit,
+) -> Result<Response, ApiError> {
     let tenant = auth.scope.tenant();
     auth.audit(
         inner,
@@ -1076,8 +1081,11 @@ fn export_reply(inner: &Inner, auth: &Authed, bytes: Vec<u8>) -> Result<Response
         .filter(char::is_ascii_alphanumeric)
         .collect();
     let disposition = format!("attachment; filename=\"chisel-export-{name}.json\"");
-    let mut response = bytes.into_response();
+    let length = bytes.len();
+    let within = Duration::from_secs(inner.config.limits.export_timeout);
+    let mut response = export::send(bytes, place, within).into_response();
     let headers = response.headers_mut();
+    headers.insert(header::CONTENT_LENGTH, HeaderValue::from(length));
     headers.insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static("application/json"),

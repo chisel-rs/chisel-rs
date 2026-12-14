@@ -27,7 +27,9 @@
 //! size cap.
 
 use std::io::{self, Write};
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+use axum::body::{Body, Bytes};
 
 use serde::{Deserialize, Serialize};
 
@@ -128,6 +130,9 @@ pub enum Invalid {
     Chain(u64),
     /// The chain does not end at the head: rows were cut off, or the head was changed.
     Head,
+    /// The chain does not hold the head pinned earlier ([`check_pinned`]): rows up to it were
+    /// rewritten, or the export is older than the pin.
+    Pinned,
 }
 
 /// Reads and checks a tenant export: its format and version, its audit chain row by row, and
@@ -148,6 +153,65 @@ pub fn check(bytes: &[u8]) -> Result<Document, Invalid> {
         return Err(Invalid::Head);
     }
     Ok(document)
+}
+
+/// [`check`], and that the chain holds `pinned`, a head the auditor got earlier by another
+/// channel (the audit API, a printout, a log). The hashes are unkeyed and the document carries
+/// its own head, so [`check`] alone tells damage and a cut-off chain but not rows rewritten with
+/// their hashes recomputed; a pinned head tells those, for every row up to it.
+pub fn check_pinned(bytes: &[u8], pinned: &Head) -> Result<Document, Invalid> {
+    let document = check(bytes)?;
+    if (pinned.seq, pinned.hash.as_str()) == (0, audit::GENESIS) {
+        return Ok(document);
+    }
+    // `check` saw the rows numbered from 1 with no gap, so row `seq` is at `seq - 1`.
+    let row = usize::try_from(pinned.seq)
+        .ok()
+        .and_then(|seq| seq.checked_sub(1))
+        .and_then(|at| document.sections.audit.rows.get(at));
+    match row {
+        Some(row) if row.seq == pinned.seq && row.hash == pinned.hash => Ok(document),
+        _ => Err(Invalid::Pinned),
+    }
+}
+
+/// The pieces an export is sent in.
+const PIECE: usize = 16 * 1024;
+
+/// An export's body, sent a piece at a time by a task that holds `hold` (the export's place)
+/// and the document only while the client reads, and lets go of both once it is sent, the
+/// client has gone, or `within` has passed. A reader that stalls past it keeps at most a
+/// piece or two buffered, and its body ends in an error, never as a short document.
+pub(crate) fn send<H: Send + 'static>(document: Vec<u8>, hold: H, within: Duration) -> Body {
+    let total = document.len();
+    let (pieces, received) = tokio::sync::mpsc::channel::<Bytes>(1);
+    tokio::spawn(async move {
+        let _hold = hold;
+        let deadline = tokio::time::Instant::now() + within;
+        for piece in document.chunks(PIECE) {
+            let piece = Bytes::copy_from_slice(piece);
+            match tokio::time::timeout_at(deadline, pieces.send(piece)).await {
+                Ok(Ok(())) => {}
+                // Past the deadline, or the client went away.
+                _ => return,
+            }
+        }
+    });
+    let stream =
+        futures_util::stream::unfold((received, 0), move |(mut received, sent)| async move {
+            match received.recv().await {
+                Some(piece) => {
+                    let sent = sent + piece.len();
+                    Some((Ok(piece), (received, sent)))
+                }
+                None if sent < total => {
+                    let cut = io::Error::other("the export was not sent in time");
+                    Some((Err(cut), (received, total)))
+                }
+                None => None,
+            }
+        });
+    Body::from_stream(stream)
 }
 
 /// What bounds one export.
@@ -187,9 +251,15 @@ struct Capped {
 
 impl Write for Capped {
     fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        if self.bytes.len() + buf.len() > self.max {
+        let needed = self.bytes.len() + buf.len();
+        if needed > self.max {
             self.over = true;
             return Err(io::Error::other("the export is too large"));
+        }
+        if needed > self.bytes.capacity() {
+            // Grow by doubling, but never reserve past the cap.
+            let target = needed.saturating_mul(2).min(self.max);
+            self.bytes.reserve_exact(target - self.bytes.len());
         }
         self.bytes.extend_from_slice(buf);
         Ok(buf.len())
