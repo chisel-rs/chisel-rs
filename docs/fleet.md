@@ -364,14 +364,14 @@ The **desired file** gives each node's config by its name in the fleet file, in 
 | `describe [node]` | the map (nodes, networks, links, hints, conflicts), or what one node says of itself |
 | `plan --desired <file> [--waves 1,3,rest]` | signs each node's bundle on its own chain and has the node plan it: its diff, refusals, approvals and effects, its drift, and the waves a push would take. Changes nothing |
 | `push --desired <file>` | pushes in waves: `--waves`, `--stop-on-failure`, `--confirm-secs`, `--valid-for` (default 15m, at most 24h), `--repush a,b` |
-| `rollback <node>` | the node re-applies its previous generation as a new one; asked once, never retried |
-| `adopt <node> --desired <file>` | makes what the node has in force the base of the next push, and shows the config it claims against your desired one |
+| `rollback <node>` | the node re-applies its previous generation as a new one; asked once, never retried; the node is then drifted (below) |
+| `adopt <node> --desired <file> [--yes]` | shows the config the node claims against your desired one; with `--yes`, makes what it has in force the base of the next push |
 | `watch [--interval 10s]` | each node's state and drift, then each change, until interrupted (1s to 1h) |
 | `serve` | serves all of the above on the `--control` socket (below) |
 
 | Flag | Meaning |
 |---|---|
-| `--fleet <file>`, `--key <file>`, `--extension-domain <domain>` | what every command but `--control` needs |
+| `--fleet <file>`, `--key <file>`, `--extension-domain <domain>` | what every command but `--control` needs; the key is always a file (private to you), never given inline |
 | `--no-drift` | do not track drift |
 | `--json` | print the control socket's lines instead of text |
 | `--timeout <d>` | how long one call to a node may take (default 30s) |
@@ -385,14 +385,17 @@ as `(the rest)`, so nothing is pushed in a wave you did not see.
 **Drift is on by default here** (off in the library): every push that goes in is recorded beside the
 fleet file (`<fleet file>.drift`), and `plan` shows each node `in-sync`, `DRIFTED` (its bundle, its own
 config, or both, changed behind you) or `unknown`. A push to a node that is not in sync is refused unless
-nothing is in force there yet, or you name it with `--repush`; `adopt` is the other way out. `--no-drift`
+nothing is in force there yet, or you name it with `--repush` (a name that is not in the desired file is an
+error); `adopt` is the other way out. `--no-drift`
 records and guards nothing. A push that went in and could not be recorded (a drift file that does not
 load or cannot be written) is a `WARNING` on stderr, with `--json` too, and the push exits 3.
 
 **Adopt** shows the config the node claims as a diff against yours, path by path (`claimed -> desired`),
 and says that it is unverified: it is the node's own word, checked against `--ceiling` and the planner's
-grammar before it is recorded, and every node checks each bundle itself anyway. A rollback moves the
-bundle in force, so the node shows drifted afterwards until you adopt it or re-push it.
+grammar, and every node checks each bundle itself anyway. Without `--yes` nothing is recorded (it says
+`not adopted`); run it again with `--yes` to make what the node has the base of your next push. A rollback
+moves the bundle in force, so the node shows drifted afterwards (the rollback says `now DRIFTED`) until you
+adopt it or re-push it.
 
 **What reaches your terminal.** Everything a node writes (refusals, errors, report fields, its plan) is
 shown with control characters, invisible format characters and line separators as `?`, and cut to 256
@@ -413,7 +416,9 @@ characters, in the text output and in every JSON line.
 socket, so the CLI and a GUI share one implementation: `chisel admin --extended --control <path> push
 --desired desired.json` sends the request there and prints the answer as the CLI does. The socket is the
 mapping socket's ([decision 0011](decisions/0011-dynamic-mappings.md) §8): mode `0600` in a directory the
-user owns, and only peers running as its owner are answered.
+user owns, and only peers running as its owner are answered. The other way too: `--control` sends nothing
+to a socket in a directory another user can write to (everyone, or a group other than your own), or one
+served by another user.
 
 ```json
 {"cmd": "fleet.push", "desired": {"gw-a": {…}}, "waves": "1,rest", "repush": ["gw-a"]}
@@ -424,16 +429,20 @@ user owns, and only peers running as its owner are answered.
 
 The commands are `fleet.describe` (`node`), `fleet.plan` (`desired`, `waves`), `fleet.push` (`desired`,
 `waves`, `stop_on_failure`, `confirm_secs`, `valid_for`, `repush`), `fleet.rollback` (`node`),
-`fleet.adopt` (`node`, `desired`) and `fleet.watch` (`interval`). A reply's `status` is `ok`, `partial`
+`fleet.adopt` (`node`, `desired`, `confirm`: `true` records it, as `--yes`) and `fleet.watch` (`interval`). A reply's `status` is `ok`, `partial`
 or `refused`, as exit codes 0, 3 and 4; a request not run is `{"ok": false, "error": {"code", "text"}}`
 with `invalid` (an error of the admin's side), `bad-request`, `busy` or `timeout`. `chisel admin --json`
 prints exactly these lines.
 
 Bounds: a request line is at most 1 MiB (a longer one is refused and the connection closed); an unknown
-field or command is `bad-request`; at most four operations run at once and one push, and a request past
-either is `busy`; a request runs at most two minutes, a push its validity and an hour of confirm windows
-past it, and `watch` until its connection closes; at most 16 connections are served at once. Unix only for
-now.
+field or command is `bad-request`; at most four operations run at once, and one push, rollback or adopt
+among them; at most eight watches run apart from those; a request past any of these is `busy`. A client
+waits at most two minutes for a reply (a push: its validity and an hour of confirm windows past it), then
+is answered `timeout`; a push, rollback or adopt goes on regardless and records what it did, whatever
+becomes of its client (it hangs up, is interrupted, or stops waiting), and a read-only one is stopped. A
+`watch` runs until its connection closes. A connection is closed after five minutes without a request, and
+dropped when a line has waited 30 seconds for it to read; at most 16 connections are served at once. Unix
+only for now.
 
 **Role symmetry** ([decision 0017](decisions/0017-role-symmetry.md)): the admin is neither role, a
 process of its own on the admin's machine, and a node is administered whether it is a server or a client

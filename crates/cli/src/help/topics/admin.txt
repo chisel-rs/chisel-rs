@@ -21,21 +21,22 @@
       push --desired desired.json --waves 1,rest --stop-on-failure
 
   Drift is tracked beside the fleet file: a node changed behind you is not
-  pushed over unless you say so, or you adopt what it has:
+  pushed over unless you say so, or you adopt what it has (adopt shows it
+  against yours, and records it only with --yes):
     chisel admin --extended --extension-domain example.org \
       --fleet fleet.json --key ~/.chisel/fleet_ed25519 \
       push --desired desired.json --repush gw-a
     chisel admin --extended --extension-domain example.org \
       --fleet fleet.json --key ~/.chisel/fleet_ed25519 \
-      adopt gw-a --desired desired.json
+      adopt gw-a --desired desired.json --yes
     chisel admin --extended --extension-domain example.org \
       --fleet fleet.json --key ~/.chisel/fleet_ed25519 rollback gw-a
 
   Serve the same commands on a local socket (for a GUI, or --control):
     chisel admin --extended --extension-domain example.org \
       --fleet fleet.json --key ~/.chisel/fleet_ed25519 \
-      --control /tmp/admin.sock serve
-    chisel admin --extended --control /tmp/admin.sock watch --interval 30s
+      --control "$XDG_RUNTIME_DIR/chisel-admin.sock" serve
+    chisel admin --extended --control "$XDG_RUNTIME_DIR/chisel-admin.sock" watch
 
   Exit codes: 0 done, 1 usage error or not run, 3 partial, 4 refused.
   --json prints the socket's lines; --no-drift tracks nothing.
