@@ -455,16 +455,7 @@ impl Tun {
     /// Move packets between the TUN and `end` until the tasks are dropped, the TUN fails or
     /// the other end of the queues is gone.
     fn pump(self, end: DeviceEnd) -> io::Result<TunTasks> {
-        // SAFETY: the descriptor is owned by `OwnedFd`, which `AsyncFd` keeps open and
-        // unchanged until it is dropped.
-        let fd = unsafe {
-            AsyncFd::register_with_interest(self.fd, Interest::READABLE | Interest::WRITABLE)
-        }
-        .map_err(|e| e.into_parts().1)?;
-        let fd = Arc::new(Device {
-            fd,
-            calls: std::sync::RwLock::new(()),
-        });
+        let fd = Arc::new(Device::register(self.fd)?);
         let held = fd.clone();
         let DeviceEnd {
             to_tunnel,
@@ -541,6 +532,19 @@ struct Device {
 }
 
 impl Device {
+    /// The TUN `fd`, registered with the runtime for reading and writing.
+    fn register(fd: OwnedFd) -> io::Result<Device> {
+        // SAFETY: the descriptor is owned by `OwnedFd`, which `AsyncFd` keeps open and
+        // unchanged until it is dropped.
+        let fd =
+            unsafe { AsyncFd::register_with_interest(fd, Interest::READABLE | Interest::WRITABLE) }
+                .map_err(|e| e.into_parts().1)?;
+        Ok(Device {
+            fd,
+            calls: std::sync::RwLock::new(()),
+        })
+    }
+
     /// Run `op` on the descriptor once it is ready for `interest`, again after each spurious
     /// wake-up; `op` runs as a call in flight.
     async fn ready<T>(
@@ -1024,11 +1028,7 @@ mod tests {
     /// here, so a reader that spins fails the test instead of hanging it.
     #[test]
     fn a_reader_that_reads_end_of_file_stops() {
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .unwrap();
+        let rt = two_workers();
         let ended = rt.block_on(async {
             let (kernel, ours) = std::os::unix::net::UnixStream::pair().unwrap();
             let tun = Tun::from_fd("tun7", 1400, OwnedFd::from(ours)).unwrap();
@@ -1042,6 +1042,16 @@ mod tests {
         assert!(matches!(ended, Ok(None)), "the reader ended: {ended:?}");
     }
 
+    /// A runtime of two workers that a test can shut down in the background, so a task that
+    /// never yields fails the test instead of hanging it.
+    fn two_workers() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
     /// crs-siln: the release must not race a call still in the kernel on the old descriptor.
     /// `dup2` over the number while a read or write is in flight leaves that call holding the
     /// device, so a reopen right after the drop answered busy (about once in 45 runs). Here a
@@ -1050,11 +1060,7 @@ mod tests {
     fn the_release_waits_for_a_call_in_flight_on_the_device() {
         use std::io::Read;
         use std::sync::mpsc;
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
-            .enable_all()
-            .build()
-            .unwrap();
+        let rt = two_workers();
         let (mut kernel, ours) = std::os::unix::net::UnixStream::pair().unwrap();
         let tun = Tun::from_fd("tun7", 1400, OwnedFd::from(ours)).unwrap();
         let (_device, end) = packet_device(8);
