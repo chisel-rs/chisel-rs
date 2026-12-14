@@ -4,6 +4,10 @@ This is the changelog of chisel-rs, the Rust port. The history of the upstream G
 
 ## [Unreleased]
 
+### Web UI on a node (`chisel ui`, new, off unless run)
+
+- `chisel ui` serves the GUI to a browser on the same machine, on `127.0.0.1` only, and prints a launch URL whose fragment holds this run's key (`--port`, `--read-only` for a wall display, `--profiles`). The UI is a separate binary, `chisel-ui`, in every release archive beside `chisel`; `chisel ui` runs only the one beside the real `chisel`, never one on your `PATH`. The page states a strict Content Security Policy of its own, and serves only the build embedded in the binary. See `chisel help ui`. (B-565, B-566)
+
 ### Extension API (`ext` feature, experimental, off by default)
 
 - **Breaking:** the `ServerExtension` trait is now the role-neutral `Extension`, with `on_request` and `on_channel` in place of `global_request` and `channel`, and `API_LEVEL` is 2. A client can register extensions too. The workspace is `0.5.0-dev`, because the rename is a breaking change for `chisel-rs-core`.

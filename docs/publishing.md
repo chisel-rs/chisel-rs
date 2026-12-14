@@ -125,13 +125,15 @@ else; nothing here publishes. On a pushed `v*` tag it builds the seven archives,
 
 - **SBOM.** The `sbom` job runs `cargo-cyclonedx` (version pinned, `--locked`) on the
   `chisel-rs` crate and uploads `chisel-rs_<version>_sbom.cdx.json`, a CycloneDX 1.5 bill of
-  materials of every crate linked into the binary, from `Cargo.lock`.
-- **SHA256SUMS.** The `checksums` job sums the seven archives and the SBOM (eight files).
+  materials of every crate linked into the binary, from `Cargo.lock`; and on `chisel-rs-app`
+  with its `ui` feature, for `chisel-ui` (crs-jnep.5), as `chisel-rs_<version>_chisel-ui_sbom.cdx.json`.
+  The frontend's npm packages bundled into `chisel-ui` are not in it yet.
+- **SHA256SUMS.** The `checksums` job sums the seven archives and the two SBOMs (nine files).
 - **Attestations.** The same job asks `actions/attest-build-provenance` for signed build
-  provenance of those eight files and of `SHA256SUMS`, which signs the checksums too. Only
+  provenance of those nine files and of `SHA256SUMS`, which signs the checksums too. Only
   this job holds `id-token: write` and `attestations: write`; the workflow's own permissions
   stay read-only, and `contents: write` stays on the draft-release job alone.
-- The draft release holds the archives, the SBOM and `SHA256SUMS`. A human reviews it and
+- The draft release holds the archives, the SBOMs and `SHA256SUMS`. A human reviews it and
   publishes it, as before.
 
 The **dry run** (a manual run, or a pull request that changes `release.yml`) builds the SBOM
