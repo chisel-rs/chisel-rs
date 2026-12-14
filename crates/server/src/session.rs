@@ -4610,14 +4610,10 @@ pub(crate) mod tests {
             let rig = Rig::new();
             let (_f, ids) = ids("expired", cert_only());
             let leaf = rig.leaf_until(DNS, seconds_from_now(-60));
-            let refused = match rig.try_connect(rig.options(&ids), &leaf).await {
-                Err(_) => true,
-                Ok((mut handle, _stop)) => !handle
-                    .authenticate_none("")
-                    .await
-                    .is_ok_and(|a| a.success()),
+            let Err(why) = rig.try_connect(rig.options(&ids), &leaf).await else {
+                panic!("the TLS handshake took an expired certificate");
             };
-            assert!(refused, "an expired certificate signed in");
+            assert!(why.contains("CertificateExpired"), "{why}");
         }
 
         /// A session that signed in by key keeps no deadline from the TLS client certificate
@@ -4654,6 +4650,194 @@ pub(crate) mod tests {
                 "{:?}",
                 lines.lock().unwrap()
             );
+        }
+
+        /// A clock the test steps forward, and its step in seconds.
+        fn stepped() -> (Clock, Arc<AtomicI64>) {
+            let step = Arc::new(AtomicI64::new(0));
+            (Clock(Some(step.clone())), step)
+        }
+
+        /// Two hours: past the hour-long certificates below, and before the timer, which
+        /// sleeps at most a minute, wakes.
+        const PAST_NOT_AFTER: i64 = 7200;
+
+        /// `"require": "any"` signed in by key over a connection whose certificate binds the
+        /// same identity: the certificate is one of its factors, so the deadline holds too.
+        #[tokio::test]
+        async fn a_require_any_key_login_with_its_certificate_keeps_the_deadline() {
+            let rig = Rig::new();
+            let mut json = both();
+            json["alice"]["require"] = "any".into();
+            let (_f, ids) = ids("any-expiry", json);
+            let leaf = rig.leaf_until(DNS, seconds_from_now(2));
+            let (log, lines) = captured();
+            let options = Options {
+                log,
+                ..rig.options(&ids)
+            };
+            let (mut handle, _stop) = rig.connect(options, &leaf).await;
+            assert!(with_key(&mut handle, "", alice()).await.success());
+            let reply = handle
+                .global_request("config", &offering(r#"{"identity":[1,2]}"#))
+                .await
+                .unwrap();
+            answer(reply);
+            closed_within(&handle, Duration::from_secs(10)).await;
+            let want = format!(
+                "certificate {} for identity alice expired at",
+                leaf.fingerprint()
+            );
+            assert!(
+                lines.lock().unwrap().iter().any(|l| l.contains(&want)),
+                "{:?}",
+                lines.lock().unwrap()
+            );
+        }
+
+        /// §11.3.2: a channel open past `notAfter` is refused, though the timer (asleep, as
+        /// after a forward clock step) has not closed the session yet.
+        #[tokio::test]
+        async fn a_channel_after_not_after_is_refused_before_the_timer_fires() {
+            let rig = Rig::new();
+            let (_f, ids) = ids("channel-expiry", cert_only());
+            let leaf = rig.leaf_until(DNS, seconds_from_now(3600));
+            let (clock, step) = stepped();
+            let (log, lines) = captured();
+            let options = Options {
+                log,
+                clock,
+                ..rig.options(&ids)
+            };
+            let (handle, _stop) = certificate_session(&rig, options, &leaf).await;
+            let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let dest = target.local_addr().unwrap().to_string();
+            let open = handle.channel_open_custom("chisel", dest.as_bytes()).await;
+            assert!(open.is_ok(), "refused before notAfter");
+            step.store(PAST_NOT_AFTER, Ordering::Relaxed);
+            let open = handle.channel_open_custom("chisel", dest.as_bytes()).await;
+            assert!(open.is_err(), "a channel opened past notAfter");
+            assert!(!handle.is_closed());
+            assert!(
+                lines
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|l| l.contains("the client certificate has expired")),
+                "{:?}",
+                lines.lock().unwrap()
+            );
+        }
+
+        const QUIC_DOMAIN: &str = "chisel.test";
+
+        /// [`Rig::options`] with a QUIC listener and `quic` offered, on a stepped clock.
+        fn quic_options(rig: &Rig, ids: &Arc<Identities>, clock: Clock) -> Options {
+            let quic = crate::quic::Quic::start(
+                "127.0.0.1:0".parse().unwrap(),
+                String::new(),
+                false,
+                Options::default().log,
+            )
+            .unwrap();
+            Options {
+                quic: Some(quic),
+                extensions: Some(Negotiation {
+                    capabilities: vec![
+                        chisel_core::identities::CAPABILITY,
+                        chisel_core::quic::CAPABILITY,
+                    ],
+                    domain: Some(QUIC_DOMAIN.into()),
+                }),
+                clock,
+                ..rig.options(ids)
+            }
+        }
+
+        /// A certificate session that agreed `quic`.
+        async fn quic_session(
+            rig: &Rig,
+            options: Options,
+            leaf: &Leaf,
+        ) -> (client::Handle<Client>, tokio::sync::oneshot::Sender<()>) {
+            let (mut handle, stop) = rig.connect(options, leaf).await;
+            assert!(handle.authenticate_none("").await.unwrap().success());
+            let reply = handle
+                .global_request("config", &offering(r#"{"identity":[2],"quic":[1]}"#))
+                .await
+                .unwrap();
+            answer(reply);
+            (handle, stop)
+        }
+
+        fn quic_endpoint_request() -> String {
+            format!("{}@{QUIC_DOMAIN}", chisel_core::quic::ENDPOINT)
+        }
+
+        /// §11.3.2: past `notAfter` every global request but `ping` is refused, so no QUIC
+        /// endpoint (nor mapping, VPN or extension request) is granted before the timer fires.
+        #[tokio::test]
+        async fn global_requests_after_not_after_are_refused_but_ping() {
+            let rig = Rig::new();
+            let (_f, ids) = ids("global-expiry", cert_only());
+            let leaf = rig.leaf_until(DNS, seconds_from_now(3600));
+            let (clock, step) = stepped();
+            let (handle, _stop) = quic_session(&rig, quic_options(&rig, &ids, clock), &leaf).await;
+            step.store(PAST_NOT_AFTER, Ordering::Relaxed);
+            let reply = handle
+                .global_request(&quic_endpoint_request(), b"")
+                .await
+                .unwrap();
+            assert!(
+                matches!(reply, GlobalRequestReply::Failure(_)),
+                "a QUIC endpoint past notAfter: {reply:?}"
+            );
+            assert_eq!(
+                handle.global_request("ping", b"").await.unwrap(),
+                GlobalRequestReply::Success(b"pong".to_vec())
+            );
+        }
+
+        /// §11.3.2: a QUIC stream bypasses the channel gate, so it checks the deadline too.
+        #[tokio::test]
+        async fn a_quic_stream_after_not_after_is_refused() {
+            let rig = Rig::new();
+            let (_f, ids) = ids("quic-expiry", cert_only());
+            let leaf = rig.leaf_until(DNS, seconds_from_now(3600));
+            let (clock, step) = stepped();
+            let (handle, _stop) = quic_session(&rig, quic_options(&rig, &ids, clock), &leaf).await;
+            let endpoint = match handle
+                .global_request(&quic_endpoint_request(), b"")
+                .await
+                .unwrap()
+            {
+                GlobalRequestReply::Success(p) => chisel_core::quic::Endpoint::decode(&p).unwrap(),
+                other => panic!("{other:?}"),
+            };
+            let port: u16 = endpoint.addr.trim_start_matches(':').parse().unwrap();
+            let conn = chisel_tunnel::quic::connect(
+                ([127, 0, 0, 1], port).into(),
+                &endpoint.cert_sha256,
+                &endpoint.token_bytes().unwrap(),
+                false,
+            )
+            .await
+            .unwrap();
+            // The server takes the attach in after the client has its answer.
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let target = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let dest = target.local_addr().unwrap().to_string();
+            assert!(
+                chisel_tunnel::quic::open_tunnel(&conn, &dest).await.is_ok(),
+                "refused before notAfter"
+            );
+            step.store(PAST_NOT_AFTER, Ordering::Relaxed);
+            match chisel_tunnel::quic::open_tunnel(&conn, &dest).await {
+                Err(chisel_tunnel::quic::OpenError::Refused(why)) => {
+                    assert!(why.contains("expired"), "{why}")
+                }
+                other => panic!("a QUIC stream past notAfter: {:?}", other.map(|_| ())),
+            }
         }
 
         /// A reload that unbinds the certificate before `notAfter` still closes the session at
