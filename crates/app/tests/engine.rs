@@ -308,12 +308,21 @@ async fn a_link_lets_go_of_its_secrets_when_it_ends() {
     .expect("stopped, so its secrets are gone");
 }
 
+/// A server anyone may use, so a full connect to it would open a session.
+async fn open_server() -> server::Server {
+    let mut config = server::Config::default();
+    config.key_seed = "chisel-app-engine-test".into();
+    let server = server::Server::new(config).unwrap();
+    server.start("127.0.0.1", "0").await.unwrap();
+    server
+}
+
 #[tokio::test]
-async fn an_unpinned_server_shows_its_fingerprint_to_confirm() {
-    let server = server().await;
+async fn an_unpinned_profile_only_learns_the_key_and_sends_nothing() {
+    let server = open_server().await;
     let engine = Engine::new(fast());
     let mut events = engine.events();
-    let (mut profile, _) = profile(&server, echo().await);
+    let (mut profile, local) = profile(&server, echo().await);
     profile.fingerprint.clear();
     engine.connect(&profile, &secrets()).await.unwrap();
     let shown = wait_for(&mut events, |e| match &e.event {
@@ -323,6 +332,41 @@ async fn an_unpinned_server_shows_its_fingerprint_to_confirm() {
     .await;
     assert_eq!(shown.pinned, None);
     assert_eq!(shown.presented, server.fingerprint());
+    let error = wait_for(&mut events, |e| match client_status(e)? {
+        ClientStatus::Stopped { error } => Some(error),
+        _ => None,
+    })
+    .await
+    .expect("stopped, saying why");
+    assert!(error.contains("not pinned"), "{error}");
+    assert_eq!(
+        engine.presented("office").as_deref(),
+        Some(server.fingerprint())
+    );
+    assert!(
+        server.sessions().is_empty(),
+        "no session: nothing was sent past the host key"
+    );
+    assert!(engine.mappings().mappings.is_empty());
+    std::net::TcpListener::bind(("127.0.0.1", local)).expect("the mapping's port was never bound");
+    assert!(!engine.holds_secrets());
+}
+
+#[tokio::test]
+async fn pinning_the_presented_key_then_connects() {
+    let server = server().await;
+    let engine = Engine::new(fast());
+    let mut events = engine.events();
+    let (mut profile, _) = profile(&server, echo().await);
+    profile.fingerprint.clear();
+    engine.connect(&profile, &secrets()).await.unwrap();
+    wait_for(&mut events, |e| {
+        matches!(client_status(e), Some(ClientStatus::Stopped { .. })).then_some(())
+    })
+    .await;
+    profile.fingerprint = engine.presented("office").expect("the key it was shown");
+    engine.connect(&profile, &secrets()).await.unwrap();
+    connected(&engine).await;
 }
 
 #[tokio::test]

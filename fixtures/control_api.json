@@ -23,6 +23,7 @@
     { "name": "import a node config", "json": {"v": 1, "id": 23, "cmd": "profile.import", "profile": "office", "name": "Office", "config": "{\"client\":{\"server\":\"https://chisel.example.com\",\"remotes\":[\"3000\"],\"fingerprint\":\"6Cs6lU7uGNeSAnIcBMsVJrL5IkoL3FzE5fWFUSqT6vE=\",\"auth\":\"alice:pa55word\"}}"} },
     { "name": "export a profile", "json": {"v": 1, "id": 24, "cmd": "profile.export", "profile": "office"} },
     { "name": "pin a fingerprint", "json": {"v": 1, "id": 25, "cmd": "profile.pin", "profile": "office", "fingerprint": "6Cs6lU7uGNeSAnIcBMsVJrL5IkoL3FzE5fWFUSqT6vE="} },
+    { "name": "pin a fingerprint verified out of band, not presented", "json": {"v": 1, "id": 30, "cmd": "profile.pin", "profile": "office", "fingerprint": "6Cs6lU7uGNeSAnIcBMsVJrL5IkoL3FzE5fWFUSqT6vE=", "verified": true} },
     { "name": "set a secret", "json": {"v": 1, "id": 26, "cmd": "secret.set", "profile": "office", "secret": {"kind": "auth"}, "value": "pa55word", "keep": "keychain"} },
     { "name": "forget a secret", "json": {"v": 1, "id": 27, "cmd": "secret.forget", "profile": "office", "secret": {"kind": "header", "name": "X-Token"}} },
     { "name": "connect", "json": {"v": 1, "id": 28, "cmd": "link.connect", "profile": "office"} },

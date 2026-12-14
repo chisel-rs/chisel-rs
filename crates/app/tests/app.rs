@@ -77,8 +77,11 @@ fn profile(server: &str, fingerprint: &str, local: u16, target: u16) -> Value {
     })
 }
 
+/// A fingerprint no test server has.
+const FP: &str = "6Cs6lU7uGNeSAnIcBMsVJrL5IkoL3FzE5fWFUSqT6vE=";
+
 fn office() -> Value {
-    profile("https://chisel.example.com", "", 3000, 3000)
+    profile("https://chisel.example.com", FP, 3000, 3000)
 }
 
 fn free_port() -> u16 {
@@ -302,6 +305,122 @@ async fn a_saved_profile_connects_and_a_changed_one_reconnects() {
     assert_eq!(ok(&off)["client"]["state"], "stopped");
 }
 
+/// Asks status.get until the link has stopped.
+async fn until_stopped(app: &App) {
+    timeout(LONG, async {
+        loop {
+            let status = call(app, json!({"cmd": "status.get"})).await;
+            if ok(&status)["client"]["state"] == "stopped" {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("stopped");
+}
+
+#[tokio::test]
+async fn an_unpinned_profile_is_shown_its_key_and_connects_once_pinned() {
+    let (server, url) = auth_server().await;
+    let dir = TempDir::new("unpinned");
+    let app = app(&dir, Some(Arc::default()));
+    let (local, target) = (free_port(), free_port());
+    call(
+        &app,
+        json!({"cmd": "profile.save", "profile": profile(&url, "", local, target)}),
+    )
+    .await;
+    // Unpinned, a connect needs no secret: it only learns the server's key, and stops.
+    let probe = call(&app, json!({"cmd": "link.connect", "profile": "office"})).await;
+    assert_eq!(ok(&probe)["cmd"], "link.connect");
+    until_stopped(&app).await;
+    assert!(
+        server.sessions().is_empty(),
+        "nothing went to an unconfirmed server"
+    );
+    // A pin is a well-formed key, the one the server presented (or one verified otherwise).
+    for (fingerprint, why) in [
+        ("", "empty"),
+        ("not a key", "malformed"),
+        (FP, "not presented"),
+    ] {
+        let pin = call(
+            &app,
+            json!({"cmd": "profile.pin", "profile": "office", "fingerprint": fingerprint}),
+        )
+        .await;
+        assert_eq!(refused(&pin), "bad-request", "{why}: {pin}");
+    }
+    let pinned = call(
+        &app,
+        json!({"cmd": "profile.pin", "profile": "office", "fingerprint": server.fingerprint()}),
+    )
+    .await;
+    assert_eq!(ok(&pinned)["profile"]["fingerprint"], server.fingerprint());
+    set_office_secrets(&app, "keychain").await;
+    let connect = call(&app, json!({"cmd": "link.connect", "profile": "office"})).await;
+    assert_eq!(ok(&connect)["cmd"], "link.connect");
+    until_connected(&app).await;
+    call(&app, json!({"cmd": "link.disconnect"})).await;
+}
+
+#[tokio::test]
+async fn saving_a_profile_never_changes_its_pin() {
+    let dir = TempDir::new("save-pin");
+    let app = app(&dir, Some(Arc::default()));
+    call(&app, json!({"cmd": "profile.save", "profile": office()})).await;
+    for other in ["", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="] {
+        let mut changed = office();
+        changed["fingerprint"] = json!(other);
+        let saved = call(&app, json!({"cmd": "profile.save", "profile": changed})).await;
+        assert_eq!(refused(&saved), "bad-request", "{other:?}: {saved}");
+    }
+    let list = call(&app, json!({"cmd": "profiles.list"})).await;
+    assert_eq!(ok(&list)["profiles"][0]["profile"]["fingerprint"], FP);
+}
+
+#[tokio::test]
+async fn a_new_server_drops_the_pin_and_the_held_secrets_and_does_not_reconnect() {
+    let (server, url) = auth_server().await;
+    let dir = TempDir::new("new-server");
+    let app = app(&dir, None);
+    let (local, target) = (free_port(), free_port());
+    call(
+        &app,
+        json!({"cmd": "profile.save",
+        "profile": profile(&url, server.fingerprint(), local, target)}),
+    )
+    .await;
+    set_office_secrets(&app, "session").await;
+    call(&app, json!({"cmd": "link.connect", "profile": "office"})).await;
+    until_connected(&app).await;
+    let (other, elsewhere) = auth_server().await;
+    let moved = call(
+        &app,
+        json!({"cmd": "profile.save",
+        "profile": profile(&elsewhere, server.fingerprint(), local, target)}),
+    )
+    .await;
+    assert_eq!(
+        ok(&moved)["profile"]["fingerprint"],
+        "",
+        "a new server needs a new pin"
+    );
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let status = call(&app, json!({"cmd": "status.get"})).await;
+    assert_eq!(ok(&status)["client"]["state"], "stopped", "{status}");
+    // Pinned again, the new server still gets no secret typed for the old one.
+    call(
+        &app,
+        json!({"cmd": "profile.pin", "profile": "office",
+        "fingerprint": other.fingerprint(), "verified": true}),
+    )
+    .await;
+    let again = call(&app, json!({"cmd": "link.connect", "profile": "office"})).await;
+    assert_eq!(refused(&again), "secret-required", "{again}");
+}
+
 #[tokio::test]
 async fn a_session_secret_lasts_only_as_long_as_its_connection() {
     let (server, url) = auth_server().await;
@@ -398,10 +517,10 @@ async fn a_fingerprint_is_pinned_on_request_and_checked() {
     let dir = TempDir::new("pin");
     let app = app(&dir, Some(Arc::default()));
     call(&app, json!({"cmd": "profile.save", "profile": office()})).await;
-    let fp = "6Cs6lU7uGNeSAnIcBMsVJrL5IkoL3FzE5fWFUSqT6vE=";
+    let fp = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
     let pinned = call(
         &app,
-        json!({"cmd": "profile.pin", "profile": "office", "fingerprint": fp}),
+        json!({"cmd": "profile.pin", "profile": "office", "fingerprint": fp, "verified": true}),
     )
     .await;
     assert_eq!(ok(&pinned)["profile"]["fingerprint"], fp);
