@@ -24,17 +24,26 @@ TARGETS = {
 }
 
 
+def matrix_entries(text):
+    """The build matrix: each `- target:` entry as a dict of its keys, target included."""
+    entries = []
+    for target, body in re.findall(r"(?m)^          - target: (\S+)\n((?:            \S.*\n)*)", text):
+        entry = dict(re.findall(r"(?m)^            (\w+): (.*)$", body))
+        entry["target"] = target
+        entries.append(entry)
+    return entries
+
+
 class ReleaseWorkflow(unittest.TestCase):
     def setUp(self):
         self.text = workflow("release.yml")
+        self.matrix = matrix_entries(self.text)
 
     def test_builds_exactly_the_promised_targets(self):
-        targets = re.findall(r"^\s+- target: (\S+)", self.text, re.M)
-        self.assertEqual(sorted(targets), sorted(TARGETS))
+        self.assertEqual(sorted(e["target"] for e in self.matrix), sorted(TARGETS))
 
     def test_archive_labels(self):
-        labels = re.findall(r"^\s+label: (\S+)", self.text, re.M)
-        self.assertEqual(sorted(labels), sorted(TARGETS.values()))
+        self.assertEqual({e["target"]: e["label"] for e in self.matrix}, TARGETS)
 
     def test_archive_naming(self):
         self.assertIn("chisel-rs_${VERSION}_${{ matrix.label }}", self.text)
@@ -48,8 +57,9 @@ class ReleaseWorkflow(unittest.TestCase):
     def test_linux_archives_also_hold_the_tun_helper_and_its_systemd_unit(self):
         """crs-lpu4: built with the binary, packed in the same archive, so SHA256SUMS and
         the attestations (which name the archives) cover it with no extra asset."""
-        linux = re.findall(r"- target: (\S+-linux-\S+)\n(?:\s+\S.*\n)*?\s+linux: true", self.text)
-        self.assertEqual(len(linux), 4, "each of the four Linux targets sets `linux: true`")
+        for entry in self.matrix:
+            with self.subTest(target=entry["target"]):
+                self.assertEqual(entry.get("linux") == "true", "-linux-" in entry["target"])
         self.assertIn("cargo build --release --locked -p chisel-rs-tun-helper", self.text)
         self.assertIn("crates/tun-helper/systemd/chisel-tun-helper.service", self.text)
         self.assertRegex(self.text, r"if: matrix\.linux")
@@ -61,12 +71,10 @@ class ReleaseWorkflow(unittest.TestCase):
         """crs-y7yp: `--vpn-tun-fd` and `--vpn-helper`, and so the L3 mode, are in the released
         Linux binary. The TUN and the helper are Linux-only, so elsewhere the feature would add
         code and no use."""
-        entries = re.findall(r"(?m)^          - target: (\S+)\n((?:            \S.*\n)*)", self.text)
-        self.assertEqual(len(entries), len(TARGETS))
-        for target, body in entries:
-            with self.subTest(target=target):
-                has = re.search(r"(?m)^            features: vpn$", body) is not None
-                self.assertEqual(has, "-linux-" in target)
+        self.assertEqual(len(self.matrix), len(TARGETS))
+        for entry in self.matrix:
+            with self.subTest(target=entry["target"]):
+                self.assertEqual(entry.get("features") == "vpn", "-linux-" in entry["target"])
         self.assertIn("FEATURES: ${{ matrix.features }}", self.text)
         self.assertIn(
             'cargo build --release --locked -p chisel-rs --features "$FEATURES" --target', self.text
