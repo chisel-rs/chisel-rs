@@ -89,7 +89,7 @@ are open failures: `UnknownChannelType` for a name the session did not agree, `R
 - **The breaker's limit is fixed** (3 panics in 10 minutes). A panic closes its session whatever
   `on_disable` says. `session_closed` panics count too.
 - **`disable_extension` errs on a name the server does not run**, and is idempotent otherwise.
-- **Outside a session** (crs-mv7v, B-572): a panic in `init` refuses the start, one in `parse_section`,
+- **Outside a session** (crs-mv7v, B-574): a panic in `init` refuses the start, one in `parse_section`,
   `parse_global` or `validate_all` fails that load, and one in `policy_changed` is returned by `ExtPolicy::publish` for the caller
   to log, since the load is already live. None counts towards the breaker, which is about sessions.
 - **Requirements:** disabling an extension does not disable those that `require` it in sessions that
