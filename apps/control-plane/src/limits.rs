@@ -22,6 +22,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::net::IpAddr;
 use std::str::FromStr;
+use std::time::Duration;
 
 use axum::http::HeaderMap;
 
@@ -472,6 +473,11 @@ impl Limits {
             Kind::TenantExport => &mut self.tenant_export,
             Kind::Credentials => &mut self.credentials,
         }
+    }
+
+    /// How long an export may take to make, and then to send.
+    pub fn export_time(&self) -> Duration {
+        Duration::from_secs(self.export_timeout)
     }
 
     /// Why these limits cannot run, if they cannot.

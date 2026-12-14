@@ -5,7 +5,7 @@
 //! of another tenant, or one that does not parse, is `not-found`, like one that does not exist.
 
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use axum::Json;
 use axum::extract::{FromRequest, FromRequestParts, Path, Request, State};
@@ -1028,7 +1028,7 @@ pub(crate) async fn export(State(inner): Shared, auth: Authed) -> Result<Respons
     let limits = &inner.config.limits;
     let bounds = Bounds {
         max_bytes: limits.max_export,
-        deadline: Instant::now() + Duration::from_secs(limits.export_timeout),
+        deadline: Instant::now() + limits.export_time(),
         page: EXPORT_PAGE,
     };
     let now = inner.now();
@@ -1082,7 +1082,7 @@ fn export_reply(
         .collect();
     let disposition = format!("attachment; filename=\"chisel-export-{name}.json\"");
     let length = bytes.len();
-    let within = Duration::from_secs(inner.config.limits.export_timeout);
+    let within = inner.config.limits.export_time();
     let mut response = export::send(bytes, place, within).into_response();
     let headers = response.headers_mut();
     headers.insert(header::CONTENT_LENGTH, HeaderValue::from(length));

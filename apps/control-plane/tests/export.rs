@@ -58,6 +58,12 @@ async fn export_ok(h: &Harness, who: As<'_>) -> (Document, Reply) {
     (document, reply)
 }
 
+/// The tenant's newest audit row, as the owner `token` reads it.
+async fn last_audit_row(h: &Harness, token: &str) -> Value {
+    let audit = h.get("/api/v1/audit", As::Cli(token)).await.body;
+    audit["rows"].as_array().unwrap().last().unwrap().clone()
+}
+
 #[tokio::test]
 async fn an_owner_exports_the_whole_tenant_and_it_checks() {
     let (h, tenant) = harness(Limits::default()).await;
@@ -150,8 +156,7 @@ async fn the_export_is_audited_with_its_size_never_its_content() {
     let a = full_alpha(&h).await;
     let (doc, reply) = export_ok(&h, As::Cli(&a)).await;
     let size = reply.raw.len();
-    let rows = h.get("/api/v1/audit", As::Cli(&a)).await.body["rows"].clone();
-    let last = rows.as_array().unwrap().last().unwrap().clone();
+    let last = last_audit_row(&h, &a).await;
     assert_eq!(last["action"], "tenant.export");
     assert_eq!(last["result"], "ok");
     assert_eq!(last["object"], format!("{tenant} {size} bytes"));
@@ -349,8 +354,7 @@ async fn an_export_over_the_size_cap_is_refused_and_audited() {
         "{}",
         reply.body
     );
-    let rows = h.get("/api/v1/audit", As::Cli(&a)).await.body["rows"].clone();
-    let last = rows.as_array().unwrap().last().unwrap().clone();
+    let last = last_audit_row(&h, &a).await;
     assert_eq!(last["action"], "tenant.export");
     assert_eq!(last["object"], tenant);
     assert_eq!(last["result"], "refused: too-large");
