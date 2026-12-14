@@ -301,4 +301,238 @@ mod tests {
         assert_eq!(client.extension_settings, want);
         assert_eq!(client.extensions.len(), 1);
     }
+
+    /// An extension's own flags (decision 0016 §8, amendment A11, crs-ljgs): declared with
+    /// `Extension::flags`, offered as `--<extension>-<flag>` on `server` and `client`.
+    #[cfg(feature = "ext")]
+    mod own_flags {
+        use super::*;
+        use crate::cmd::follow::{Refused, checked};
+        use chisel_rs::ext::{Capability, Error, Flag};
+
+        struct Flagged {
+            name: &'static str,
+            flags: Vec<Flag>,
+        }
+
+        impl Extension for Flagged {
+            fn capability(&self) -> Capability {
+                Capability::new(self.name, &[1])
+            }
+            fn init(&self, _: &serde_json::Value) -> Result<(), Error> {
+                Ok(())
+            }
+            fn flags(&self) -> Vec<Flag> {
+                self.flags.clone()
+            }
+        }
+
+        fn flagged(name: &'static str, flags: Vec<Flag>) -> Arc<dyn Extension> {
+            Arc::new(Flagged { name, flags })
+        }
+
+        fn demo() -> Registry {
+            Registry::new().register(flagged(
+                "demo",
+                vec![
+                    Flag::text("greeting", "What to say"),
+                    Flag::switch("loud", "Say it loudly"),
+                    Flag::list("tap", "A TAP to use (repeatable)"),
+                    Flag::text("token", "The token").secret(),
+                ],
+            ))
+        }
+
+        fn words(line: &str) -> Vec<String> {
+            line.split_whitespace().map(str::to_owned).collect()
+        }
+
+        /// `chisel <line>` checked as the CLI checks it: the command, or the refusal's text.
+        fn check(line: &str, registry: &Registry) -> Result<crate::cli::Command, String> {
+            match checked(&words(line), registry) {
+                Ok(cli) => Ok(cli.command.expect("a command")),
+                Err(Refused::Parse(e)) => Err(e.to_string()),
+                Err(Refused::Flags(m)) => Err(m),
+            }
+        }
+
+        /// The settings object `demo` is started with, after `line` on either command.
+        fn settings_of(line: &str, registry: &Registry) -> serde_json::Value {
+            match check(line, registry).unwrap_or_else(|e| panic!("{line}: {e}")) {
+                crate::cli::Command::Server(a) => {
+                    let mut config = chisel_rs::server::Config::default();
+                    a.ext.apply(registry, &mut config).unwrap();
+                    config.extension_settings["demo"].clone()
+                }
+                crate::cli::Command::Client(a) => {
+                    let mut config = chisel_rs::client::Config::default();
+                    a.ext.apply(registry, &mut config).unwrap();
+                    config.extension_settings["demo"].clone()
+                }
+                _ => unreachable!(),
+            }
+        }
+
+        const SERVER: &str = "server --extended --extension demo";
+        const CLIENT: &str = "client --extended --extension demo http://127.0.0.1:1 3000";
+
+        #[test]
+        fn a_flag_sets_its_key_in_the_settings_on_both_commands() {
+            let flags = "--demo-greeting hi --demo-loud --demo-tap a --demo-tap b";
+            for command in [SERVER, CLIENT] {
+                let (head, tail) = command.split_at(command.find(" http").unwrap_or(command.len()));
+                let line = format!("{head} {flags}{tail}");
+                assert_eq!(
+                    settings_of(&line, &demo()),
+                    serde_json::json!({"greeting": "hi", "loud": true, "tap": ["a", "b"]}),
+                    "{line}"
+                );
+            }
+        }
+
+        #[test]
+        fn single_dash_works_as_for_every_flag() {
+            assert_eq!(
+                settings_of(&format!("{SERVER} -demo-greeting hi"), &demo()),
+                serde_json::json!({"greeting": "hi"})
+            );
+        }
+
+        #[test]
+        fn a_flag_wins_over_the_settings_file() {
+            let path = std::env::temp_dir()
+                .join(format!("chisel-ext-flags-{}.json", std::process::id()));
+            std::fs::write(&path, r#"{"demo": {"greeting": "file", "level": 3}}"#).unwrap();
+            let line = format!(
+                "{SERVER} --extension-settings {} --demo-greeting hi",
+                path.display()
+            );
+            let got = settings_of(&line, &demo());
+            let _ = std::fs::remove_file(&path);
+            assert_eq!(got, serde_json::json!({"greeting": "hi", "level": 3}));
+        }
+
+        #[test]
+        fn a_flag_needs_its_extension_enabled_and_extended() {
+            assert_eq!(
+                check("server --extended --demo-greeting hi", &demo()).err(),
+                Some("flag --demo-greeting needs --extension demo".into())
+            );
+            assert_eq!(
+                check("server --extension demo --demo-greeting hi", &demo()).err(),
+                Some("flag --extension requires --extended".into())
+            );
+            assert_eq!(
+                check("server --demo-greeting hi", &demo()).err(),
+                Some("flag --demo-greeting requires --extended".into())
+            );
+        }
+
+        #[test]
+        fn an_undeclared_flag_stays_an_error() {
+            let e = check(&format!("{SERVER} --demo-nope x"), &demo()).unwrap_err();
+            assert!(e.contains("--demo-nope"), "{e}");
+            // The stock chisel registers nothing, so it has no extension flag at all.
+            assert!(check(&format!("{SERVER} --demo-greeting hi"), &Registry::new()).is_err());
+        }
+
+        /// The usage error `--demo-<flag> <value>` gets on `server`.
+        fn refusal(flag: &str, value: &str) -> String {
+            let line = [words(SERVER), vec![format!("--demo-{flag}"), value.to_owned()]].concat();
+            match checked(&line, &demo()) {
+                Err(Refused::Flags(m)) => m,
+                Err(Refused::Parse(e)) => panic!("not a flag check: {e}"),
+                Ok(_) => panic!("--demo-{flag} {value:?} was accepted"),
+            }
+        }
+
+        #[test]
+        fn a_value_is_bounded_and_shown_escaped() {
+            let e = refusal("greeting", "red\u{1b}[31m");
+            assert!(e.starts_with("flag --demo-greeting: invalid value"), "{e}");
+            assert!(e.contains(r"\u{1b}"), "escaped: {e}");
+            assert!(!e.contains('\u{1b}'), "{e:?}");
+            let e = refusal("greeting", &"x".repeat(MAX_FLAG_VALUE + 1));
+            assert!(e.contains(&format!("longer than {MAX_FLAG_VALUE} bytes")), "{e}");
+            assert!(e.len() < 200, "the value is not quoted whole: {} bytes", e.len());
+            let mut line = words(SERVER);
+            for _ in 0..=MAX_FLAG_VALUES {
+                line.extend(["--demo-tap".to_owned(), "t".to_owned()]);
+            }
+            match checked(&line, &demo()) {
+                Err(Refused::Flags(e)) => assert!(
+                    e.contains(&format!("more than {MAX_FLAG_VALUES} values")),
+                    "{e}"
+                ),
+                _ => panic!("{} values were accepted", MAX_FLAG_VALUES + 1),
+            }
+        }
+
+        #[test]
+        fn a_secret_value_is_never_shown() {
+            let e = refusal("token", "hunter2\u{7}");
+            assert!(e.starts_with("flag --demo-token: invalid value"), "{e}");
+            assert!(!e.contains("hunter2"), "{e}");
+            assert!(e.contains("not shown"), "{e}");
+        }
+
+        #[test]
+        fn a_secret_on_the_command_line_is_warned_about_and_has_an_env_form() {
+            let typed = words(&format!("{SERVER} --demo-token t0ken"));
+            let warnings = secret_warnings(&typed, &demo());
+            assert_eq!(warnings.len(), 1, "{warnings:?}");
+            for words in ["--demo-token", "CHISEL_EXT_DEMO_TOKEN", "--extension-settings"] {
+                assert!(warnings[0].contains(words), "{}", warnings[0]);
+            }
+            assert!(!warnings[0].contains("t0ken"), "{}", warnings[0]);
+            let typed = words(&format!("{SERVER} --demo-greeting hi"));
+            assert!(secret_warnings(&typed, &demo()).is_empty());
+            let command = command_with(&demo());
+            for sub in ["server", "client"] {
+                let token = command
+                    .find_subcommand(sub)
+                    .unwrap()
+                    .get_arguments()
+                    .find(|a| a.get_long() == Some("demo-token"))
+                    .unwrap_or_else(|| panic!("{sub} has no --demo-token"));
+                assert_eq!(
+                    token.get_env().and_then(|e| e.to_str()),
+                    Some("CHISEL_EXT_DEMO_TOKEN"),
+                    "{sub}"
+                );
+            }
+        }
+
+        #[test]
+        fn a_flag_never_shadows_another() {
+            assert_eq!(demo().check_flags(), Ok(()));
+            let tls = Registry::new().register(flagged("tls", vec![Flag::text("ca", "CA")]));
+            let e = tls.check_flags().unwrap_err();
+            assert!(e.contains("--tls-ca") && e.contains("already a flag"), "{e}");
+            let both = Registry::new()
+                .register(flagged("a-b", vec![Flag::text("c", "C")]))
+                .register(flagged("a", vec![Flag::text("b-c", "C")]));
+            let e = both.check_flags().unwrap_err();
+            assert!(e.contains("--a-b-c") && e.contains("already a flag"), "{e}");
+            let twice = Registry::new().register(flagged(
+                "demo",
+                vec![Flag::text("x", "X"), Flag::switch("x", "X")],
+            ));
+            assert!(twice.check_flags().unwrap_err().contains("--demo-x"));
+            let bad = Registry::new().register(flagged("demo", vec![Flag::text("Bad_name", "X")]));
+            let e = bad.check_flags().unwrap_err();
+            assert!(e.contains(r#""Bad_name""#), "{e}");
+        }
+
+        #[test]
+        fn the_help_lists_each_flag_on_both_commands() {
+            for command in ["server", "client"] {
+                let text = crate::help::for_args(&words(&format!("{command} --help")), "v", &demo())
+                    .expect("help");
+                for words in ["--demo-greeting", "What to say", "--demo-token", "extension demo"] {
+                    assert!(text.contains(words), "{command}: no {words:?} in\n{text}");
+                }
+            }
+        }
+    }
 }
