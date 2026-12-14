@@ -214,6 +214,15 @@ impl ServerArgs {
         ])
     }
 
+    /// The first usage error of these flags: an extension flag without `--extended` (decision
+    /// 0005 §1), a VPN or offer flag without what it needs, a wire-named one without a domain.
+    pub fn usage_errors(&self) -> Result<(), String> {
+        super::require_extended(self.extended, &self.extension_flags())
+            .and_then(|()| self.vpn_flags_need_vpn())
+            .and_then(|()| self.offer_flags_need_offer())
+            .and_then(|()| self.flags_need_domain())
+    }
+
     /// The extension flags given, as `--name` (decision 0005 §1): each is valid only with
     /// `--extended`. Each extension adds its own.
     pub fn extension_flags(&self) -> Vec<&'static str> {
@@ -280,7 +289,7 @@ impl ServerArgs {
 
     /// A flag that needs `--extension-domain` without it (or with an empty one): a usage
     /// error naming the first.
-    pub fn flags_need_domain(&self) -> Result<(), String> {
+    fn flags_need_domain(&self) -> Result<(), String> {
         let has_domain = self
             .extension_domain
             .as_deref()
@@ -316,7 +325,7 @@ impl ServerArgs {
     }
 
     /// The `--vpn-offer-*` flags without `--vpn-offer`: a usage error naming the first.
-    pub fn offer_flags_need_offer(&self) -> Result<(), String> {
+    fn offer_flags_need_offer(&self) -> Result<(), String> {
         match self.offer_flags().iter().find(|f| **f != "--vpn-offer") {
             Some(flag) if !self.vpn_offer => Err(format!("flag {flag} requires --vpn-offer")),
             _ => Ok(()),
@@ -324,7 +333,7 @@ impl ServerArgs {
     }
 
     /// `--vpn-pool` and `--vpn-dns` without `--vpn`: a usage error naming the first.
-    pub fn vpn_flags_need_vpn(&self) -> Result<(), String> {
+    fn vpn_flags_need_vpn(&self) -> Result<(), String> {
         if self.vpn_tun_fd.is_some() && !self.vpn_l3 {
             return Err("flag --vpn-tun-fd requires --vpn-l3".into());
         }
