@@ -85,11 +85,13 @@ pub fn certificate(
     b.sign(ca).unwrap()
 }
 
-/// A reply: status, headers and the JSON body (or the text, as a JSON string).
+/// A reply: status, headers and the JSON body (or the text, as a JSON string), and the body's
+/// bytes as they came.
 pub struct Reply {
     pub status: StatusCode,
     pub headers: HeaderMap,
     pub body: Value,
+    pub raw: Vec<u8>,
 }
 
 impl Reply {
@@ -195,6 +197,7 @@ impl Harness {
             status,
             headers,
             body,
+            raw: bytes.to_vec(),
         }
     }
 

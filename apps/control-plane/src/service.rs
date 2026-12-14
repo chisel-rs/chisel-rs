@@ -357,3 +357,29 @@ async fn guard(State(inner): State<Arc<Inner>>, request: Request, next: Next) ->
     }
     response
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exports_run_a_few_at_a_time_service_wide() {
+        let service = Service::open(Config {
+            origin: "https://control.test".into(),
+            domain: "chisel.test".into(),
+            database: None,
+            frontend: None,
+            clock: Clock::manual(0),
+            limits: Limits {
+                exports: 1,
+                ..Limits::default()
+            },
+        })
+        .unwrap();
+        let first = service.inner.start_export().unwrap();
+        let busy = service.inner.start_export().unwrap_err();
+        assert!(busy.is_rate_limited(), "{busy:?}");
+        drop(first);
+        assert!(service.inner.start_export().is_ok());
+    }
+}

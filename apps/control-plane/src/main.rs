@@ -238,6 +238,29 @@ mod tests {
     }
 
     #[test]
+    fn the_export_limits_can_be_overridden() {
+        let limits = args(&[
+            "--limit",
+            "tenant-export=5/3",
+            "--max-export",
+            "2048",
+            "--export-timeout",
+            "9",
+            "--exports",
+            "4",
+        ])
+        .unwrap()
+        .config
+        .limits;
+        assert_eq!(limits.rate(Kind::TenantExport), Rate::new(5, 3));
+        assert_eq!(
+            (limits.max_export, limits.export_timeout, limits.exports),
+            (2048, 9, 4)
+        );
+        assert!(USAGE.contains("tenant-export"));
+    }
+
+    #[test]
     fn a_bad_limit_is_refused() {
         for bad in [
             &["--limit", "nothing=1/1"][..],
@@ -247,6 +270,8 @@ mod tests {
             &["--trusted-proxy", "0.0.0.0/0"],
             &["--trusted-proxy", "::/0"],
             &["--max-body", "lots"],
+            &["--max-export", "lots"],
+            &["--export-timeout", "-1"],
         ] {
             assert!(args(bad).is_err(), "{bad:?} was taken");
         }

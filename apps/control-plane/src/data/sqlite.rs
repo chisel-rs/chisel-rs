@@ -919,6 +919,54 @@ mod tests {
     }
 
     #[test]
+    fn b_exports_none_of_a() {
+        let t = two();
+        let snap = t.db.export_snapshot(t.b).unwrap();
+        assert_eq!(snap.tenant.name, "beta");
+        assert_eq!(snap.tenant.id, t.b.tenant());
+        let names: Vec<_> = snap.members.iter().map(|o| o.name.as_str()).collect();
+        assert_eq!(names, ["bob"]);
+        assert!(snap.cas.is_empty() && snap.fleets.is_empty());
+        assert!(snap.revoked_key_ids.is_empty());
+        let b_rows = t.db.audit_page(t.b, 0, u64::MAX, 1000).unwrap();
+        assert_eq!(snap.audit_seq, b_rows.len() as u64);
+        assert!(b_rows.iter().all(|r| r.event.action == "setup"));
+        // Asking past B's own chain, or over A's sequence numbers, finds only B's rows.
+        assert!(t.db.audit_page(t.b, 1, u64::MAX, 1000).unwrap().is_empty());
+
+        let snap = t.db.export_snapshot(t.a).unwrap();
+        assert_eq!(snap.tenant.name, "alpha");
+        assert_eq!(
+            (snap.members.len(), snap.cas.len(), snap.fleets.len()),
+            (2, 1, 1)
+        );
+        assert_eq!(snap.cas[0].id, t.a_ca);
+        assert_eq!(snap.fleets[0].id, t.a_fleet);
+        assert_eq!(
+            snap.revoked_key_ids,
+            [RevokedKeyId {
+                key_id: "ann-old".into(),
+                created: 100
+            }]
+        );
+        assert_eq!(snap.audit_seq, 2);
+    }
+
+    #[test]
+    fn an_audit_page_is_a_window_of_the_chain() {
+        let t = two();
+        for n in 0..5 {
+            t.db.audit(t.a, event(&format!("step.{n}")), 100).unwrap();
+        }
+        let whole = t.db.audit_log(t.a).unwrap();
+        assert_eq!(whole.len(), 7);
+        let page = t.db.audit_page(t.a, 2, 6, 3).unwrap();
+        assert_eq!(page, whole[2..5]);
+        let rest = t.db.audit_page(t.a, 5, 6, 3).unwrap();
+        assert_eq!(rest, whole[5..6], "nothing past `through`");
+    }
+
+    #[test]
     fn names_and_chains_are_per_tenant() {
         let t = two();
         t.db.create_fleet(t.b, "edge", 100).unwrap();
