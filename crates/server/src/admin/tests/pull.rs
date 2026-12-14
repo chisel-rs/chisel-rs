@@ -4,7 +4,7 @@
 
 use std::sync::Mutex;
 
-use chisel_core::fleet::pull::{Fetch, Fetched, Wanted};
+use chisel_core::fleet::pull::{Answer, Fetch, Fetched, Sink, Wanted};
 
 use super::*;
 
@@ -44,11 +44,15 @@ fn owned(have: chisel_core::fleet::pull::Have<'_>) -> Owned {
     (own(have.generation), own(have.release))
 }
 
-/// A fetch that answers what it was given, and records what it was asked.
+/// A fetch that answers what it was given, and records what it was asked. It writes its
+/// document into the node's sink in 64 KiB chunks and ignores the sink's refusals, as a careless
+/// or hostile fetch would.
 #[derive(Default)]
 struct Fake {
     answer: Mutex<Option<Result<Option<Vec<u8>>, String>>>,
     asked: Mutex<Vec<Asked>>,
+    /// The most the sink ever held.
+    held: Mutex<usize>,
 }
 
 impl Fake {
@@ -72,16 +76,27 @@ impl Fake {
 }
 
 impl Fetch for Fake {
-    fn fetch<'a>(&'a self, wanted: Wanted<'a>) -> Fetched<'a> {
+    fn fetch<'a>(&'a self, wanted: Wanted<'a>, into: &'a mut Sink) -> Fetched<'a> {
         self.asked.lock().unwrap().push(Asked {
             node: wanted.node.into(),
             fleet: wanted.fleet.into(),
             endpoint: wanted.endpoint.into(),
             fingerprint: wanted.fingerprint.into(),
-            max_bytes: wanted.max_bytes,
+            max_bytes: into.max(),
             have: owned(wanted.have),
         });
         let answer = self.answer.lock().unwrap().clone().unwrap_or(Ok(None));
+        let answer = answer.map(|document| match document {
+            None => Answer::Nothing,
+            Some(bytes) => {
+                for chunk in bytes.chunks(64 << 10) {
+                    let _ = into.write(chunk);
+                    let mut held = self.held.lock().unwrap();
+                    *held = (*held).max(into.len());
+                }
+                Answer::Document
+            }
+        });
         Box::pin(async move { answer })
     }
 }
@@ -335,11 +350,13 @@ async fn a_repeated_refusal_is_audited_once_until_it_changes() {
     assert_eq!(pulled(&node).len(), 4, "after a success, audited again");
 }
 
-/// A document larger than the node reads is refused before it is parsed.
+/// The bound is the fetch's contract, kept by the node: a fetch writes into a sink that holds
+/// no more than the node reads, so one that ignores the bound (here, 8 MiB in 64 KiB chunks)
+/// never makes the node hold more, and its document is refused `limit` unread.
 #[tokio::test]
-async fn an_oversized_pull_is_refused_before_it_is_read() {
+async fn an_oversized_pull_is_refused_and_never_held() {
     let fake = Arc::new(Fake::default());
-    fake.answer(Ok(Some(vec![b'{'; (1 << 20) + 1])));
+    fake.answer(Ok(Some(vec![b'{'; 8 << 20])));
     let node = puller(
         "pull-big",
         &fleet(),
@@ -348,6 +365,13 @@ async fn an_oversized_pull_is_refused_before_it_is_read() {
     );
     let refused = node.hub.pull_once().await.unwrap().unwrap_err();
     assert_eq!(refused.code, Code::Limit, "{refused:?}");
+    assert!(
+        *fake.held.lock().unwrap() <= 1 << 20,
+        "never more than the bound"
+    );
+    fake.answer(Ok(Some(vec![b'{'; (1 << 20) + 1])));
+    let refused = node.hub.pull_once().await.unwrap().unwrap_err();
+    assert_eq!(refused.code, Code::Limit, "one byte over: {refused:?}");
 }
 
 /// The identity `pull` names must hold a live operator grant, checked before anything is

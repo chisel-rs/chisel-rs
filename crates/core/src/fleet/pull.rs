@@ -132,3 +132,31 @@ pub type Fetched<'a> = Pin<Box<dyn Future<Output = Result<Option<Vec<u8>>, Strin
 pub trait Fetch: Send + Sync {
     fn fetch<'a>(&'a self, wanted: Wanted<'a>) -> Fetched<'a>;
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The sink is the bound a fetch cannot get wrong: a write that would take it past its
+    /// limit is refused whole, and every write after it too, so it never holds more than its
+    /// limit and a document cut short is never taken for a whole one.
+    #[test]
+    fn a_sink_holds_no_more_than_its_limit() {
+        let mut sink = Sink::new(10);
+        assert_eq!(sink.max(), 10);
+        sink.write(b"0123").unwrap();
+        sink.write(b"456789").unwrap();
+        assert_eq!(sink.len(), 10);
+        assert!(sink.write(b"x").is_err());
+        assert_eq!(sink.len(), 10);
+        assert!(sink.write(b"").is_err(), "refused for good once over");
+        assert!(sink.into_document().is_err());
+
+        let mut sink = Sink::new(10);
+        assert!(sink.write(&[0; 11]).is_err());
+        assert_eq!(sink.len(), 0);
+        let mut sink = Sink::new(10);
+        sink.write(b"{}").unwrap();
+        assert_eq!(sink.into_document().unwrap(), b"{}");
+    }
+}
