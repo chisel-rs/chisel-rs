@@ -169,7 +169,7 @@ async fn a_certificate_joins_over_a_session() {
     let dir = Dir::new("cert-session");
     let accept = Arc::new(Accept::new(cert_settings(&dir, None)).unwrap());
     let cert = node_cert("gw-b", 7);
-    let (accepted, (mut handle, _stop)) = cert_sign_in(&accept, &cert).await;
+    let (accepted, (handle, _stop)) = cert_sign_in(&accept, &cert).await;
     assert!(accepted);
     let name = format!("fleet-join@{DOMAIN}");
     let answer = match handle
