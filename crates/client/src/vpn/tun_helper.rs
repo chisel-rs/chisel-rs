@@ -325,6 +325,42 @@ mod tests {
         drop(h);
     }
 
+    /// crs-javd: a client's TUN asks the helper for routes all through its session, while
+    /// the watch runs: the watch never takes a reply, and still ends at the close.
+    #[test]
+    fn commands_after_the_watch_starts_still_get_their_replies() {
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        let answers = std::thread::spawn(move || {
+            let mut theirs = theirs;
+            let mut byte = [0u8; 1];
+            while theirs.read(&mut byte).unwrap_or(0) == 1 {
+                if byte[0] == b'\n' {
+                    theirs.write_all(b"ok\n").unwrap();
+                }
+            }
+            theirs
+        });
+        let mut h = TunHelper::from_stream(ours).with_deadline(Duration::from_secs(5));
+        let closed = h.closed().unwrap();
+        for n in 0..20u8 {
+            let route = format!("10.{n}.0.0/16").parse().unwrap();
+            h.add_route("chisel-vpn", route)
+                .expect("the reply reached the command");
+        }
+        // The helper goes: its end closes.
+        h.stream.shutdown(Shutdown::Write).unwrap();
+        drop(answers.join().unwrap());
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            tokio::time::timeout(Duration::from_secs(5), closed)
+                .await
+                .expect("the watch ends at the close");
+        });
+    }
+
     /// What a reader returns, one call each; then the end of the stream.
     struct Script(Vec<io::Result<usize>>);
 

@@ -118,6 +118,11 @@ impl Proc {
         self.log.lock().unwrap().clone()
     }
 
+    /// The process id: for `/proc/<id>/...`, never to signal a process the harness did not start.
+    pub fn id(&self) -> u32 {
+        self.child.id()
+    }
+
     /// Waits until the log contains `needle`; panics with the log after 10 s.
     pub fn wait_log(&self, needle: &str) {
         self.wait_log_count(needle, 1, READY_WITHIN);
