@@ -256,7 +256,10 @@ request.
    differs from this section: only the client registers the lane, since it alone opens the packet
    channel (the server has no packet channel to offer), and a reconnecting QUIC path gives a new lane
    rather than moving the old one. The two-lane rule for UDP remotes, `udpsocks` and `vpn-udp@D` flows
-   is not built yet (crs-c9ye).*
+   is built too (crs-c9ye, B-569): a flow the client opened on SSH registers the lane `flow/<n>`, n the
+   client's number for its SSH channel, and each lane datagram is whole frames of the channel's own
+   framing, handed to the reader only between the channel's frames. Reverse `/udp` remotes and hub
+   `vpn-udp@D` flows, which the server opens, gain no lane yet.*
 2. **D2: The node-and-own-peer upgrade** (§3, §6): `--direct`, `--direct-share`, candidate gathering, the
    `Candidates` field, IPv6 first.
 3. **D3: Node-key authentication** (§4): the certificate, the verifier and attach purpose 1, in the tunnel
