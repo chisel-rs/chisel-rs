@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use serde_json::Value;
 use tokio::sync::watch;
 
+use super::lifecycle::caught;
 use super::{AuthMethod, Extension, PolicyView, Principal, Section, SectionSpec};
 use crate::extensions::is_identifier;
 use crate::identities::{IdentitiesError, Identity, parse_extracting, parse_identities};
@@ -369,15 +370,16 @@ impl ExtPolicy {
         let mut placed = Vec::with_capacity(taken.len());
         for (identity, at, raw) in taken {
             let rule = &self.rules[at];
-            let section = rule
-                .extension
-                .parse_section(&identity, &rule.spec, &raw)
-                .map_err(|e| {
-                    IdentitiesError::new(format!(
-                        "identity {identity:?}: extension \"{}\": section \"{}\": {e}",
-                        rule.name, rule.spec
-                    ))
-                })?;
+            let section = caught("parse_section", || {
+                rule.extension.parse_section(&identity, &rule.spec, &raw)
+            })
+            .and_then(|parsed| parsed)
+            .map_err(|e| {
+                IdentitiesError::new(format!(
+                    "identity {identity:?}: extension \"{}\": section \"{}\": {e}",
+                    rule.name, rule.spec
+                ))
+            })?;
             placed.push(Placed {
                 identity,
                 extension: rule.name.clone(),
@@ -416,8 +418,8 @@ impl ExtPolicy {
                 extension: name.into(),
                 generation: next,
             };
-            extension
-                .validate_all(&view)
+            caught("validate_all", || extension.validate_all(&view))
+                .and_then(|checked| checked)
                 .map_err(|e| IdentitiesError::new(format!("extension \"{name}\": {e}")))?;
         }
         Ok(())
@@ -425,8 +427,10 @@ impl ExtPolicy {
 
     /// Make a parsed load the live one: the generation moves, then each running extension
     /// that declares sections, or had a global section before or now, is told with
-    /// `policy_changed`.
-    pub fn publish(&self, staged: Staged) {
+    /// `policy_changed`. The load is live by then, so a panic there cannot undo it: it is
+    /// returned, one line per extension, for the caller to log, and the next load calls that
+    /// extension again.
+    pub fn publish(&self, staged: Staged) -> Vec<String> {
         let (_, before) = self.store.global();
         let globals = staged.globals.clone();
         self.store.publish(staged);
@@ -437,8 +441,13 @@ impl ExtPolicy {
                 told.push((&known.name, &known.extension));
             }
         }
-        for (name, extension) in told {
-            extension.policy_changed(&self.store.view(&name.into()));
-        }
+        told.into_iter()
+            .filter_map(|(name, extension)| {
+                let view = self.store.view(&name.into());
+                caught("policy_changed", || extension.policy_changed(&view))
+                    .err()
+                    .map(|panic| format!("extension \"{name}\": {panic}"))
+            })
+            .collect()
     }
 }

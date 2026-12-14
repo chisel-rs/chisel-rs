@@ -64,6 +64,23 @@ pub async fn contain<F: Future>(future: F) -> Result<F::Output, String> {
     .await
 }
 
+/// `call`'s result, or `"<method> panicked: <message>"`: for the extension methods that run
+/// outside a session (`init`, `parse_section`, `validate_all`, `policy_changed`), whose panic
+/// must fail that start or load, or be reported, rather than unwind through the caller.
+pub(super) fn caught<T>(method: &str, call: impl FnOnce() -> T) -> Result<T, String> {
+    catch_unwind(AssertUnwindSafe(call)).map_err(|panic| {
+        let text = panic
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("no message");
+        format!(
+            "{method} panicked: {}",
+            super::clean(text, super::PEER_MESSAGE_MAX)
+        )
+    })
+}
+
 /// The two ways a context is cancelled: its session ends, or its extension is disabled.
 #[derive(Debug, Clone)]
 pub(super) struct Cancel(Arc<AssertUnwindSafe<[watch::Receiver<bool>; 2]>>);

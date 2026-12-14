@@ -1269,7 +1269,8 @@ pub fn plan_registration(
     }
     let empty = serde_json::json!({});
     for (name, ext) in &run {
-        ext.init(settings.get(*name).unwrap_or(&empty))
+        lifecycle::caught("init", || ext.init(settings.get(*name).unwrap_or(&empty)))
+            .map_err(|panic| config_error(name, panic))?
             .map_err(|e| config_error(name, format!("init failed: {e}")))?;
     }
     Ok(run.into_iter().map(|(_, ext)| Arc::clone(ext)).collect())
