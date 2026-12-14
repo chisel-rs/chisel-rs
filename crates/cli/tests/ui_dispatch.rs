@@ -36,10 +36,36 @@ impl Drop for Dir {
     }
 }
 
+/// Held while a test has an executable open for writing, and while it starts a process (until
+/// that process has exec'd, which `Command::spawn` waits for). A child forked while a file is
+/// open for writing inherits the write and keeps it until it execs, and running the file in
+/// that window fails with ETXTBSY (crs-reyl). Writing under another name and renaming would
+/// not help: the inherited write is to the same file.
+static FORKS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn no_forks() -> std::sync::MutexGuard<'static, ()> {
+    FORKS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Writes an executable file at `path` with `mode`, closed before any test forks again.
+fn write_executable(path: &Path, write: impl FnOnce(&Path), mode: u32) {
+    let _held = no_forks();
+    write(path);
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
 /// A copy of the `chisel` binary in `dir`, with no `chisel-ui` beside it unless a test puts one.
 fn chisel_in(dir: &Dir) -> PathBuf {
     let copy = dir.path("chisel");
-    std::fs::copy(env!("CARGO_BIN_EXE_chisel"), &copy).unwrap();
+    write_executable(
+        &copy,
+        |to| {
+            std::fs::copy(env!("CARGO_BIN_EXE_chisel"), to).unwrap();
+        },
+        0o755,
+    );
     copy
 }
 
@@ -50,8 +76,7 @@ fn fake_ui(path: &Path, record: &Path, code: i32, mode: u32) {
         "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\"; done > '{}'\necho 'hello from chisel-ui'\nexit {code}\n",
         record.display()
     );
-    std::fs::write(path, script).unwrap();
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    write_executable(path, |to| std::fs::write(to, script).unwrap(), mode);
 }
 
 fn run(chisel: &Path, args: &[&str], path_env: Option<&Path>) -> Output {
@@ -60,7 +85,26 @@ fn run(chisel: &Path, args: &[&str], path_env: Option<&Path>) -> Output {
     if let Some(dir) = path_env {
         command.env("PATH", dir);
     }
-    command.output().unwrap()
+    // A file another process (of another test binary, say) still holds for writing: tried
+    // again, a few times, before the test fails.
+    let mut tries = 0;
+    let child = loop {
+        let spawned = {
+            let _held = no_forks();
+            command
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+        };
+        match spawned {
+            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && tries < 5 => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            spawned => break spawned.unwrap(),
+        }
+    };
+    child.wait_with_output().unwrap()
 }
 
 fn stderr(output: &Output) -> String {
