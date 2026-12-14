@@ -3479,7 +3479,16 @@ pub(crate) mod tests {
         handle: &client::Handle<H>,
         request: &str,
     ) -> chisel_tunnel::quic::Connection {
-        let endpoint = match handle.global_request(request, b"").await.unwrap() {
+        attach_quic_saying(handle, request, b"").await
+    }
+
+    /// [`attach_quic`], with `body` in the endpoint request (`serves-streams`, say).
+    pub(crate) async fn attach_quic_saying<H: client::Handler>(
+        handle: &client::Handle<H>,
+        request: &str,
+        body: &[u8],
+    ) -> chisel_tunnel::quic::Connection {
+        let endpoint = match handle.global_request(request, body).await.unwrap() {
             GlobalRequestReply::Success(p) => chisel_core::quic::Endpoint::decode(&p).unwrap(),
             other => panic!("{other:?}"),
         };
@@ -6119,6 +6128,170 @@ pub(crate) mod tests {
                 open.is_err(),
                 "packet channel opened before setup: {open:?}"
             );
+        }
+
+        /// 0018 §7 (B-564): the packet channel's datagram lane, on the session's own QUIC
+        /// connection, is taken only while that session's packet channel is served.
+        mod packet_lane {
+            use super::*;
+            use chisel_tunnel::quic::{OpenError, Path};
+
+            /// `f`, or a failure after ten seconds: a red test fails, it never hangs.
+            async fn soon<T>(f: impl std::future::Future<Output = T>) -> T {
+                tokio::time::timeout(Duration::from_secs(10), f)
+                    .await
+                    .expect("in time")
+            }
+
+            /// Alice may reach 10.0.0.0/8 and 2001:db8::/32, has the L3 mode, and has pool
+            /// addresses of both families.
+            fn pooled(tag: &str) -> (File, Arc<Identities>) {
+                let file = File::new(
+                    &format!("session-vpn-lane-{tag}"),
+                    &serde_json::json!({"alice": {"keys": [alice().line], "vpn": {
+                        "allow": ["10.0.0.0/8", "2001:db8::/32"], "l3": true}}}),
+                );
+                let pool = chisel_core::vpn::pool::Pool::derived("session-lane-test")
+                    .with(&["100.99.0.0/16".into(), "fd00:99::/48".into()])
+                    .unwrap();
+                let ids = Identities::load(
+                    file.path(),
+                    Arc::default(),
+                    crate::log::stderr(),
+                    Some(pool),
+                );
+                (file, Arc::new(ids.unwrap()))
+            }
+
+            /// What a test session holds on to.
+            struct Session {
+                handle: client::Handle<Client>,
+                path: Path,
+                lines: Arc<Mutex<Vec<String>>>,
+                _stop: tokio::sync::oneshot::Sender<()>,
+                _egress: TestEgress,
+                _device: Option<chisel_tunnel::packet_device::DeviceEnd>,
+            }
+
+            /// Alice's session on an `--extended --vpn` server with QUIC attached, set up with
+            /// `setup`; with `l3`, the server has the L3 mode on a test device and alice asks
+            /// for it.
+            async fn session(tag: &str, l3: bool) -> Session {
+                let (_file, ids) = pooled(tag);
+                let (log, lines) = captured();
+                let (mut options, egress) = vpn_server(&ids, log.clone());
+                options.quic = Some(
+                    crate::quic::Quic::start(
+                        "127.0.0.1:0".parse().unwrap(),
+                        String::new(),
+                        false,
+                        log,
+                    )
+                    .unwrap(),
+                );
+                let ext = options.extensions.as_mut().unwrap();
+                ext.capabilities.push(chisel_core::quic::CAPABILITY);
+                let mut device = None;
+                if l3 {
+                    ext.capabilities.push(vpn::l3::CAPABILITY);
+                    let (at_server, end) = chisel_tunnel::packet_device::packet_device(16);
+                    let own = crate::l3::OwnSource::Fixed(Vec::new());
+                    options.vpn_l3 = true;
+                    options.vpn_l3_hub = Some(crate::l3::Hub::start(at_server, own));
+                    device = Some(end);
+                }
+                let offer = if l3 {
+                    r#"{"identity":[1],"vpn":[1],"quic":[1],"vpn-l3":[1]}"#
+                } else {
+                    r#"{"identity":[1],"vpn":[1],"quic":[1]}"#
+                };
+                let (handle, _, stop) = configured(options, alice(), offer).await;
+                let endpoint = format!("{}@{DOMAIN}", chisel_core::quic::ENDPOINT);
+                // As a client does: the session publishes its path only to one that says so.
+                let serves = chisel_core::quic::SERVES_STREAMS;
+                let conn = attach_quic_saying(&handle, &endpoint, serves).await;
+                let body: &[u8] = if l3 { br#"{"Mode":"l3"}"# } else { b"{}" };
+                let reply = handle.global_request(&setup_request(), body).await.unwrap();
+                let GlobalRequestReply::Success(granted) = reply else {
+                    panic!("{reply:?}");
+                };
+                let granted = String::from_utf8(granted).unwrap();
+                assert_eq!(
+                    granted.contains(r#""Mode":"l3""#),
+                    l3,
+                    "{granted} {:#?}",
+                    lines.lock().unwrap()
+                );
+                Session {
+                    handle,
+                    path: Path::new(conn),
+                    lines,
+                    _stop: stop,
+                    _egress: egress,
+                    _device: device,
+                }
+            }
+
+            fn no_such_lane() -> Option<OpenError> {
+                Some(OpenError::Refused("no such lane for this session".into()))
+            }
+
+            /// A session that has not opened its packet channel gets no lane.
+            #[tokio::test]
+            async fn a_session_without_a_packet_channel_is_refused_the_lane() {
+                let s = session("none", false).await;
+                let lane = soon(s.path.open_lane(vpn::PACKETS)).await;
+                assert_eq!(lane.err(), no_such_lane());
+            }
+
+            /// The lane is taken as soon as the channel is confirmed: a client asks for it
+            /// at once, and a refusal would be final (B-564).
+            #[tokio::test]
+            async fn the_lane_is_taken_as_soon_as_the_channel_is_confirmed() {
+                let s = session("at-once", false).await;
+                let _channel = s
+                    .handle
+                    .channel_open_custom(packets_channel(), b"")
+                    .await
+                    .unwrap();
+                let lane = soon(s.path.open_lane(vpn::PACKETS)).await;
+                assert!(lane.is_ok(), "{:?}", lane.err());
+            }
+
+            /// Once the packet channel has closed, its slot takes no lane.
+            #[tokio::test]
+            async fn a_lane_is_refused_once_the_packet_channel_has_closed() {
+                let s = session("closed", false).await;
+                let channel = s
+                    .handle
+                    .channel_open_custom(packets_channel(), b"")
+                    .await
+                    .unwrap();
+                channel.close().await.unwrap();
+                soon(async {
+                    while !s
+                        .lines
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .any(|l| l.contains("packet channel closed"))
+                    {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await;
+                let lane = soon(s.path.open_lane(vpn::PACKETS)).await;
+                assert_eq!(lane.err(), no_such_lane());
+            }
+
+            /// An L3 session (0019) carries its packets on its own lane and opens no packet
+            /// channel, so it gets no packet channel lane.
+            #[tokio::test]
+            async fn an_l3_session_is_refused_the_packet_channel_lane() {
+                let s = session("l3", true).await;
+                let lane = soon(s.path.open_lane(vpn::PACKETS)).await;
+                assert_eq!(lane.err(), no_such_lane());
+            }
         }
 
         /// A port that is not `port` (and neither 0 nor past 65535).
