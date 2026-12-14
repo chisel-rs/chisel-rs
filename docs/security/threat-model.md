@@ -121,7 +121,7 @@ or suite.
 |---|---|---|
 | T-ID-1 | **S/E**: an unknown or stolen key signs in | a key authenticates only if the identities file lists it, under an empty username or its identity's name (B-186); revocation by reload closes the sessions at once (0006 §5, `TestExtIdentityRevokedByReloadClosesTheSession`); a stolen **private** key is the user's to rotate |
 | T-ID-2 | **I**: a refused key makes the client send its **password** to a server that may be an impostor | gap: crs-wwxa.16 (opt-out of the fallback, and a pinned fingerprint requirement). Pinning (B-065) closes it today |
-| T-ID-3 | **E**: a password user gains an extension feature, or one identity uses another's permissions | extension features are for key identities only, deny by default, resolved by identity name from the live index per use (0006 §8); unknown fields fail the load |
+| T-ID-3 | **E**: a password user gains an extension feature, or one identity uses another's permissions | extension features are for identities only (signed in by key or by client certificate, 0006 §11.2), deny by default, resolved by identity name from the live index per use (0006 §8); unknown fields fail the load |
 | T-ID-4 | **T**: an attacker edits the identities file | file permissions are the operator's; a bad file is rejected and the last good one kept (0006 §5); a permission check and tests: crs-wwxa.11 |
 | T-ID-5 | **T**: a symlink swap or partial write during a reload | the reload watches the parent directory with a debounce and reconciles symlinks (B-074, `crates/server/src/users.rs`), as for the authfile |
 | T-ID-6 | **R**: a key cannot be tied to actions | the `Open` line carries `key=SHA256:…`; grants and refusals of extension features log identity and fingerprint (0006 §5, §8) |
@@ -315,7 +315,7 @@ privileges; the API narrows what a well-behaved one can touch but does not sandb
 | Id | Threat | Mitigation (design) |
 |---|---|---|
 | T-API-1 | **E**: a hostile or compromised extension crate | accepted risk, stated in 0016 §9: in-process, no sandbox. Nothing loads at run time (no `dlopen`, plugin directory or auto-registration); the stock binary registers none; the binary's author, the operator (`--extension`), the identity grant and the peer's offer are four separate decisions |
-| T-API-2 | **I**: an extension reads keys, passwords or other identities | the API exposes the principal's name and key fingerprint and its own sections only; no host key, no passwords, no other extension's section, no raw SSH handle (0016 §4); `Debug` impls redact |
+| T-API-2 | **I**: an extension reads keys, passwords or other identities | the API exposes the principal's name, the fingerprint of the key or client certificate it signed in by (both, for two factors; never the certificate, its subject or SANs, crs-tlev) and its own sections only; no host key, no passwords, no other extension's section, no raw SSH handle (0016 §4); `Debug` impls redact |
 | T-API-3 | **E**: an extension changes an authentication result or a built-in grant | no API for it; sections are opaque to the core's grants, and password users cannot hold one (0016 §6.4) |
 | T-API-4 | **S/R**: an extension forges another identity's audit line | identity and fingerprint are filled in by the core, never the extension; its `op`, `detail` and `remote` lose control characters and are cut, so none starts another line (0016 §7) |
 | T-API-5 | **E**: a peer reaches an extension it did not negotiate | the core's dispatch gate refuses an un-negotiated request or channel as unknown (0016 §3, T-EXT-2) |
