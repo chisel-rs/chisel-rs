@@ -1017,6 +1017,59 @@ mod tests {
         assert!(matches!(ended, Ok(None)), "the reader ended: {ended:?}");
     }
 
+    /// crs-siln: the release must not race a call still in the kernel on the old descriptor.
+    /// `dup2` over the number while a read or write is in flight leaves that call holding the
+    /// device, so a reopen right after the drop answered busy (about once in 45 runs). Here a
+    /// call is held in flight: the drop must wait for it, and then release the device at once.
+    #[test]
+    fn the_release_waits_for_a_call_in_flight_on_the_device() {
+        use std::io::Read;
+        use std::sync::mpsc;
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let (mut kernel, ours) = std::os::unix::net::UnixStream::pair().unwrap();
+        let tun = Tun::from_fd("tun7", 1400, OwnedFd::from(ours)).unwrap();
+        let (_device, end) = packet_device(8);
+        let tasks = rt.block_on(async { tun.pump(end) }).unwrap();
+        let device = Arc::clone(&tasks.held);
+        let (entered, in_call) = mpsc::channel();
+        let (finish, go) = mpsc::channel::<()>();
+        let call = rt.spawn(async move {
+            device
+                .ready(Interest::WRITABLE, |_| {
+                    entered.send(()).unwrap();
+                    let _ = go.recv_timeout(Duration::from_secs(5));
+                    Ok(())
+                })
+                .await
+        });
+        in_call
+            .recv_timeout(Duration::from_secs(5))
+            .expect("the call started");
+        let released = std::thread::spawn(move || drop(tasks));
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(
+            !released.is_finished(),
+            "the device was released under a call in flight"
+        );
+        finish.send(()).unwrap();
+        released.join().unwrap();
+        let done = rt.block_on(async { tokio::time::timeout(Duration::from_secs(5), call).await });
+        assert!(matches!(done, Ok(Ok(Ok(())))), "{done:?}");
+        kernel
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        assert_eq!(
+            kernel.read(&mut [0u8; 1]).unwrap(),
+            0,
+            "the device is released once the call is done"
+        );
+        rt.shutdown_background();
+    }
+
     /// The real device's name and the right to attach it, or `None` (the test skips) without
     /// `CHISEL_TEST_TUN`.
     async fn real_tun() -> Option<(String, tokio::sync::MutexGuard<'static, ()>)> {
