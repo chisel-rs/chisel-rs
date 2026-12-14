@@ -4,11 +4,14 @@
 
 mod common;
 
-use axum::http::{StatusCode, header};
+use std::time::Duration;
+
+use axum::http::{Method, StatusCode, header};
 use chisel_control_plane::export::{self, Document, Invalid};
 use chisel_control_plane::ids::sha256_hex;
 use chisel_control_plane::limits::{Limits, Rate};
 use common::*;
+use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use ssh_key::LineEnding;
 
@@ -380,4 +383,85 @@ fn the_export_limits_have_defaults_and_names() {
         };
         assert_eq!(limits.check().is_ok(), ok, "{seconds} s");
     }
+}
+
+/// Alpha with an audit long enough that its export takes several chunks to send.
+async fn long_alpha(h: &Harness) -> String {
+    let a = full_alpha(h).await;
+    for n in 0..200 {
+        let key_id = format!("{n:03}-{}", "k".repeat(200));
+        let reply = h
+            .post(
+                "/api/v1/revoked-key-ids",
+                As::Cli(&a),
+                json!({"key_id": key_id}),
+            )
+            .await;
+        assert_eq!(reply.status, StatusCode::OK, "{}", reply.body);
+    }
+    a
+}
+
+#[tokio::test]
+async fn a_stalled_reader_holds_its_place_only_until_the_send_deadline() {
+    let limits = Limits {
+        tenant_export: Rate::new(2, 1),
+        exports: 1,
+        export_timeout: 1,
+        ..Limits::default()
+    };
+    let (h, _) = harness(limits).await;
+    let a = long_alpha(&h).await;
+    let request = Harness::request(Method::GET, "/api/v1/export", As::Cli(&a))
+        .body(axum::body::Body::empty())
+        .unwrap();
+    let response = h.response(request).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let length: usize = response.headers()[header::CONTENT_LENGTH]
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!(length > 100_000, "a long export: {length} bytes");
+    let mut body = response.into_body();
+    let first = body.frame().await.unwrap().unwrap().into_data().unwrap();
+    assert!(first.len() < length, "the body is sent in pieces");
+
+    // The reader stalls. Its export keeps the service's one place while it is being sent, so
+    // another is turned away, and that refusal costs the tenant's bucket nothing.
+    let busy = h.get("/api/v1/export", As::Cli(&a)).await;
+    assert_eq!(
+        (busy.status, busy.code()),
+        (StatusCode::TOO_MANY_REQUESTS, "rate-limited"),
+        "{}",
+        busy.body
+    );
+    assert_eq!(busy.headers.get(header::RETRY_AFTER).unwrap(), "10");
+
+    // Past the send deadline the stalled export lets go of its place and its document.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let next = h.get("/api/v1/export", As::Cli(&a)).await;
+    assert_eq!(next.status, StatusCode::OK, "{}", next.body);
+    export::check(&next.raw).unwrap();
+    // And the stalled body ends in an error, never as a short document that looks whole.
+    assert!(body.collect().await.is_err(), "a cut body is an error");
+}
+
+#[tokio::test]
+async fn an_export_needs_a_fresh_sign_in() {
+    let (h, _) = harness(Limits::default()).await;
+    let a = full_alpha(&h).await;
+    let browser = h.browser_login(&a).await;
+    h.clock.advance(15 * 60);
+    for who in [As::Cli(&a), As::Browser(&browser)] {
+        let reply = h.get("/api/v1/export", who).await;
+        assert_eq!(
+            (reply.status, reply.code()),
+            (StatusCode::FORBIDDEN, "step-up-required"),
+            "{}",
+            reply.body
+        );
+    }
+    let fresh = h.login("alpha", "ann", &key(1)).await;
+    export_ok(&h, As::Cli(&fresh)).await;
 }

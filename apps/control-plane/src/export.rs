@@ -423,4 +423,18 @@ mod tests {
         };
         assert_eq!(write(&db, scope, 500, &exact).unwrap(), whole);
     }
+
+    #[test]
+    fn the_buffer_never_reserves_past_its_cap() {
+        let mut out = Capped {
+            bytes: Vec::new(),
+            max: 1000,
+            over: false,
+        };
+        for _ in 0..10 {
+            out.write_all(&[b'x'; 100]).unwrap();
+            assert!(out.bytes.capacity() <= 1000, "{}", out.bytes.capacity());
+        }
+        assert!(out.write_all(b"x").is_err());
+    }
 }
