@@ -63,6 +63,10 @@ SERVER_IP, CLIENT_IP = "10.99.0.1", "10.99.0.2"
 PEER_PORT = 7000
 # A reverse remote's listeners on the server side (crs-y8to).
 REVERSE_PORT, REVERSE_SOCKS_PORT = 7002, 1082
+# The UDP rows: iperf3's port, its datagram size (fits every tunnel's MTU), and the load offered
+# per profile, in Mbit/s: the link's rate where it has one, and a high fixed rate on lan.
+IPERF_PORT, IPERF_LEN = 5201, 1200
+UDP_OFFERED_MBIT = {"lan": 2000, "wan": 100, "lossy": 100}
 # The TUN mode: the peer's second address, which only the VPN reaches (routing the server's
 # own address into the device would loop the carrier into itself), the client's fixed address,
 # the device and the descriptor the client gets it on.
@@ -402,6 +406,11 @@ def chisel_commands(
         ]
     if kind == "reverse-socks":
         return server + ["--reverse"], client + [url, f"R:127.0.0.1:{REVERSE_SOCKS_PORT}:socks"]
+    if kind in ("udp", "quic-udp"):
+        # iperf3 needs its TCP control connection beside the datagrams, on the same port.
+        server, client = chisel_commands(binary, kind.replace("udp", "ws"), server_ip, domain)
+        local = f"127.0.0.1:{IPERF_PORT}:{server_ip}:{IPERF_PORT}"
+        return server, client[:-1] + [local, f"{local}/udp"]
     quic = kind.startswith("quic-") or kind == "vpn-l3"
     carrier = kind.removeprefix("quic-")
     if quic or carrier.startswith("vpn-") or variant:
@@ -777,11 +786,14 @@ def peer_target():
 MEASURED_FROM = {"reverse-ws": NS_SERVER, "reverse-socks": NS_SERVER}
 
 
-def peer_spawns():
+def peer_spawns(iperf3=False):
     """(namespace, argv) of the peers: one behind the server, and one beside the client for the
-    reverse links."""
+    reverse links; with `iperf3`, its server behind the server too, for the UDP rows."""
     argv = [sys.executable, HERE, "peer", "--port", str(PEER_PORT)]
-    return [(NS_SERVER, argv), (NS_CLIENT, argv)]
+    spawns = [(NS_SERVER, argv), (NS_CLIENT, argv)]
+    if iperf3:
+        spawns.append((NS_SERVER, ["iperf3", "-s", "-p", str(IPERF_PORT)]))
+    return spawns
 
 
 # What the VPN modes with a TUN reach (the other carriers reach the server's own address), and
@@ -853,6 +865,8 @@ def chisel_contender(binary_attr, kind, variant=""):
         c = env.procs.spawn(NS_CLIENT, client, f"{tag}-client")
         if kind in ("ws", "quic-ws", "wss"):
             via, target = ("direct", None), ("127.0.0.1", 7001)
+        elif kind in ("udp", "quic-udp"):
+            via, target = ("direct", None), ("127.0.0.1", IPERF_PORT)
         elif kind == "reverse-ws":
             via, target = ("direct", None), ("127.0.0.1", REVERSE_PORT)
         elif kind == "reverse-socks":
@@ -1069,6 +1083,7 @@ class Contender:
     name: str
     start: Callable
     needs: tuple = ()  # binaries this contender runs
+    measure: str = "tcp"  # or "udp": iperf3 at the profile's offered load (crs-y8to)
 
 
 def chisel_rs_contenders():
@@ -1098,6 +1113,20 @@ def chisel_rs_contenders():
     return out
 
 
+def udp_contenders():
+    """The UDP rows: chisel's /udp remotes, and the carriers that take UDP natively."""
+    rows = [
+        ("chisel-rs udp", chisel_contender("chisel_rs", "udp"), ()),
+        ("chisel-rs quic udp", chisel_contender("chisel_rs", "quic-udp"), ()),
+        ("chisel-rs vpn-tun udp", chisel_contender("chisel_rs", "vpn-tun"), ("ssh-keygen",)),
+        ("chisel-rs vpn-l3 udp", chisel_contender("chisel_rs", "vpn-l3"), ("ssh-keygen",)),
+        ("go chisel udp", chisel_contender("chisel_go", "udp"), ()),
+        ("wireguard (kernel) udp", start_wireguard, ("wg",)),
+        ("tailscale kernel udp", tailscale_contender("kernel"), ("openssl",)),
+    ]
+    return [Contender(name, start, ("iperf3", *needs), "udp") for name, start, needs in rows]
+
+
 def contenders():
     return chisel_rs_contenders() + [
         Contender("go chisel ws", chisel_contender("chisel_go", "ws")),
@@ -1114,7 +1143,11 @@ def contenders():
         )
         for mode in ("userspace", "kernel")
         for derp in (False, True)
-    ]
+    ] + udp_contenders()
+
+
+# The rows that go in the UDP table, failed ones included.
+UDP_NAMES = {c.name for c in udp_contenders()}
 
 
 # ---- running -----------------------------------------------------------------------------
@@ -1160,7 +1193,80 @@ def wait_quic(log, wait):
     return time.time()
 
 
+def iperf3_argv(host, offered_mbit, duration, reverse):
+    """iperf3's client at a paced UDP load of `offered_mbit` for `duration` seconds, upload, or
+    download with `reverse`."""
+    argv = ["iperf3", "-c", host, "-p", str(IPERF_PORT), "-u", "-b", f"{offered_mbit:g}M",
+            "-t", f"{duration:g}", "-l", str(IPERF_LEN), "-J"]
+    return argv + (["-R"] if reverse else [])
+
+
+def parse_iperf3(text):
+    """{mbit delivered, loss_pct, jitter_ms} from an iperf3 -u -J report."""
+    report = json.loads(text)
+    if report.get("error"):
+        raise RuntimeError(f"iperf3: {report['error']}")
+    end = report["end"]
+    total = end["sum"]
+    loss = total.get("lost_percent") or 0.0
+    if "sum_received" in end:
+        bits = end["sum_received"]["bits_per_second"]
+    else:
+        bits = total["bits_per_second"] * (1 - loss / 100)
+    return {"mbit": bits / 1e6, "loss_pct": loss, "jitter_ms": total.get("jitter_ms")}
+
+
+def measure_udp(tunnel, offered_mbit, duration, wait):
+    """Upload then download through the tunnel at the offered load, once iperf3's server
+    answers through it."""
+    host = tunnel.target[0]
+    up = run(*ns_argv(tunnel.ns, [sys.executable, HERE, "waitport", host, str(IPERF_PORT), str(wait)]),
+             check=False)
+    if up.returncode != 0:
+        raise NoTunnel(f"no answer through the tunnel within {wait:g}s")
+    got = {}
+    for side, reverse in (("up", False), ("down", True)):
+        r = run(*ns_argv(tunnel.ns, iperf3_argv(host, offered_mbit, duration, reverse)), check=False)
+        got[side] = parse_iperf3(r.stdout or json.dumps({"error": r.stderr.strip() or "no report"}))
+    return got
+
+
+def run_udp_contender(c, env, duration, wait):
+    tunnel = None
+    try:
+        tunnel = c.start(env)
+        tunnel.settle()
+        sampler = RssSampler(tunnel.pids)
+        sampler.start()
+        cpu0 = busy_seconds()
+        offered = UDP_OFFERED_MBIT[env.profile]
+        got = measure_udp(tunnel, offered, duration, wait)
+        cpu = busy_seconds() - cpu0
+        rss_kb = sampler.finish()
+        tunnel.check()
+        return {
+            "udp": True,
+            "offered_mbit": offered,
+            "down_mbit": got["down"]["mbit"],
+            "down_loss_pct": got["down"]["loss_pct"],
+            "up_mbit": got["up"]["mbit"],
+            "up_loss_pct": got["up"]["loss_pct"],
+            "jitter_ms": got["down"]["jitter_ms"],
+            "cpu_s": cpu,
+            "rss_mb": rss_kb / 1024 if rss_kb else None,
+        }
+    finally:
+        if tunnel:
+            tunnel.undo()
+        env.procs.stop([p for p in env.procs.items if p not in env.keep])
+        for ns in (NS_CLIENT, NS_SERVER):
+            for dev in ("wg0", "tun0", TUN_DEV):
+                run("ip", "-n", ns, "link", "delete", dev, check=False)
+
+
 def run_contender(c, env, duration, pings, wait):
+    if c.measure == "udp":
+        return run_udp_contender(c, env, duration, wait)
     tunnel = None
     try:
         tunnel = c.start(env)
@@ -1241,8 +1347,8 @@ def run_all(args):
             headscale=args.headscale, tailscale_dir=args.tailscale_dir,
             flame=vpn_flame.Recorder(args.flame) if args.flame else None,
         )
-        for ns, argv in peer_spawns():
-            procs.spawn(ns, argv, f"peer-{ns}")
+        for ns, argv in peer_spawns(iperf3=bool(shutil.which("iperf3"))):
+            procs.spawn(ns, argv, f"{'iperf3' if argv[0] == 'iperf3' else 'peer'}-{ns}")
         wait_listen(NS_SERVER, SERVER_IP, PEER_PORT)
         wait_listen(NS_CLIENT, "127.0.0.1", PEER_PORT)
         env.keep = list(procs.items)
@@ -1286,22 +1392,43 @@ def cell(value):
     return "n/a" if value is None else f"{value:.1f}"
 
 
+UDP_COLUMNS = [
+    ("download Mbit/s", "↑ higher", lambda r: r["down_mbit"]),
+    ("download loss %", "↓ lower", lambda r: r["down_loss_pct"]),
+    ("upload Mbit/s", "↑ higher", lambda r: r["up_mbit"]),
+    ("upload loss %", "↓ lower", lambda r: r["up_loss_pct"]),
+    ("jitter ms", "↓ lower", lambda r: r["jitter_ms"]),
+    ("host CPU s", "↓ lower", lambda r: r["cpu_s"]),
+    ("tunnel RSS MB", "↓ lower", lambda r: r["rss_mb"]),
+]
+
+
+def render_table(first, columns, rows):
+    out = ["| " + first + " | " + " | ".join(c[0] for c in columns) + " |"]
+    out.append("|---|" + "---:|" * len(columns))
+    out.append("| **Better** | " + " | ".join(c[1] for c in columns) + " |")
+    for name, row in rows.items():
+        if "error" in row:
+            out.append(f"| {name} | failed: {row['error']} |")
+        else:
+            out.append(f"| {name} | " + " | ".join(cell(c[2](row)) for c in columns) + " |")
+    return out + [""]
+
+
 def render_markdown(results):
     out = []
     for profile, rows in results.items():
         netem = PROFILES.get(profile)
         detail = f" ({' '.join(netem.args())} each way)" if netem and netem.args() else ""
+        udp = {n: r for n, r in rows.items() if r.get("udp") or n in UDP_NAMES}
+        tcp = {n: r for n, r in rows.items() if n not in udp}
         out += [f"### {profile}{detail}", ""]
-        out.append("| Contender | " + " | ".join(c[0] for c in COLUMNS) + " |")
-        out.append("|---|" + "---:|" * len(COLUMNS))
-        out.append("| **Better** | " + " | ".join(c[1] for c in COLUMNS) + " |")
-        for name, row in rows.items():
-            if "error" in row:
-                out.append(f"| {name} | failed: {row['error']} |")
-            else:
-                out.append(f"| {name} | " + " | ".join(cell(c[2](row)) for c in COLUMNS) + " |")
-        out.append("")
-        out += render_pq(rows)
+        out += render_table("Contender", COLUMNS, tcp)
+        if udp:
+            offered = UDP_OFFERED_MBIT.get(profile)
+            out += [f"UDP, iperf3 at {offered:g} Mbit/s offered each way:", ""]
+            out += render_table("UDP contender", UDP_COLUMNS, udp)
+        out += render_pq(tcp)
     return "\n".join(out)
 
 
