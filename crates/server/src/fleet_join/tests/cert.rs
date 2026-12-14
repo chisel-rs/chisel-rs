@@ -672,18 +672,7 @@ async fn the_admin_logs_in_to_a_joined_node_by_certificate_only() {
         assert!(node.ids.certificate_login(&bad).is_err());
     }
 
-    let options = crate::session::Options {
-        identities: Some(node.ids.clone()),
-        extensions: Some(chisel_core::extensions::Negotiation {
-            capabilities: vec![
-                chisel_core::identities::CAPABILITY,
-                chisel_core::admin::CAPABILITY,
-            ],
-            domain: Some(DOMAIN.into()),
-        }),
-        admin: Some(node.hub.clone()),
-        ..crate::session::Options::default()
-    };
+    let options = admin_options(&node);
     let (mut handle, _stop) = connect_ssh(options.clone()).await;
     let auth = handle
         .authenticate_openssh_cert("", alice().private.clone(), login.clone())
@@ -741,18 +730,7 @@ async fn the_node_krl_refuses_admin_certificates_and_fails_closed() {
     );
 
     std::fs::write(node.dir.path("fleet.krl"), krl_revoking(&[60])).unwrap();
-    let options = crate::session::Options {
-        identities: Some(node.ids.clone()),
-        extensions: Some(chisel_core::extensions::Negotiation {
-            capabilities: vec![
-                chisel_core::identities::CAPABILITY,
-                chisel_core::admin::CAPABILITY,
-            ],
-            domain: Some(DOMAIN.into()),
-        }),
-        admin: Some(node.hub.clone()),
-        ..crate::session::Options::default()
-    };
+    let options = admin_options(&node);
     let (mut handle, _stop) = connect_ssh(options).await;
     let auth = handle
         .authenticate_openssh_cert("", alice().private.clone(), login(60))
@@ -816,18 +794,7 @@ async fn a_stolen_fleet_ca_is_bounded_by_the_node() {
     });
     bundle.sign(fleet_ca(), DOMAIN).unwrap();
     let document = String::from_utf8(bundle.to_json().unwrap()).unwrap();
-    let options = crate::session::Options {
-        identities: Some(node.ids.clone()),
-        extensions: Some(chisel_core::extensions::Negotiation {
-            capabilities: vec![
-                chisel_core::identities::CAPABILITY,
-                chisel_core::admin::CAPABILITY,
-            ],
-            domain: Some(DOMAIN.into()),
-        }),
-        admin: Some(node.hub.clone()),
-        ..crate::session::Options::default()
-    };
+    let options = admin_options(&node);
     let (mut handle, _stop) = connect_ssh(options).await;
     assert!(
         handle
@@ -867,27 +834,15 @@ async fn a_certificate_admin_session_ends_with_its_certificate() {
     builder.key_id("short").unwrap();
     builder.valid_principal("home").unwrap();
     let login = builder.sign(fleet_ca()).unwrap();
-    let options = crate::session::Options {
-        identities: Some(node.ids.clone()),
-        extensions: Some(chisel_core::extensions::Negotiation {
-            capabilities: vec![
-                chisel_core::identities::CAPABILITY,
-                chisel_core::admin::CAPABILITY,
-            ],
-            domain: Some(DOMAIN.into()),
-        }),
-        admin: Some(node.hub.clone()),
-        ..crate::session::Options::default()
-    };
+    let options = admin_options(&node);
     let (mut handle, _stop) = connect_ssh(options).await;
     let auth = handle
         .authenticate_openssh_cert("", alice().private.clone(), login)
         .await
         .unwrap();
     assert!(auth.success());
-    let offer = br#"{"Version":"v","Remotes":null,"ChiselRsExtensions":{"V":1,"Offer":{"identity":[1],"admin":[1]}}}"#;
     assert!(matches!(
-        handle.global_request("config", offer).await.unwrap(),
+        handle.global_request("config", ADMIN_OFFER).await.unwrap(),
         GlobalRequestReply::Success(_)
     ));
     let channel = handle
@@ -924,14 +879,32 @@ async fn a_certificate_admin_session_ends_with_its_certificate() {
     );
 }
 
+/// The session options of `node` serving `identity` and `admin`.
+fn admin_options(node: &Node) -> crate::session::Options {
+    crate::session::Options {
+        identities: Some(node.ids.clone()),
+        extensions: Some(chisel_core::extensions::Negotiation {
+            capabilities: vec![
+                chisel_core::identities::CAPABILITY,
+                chisel_core::admin::CAPABILITY,
+            ],
+            domain: Some(DOMAIN.into()),
+        }),
+        admin: Some(node.hub.clone()),
+        ..crate::session::Options::default()
+    }
+}
+
+/// A `config` offering `identity` and `admin`.
+const ADMIN_OFFER: &[u8] = br#"{"Version":"v","Remotes":null,"ChiselRsExtensions":{"V":1,"Offer":{"identity":[1],"admin":[1]}}}"#;
+
 /// Sends `config` offering `identity` and `admin`, then one request on an `admin@D` channel.
 async fn admin_call(
     handle: &russh::client::Handle<crate::session::tests::Client>,
     request: Value,
 ) -> Value {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let offer = br#"{"Version":"v","Remotes":null,"ChiselRsExtensions":{"V":1,"Offer":{"identity":[1],"admin":[1]}}}"#;
-    match handle.global_request("config", offer).await.unwrap() {
+    match handle.global_request("config", ADMIN_OFFER).await.unwrap() {
         GlobalRequestReply::Success(_) => {}
         other => panic!("config refused: {other:?}"),
     }
