@@ -4,7 +4,7 @@
 
 use std::time::Duration;
 
-use chisel_client::{Client, Config, Status, StatusChanges};
+use chisel_client::{Client, Config, HostKey, Status, StatusChanges};
 use tokio::time::timeout;
 
 #[allow(dead_code)]
@@ -123,4 +123,61 @@ async fn a_client_whose_listener_fails_stops_with_that_error() {
         .unwrap_err()
         .to_string();
     assert_eq!(client.status(), Status::Stopped { error: Some(error) });
+}
+
+/// A client of `server` that pins `fingerprint` (empty: none), retrying quickly.
+fn pinned(server: &chisel_server::Server, fingerprint: &str, retries: Option<u32>) -> Client {
+    let mut config = Config::default();
+    config.server = format!("127.0.0.1:{}", server.local_addr().unwrap().port());
+    config.fingerprint = fingerprint.into();
+    config.max_retry_count = retries;
+    config.min_retry_interval = Duration::from_millis(50);
+    config.max_retry_interval = Duration::from_millis(50);
+    Client::new(config).unwrap()
+}
+
+fn key(host_key: Option<HostKey>) -> (String, bool) {
+    let key = host_key.expect("a host key was presented");
+    (key.fingerprint, key.accepted)
+}
+
+/// crs-jnep.30: the app pins fingerprints (decision 0010 §5.7) and must tell a refused host key
+/// from any other failure without reading a log.
+#[tokio::test]
+async fn a_client_reports_the_host_key_it_accepted() {
+    let server = server().await;
+    let client = pinned(&server, server.fingerprint(), None);
+    assert!(client.host_key().is_none());
+    client.start().await.unwrap();
+    assert!(timeout(LONG, client.ready()).await.unwrap());
+    assert_eq!(
+        key(client.host_key()),
+        (server.fingerprint().to_owned(), true)
+    );
+}
+
+#[tokio::test]
+async fn an_unpinned_client_reports_the_host_key_it_took() {
+    let server = server().await;
+    let client = pinned(&server, "", None);
+    client.start().await.unwrap();
+    assert!(timeout(LONG, client.ready()).await.unwrap());
+    assert_eq!(
+        key(client.host_key()),
+        (server.fingerprint().to_owned(), true)
+    );
+}
+
+#[tokio::test]
+async fn a_refused_host_key_is_reported_before_the_retry() {
+    let server = server().await;
+    let client = pinned(&server, &("a".repeat(43) + "="), Some(5));
+    let mut changes = client.status_changes();
+    client.start().await.unwrap();
+    until(&mut changes, |s| matches!(s, Status::Retrying { .. })).await;
+    assert_eq!(
+        key(client.host_key()),
+        (server.fingerprint().to_owned(), false)
+    );
+    client.close();
 }
