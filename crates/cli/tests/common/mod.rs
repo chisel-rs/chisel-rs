@@ -12,13 +12,37 @@
 use std::ffi::OsStr;
 use std::io::{BufRead, BufReader};
 use std::net::TcpListener;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 const READY_WITHIN: Duration = Duration::from_secs(10);
 const POLL: Duration = Duration::from_millis(10);
+
+/// Runs `bin` with `args` and `env` added, killing it if it is still running after `within`:
+/// an upper bound for a hang, not an expected wait (a healthy run returns as soon as the
+/// process exits), so a missing fail-fast check shows up as a failed assertion, not a hang.
+pub fn run_bounded(
+    bin: impl AsRef<OsStr>,
+    args: &[&str],
+    env: &[(&str, &str)],
+    within: Duration,
+) -> Output {
+    let mut child = Command::new(bin)
+        .args(args)
+        .envs(env.iter().copied())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("run the binary");
+    let deadline = Instant::now() + within;
+    while child.try_wait().expect("poll the binary").is_none() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let _ = child.kill();
+    child.wait_with_output().expect("collect the output")
+}
 
 /// A port the kernel just handed out and released. Only as good as the next `bind`: whoever
 /// uses it must cope with losing it (see [`start_server`]).

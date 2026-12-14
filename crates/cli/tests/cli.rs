@@ -7,27 +7,20 @@ fn chisel(args: &[&str]) -> Output {
     chisel_env(args, &[])
 }
 
-/// Like `chisel`, but kills a client that is still running after 60s (an upper bound for a hang, not an expected wait: a healthy run returns as soon as the process exits), so a missing
-/// fail-fast check shows up as a failed assertion instead of a hang.
+/// Like `chisel`, but kills a client that is still running after 60 s (see
+/// [`common::run_bounded`]).
 fn chisel_bounded(args: &[&str]) -> Output {
     chisel_bounded_env(args, &[])
 }
 
 /// [`chisel_bounded`] with `env` added to the environment.
 fn chisel_bounded_env(args: &[&str], env: &[(&str, &str)]) -> Output {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_chisel"))
-        .args(args)
-        .envs(env.iter().copied())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("run chisel");
-    let deadline = Instant::now() + Duration::from_secs(60);
-    while child.try_wait().expect("poll chisel").is_none() && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    let _ = child.kill();
-    child.wait_with_output().expect("collect chisel output")
+    common::run_bounded(
+        env!("CARGO_BIN_EXE_chisel"),
+        args,
+        env,
+        Duration::from_secs(60),
+    )
 }
 fn out(o: &Output) -> String {
     String::from_utf8_lossy(&o.stdout).into_owned()

@@ -230,25 +230,6 @@ fn settings_reach_the_library() {
     let _ = std::fs::remove_file(path);
 }
 
-/// `chisel <args>`, killed if still running after `secs`: a hang shows as a failed assertion.
-#[cfg(all(feature = "ext", unix))]
-fn chisel_within(args: &[&str], secs: u64) -> Output {
-    use std::process::Stdio;
-    use std::time::{Duration, Instant};
-    let mut child = Command::new(env!("CARGO_BIN_EXE_chisel"))
-        .args(args)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("run chisel");
-    let deadline = Instant::now() + Duration::from_secs(secs);
-    while child.try_wait().expect("poll chisel").is_none() && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    let _ = child.kill();
-    child.wait_with_output().expect("collect chisel output")
-}
-
 // A settings path that is not a regular file is refused at once: a FIFO would block the
 // open for good, and with it the start (review of PR 481).
 #[cfg(all(feature = "ext", unix))]
@@ -276,7 +257,12 @@ fn a_settings_path_that_is_not_a_regular_file_is_refused_without_blocking() {
             &port,
         ],
     ] {
-        let o = chisel_within(args, 10);
+        let o = common::run_bounded(
+            env!("CARGO_BIN_EXE_chisel"),
+            args,
+            &[],
+            std::time::Duration::from_secs(10),
+        );
         assert_eq!(o.status.code(), Some(1), "{args:?}: {o:?}");
         let e = err(&o);
         assert!(
