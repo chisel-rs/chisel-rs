@@ -1112,3 +1112,18 @@ fn the_cli_connects_to_a_socket_this_user_serves_from_a_private_directory() {
     let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
     assert!(super::super::control::connect_owned(socket.to_str().unwrap()).is_ok());
 }
+
+#[tokio::test]
+async fn a_repush_name_missing_from_the_desired_file_is_an_error_before_any_node_is_asked() {
+    let s = setup(Fake::new(), true);
+    let (reply, _) = run(
+        &s.ops,
+        json!({"cmd": "fleet.push", "desired": desired(&["a"]), "repush": ["b"]}),
+    )
+    .await;
+    assert!(!reply.ok, "b would be pushed nothing: {reply:?}");
+    assert_eq!(reply.exit_code(), 1);
+    let text = reply.error.unwrap().text;
+    assert!(text.contains("\"b\"") && text.contains("desired"), "{text}");
+    assert!(s.fake.calls().is_empty(), "{:?}", s.fake.calls());
+}
