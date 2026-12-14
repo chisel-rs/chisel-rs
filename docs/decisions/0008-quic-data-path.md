@@ -71,6 +71,10 @@ setup (§6): the QUIC handshake runs after the SSH handshake, not instead of it.
   `443` serves both chisel and QUIC like an HTTP/3 server does. `--quic-listen <host:port>`
   overrides the bind address; `--quic-advertise <host:port>` overrides what is advertised (§3),
   for servers behind NAT or a UDP load balancer.
+  With `--port 0` the **UDP side picks** the port and TCP takes the same number (another pair
+  is tried when TCP's is taken): Windows reserves port ranges per protocol, so the UDP twin of a
+  TCP-chosen port can be forbidden (os error 10013), while a port the OS gave UDP is usable
+  (crs-xr0u). A port that was named is bound as given, TCP first.
 - **TLS for QUIC** uses a self-signed certificate generated at startup (`rcgen`, already a
   dependency for ACME), ECDSA P-256. It is never trusted through a CA: clients pin its hash (§4).
   It is regenerated on every start, so no key material is stored for it.
