@@ -4,7 +4,9 @@
 //! `per_minute`. The buckets of one client address (an IPv4 address, or an IPv6 /64, which one
 //! subscriber usually holds whole) limit the sign-in routes, the code lookups and the event
 //! socket's upgrades; the buckets of one tenant limit the same routes for all addresses together,
-//! and every signed-in request. A refusal is `429 rate-limited` with `Retry-After`, decided from
+//! and every signed-in request. A sign-in naming a tenant first spends its network's share of that
+//! tenant (an IPv4 /24 or an IPv6 /48), so a flood from a few networks leaves the others signing
+//! in, and the tenant-wide bucket is a backstop. A refusal is `429 rate-limited` with `Retry-After`, decided from
 //! memory alone, before any signature check, database query or upgrade.
 //!
 //! The buckets live in one table of fixed capacity: when it fills, the buckets that have refilled
@@ -83,6 +85,8 @@ pub enum Kind {
     SignIn,
     /// The challenges and sign-ins naming one tenant, from every address.
     TenantSignIn,
+    /// The same, from one network (an IPv4 /24 or an IPv6 /48).
+    TenantNetwork,
     /// Code lookups that find nothing (`GET /api/v1/browser/requests/{code}`,
     /// `POST /api/v1/browser/approve`), by address.
     Codes,
@@ -101,10 +105,11 @@ pub enum Kind {
 }
 
 impl Kind {
-    pub const ALL: [Kind; 8] = [
+    pub const ALL: [Kind; 9] = [
         Kind::Credentials,
         Kind::SignIn,
         Kind::TenantSignIn,
+        Kind::TenantNetwork,
         Kind::Codes,
         Kind::TenantCodes,
         Kind::Events,
@@ -117,6 +122,7 @@ impl Kind {
         match self {
             Kind::SignIn => "sign-in",
             Kind::TenantSignIn => "tenant-sign-in",
+            Kind::TenantNetwork => "tenant-network",
             Kind::Codes => "codes",
             Kind::TenantCodes => "tenant-codes",
             Kind::Events => "events",
@@ -334,6 +340,16 @@ impl Group {
         }
     }
 
+    /// The network a tenant's sign-ins share: an IPv4 /24, or an IPv6 /48, the blocks one site
+    /// is usually given, so a flood from a few networks spends only their own shares.
+    pub fn network(self) -> Group {
+        match self {
+            Group::V4(address) => Group::V4(address & !0xff),
+            Group::V6(top) => Group::V6(top & !0xffff),
+            other => other,
+        }
+    }
+
     pub fn of(address: Option<IpAddr>) -> Group {
         match address.map(canonical) {
             Some(IpAddr::V4(a)) => Group::V4(a.to_bits()),
@@ -351,6 +367,8 @@ pub enum Subject {
     Address(Group),
     /// A tenant by the name a sign-in gives, which may name no tenant.
     TenantName(String),
+    /// A tenant by name, from one network: [`Group::network`].
+    TenantNetwork(String, Group),
     Tenant(TenantId),
 }
 
@@ -359,6 +377,7 @@ pub enum Subject {
 pub struct Limits {
     pub sign_in: Rate,
     pub tenant_sign_in: Rate,
+    pub tenant_network: Rate,
     pub codes: Rate,
     pub tenant_codes: Rate,
     pub events: Rate,
@@ -383,7 +402,9 @@ impl Default for Limits {
         Limits {
             // A CLI sign-in is two requests and a browser's one.
             sign_in: Rate::new(20, 10),
-            tenant_sign_in: Rate::new(200, 120),
+            // A backstop on the work one tenant's name can cost; each network's share comes first.
+            tenant_sign_in: Rate::new(3000, 1800),
+            tenant_network: Rate::new(30, 20),
             // Only misses count: an operator types a code once.
             codes: Rate::new(10, 5),
             tenant_codes: Rate::new(30, 15),
@@ -405,6 +426,7 @@ impl Limits {
         match kind {
             Kind::SignIn => self.sign_in,
             Kind::TenantSignIn => self.tenant_sign_in,
+            Kind::TenantNetwork => self.tenant_network,
             Kind::Codes => self.codes,
             Kind::TenantCodes => self.tenant_codes,
             Kind::Events => self.events,
@@ -418,6 +440,7 @@ impl Limits {
         match kind {
             Kind::SignIn => &mut self.sign_in,
             Kind::TenantSignIn => &mut self.tenant_sign_in,
+            Kind::TenantNetwork => &mut self.tenant_network,
             Kind::Codes => &mut self.codes,
             Kind::TenantCodes => &mut self.tenant_codes,
             Kind::Events => &mut self.events,
@@ -753,10 +776,7 @@ mod tests {
     #[test]
     fn a_tenants_network_is_an_ipv4_slash_24_or_an_ipv6_slash_48() {
         let group = |a: &str| Group::of(Some(a.parse().unwrap()));
-        assert_eq!(
-            group("192.0.2.1").network(),
-            group("192.0.2.254").network()
-        );
+        assert_eq!(group("192.0.2.1").network(), group("192.0.2.254").network());
         assert_ne!(group("192.0.2.1").network(), group("192.0.3.1").network());
         assert_eq!(
             group("2001:db8:1:2::1").network(),
@@ -767,7 +787,11 @@ mod tests {
             group("2001:db8:2::1").network()
         );
         let named = Address::group(Some(&Address::Unparsed("unknown".into())));
-        assert_eq!(named.network(), named, "an unparsed entry is a network of its own");
+        assert_eq!(
+            named.network(),
+            named,
+            "an unparsed entry is a network of its own"
+        );
     }
 
     #[test]

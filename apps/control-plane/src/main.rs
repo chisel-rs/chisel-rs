@@ -28,7 +28,7 @@ const USAGE: &str = "usage: chisel-control-plane --origin URL --domain DOMAIN --
 [--listen ADDR] [--frontend DIR] [--new-tenant] [--limit NAME=BURST/PER_MINUTE]... \
 [--trusted-proxy ADDR[/PREFIX]]... [--max-body BYTES] [--pending N] [--pending-per-address N] \
 [--limit-buckets N]
-limits: sign-in, tenant-sign-in, codes, tenant-codes, events, tenant-events, tenant-api";
+limits: sign-in, tenant-sign-in, tenant-network, codes, tenant-codes, events, tenant-events, tenant-api";
 
 struct Args {
     config: Config,
