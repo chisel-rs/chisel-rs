@@ -342,9 +342,14 @@ impl Rule {
             && self.port_proto(flow, portless)
     }
 
+    /// Whether the rule limits neither ports nor protocol, so it covers a whole host.
+    fn whole_host(&self) -> bool {
+        self.ports.is_none() && self.proto.is_none()
+    }
+
     fn port_proto(&self, flow: &Flow<'_>, portless: bool) -> bool {
         if portless {
-            return self.ports.is_none() && self.proto.is_none();
+            return self.whole_host();
         }
         self.ports
             .as_ref()
@@ -766,12 +771,7 @@ pub fn evaluate_hub_net(
     let first = |rules: &[Rule], who: &Consumer<'_>, global: bool| {
         rules
             .iter()
-            .position(|r| {
-                r.from.matches(who)
-                    && r.to.covers_net(net)
-                    && r.ports.is_none()
-                    && r.proto.is_none()
-            })
+            .position(|r| r.from.matches(who) && r.to.covers_net(net) && r.whole_host())
             .map(|index| Denial::Deny { global, index })
     };
     if let Some(denial) =

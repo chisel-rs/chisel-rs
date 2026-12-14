@@ -294,20 +294,15 @@ mod tests {
         queries: mpsc::Receiver<Vec<u8>>,
     }
 
-    /// The owner `lab` and the consumers `alice` (opted in), `bob` (not), and `carol` (opted in,
-    /// with `192.168.1.66` denied).
-    fn wire() -> Wire {
+    /// The owner `lab` and each of `consumers`, a name and its view.
+    fn wire_of(consumers: Vec<(&'static str, PolicyView)>) -> Wire {
         let hub = Arc::new(Hub::default());
         let (q_tx, queries) = mpsc::channel(8);
         let mut held = vec![hub.attach_owner("lab", q_tx)];
         let mut answers = Vec::new();
-        for (who, policy) in [
-            ("alice", viewing(true, &[])),
-            ("bob", viewing(false, &[])),
-            ("carol", viewing(true, &["192.168.1.66/32"])),
-        ] {
+        for (who, view) in consumers {
             let (tx, rx) = mpsc::channel(8);
-            held.push(hub.attach_consumer(who, policy, tx));
+            held.push(hub.attach_consumer(who, view, tx));
             answers.push((who, rx));
         }
         Wire {
@@ -316,6 +311,16 @@ mod tests {
             answers,
             queries,
         }
+    }
+
+    /// The owner `lab` and the consumers `alice` (opted in), `bob` (not), and `carol` (opted in,
+    /// with `192.168.1.66` denied).
+    fn wire() -> Wire {
+        wire_of(vec![
+            ("alice", viewing(true, &[])),
+            ("bob", viewing(false, &[])),
+            ("carol", viewing(true, &["192.168.1.66/32"])),
+        ])
     }
 
     fn lab_offers() -> Vec<Offer> {
@@ -461,22 +466,11 @@ mod tests {
 
     /// Alice and dave opt in to `lab`'s discovery under the global lists `global`.
     fn two_under(global: &Arc<Mutex<Lists>>) -> Wire {
-        let hub = Arc::new(Hub::default());
-        let (q_tx, queries) = mpsc::channel(8);
-        let mut held = vec![hub.attach_owner("lab", q_tx)];
-        let mut answers = Vec::new();
-        for who in ["alice", "dave"] {
-            let (tx, rx) = mpsc::channel(8);
-            let view = viewing_under(true, &[], global.clone());
-            held.push(hub.attach_consumer(who, view, tx));
-            answers.push((who, rx));
-        }
-        Wire {
-            hub,
-            _held: held,
-            answers,
-            queries,
-        }
+        wire_of(
+            ["alice", "dave"]
+                .map(|who| (who, viewing_under(true, &[], global.clone())))
+                .into(),
+        )
     }
 
     /// Crs-evv1, 0013 §16.2 and §10: a global deny hides a host from the consumer it names, as
