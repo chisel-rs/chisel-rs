@@ -7203,6 +7203,19 @@ pub(crate) mod tests {
             round_trip_via(&mut near, &mut far, b"inside").await;
         }
 
+        /// That `want` is logged, and, a moment later, still exactly once: a late duplicate,
+        /// from a sweep or a re-check that closed the flow again, would show by then.
+        async fn logged_once(lines: &Arc<Mutex<Vec<String>>>, want: &str) {
+            assert!(logged(lines, want).await, "{:#?}", lines.lock().unwrap());
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let all = lines.lock().unwrap().clone();
+            assert_eq!(
+                all.iter().filter(|l| l.contains(want)).count(),
+                1,
+                "{all:#?}"
+            );
+        }
+
         /// Crs-93d9: open a flow with `open` while its destination `dst` is held at its
         /// registration, run `reload` while it waits there, and let it register only once the
         /// reload's sweep has logged `swept` (a witness flow it closed): the reload lands
@@ -7245,14 +7258,7 @@ pub(crate) mod tests {
             )
             .await;
             assert!(ends(&mut stream).await, "the late egress flow stayed open");
-            let want = format!("vpn: closed tcp flow to {late} for alice");
-            assert!(logged(&lines, &want).await, "{:#?}", lines.lock().unwrap());
-            let all = lines.lock().unwrap().clone();
-            assert_eq!(
-                all.iter().filter(|l| l.contains(&want)).count(),
-                1,
-                "{all:#?}"
-            );
+            logged_once(&lines, &format!("vpn: closed tcp flow to {late} for alice")).await;
         }
 
         /// Crs-93d9: the same interleaving for a UDP egress flow.
@@ -7288,8 +7294,7 @@ pub(crate) mod tests {
             )
             .await;
             assert!(ends(&mut stream).await, "the late udp flow stayed open");
-            let want = format!("vpn: closed udp flow to {late} for alice");
-            assert!(logged(&lines, &want).await, "{:#?}", lines.lock().unwrap());
+            logged_once(&lines, &format!("vpn: closed udp flow to {late} for alice")).await;
         }
 
         /// Crs-93d9: an egress flow admitted across a reload that still allows it survives.
@@ -7337,14 +7342,7 @@ pub(crate) mod tests {
             )
             .await;
             assert!(ends(&mut near).await, "the late hub flow stayed open");
-            let want = hub_closed("10.8.2.5:9302");
-            assert!(logged(&lines, &want).await, "{:#?}", lines.lock().unwrap());
-            let all = lines.lock().unwrap().clone();
-            assert_eq!(
-                all.iter().filter(|l| l.contains(&want)).count(),
-                1,
-                "{all:#?}"
-            );
+            logged_once(&lines, &hub_closed("10.8.2.5:9302")).await;
         }
 
         /// Crs-93d9: a hub flow admitted across a reload that still reaches it survives.
