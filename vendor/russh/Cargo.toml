@@ -115,6 +115,10 @@ name = "test_mlkem_kex"
 path = "tests/test_mlkem_kex.rs"
 
 [[test]]
+name = "test_peer_channel_id"
+path = "tests/test_peer_channel_id.rs"
+
+[[test]]
 name = "test_rekey_strict_kex"
 path = "tests/test_rekey_strict_kex.rs"
 
