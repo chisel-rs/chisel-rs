@@ -399,6 +399,25 @@ async fn a_udp_tunnel_goes_over_the_websocket_path_when_quic_is_unavailable() {
     assert!(!said(&p.server_log, "QUIC flow to"));
 }
 
+/// crs-gna0: a forward remote's port can be taken between `free_udp_port` picking it and the
+/// client binding it, and the client then stops, so the pair moves to another port rather than
+/// fail.
+#[tokio::test]
+async fn a_forward_port_taken_before_the_client_binds_it_is_tried_again() {
+    let target = udp_echo().await;
+    let held = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let taken = held.local_addr().unwrap().port();
+    let mut ports = [taken].into_iter().chain(std::iter::repeat_with(free_udp_port));
+    let to = format!("127.0.0.1:{target}/udp");
+    let (p, local) = forwarded_on(|| ports.next().unwrap(), &to, Setup::default()).await;
+    assert_ne!(local, taken);
+    attached(&p).await;
+    assert_eq!(
+        udp_round_trip(local, b"moved").await.as_deref(),
+        Some(&b"moved"[..])
+    );
+}
+
 #[tokio::test]
 async fn a_udp_tunnel_over_quic_works_with_require_pq() {
     let (target, local) = (udp_echo().await, free_udp_port());
