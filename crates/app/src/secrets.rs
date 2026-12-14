@@ -10,7 +10,7 @@ use zeroize::Zeroizing;
 use crate::profile::{Profile, SecretId};
 
 /// A secret value, wiped from memory when dropped, and shown by `Debug` as every other secret
-/// in chisel-rs is (`chisel_core::redact::Secret`): only whether it is set.
+/// in chisel-rs is: only whether it is set.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Secret(Zeroizing<String>);
 
@@ -27,9 +27,12 @@ impl Secret {
 
 impl std::fmt::Debug for Secret {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_tuple("Secret")
-            .field(&chisel_core::redact::Secret(self.expose()))
-            .finish()
+        // The form of `chisel_core::redact::Secret`, which the API's types cannot depend on.
+        f.write_str(if self.expose().is_empty() {
+            "Secret(\"\")"
+        } else {
+            "Secret(\"[redacted]\")"
+        })
     }
 }
 
@@ -176,6 +179,20 @@ impl Secrets {
         match &self.keychain {
             Some(k) => Ok(k.get(id)?.is_some()),
             None => Ok(false),
+        }
+    }
+
+    /// Whether `id` is held in memory for this session.
+    pub fn in_session(&self, id: &SecretId) -> bool {
+        self.session.get(id).ok().flatten().is_some()
+    }
+
+    /// Forgets `id`, from the session and the keychain.
+    pub fn forget(&self, id: &SecretId) -> Result<(), SecretError> {
+        let _ = self.session.delete(id);
+        match &self.keychain {
+            Some(k) => k.delete(id),
+            None => Ok(()),
         }
     }
 

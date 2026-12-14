@@ -8,7 +8,11 @@ export type ApiError = { code: ErrorCode, text: string,
 /**
  * For `rate-limited`: the seconds until a retry can succeed. Absent otherwise.
  */
-retry_after?: number, };
+retry_after?: number, 
+/**
+ * For `secret-required`: the secrets to ask the user for. Absent otherwise.
+ */
+missing?: Array<SecretRef>, };
 
 /**
  * What an apply came to.
@@ -30,10 +34,15 @@ signers: Array<string>, };
 export type ClientStatus = { "state": "idle" } | { "state": "connecting" } | { "state": "connected", latency_ms: number, } | { "state": "retrying", attempt: number, next_in_ms: number, } | { "state": "stopped", error: string | null, };
 
 /**
+ * Where a profile's engine runs (decision 0010 §4, engine hosts).
+ */
+export type EngineHost = "in-process" | "daemon";
+
+/**
  * Why a request was refused. A reader treats a code it does not know as a plain failure and
  * shows the text.
  */
-export type ErrorCode = "bad-request" | "unsupported-version" | "unknown-command" | "not-found" | "not-available" | "forbidden" | "sign-in-required" | "conflict" | "internal" | "rate-limited";
+export type ErrorCode = "bad-request" | "unsupported-version" | "unknown-command" | "not-found" | "not-available" | "forbidden" | "sign-in-required" | "conflict" | "internal" | "rate-limited" | "secret-required";
 
 /**
  * An event: `{"v", "event", …}`, sent after `watch`.
@@ -52,6 +61,11 @@ export type Exception = { node: string, name: string, wave: number, state: NodeS
  * The node's refusal code (0015 §4), and its text.
  */
 code: string | null, text: string | null, since: number, };
+
+/**
+ * A profile as a node config file (decision 0015 §17), without secrets: its JSON text.
+ */
+export type ExportReply = { config: string, };
 
 /**
  * A server's host key, as a profile's link met it.
@@ -113,6 +127,12 @@ export type HaltAction = "stop" | "revert";
 export type HaltReply = { halt: Halt, };
 
 /**
+ * A header sent with the WebSocket upgrade: its value in the profile, or, when `secret`, in
+ * the secret store.
+ */
+export type Header = { name: string, value: string | null, secret: boolean, };
+
+/**
  * What an endpoint speaks.
  */
 export type HelloReply = { 
@@ -129,6 +149,20 @@ build: string,
  * these (decision 0010 §4, capability-driven).
  */
 commands: Array<string>, };
+
+/**
+ * An imported profile, and the secret settings the import left out.
+ */
+export type ImportReply = { profile: Profile, secrets: Array<SecretState>, 
+/**
+ * The node config's settings that hold a secret (`auth`, `identity`): never imported.
+ */
+skipped_secrets: Array<string>, };
+
+/**
+ * Where a secret the frontend sets is kept.
+ */
+export type Keep = "keychain" | "session";
 
 /**
  * How the node's last apply went.
@@ -262,6 +296,63 @@ export type NodeState = "pending" | "fetched" | "applied" | "confirmed" | "refus
 export type NodesReply = { nodes: Array<Node>, };
 
 /**
+ * A saved link: what `client::Config` needs, with its secrets referred to, not held.
+ */
+export type Profile = { 
+/**
+ * A plain name (`[a-z0-9-]`, from a letter or digit), unique in the file.
+ */
+id: string, 
+/**
+ * The name shown.
+ */
+name: string, server: string, 
+/**
+ * The server's pinned SHA256 fingerprint; empty until the user confirms one.
+ */
+fingerprint: string, 
+/**
+ * The `--auth` user; its password is the [`SecretKind::Auth`] secret.
+ */
+user: string | null, 
+/**
+ * An HTTP CONNECT or SOCKS5 proxy URL, without credentials.
+ */
+proxy: string, 
+/**
+ * The proxy's user; its password is the [`SecretKind::Proxy`] secret.
+ */
+proxy_user: string | null, headers: Array<Header>, tls: Tls, remotes: Array<ProfileMapping>, 
+/**
+ * The SSH keepalive, as a Go duration; `None` for the default.
+ */
+keepalive: string | null, extended: boolean, require_pq: boolean, 
+/**
+ * Whether an identity key is saved (the [`SecretKind::Identity`] secret).
+ */
+identity: boolean, auto_connect: boolean, engine_host: EngineHost, };
+
+/**
+ * A profile that was deleted, with its secrets.
+ */
+export type ProfileDeleted = { profile: string, };
+
+/**
+ * A profile and the state of each secret it refers to.
+ */
+export type ProfileEntry = { profile: Profile, secrets: Array<SecretState>, };
+
+/**
+ * A remote as a structured mapping: the fields of Go's `settings.Remote`.
+ */
+export type ProfileMapping = { local_host: string, local_port: string, local_proto: string, remote_host: string, remote_port: string, remote_proto: string, socks: boolean, udpsocks: boolean, reverse: boolean, stdio: boolean, };
+
+/**
+ * The saved profiles.
+ */
+export type ProfilesReply = { profiles: Array<ProfileEntry>, };
+
+/**
  * A release, or a candidate for one.
  */
 export type Release = { release: number, state: ReleaseState, 
@@ -302,7 +393,7 @@ export type ReleasesReply = { releases: Array<Release>, };
 /**
  * An answer, by the `cmd` it answers.
  */
-export type Reply = { "cmd": "hello" } & HelloReply | { "cmd": "status.get" } & StatusReply | { "cmd": "mappings.list" } & MappingsReply | { "cmd": "sessions.list" } & SessionsReply | { "cmd": "watch" } | { "cmd": "fleets.list" } & FleetsReply | { "cmd": "nodes.list" } & NodesReply | { "cmd": "node.get" } & NodeReply | { "cmd": "releases.list" } & ReleasesReply | { "cmd": "release.get" } & ReleaseReply | { "cmd": "rollout.get" } & RolloutReply | { "cmd": "rollout.pause" } & RolloutReply | { "cmd": "rollout.resume" } & RolloutReply | { "cmd": "halt.request" } & HaltReply;
+export type Reply = { "cmd": "hello" } & HelloReply | { "cmd": "status.get" } & StatusReply | { "cmd": "mappings.list" } & MappingsReply | { "cmd": "sessions.list" } & SessionsReply | { "cmd": "watch" } | { "cmd": "fleets.list" } & FleetsReply | { "cmd": "nodes.list" } & NodesReply | { "cmd": "node.get" } & NodeReply | { "cmd": "releases.list" } & ReleasesReply | { "cmd": "release.get" } & ReleaseReply | { "cmd": "rollout.get" } & RolloutReply | { "cmd": "rollout.pause" } & RolloutReply | { "cmd": "rollout.resume" } & RolloutReply | { "cmd": "halt.request" } & HaltReply | { "cmd": "profiles.list" } & ProfilesReply | { "cmd": "profile.save" } & ProfileEntry | { "cmd": "profile.delete" } & ProfileDeleted | { "cmd": "profile.import" } & ImportReply | { "cmd": "profile.export" } & ExportReply | { "cmd": "profile.pin" } & ProfileEntry | { "cmd": "secret.set" } & SecretState | { "cmd": "secret.forget" } & SecretState | { "cmd": "link.connect" } & StatusReply | { "cmd": "link.disconnect" } & StatusReply;
 
 /**
  * A request: `{"v", "id", "cmd", …arguments}`.
@@ -315,7 +406,7 @@ v: number,
 /**
  * Chosen by the caller, and echoed in the response.
  */
-id: number, } & ({ "cmd": "hello" } | { "cmd": "status.get" } | { "cmd": "mappings.list" } | { "cmd": "sessions.list" } | { "cmd": "watch", fleets: Array<string>, } | { "cmd": "fleets.list" } | { "cmd": "nodes.list", fleet: string, } | { "cmd": "node.get", fleet: string, node: string, } | { "cmd": "releases.list", fleet: string, } | { "cmd": "release.get", fleet: string, release: number, } | { "cmd": "rollout.get", fleet: string, release: number, } | { "cmd": "rollout.pause", fleet: string, release: number, } | { "cmd": "rollout.resume", fleet: string, release: number, } | { "cmd": "halt.request", fleet: string, release: number, action: HaltAction, });
+id: number, } & ({ "cmd": "hello" } | { "cmd": "status.get" } | { "cmd": "mappings.list" } | { "cmd": "sessions.list" } | { "cmd": "watch", fleets: Array<string>, } | { "cmd": "fleets.list" } | { "cmd": "nodes.list", fleet: string, } | { "cmd": "node.get", fleet: string, node: string, } | { "cmd": "releases.list", fleet: string, } | { "cmd": "release.get", fleet: string, release: number, } | { "cmd": "rollout.get", fleet: string, release: number, } | { "cmd": "rollout.pause", fleet: string, release: number, } | { "cmd": "rollout.resume", fleet: string, release: number, } | { "cmd": "halt.request", fleet: string, release: number, action: HaltAction, } | { "cmd": "profiles.list" } | { "cmd": "profile.save", profile: Profile, } | { "cmd": "profile.delete", profile: string, } | { "cmd": "profile.import", profile: string, name: string, config: string, } | { "cmd": "profile.export", profile: string, } | { "cmd": "profile.pin", profile: string, fingerprint: string, } | { "cmd": "secret.set", profile: string, secret: SecretRef, value: string, keep: Keep, } | { "cmd": "secret.forget", profile: string, secret: SecretRef, } | { "cmd": "link.connect", profile: string, } | { "cmd": "link.disconnect" });
 
 /**
  * A response: the request's `id`, and `{"ok": …}` or `{"error": …}`.
@@ -374,6 +465,24 @@ export type RolloutEvent = { fleet: string, rollout: Rollout, };
  * A release's rollout.
  */
 export type RolloutReply = { rollout: Rollout, };
+
+/**
+ * One of a profile's secrets, by what it is.
+ */
+export type SecretRef = { "kind": "auth" } | { "kind": "proxy" } | { "kind": "identity" } | { "kind": "header", name: string, };
+
+/**
+ * Whether a secret is saved, or held for the session; never its value.
+ */
+export type SecretState = { secret: SecretRef, 
+/**
+ * Saved in the keychain.
+ */
+saved: boolean, 
+/**
+ * Held in memory for this session.
+ */
+session: boolean, };
 
 /**
  * A server's status, as `chisel_rs::server::Status`.
@@ -440,6 +549,11 @@ export type SessionsReply = { sessions: Array<Session>, };
  * dial, accept, or both).
  */
 export type StatusReply = { client: ClientStatus | null, server: ServerStatus | null, };
+
+/**
+ * TLS settings for an `https://` server: `client::TlsConfig`, where `key` is a file path.
+ */
+export type Tls = { skip_verify: boolean, ca: string, cert: string, key: string, server_name: string, };
 
 /**
  * The counters' change over the last `interval_ms` (decision 0010 §4: sampled, sent as deltas).
