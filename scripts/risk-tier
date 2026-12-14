@@ -183,10 +183,14 @@ def commands(tier, crates, paths, lock):
         only = "".join(f" -p {name}" for name in packages or [])
         run += [
             "python3 scripts/unsafe-check",
-            f"{lock}cargo fmt --check",
+            # --all formats the path dependencies too: vendor/russh, as CI's fmt does.
+            f"{lock}cargo fmt --all --check",
             f"{lock}cargo clippy{only} --all-targets -- -D warnings",
-            f"{lock}cargo test{only}",
+            # --no-fail-fast: a hanging or failing test binary must not hide the later ones.
+            f"{lock}cargo test{only} --no-fail-fast",
             *(lock + build for build in feature_builds(packages)),
+            # CI's rustdoc job: RUSTDOCFLAGS='-D warnings' cargo doc --workspace --all-features.
+            f"{lock}make doc",
         ]
     for app, checks in APP_CHECKS.items():
         if tier >= 2 and any(path.startswith(f"{app}/") for path in paths):
