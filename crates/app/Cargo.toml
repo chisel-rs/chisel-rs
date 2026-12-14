@@ -75,6 +75,10 @@ name = "app"
 required-features = ["engine"]
 
 [[test]]
+name = "vpn_plan"
+required-features = ["engine"]
+
+[[test]]
 name = "ui"
 required-features = ["ui"]
 
