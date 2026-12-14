@@ -256,6 +256,17 @@ async fn websocket(
     headers: &[(String, String)],
     limits: Option<usize>,
 ) -> Result<Socket, Box<tungstenite::Error>> {
+    websocket_answered(ui, headers, limits)
+        .await
+        .map(|(socket, _)| socket)
+}
+
+/// Opens the WebSocket as [`websocket`] does, with the server's `101` answer.
+async fn websocket_answered(
+    ui: &Ui,
+    headers: &[(String, String)],
+    limits: Option<usize>,
+) -> Result<(Socket, tungstenite::http::Response<Option<Vec<u8>>>), Box<tungstenite::Error>> {
     let mut request = tungstenite::http::Request::builder()
         .uri(format!("ws://{}/api/ws", ui.addr))
         .header("Connection", "Upgrade")
@@ -277,8 +288,28 @@ async fn websocket(
     });
     tokio_tungstenite::client_async_with_config(request, MaybeTlsStream::Plain(stream), config)
         .await
-        .map(|(socket, _)| socket)
         .map_err(Box::new)
+}
+
+/// The launch URL's target as a browser asks for it: the fragment never leaves the browser.
+fn launch_target(ui: &Ui) -> String {
+    let url = ui.launch.url();
+    let rest = &url[url.find(&ui.host()).unwrap() + ui.host().len()..];
+    rest.split('#').next().unwrap().to_string()
+}
+
+/// The `Sec-WebSocket-Protocol` the frontend offers: the fixed name, then its credential.
+fn offer(secret: &str) -> String {
+    format!("chisel-ui, chisel-ui-token.{secret}")
+}
+
+/// The headers of the frontend's socket upgrade: its origin and its credential, no header.
+fn frontend_socket(ui: &Ui) -> Vec<(String, String)> {
+    vec![
+        ("Host".into(), ui.host()),
+        ("Origin".into(), ui.origin()),
+        ("Sec-WebSocket-Protocol".into(), offer(ui.launch.bearer())),
+    ]
 }
 
 fn refused_upgrade(result: Result<Socket, Box<tungstenite::Error>>) -> u16 {
@@ -346,7 +377,7 @@ async fn profiles(app: &App) -> Value {
 async fn a_request_without_the_token_is_refused_and_told_nothing() {
     let ui = full().await;
     let bare = without(&ui.own(), "Authorization");
-    let page = http(ui.addr, "GET", "/", &bare, b"").await;
+    let read = http(ui.addr, "GET", "/api", &bare, b"").await;
     let call = http(
         ui.addr,
         "POST",
@@ -355,53 +386,70 @@ async fn a_request_without_the_token_is_refused_and_told_nothing() {
         br#"{"v":1,"id":1,"cmd":"hello"}"#,
     )
     .await;
-    assert_eq!(page.status, 403, "{}", page.all());
+    assert_eq!(read.status, 403, "{}", read.all());
     assert_eq!(call.status, 403, "{}", call.all());
-    assert_eq!(page.body, call.body, "one refusal for every reason");
+    assert_eq!(read.body, call.body, "one refusal for every reason");
     assert_eq!(refused_upgrade(websocket(&ui, &bare, None).await), 403);
 }
 
 #[tokio::test]
 async fn a_wrong_token_is_refused_exactly_as_a_missing_one() {
     let ui = full().await;
+    let body = br#"{"v":1,"id":1,"cmd":"status.get"}"#;
     let missing = http(
         ui.addr,
-        "GET",
-        "/",
-        &without(&ui.own(), "Authorization"),
-        b"",
+        "POST",
+        "/api",
+        &json_headers(&without(&ui.own(), "Authorization")),
+        body,
     )
     .await;
+    assert_eq!(missing.status, 403, "{}", missing.all());
     let wrong = "0".repeat(ui.launch.bearer().len());
-    for headers in [
-        with(&ui.own(), "Authorization", &format!("Bearer {wrong}")),
-        with(&ui.own(), "Authorization", "Bearer "),
-        with(
-            &ui.own(),
-            "Authorization",
-            &format!("Basic {}", ui.launch.bearer()),
+    for (what, headers) in [
+        (
+            "a wrong bearer",
+            with(&ui.own(), "Authorization", &format!("Bearer {wrong}")),
         ),
-        with(
-            &without(&ui.own(), "Authorization"),
-            "Cookie",
-            &format!("chisel_ui_{}={wrong}", ui.port()),
+        (
+            "an empty bearer",
+            with(&ui.own(), "Authorization", "Bearer "),
+        ),
+        (
+            "the token as Basic",
+            with(
+                &ui.own(),
+                "Authorization",
+                &format!("Basic {}", ui.launch.bearer()),
+            ),
+        ),
+        (
+            "a cookie",
+            with(
+                &without(&ui.own(), "Authorization"),
+                "Cookie",
+                &format!("chisel_ui_{}={wrong}", ui.port()),
+            ),
+        ),
+        (
+            "the token as a subprotocol on a POST",
+            with(
+                &without(&ui.own(), "Authorization"),
+                "Sec-WebSocket-Protocol",
+                &offer(ui.launch.bearer()),
+            ),
         ),
     ] {
-        let answer = http(ui.addr, "GET", "/", &headers, b"").await;
-        assert_eq!(
-            answer.status,
-            missing.status,
-            "{headers:?}: {}",
-            answer.all()
-        );
-        assert_eq!(answer.body, missing.body);
+        let answer = http(ui.addr, "POST", "/api", &json_headers(&headers), body).await;
+        assert_eq!(answer.status, missing.status, "{what}");
+        assert_eq!(answer.body, missing.body, "{what}");
     }
     let guessed = http(
         ui.addr,
-        "GET",
-        &format!("/?token={wrong}"),
-        &without(&ui.own(), "Authorization"),
-        b"",
+        "POST",
+        &format!("/api?token={wrong}"),
+        &json_headers(&without(&ui.own(), "Authorization")),
+        body,
     )
     .await;
     assert_eq!(guessed.status, 403, "{}", guessed.all());
@@ -430,81 +478,172 @@ async fn the_bearer_token_opens_every_request() {
     assert!(hello["ok"]["commands"].is_array(), "{hello}");
 }
 
+// --- the port-scoped credential (crs-gfbg) ---
+
 #[tokio::test]
-async fn the_launch_url_is_swapped_once_for_a_strict_http_only_cookie() {
+async fn the_launch_url_carries_the_token_in_its_fragment_only() {
     let ui = full().await;
-    let url = ui.launch.url().to_string();
-    let target = &url[url.find(&ui.host()).unwrap() + ui.host().len()..];
-    assert!(target.starts_with("/?token="), "{target}");
+    let url = ui.launch.url();
+    let (before, fragment) = url.split_once('#').expect("the launch URL has a fragment");
+    assert_eq!(
+        before,
+        format!("http://{}/", ui.host()),
+        "no query, no path"
+    );
+    assert!(
+        fragment == format!("token={}", ui.launch.bearer()),
+        "the fragment is token=<the bearer token>"
+    );
+    // Opening it asks for `/` alone: the page is served, and nothing is set in the browser.
     let browser = vec![("Host".to_string(), ui.host())];
+    let opened = http(ui.addr, "GET", &launch_target(&ui), &browser, b"").await;
+    assert_eq!(opened.status, 200, "{}", opened.all());
+    assert_eq!(opened.body.as_bytes(), PAGE);
+    assert!(opened.header("set-cookie").is_none(), "no cookie is set");
+}
 
-    let swap = http(ui.addr, "GET", target, &browser, b"").await;
-    assert_eq!(swap.status, 303, "{}", swap.all());
-    assert_eq!(swap.header("location"), Some("/"), "the query is not kept");
-    let cookie = swap.header("set-cookie").expect("a cookie").to_string();
-    let name = format!("chisel_ui_{}=", ui.port());
-    assert!(cookie.starts_with(&name), "{cookie}");
-    for flag in ["HttpOnly", "SameSite=Strict", "Path=/"] {
-        assert!(cookie.split("; ").any(|f| f == flag), "{flag} in {cookie}");
+#[tokio::test]
+async fn what_a_browser_sends_to_another_loopback_port_cannot_drive_or_read_the_endpoint() {
+    let ui = full().await;
+    // The user opens the launch URL, and the browser keeps any cookie it is given; browsers
+    // send a cookie to every port of a host, so a server on another loopback port learns them.
+    let browser = vec![("Host".to_string(), ui.host())];
+    let opened = http(ui.addr, "GET", &launch_target(&ui), &browser, b"").await;
+    let mut jar: Vec<String> = opened
+        .headers
+        .iter()
+        .filter(|(name, _)| name == "set-cookie")
+        .filter_map(|(_, value)| value.split(';').next().map(str::to_string))
+        .collect();
+    // And one that other server planted under this listener's old cookie name.
+    jar.push(format!("chisel_ui_{}={}", ui.port(), "a".repeat(64)));
+    // It replays them as a non-browser client, with this listener's Host and Origin and
+    // without the header only this listener's own page can send.
+    let replay = vec![
+        ("Host".to_string(), ui.host()),
+        ("Origin".to_string(), ui.origin()),
+        ("Cookie".to_string(), jar.join("; ")),
+    ];
+    for cmd in ["status.get", "profiles.list", "link.disconnect"] {
+        let body = json!({"v": 1, "id": 1, "cmd": cmd}).to_string();
+        let answer = http(
+            ui.addr,
+            "POST",
+            "/api",
+            &json_headers(&replay),
+            body.as_bytes(),
+        )
+        .await;
+        assert_eq!(
+            answer.status, 403,
+            "{cmd} with what the browser sends alone"
+        );
     }
-    let session = cookie[name.len()..].split(';').next().unwrap().to_string();
-    assert_eq!(session.len(), 64, "256 bits, in hex");
-    assert_ne!(session, ui.launch.bearer(), "the cookie is not the token");
-    assert!(!swap.all().contains(ui.launch.bearer()));
-
-    let again = http(ui.addr, "GET", target, &browser, b"").await;
-    assert_eq!(again.status, 403, "the URL works once: {}", again.all());
-
-    let jar = with(
-        &browser,
-        "Cookie",
-        &format!("chisel_ui_{}={session}", ui.port()),
+    assert_eq!(
+        refused_upgrade(websocket(&ui, &replay, None).await),
+        403,
+        "the socket with what the browser sends alone"
     );
-    let page = http(ui.addr, "GET", "/", &jar, b"").await;
-    assert_eq!(page.status, 200, "{}", page.all());
-    // Cookies are not kept apart by port: another loopback server may plant one of this name.
-    let planted = with(
-        &browser,
-        "Cookie",
-        &format!("chisel_ui_{0}=planted; chisel_ui_{0}={session}", ui.port()),
-    );
-    let page = http(ui.addr, "GET", "/", &planted, b"").await;
-    assert_eq!(page.status, 200, "{}", page.all());
-
-    let own = with(&jar, "Origin", &ui.origin());
-    let mut socket = websocket(&ui, &own, None).await.unwrap();
+    // The opposite case: the full credential opens both, the cookies beside it or not.
+    let full = with(&replay, "Authorization", &ui.bearer());
+    let body = br#"{"v":1,"id":1,"cmd":"status.get"}"#;
+    let answer = http(ui.addr, "POST", "/api", &json_headers(&full), body).await;
+    assert_eq!(answer.status, 200, "the bearer opens the API");
+    let mut socket = websocket(&ui, &frontend_socket(&ui), None)
+        .await
+        .expect("the subprotocol opens the socket");
     let status = ask(&mut socket, json!({"cmd": "status.get"})).await;
     assert!(status.get("ok").is_some(), "{status}");
 }
 
 #[tokio::test]
-async fn a_token_in_any_other_query_is_refused() {
+async fn the_socket_takes_the_credential_as_a_subprotocol_and_never_echoes_it() {
     let ui = full().await;
-    let target = format!("/api?token={}", ui.launch.bearer());
+    let (mut socket, answer) = websocket_answered(&ui, &frontend_socket(&ui), None)
+        .await
+        .expect("the frontend's offer opens the socket");
+    let chosen: Vec<&str> = answer
+        .headers()
+        .get_all("sec-websocket-protocol")
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .collect();
+    assert_eq!(chosen, ["chisel-ui"], "only the fixed name is chosen");
+    assert!(
+        !format!("{:?}", answer.headers()).contains(ui.launch.bearer()),
+        "the answer never carries the secret"
+    );
+    let hello = ask(&mut socket, json!({"cmd": "hello"})).await;
+    assert!(hello["ok"]["commands"].is_array(), "{hello}");
+
+    let token = ui.launch.bearer();
+    let wrong = "0".repeat(token.len());
+    for (what, protocols) in [
+        ("a wrong one", offer(&wrong)),
+        ("a prefix", offer(&token[..63])),
+        ("the fixed name alone", "chisel-ui".to_string()),
+        (
+            "two, one right",
+            format!("{}, chisel-ui-token.{wrong}", offer(token)),
+        ),
+        ("the bare token", format!("chisel-ui, {token}")),
+    ] {
+        let headers = with(&frontend_socket(&ui), "Sec-WebSocket-Protocol", &protocols);
+        let result = websocket(&ui, &headers, None).await;
+        assert_eq!(refused_upgrade(result), 403, "{what}");
+    }
+}
+
+#[tokio::test]
+async fn the_static_files_need_no_credential_and_the_api_always_does() {
+    let ui = full().await;
+    // Public build output with no state: the page must load before it can read its fragment.
+    let browser = vec![("Host".to_string(), ui.host())];
+    let page = http(ui.addr, "GET", "/", &browser, b"").await;
+    assert_eq!(page.status, 200, "{}", page.all());
+    assert_eq!(page.body.as_bytes(), PAGE);
+    let head = http(ui.addr, "HEAD", "/", &browser, b"").await;
+    assert_eq!(head.status, 200, "{}", head.all());
+    let missing = http(ui.addr, "GET", "/nothing-here", &browser, b"").await;
+    assert_eq!(missing.status, 404, "{}", missing.all());
+    // Everything under /api needs the credential, whatever the method.
+    for (method, target) in [
+        ("GET", "/api"),
+        ("HEAD", "/api"),
+        ("GET", "/api/ws"),
+        ("GET", "/api/anything"),
+    ] {
+        let answer = http(ui.addr, method, target, &browser, b"").await;
+        assert_eq!(answer.status, 403, "{method} {target}: {}", answer.all());
+    }
+    // And the Host check still guards the static files, against DNS rebinding.
+    let rebound = with(&browser, "Host", &format!("evil.example:{}", ui.port()));
+    let answer = http(ui.addr, "GET", "/", &rebound, b"").await;
+    assert_eq!(answer.status, 403, "{}", answer.all());
+}
+
+#[tokio::test]
+async fn a_token_in_a_query_opens_nothing() {
+    let ui = full().await;
+    let token = ui.launch.bearer();
+    // The old launch form, `/?token=`, is gone: it sets no cookie and sends nowhere.
+    let browser = vec![("Host".to_string(), ui.host())];
+    let old = http(ui.addr, "GET", &format!("/?token={token}"), &browser, b"").await;
+    assert!(
+        old.header("set-cookie").is_none(),
+        "no cookie for the old form"
+    );
+    assert_ne!(old.status, 303, "no swap");
     let headers = json_headers(&without(&ui.own(), "Authorization"));
     let answer = http(
         ui.addr,
         "POST",
-        &target,
+        &format!("/api?token={token}"),
         &headers,
         br#"{"v":1,"id":1,"cmd":"hello"}"#,
     )
     .await;
-    assert_eq!(answer.status, 403, "{}", answer.all());
-    let with_bearer = http(
-        ui.addr,
-        "POST",
-        &target,
-        &json_headers(&ui.own()),
-        br#"{"v":1,"id":1,"cmd":"hello"}"#,
-    )
-    .await;
-    assert_eq!(
-        with_bearer.status,
-        403,
-        "a token in a URL is never kept around: {}",
-        with_bearer.all()
-    );
+    assert_eq!(answer.status, 403, "a token in the query is no credential");
 }
 
 // --- Host and Origin ---
@@ -934,46 +1073,44 @@ async fn wrong_tokens_are_throttled_and_the_right_one_always_passes() {
         ..Limits::default()
     };
     let ui = serve(Access::Full, limits).await;
-    // What any web page can send, with an <img src="http://127.0.0.1:PORT/?token=x">: the
-    // Host is right and a GET needs no Origin.
-    let page = vec![("Host".to_string(), ui.host())];
+    // A web page can offer any subprotocol on a socket it opens, but it is not this listener's
+    // origin, so it is refused before its guess is tried, and drains nothing.
+    let page = with(&frontend_socket(&ui), "Origin", "http://evil.example");
     for _ in 0..10 {
-        let guess = http(ui.addr, "GET", "/?token=x", &page, b"").await;
-        assert!(matches!(guess.status, 403 | 429), "{}", guess.all());
+        let guess = with(&page, "Sec-WebSocket-Protocol", &offer(&"x".repeat(64)));
+        assert_eq!(refused_upgrade(websocket(&ui, &guess, None).await), 403);
     }
+    // A local process guessing, with the listener's own Host and Origin, does drain it.
     let wrong = with(
         &ui.own(),
         "Authorization",
         &format!("Bearer {}", "f".repeat(64)),
     );
-    let throttled = http(ui.addr, "GET", "/", &wrong, b"").await;
+    let body = br#"{"v":1,"id":1,"cmd":"hello"}"#;
+    for _ in 0..3 {
+        let guess = http(ui.addr, "POST", "/api", &json_headers(&wrong), body).await;
+        assert_eq!(guess.status, 403, "{}", guess.all());
+    }
+    let throttled = http(ui.addr, "POST", "/api", &json_headers(&wrong), body).await;
     assert_eq!(throttled.status, 429, "{}", throttled.all());
     assert!(
         throttled.header("retry-after").is_some(),
         "{}",
         throttled.all()
     );
-    let bare = without(&ui.own(), "Authorization");
+    let bare = json_headers(&without(&ui.own(), "Authorization"));
     assert_eq!(
-        http(ui.addr, "GET", "/", &bare, b"").await.status,
+        http(ui.addr, "POST", "/api", &bare, body).await.status,
         403,
         "no token is no guess, and is refused as ever"
     );
 
     // The bucket is empty, and the right token still passes, in each of its forms.
-    let bearer = http(ui.addr, "GET", "/", &ui.own(), b"").await;
+    let bearer = http(ui.addr, "POST", "/api", &json_headers(&ui.own()), body).await;
     assert_eq!(bearer.status, 200, "the bearer: {}", bearer.all());
-    let url = ui.launch.url().to_string();
-    let target = &url[url.find(&ui.host()).unwrap() + ui.host().len()..];
-    let swap = http(ui.addr, "GET", target, &page, b"").await;
-    assert_eq!(swap.status, 303, "the launch URL: {}", swap.all());
-    let cookie = swap.header("set-cookie").unwrap();
-    let cookie = cookie.split(';').next().unwrap();
-    let jar = with(&page, "Cookie", cookie);
-    let page_view = http(ui.addr, "GET", "/", &jar, b"").await;
-    assert_eq!(page_view.status, 200, "the cookie: {}", page_view.all());
-    let own = with(&jar, "Origin", &ui.origin());
-    let mut socket = websocket(&ui, &own, None).await.unwrap();
+    let mut socket = websocket(&ui, &frontend_socket(&ui), None)
+        .await
+        .expect("the subprotocol, with the bucket empty");
     let hello = ask(&mut socket, json!({"cmd": "hello"})).await;
     assert!(hello.get("ok").is_some(), "the socket: {hello}");
 }
@@ -1075,7 +1212,8 @@ async fn the_token_never_shows_in_a_log_an_error_a_debug_or_an_answer() {
                 .all(),
         );
     }
-    let swap = http(
+    // The old launch form, a query nobody reads now, and a socket refused for a short token.
+    let query = http(
         ui.addr,
         "GET",
         &format!("/?token={token}"),
@@ -1083,16 +1221,18 @@ async fn the_token_never_shows_in_a_log_an_error_a_debug_or_an_answer() {
         b"",
     )
     .await;
-    seen.push_str(&swap.all());
-    let replay = http(
-        ui.addr,
-        "GET",
-        &format!("/?token={token}"),
-        &[("Host".into(), ui.host())],
-        b"",
-    )
-    .await;
-    seen.push_str(&replay.all());
+    seen.push_str(&query.all());
+    let short = with(
+        &frontend_socket(&ui),
+        "Sec-WebSocket-Protocol",
+        &offer(&token[..63]),
+    );
+    let refused = websocket_answered(&ui, &short, None).await;
+    seen.push_str(&format!("{:?}", refused.map(|(_, answer)| answer)));
+    let (_, opened) = websocket_answered(&ui, &frontend_socket(&ui), None)
+        .await
+        .expect("opened");
+    seen.push_str(&format!("{opened:?}"));
     let mut socket = websocket(&ui, &ui.own(), None).await.unwrap();
     let watching = ask(&mut socket, json!({"cmd": "watch", "fleets": []})).await;
     assert!(watching.get("ok").is_some(), "{watching}");
@@ -1120,11 +1260,9 @@ async fn the_token_never_shows_in_a_log_an_error_a_debug_or_an_answer() {
     let other = listener.launch().bearer().to_string();
     seen.push_str(&format!("{listener:?}"));
     for (secret, what) in [(&token, "token"), (&other, "another listener's token")] {
-        assert!(!seen.contains(secret.as_str()), "the {what} leaked: {seen}");
-        assert!(
-            !seen.contains(&secret[..16]),
-            "part of the {what} leaked: {seen}"
-        );
+        // Never the text seen in the message: it would hold the secret that leaked.
+        assert!(!seen.contains(secret.as_str()), "the {what} leaked");
+        assert!(!seen.contains(&secret[..16]), "part of the {what} leaked");
     }
     assert!(seen.contains("[redacted]"), "{seen}");
 }
