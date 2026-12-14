@@ -274,6 +274,7 @@ fn a_held_bundle_survives_a_restart_until_released() {
         by: "alice".into(),
         bundle: "{}".into(),
         confirm_secs: 60,
+        pull_fleet: None,
     };
     store.hold(&pending).unwrap();
     drop(store);
@@ -281,6 +282,27 @@ fn a_held_bundle_survives_a_restart_until_released() {
     assert_eq!(store.pending().unwrap(), Some(pending));
     store.forget_pending().unwrap();
     assert_eq!(store.pending().unwrap(), None);
+}
+
+/// A bundle held from a pull keeps where it came from, so its accept applies the pull's rules;
+/// one held before the field existed reads as pushed.
+#[test]
+fn a_held_pulled_bundle_keeps_its_fleet() {
+    let dir = Dir::new("pending-pulled");
+    let (store, _) = dir.open();
+    let pending = Pending {
+        seq: 4,
+        hash: "sha256:4".into(),
+        by: "alice".into(),
+        bundle: "{}".into(),
+        confirm_secs: 0,
+        pull_fleet: Some("home".into()),
+    };
+    store.hold(&pending).unwrap();
+    assert_eq!(store.pending().unwrap(), Some(pending));
+    let old = r#"{"seq":4,"hash":"sha256:4","by":"alice","bundle":"{}","confirm_secs":0}"#;
+    std::fs::write(dir.0.join("pending.json"), old).unwrap();
+    assert_eq!(store.pending().unwrap().unwrap().pull_fleet, None);
 }
 
 /// A `current` that does not parse is not guessed at: the open fails, naming it.

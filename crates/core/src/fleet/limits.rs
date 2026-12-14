@@ -584,6 +584,9 @@ mod tests {
             (pull(json!({"fleet": "home\u{1b}[31m"})), "pull fleet"),
             (pull(json!({"identity": ""})), "pull identity"),
             (pull(json!({"identity": "a:b"})), "pull identity"),
+            (pull(json!({"identity": "ali\u{202e}ce"})), "pull identity"),
+            (pull(json!({"endpoint": "a\u{200b}b"})), "pull endpoint"),
+            (pull(json!({"fleet": "ho\u{2028}me"})), "pull fleet"),
             (pull(json!({"identity": "a\tb"})), "pull identity"),
             (json!({"pull": []}), "pull is not an object"),
             (

@@ -53,6 +53,8 @@ struct Fake {
     asked: Mutex<Vec<Asked>>,
     /// The most the sink ever held.
     held: Mutex<usize>,
+    /// Run once while the next fetch is in flight.
+    during: Mutex<Option<Box<dyn FnOnce() + Send>>>,
 }
 
 impl Fake {
@@ -85,6 +87,9 @@ impl Fetch for Fake {
             max_bytes: into.max(),
             have: owned(wanted.have),
         });
+        if let Some(during) = self.during.lock().unwrap().take() {
+            during();
+        }
         let answer = self.answer.lock().unwrap().clone().unwrap_or(Ok(None));
         let answer = answer.map(|document| match document {
             None => Answer::Nothing,
@@ -579,4 +584,94 @@ async fn a_reload_that_shortens_the_interval_re_times_the_pull() {
     settle().await;
     assert_eq!(fake.asked().len(), 3, "overdue: at once");
     task.abort();
+}
+
+/// The grant is read again once the fetch is back: a revoke while a fetch was in flight (up to
+/// 60 s) takes effect, and nothing fetched under the old grant applies.
+#[tokio::test]
+async fn a_grant_revoked_during_the_fetch_stops_the_apply() {
+    let fake = Fake::serving(&bundle(mappings(2), &node_id(), &[alice()]));
+    let node = puller(
+        "pull-revoked",
+        &fleet(),
+        &pulling("home", "alice", json!({})),
+        &fake,
+    );
+    let (path, ids) = (node.file.path().to_owned(), node.ids.clone());
+    *fake.during.lock().unwrap() = Some(Box::new(move || {
+        let mut people = fleet();
+        people["alice"].as_object_mut().unwrap().remove("admin");
+        std::fs::write(&path, people.to_string()).unwrap();
+        ids.reload().unwrap();
+    }));
+    let refused = node.hub.pull_once().await.unwrap().unwrap_err();
+    assert_eq!(refused.code, Code::Denied, "{refused:?}");
+    assert_eq!(fake.asked().len(), 1);
+    assert_eq!(bob_max(&node.ids), None);
+}
+
+/// 0015 §2: a grant longer than the node's `max_grant_days` is no grant, for a pull as for a
+/// session, and nothing is fetched.
+#[tokio::test]
+async fn a_grant_longer_than_max_grant_days_does_not_pull() {
+    let mut people = fleet();
+    people["alice"]["admin"]["not_after"] = in_days(10).into();
+    let fake = Fake::serving(&bundle(mappings(2), &node_id(), &[alice()]));
+    let limits = pulling("home", "alice", json!({"max_grant_days": 7}));
+    let node = puller("pull-max-grant", &people, &limits, &fake);
+    let refused = node.hub.pull_once().await.unwrap().unwrap_err();
+    assert_eq!(refused.code, Code::Denied, "{refused:?}");
+    assert!(refused.text.contains("max_grant_days"), "{refused:?}");
+    assert!(fake.asked().is_empty());
+}
+
+/// A bundle held from a pull keeps the pull's rules when the operator accepts it: it records
+/// that it came from a pull and for which fleet, applies with no confirm window, and one that
+/// would now need a confirm is refused at the accept, not applied to roll back.
+#[tokio::test]
+async fn a_held_pulled_bundle_keeps_the_pull_rules_at_accept() {
+    let document = bundle(mappings(2), &node_id(), &[alice()]);
+    let fake = Fake::serving(&document);
+    let limits = pulling("home", "alice", json!({"apply": "local-approval"}));
+    let node = puller("pull-held", &fleet(), &limits, &fake);
+    let watching = tokio::spawn(node.hub.clone().watch_local(crate::log::stderr()));
+    node.hub.pull_once().await.unwrap().unwrap();
+    let held = node.hub.store().pending().unwrap().unwrap();
+    assert_eq!(held.pull_fleet.as_deref(), Some("home"));
+    let accept = format!("{}/accept", node.store);
+    std::fs::write(&accept, format!("{}\n", hash_of(&document))).unwrap();
+    eventually("the held pull is accepted", || {
+        bob_max(&node.ids) == Some(2)
+    })
+    .await;
+    assert!(node.hub.store().state().unconfirmed.is_none(), "no window");
+
+    // Held while it changed nothing of the admin's own; now it would.
+    let own = chained(
+        json!({"identities": {"alice": {"mappings": {"max": 1}}}}),
+        2,
+        Some(&hash_of(&document)),
+        &[alice()],
+    );
+    let hash = hash_of(&own);
+    let pending = chisel_core::fleet::store::Pending {
+        seq: 2,
+        hash: hash.clone(),
+        by: "alice".into(),
+        bundle: own,
+        confirm_secs: 0,
+        pull_fleet: Some("home".into()),
+    };
+    node.hub.store().hold(&pending).unwrap();
+    std::fs::write(&accept, format!("{hash}\n")).unwrap();
+    eventually("the accept is refused", || {
+        audit_entries(&node)
+            .iter()
+            .any(|e| e["op"] == "accept" && e["result"] == "denied")
+    })
+    .await;
+    assert!(node.ids.get("alice").unwrap().mappings.is_none());
+    assert!(node.hub.store().state().unconfirmed.is_none());
+    assert_eq!(node.hub.store().state().current, 1);
+    watching.abort();
 }
