@@ -12,7 +12,6 @@ use tokio::sync::mpsc;
 
 use crate::connect::QuicSlot;
 use crate::log::{debug, info};
-use crate::quic::DEADLINE;
 
 /// Opens the lane `name` on each QUIC connection `quic` attaches, and hands it to `lanes`.
 /// Ends with the server's refusal text when it refuses one (a refusal is final), or with
@@ -27,10 +26,8 @@ pub(crate) async fn watch(
     loop {
         let path = quic.borrow_and_update().path();
         if let Some(path) = path {
-            // A server that never answers gives way to the next path.
-            let opened = tokio::time::timeout(DEADLINE, path.open_lane(name)).await;
-            let opened = opened.unwrap_or_else(|_| Err(OpenError::Transport("timed out".into())));
-            match opened {
+            // A server that never answers gives way to the next path (the open is bounded).
+            match path.open_lane(name).await {
                 Ok(lane) => {
                     if lanes.send(lane).await.is_err() {
                         return None;

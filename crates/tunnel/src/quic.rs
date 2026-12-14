@@ -110,6 +110,10 @@ const TUNNEL_REFUSED: u8 = 1;
 /// begins with it.
 const LANE_PREFIX: &str = "lane/";
 
+/// How long a lane's setup may wait for the exit side's answer: as long as the QUIC attach
+/// itself may take (0008 §6).
+pub const LANE_DEADLINE: Duration = Duration::from_secs(3);
+
 /// The longest refusal text sent back.
 const MAX_REASON: usize = 1024;
 
@@ -218,10 +222,15 @@ impl Path {
         open_flow(&self.conn, &self.mux, dest).await
     }
 
-    /// Opens the packet lane `name` and waits for the exit side's answer.
+    /// Opens the packet lane `name` and waits for the exit side's answer, for at most
+    /// [`LANE_DEADLINE`]: an exit side that never answers is a transport error, so the caller
+    /// moves on, where a refusal would be final.
     pub async fn open_lane(&self, name: &str) -> Result<Lane, OpenError> {
         let dest = format!("{LANE_PREFIX}{name}");
-        let (send, recv, id) = open_datagram_setup(&self.conn, &dest).await?;
+        let setup = open_datagram_setup(&self.conn, &dest);
+        let (send, recv, id) = tokio::time::timeout(LANE_DEADLINE, setup)
+            .await
+            .map_err(|_| OpenError::Transport("timed out".into()))??;
         let mut lane = self.mux.register_lane(id);
         lane.bind_setup(send, recv);
         Ok(lane)
