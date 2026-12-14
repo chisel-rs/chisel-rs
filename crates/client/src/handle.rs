@@ -1043,6 +1043,25 @@ impl Client {
         Some(self.prepared.vpn.as_ref()?.updates())
     }
 
+    /// Resolves once the QUIC path's peer changes from what it is now: a path attaches, goes,
+    /// or is replaced. Then [`Client::transport_addrs`] has changed. Never resolves without
+    /// [`Config::quic`].
+    pub fn transport_changed(&self) -> impl std::future::Future<Output = ()> + use<> {
+        let mut link = self.prepared.quic_link.subscribe();
+        let peer = |state: &crate::quic::State| state.path().map(|p| p.conn.remote_address());
+        let now = peer(&link.borrow());
+        async move {
+            loop {
+                if link.changed().await.is_err() {
+                    return std::future::pending().await;
+                }
+                if peer(&link.borrow_and_update()) != now {
+                    return;
+                }
+            }
+        }
+    }
+
     /// The addresses this client's own transports use: each hop's server and the proxy, as
     /// they resolve now, and the QUIC path's peer while one is attached. A TUN of the client's
     /// VPN routes none of them (crs-javd), so the session's packets never enter the TUN they
