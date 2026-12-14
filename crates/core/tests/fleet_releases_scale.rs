@@ -35,7 +35,9 @@ struct Counting;
 static LIVE: AtomicUsize = AtomicUsize::new(0);
 static PEAK: AtomicUsize = AtomicUsize::new(0);
 
+// SAFETY: every call goes to `System` with the caller's own pointer and layout; this only counts.
 unsafe impl GlobalAlloc for Counting {
+    // SAFETY: the caller upholds `GlobalAlloc::alloc`'s contract, which `System` gets as given.
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         // SAFETY: passed through to the system allocator with the caller's layout.
         let ptr = unsafe { System.alloc(layout) };
@@ -46,6 +48,7 @@ unsafe impl GlobalAlloc for Counting {
         ptr
     }
 
+    // SAFETY: the caller upholds `GlobalAlloc::dealloc`'s contract, which `System` gets as given.
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
         // SAFETY: `ptr` came from `alloc` above with this layout.
         unsafe { System.dealloc(ptr, layout) };
