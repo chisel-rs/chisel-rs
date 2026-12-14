@@ -133,7 +133,7 @@ fn the_node_name_is_its_one_principal_for_the_fleet() {
 /// a node, and a host certificate never logs in as the admin.
 #[test]
 fn the_certificate_type_is_checked() {
-    let ca = ca().public_key().clone();
+    let pinned = ca().public_key().clone();
     let user = certificate(
         &ca(),
         key(1).public_key(),
@@ -142,10 +142,10 @@ fn the_certificate_type_is_checked() {
         (NOW - DAY, NOW + DAY),
         &[],
     );
-    let err = check(&user, &ca, CertType::Host, "home/gw-b", NOW).unwrap_err();
+    let err = check(&user, &pinned, CertType::Host, "home/gw-b", NOW).unwrap_err();
     assert!(err.contains("host certificate"), "{err}");
     let host = node_certificate(&["home"]);
-    let err = check(&host, &ca, CertType::User, "home", NOW).unwrap_err();
+    let err = check(&host, &pinned, CertType::User, "home", NOW).unwrap_err();
     assert!(err.contains("user certificate"), "{err}");
 }
 
@@ -153,7 +153,7 @@ fn the_certificate_type_is_checked() {
 /// one that has ended, and a window no longer than [`MAX_VALIDITY`].
 #[test]
 fn the_validity_window_is_checked_with_a_small_skew() {
-    let ca = ca().public_key().clone();
+    let pinned = ca().public_key().clone();
     let window = |after, before| {
         certificate(
             &ca(),
@@ -164,7 +164,7 @@ fn the_validity_window_is_checked_with_a_small_skew() {
             &[],
         )
     };
-    let check_at = |cert: &Certificate, now| check(cert, &ca, CertType::Host, "home/gw-b", now);
+    let check_at = |cert: &Certificate, now| check(cert, &pinned, CertType::Host, "home/gw-b", now);
     let ended = window(NOW - 2 * DAY, NOW);
     assert!(check_at(&ended, NOW).unwrap_err().contains("expired"));
     assert!(check_at(&ended, NOW - 1).is_ok());
