@@ -1,0 +1,193 @@
+{
+  "schema": "chisel-rs/profiles/v1",
+  "current": {
+    "schema": 2,
+    "profiles": [
+      {
+        "id": "office",
+        "name": "Office",
+        "server": "https://chisel.example.com",
+        "fingerprint": "6Cs6lU7uGNeSAnIcBMsVJrL5IkoL3FzE5fWFUSqT6vE=",
+        "user": "alice",
+        "proxy": "http://proxy.example.com:3128",
+        "proxy_user": "bob",
+        "headers": [
+          {
+            "name": "X-Team",
+            "value": "blue",
+            "secret": false
+          },
+          {
+            "name": "X-Token",
+            "value": null,
+            "secret": true
+          }
+        ],
+        "tls": {
+          "skip_verify": false,
+          "ca": "/etc/chisel/ca.pem",
+          "cert": "",
+          "key": "",
+          "server_name": "chisel.internal"
+        },
+        "remotes": [
+          {
+            "local_host": "0.0.0.0",
+            "local_port": "3000",
+            "local_proto": "tcp",
+            "remote_host": "127.0.0.1",
+            "remote_port": "3000",
+            "remote_proto": "tcp",
+            "socks": false,
+            "udpsocks": false,
+            "reverse": false,
+            "stdio": false
+          },
+          {
+            "local_host": "0.0.0.0",
+            "local_port": "2222",
+            "local_proto": "tcp",
+            "remote_host": "localhost",
+            "remote_port": "22",
+            "remote_proto": "tcp",
+            "socks": false,
+            "udpsocks": false,
+            "reverse": true,
+            "stdio": false
+          }
+        ],
+        "keepalive": "10s",
+        "extended": true,
+        "require_pq": true,
+        "identity": true,
+        "auto_connect": true,
+        "engine_host": "in-process"
+      }
+    ]
+  },
+  "v1": {
+    "schema": 1,
+    "profiles": [
+      {
+        "id": "office",
+        "name": "Office",
+        "server": "https://chisel.example.com",
+        "fingerprint": "6Cs6lU7uGNeSAnIcBMsVJrL5IkoL3FzE5fWFUSqT6vE=",
+        "user": "alice",
+        "proxy": "http://proxy.example.com:3128",
+        "proxy_user": "bob",
+        "headers": [
+          {
+            "name": "X-Team",
+            "value": "blue",
+            "secret": false
+          },
+          {
+            "name": "X-Token",
+            "value": null,
+            "secret": true
+          }
+        ],
+        "tls": {
+          "skip_verify": false,
+          "ca": "/etc/chisel/ca.pem",
+          "cert": "",
+          "key": "",
+          "server_name": "chisel.internal"
+        },
+        "remotes": [
+          "3000",
+          "R:2222:localhost:22"
+        ],
+        "keepalive": "10s",
+        "extended": true,
+        "require_pq": true,
+        "identity": true
+      }
+    ]
+  },
+  "v1_migrated": {
+    "schema": 2,
+    "profiles": [
+      {
+        "id": "office",
+        "name": "Office",
+        "server": "https://chisel.example.com",
+        "fingerprint": "6Cs6lU7uGNeSAnIcBMsVJrL5IkoL3FzE5fWFUSqT6vE=",
+        "user": "alice",
+        "proxy": "http://proxy.example.com:3128",
+        "proxy_user": "bob",
+        "headers": [
+          {
+            "name": "X-Team",
+            "value": "blue",
+            "secret": false
+          },
+          {
+            "name": "X-Token",
+            "value": null,
+            "secret": true
+          }
+        ],
+        "tls": {
+          "skip_verify": false,
+          "ca": "/etc/chisel/ca.pem",
+          "cert": "",
+          "key": "",
+          "server_name": "chisel.internal"
+        },
+        "remotes": [
+          {
+            "local_host": "0.0.0.0",
+            "local_port": "3000",
+            "local_proto": "tcp",
+            "remote_host": "127.0.0.1",
+            "remote_port": "3000",
+            "remote_proto": "tcp",
+            "socks": false,
+            "udpsocks": false,
+            "reverse": false,
+            "stdio": false
+          },
+          {
+            "local_host": "0.0.0.0",
+            "local_port": "2222",
+            "local_proto": "tcp",
+            "remote_host": "localhost",
+            "remote_port": "22",
+            "remote_proto": "tcp",
+            "socks": false,
+            "udpsocks": false,
+            "reverse": true,
+            "stdio": false
+          }
+        ],
+        "keepalive": "10s",
+        "extended": true,
+        "require_pq": true,
+        "identity": true,
+        "auto_connect": false,
+        "engine_host": "in-process"
+      }
+    ]
+  },
+  "node_config": {
+    "client": {
+      "server": "https://chisel.example.com",
+      "remotes": [
+        "0.0.0.0:3000:127.0.0.1:3000",
+        "R:0.0.0.0:2222:localhost:22"
+      ],
+      "fingerprint": "6Cs6lU7uGNeSAnIcBMsVJrL5IkoL3FzE5fWFUSqT6vE=",
+      "proxy": "http://proxy.example.com:3128",
+      "header": [
+        "X-Team: blue"
+      ],
+      "tls-ca": "/etc/chisel/ca.pem",
+      "sni": "chisel.internal",
+      "keepalive": "10s",
+      "extended": true,
+      "require-pq": true
+    }
+  }
+}
