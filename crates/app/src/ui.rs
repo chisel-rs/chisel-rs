@@ -23,8 +23,9 @@
 //!   about why. Wrong tokens are throttled per listener (`429` once the bucket is empty); the
 //!   right token is compared first and always passes, so no page can lock the user out.
 //! - **Bounds** on the request body, the WebSocket frame and message, the time a request's head
-//!   and body may take, a WebSocket's silence and the connections open at once ([`Limits`]),
-//!   so no connection holds its place for good.
+//!   and body may take, a WebSocket's silence and the time its client may take to accept what
+//!   it is sent, and the connections open at once ([`Limits`]), so no request or socket holds
+//!   its place for good.
 //! - **Read-only** ([`Access::ReadOnly`]) serves every view and refuses every command that
 //!   changes anything (`forbidden`).
 //!
