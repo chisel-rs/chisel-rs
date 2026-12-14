@@ -10,12 +10,14 @@
 //! later implementation (C10).
 
 mod sqlite;
+#[cfg(test)]
+pub(crate) mod testing;
 
 pub use sqlite::Sqlite;
 
 use std::fmt;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::ids::{CaId, FleetId, OperatorId, SessionId, TenantId};
 use crate::roles::Role;
@@ -187,7 +189,7 @@ impl LoginRecord {
 }
 
 /// One state change, for the audit (0023 §9).
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuditEvent {
     /// Who: the operator and the key or certificate that signed them in.
     pub actor: String,
@@ -202,7 +204,7 @@ pub struct AuditEvent {
 }
 
 /// An audit row: the event, when, and its place in the tenant's chain.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AuditRow {
     /// 1 for a tenant's first row, and one more for each row after it.
     pub seq: u64,
@@ -213,6 +215,34 @@ pub struct AuditRow {
     pub prev_hash: String,
     /// The SHA-256 of this row with `prev_hash` (see [`crate::audit`]).
     pub hash: String,
+}
+
+/// A tenant, as its export names it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TenantRecord {
+    pub id: TenantId,
+    pub name: String,
+    pub created: u64,
+}
+
+/// A revoked certificate key id, and when it was revoked.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RevokedKeyId {
+    pub key_id: String,
+    pub created: u64,
+}
+
+/// What a tenant export holds but its audit, read at one moment, and how long the audit was
+/// then: the export takes the audit up to `audit_seq`, page by page ([`Storage::audit_page`]).
+/// Sessions and their token hashes are not in it: a backup holds no secret.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Snapshot {
+    pub tenant: TenantRecord,
+    pub members: Vec<Operator>,
+    pub cas: Vec<Ca>,
+    pub revoked_key_ids: Vec<RevokedKeyId>,
+    pub fleets: Vec<Fleet>,
+    pub audit_seq: u64,
 }
 
 /// Where the service keeps its own records (0023 §2.3, §5).
@@ -328,4 +358,17 @@ pub trait Storage: Send + Sync {
 
     /// The tenant's audit, oldest first.
     fn audit_log(&self, scope: TenantScope) -> Result<Vec<AuditRow>>;
+
+    /// The tenant's records for an export, read at one moment ([`Snapshot`]).
+    fn export_snapshot(&self, scope: TenantScope) -> Result<Snapshot>;
+
+    /// At most `limit` of the tenant's audit rows after `after` and up to `through`, oldest first:
+    /// an export reads the chain a page at a time, so it never holds the database for long.
+    fn audit_page(
+        &self,
+        scope: TenantScope,
+        after: u64,
+        through: u64,
+        limit: usize,
+    ) -> Result<Vec<AuditRow>>;
 }

@@ -14,6 +14,7 @@ pub mod audit;
 pub mod clock;
 mod control;
 pub mod data;
+pub mod export;
 pub mod frontend;
 pub mod guards;
 pub mod ids;

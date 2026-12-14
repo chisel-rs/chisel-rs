@@ -4,7 +4,8 @@
 //! chisel-control-plane --origin https://control.example --domain example.org \
 //!     --database control.sqlite [--listen 127.0.0.1:8443] [--frontend DIR] [--new-tenant] \
 //!     [--limit NAME=BURST/PER_MINUTE]... [--trusted-proxy ADDR[/PREFIX]]... [--max-body BYTES] \
-//!     [--pending N] [--pending-per-address N] [--limit-buckets N]
+//!     [--pending N] [--pending-per-address N] [--limit-buckets N] [--max-export BYTES] \
+//!     [--export-timeout SECONDS] [--exports N]
 //! ```
 //!
 //! The limits' names and defaults are those of [`Limits`]; `--trusted-proxy` names a proxy whose
@@ -27,8 +28,9 @@ use chisel_control_plane::{Config, Service};
 const USAGE: &str = "usage: chisel-control-plane --origin URL --domain DOMAIN --database FILE \
 [--listen ADDR] [--frontend DIR] [--new-tenant] [--limit NAME=BURST/PER_MINUTE]... \
 [--trusted-proxy ADDR[/PREFIX]]... [--max-body BYTES] [--pending N] [--pending-per-address N] \
-[--limit-buckets N]
-limits: sign-in, tenant-sign-in, tenant-network, codes, tenant-codes, events, tenant-events, tenant-api";
+[--limit-buckets N] [--max-export BYTES] [--export-timeout SECONDS] [--exports N]
+limits: sign-in, tenant-sign-in, tenant-network, codes, tenant-codes, events, tenant-events, tenant-api, \
+tenant-export";
 
 struct Args {
     config: Config,
@@ -67,6 +69,9 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
             "--pending" => limits.pending = count(&arg, &value()?)?,
             "--pending-per-address" => limits.pending_per_address = count(&arg, &value()?)?,
             "--limit-buckets" => limits.buckets = count(&arg, &value()?)?,
+            "--max-export" => limits.max_export = count(&arg, &value()?)?,
+            "--export-timeout" => limits.export_timeout = count(&arg, &value()?)?,
+            "--exports" => limits.exports = count(&arg, &value()?)?,
             "-h" | "--help" => return Err(USAGE.into()),
             other => return Err(format!("unknown argument {other:?}\n{USAGE}")),
         }
@@ -87,7 +92,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Args, String> {
 }
 
 /// A count given to `flag`.
-fn count(flag: &str, text: &str) -> Result<usize, String> {
+fn count<T: std::str::FromStr>(flag: &str, text: &str) -> Result<T, String> {
     text.parse()
         .map_err(|_| format!("{flag} {text:?}: want a whole number"))
 }
@@ -238,6 +243,29 @@ mod tests {
     }
 
     #[test]
+    fn the_export_limits_can_be_overridden() {
+        let limits = args(&[
+            "--limit",
+            "tenant-export=5/3",
+            "--max-export",
+            "2048",
+            "--export-timeout",
+            "9",
+            "--exports",
+            "4",
+        ])
+        .unwrap()
+        .config
+        .limits;
+        assert_eq!(limits.rate(Kind::TenantExport), Rate::new(5, 3));
+        assert_eq!(
+            (limits.max_export, limits.export_timeout, limits.exports),
+            (2048, 9, 4)
+        );
+        assert!(USAGE.contains("tenant-export"));
+    }
+
+    #[test]
     fn a_bad_limit_is_refused() {
         for bad in [
             &["--limit", "nothing=1/1"][..],
@@ -247,6 +275,8 @@ mod tests {
             &["--trusted-proxy", "0.0.0.0/0"],
             &["--trusted-proxy", "::/0"],
             &["--max-body", "lots"],
+            &["--max-export", "lots"],
+            &["--export-timeout", "-1"],
         ] {
             assert!(args(bad).is_err(), "{bad:?} was taken");
         }

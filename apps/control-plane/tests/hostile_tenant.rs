@@ -248,3 +248,80 @@ async fn a_browser_approved_by_b_is_in_b() {
         "fleet",
     );
 }
+
+/// Every string anywhere in `value`.
+fn strings(value: &Value, out: &mut Vec<String>) {
+    match value {
+        Value::String(s) => out.push(s.clone()),
+        Value::Array(items) => items.iter().for_each(|v| strings(v, out)),
+        Value::Object(map) => {
+            for (k, v) in map {
+                out.push(k.clone());
+                strings(v, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+#[tokio::test]
+async fn bs_export_holds_nothing_of_a_whatever_it_asks() {
+    let w = world().await;
+    let a_owner = w.h.get("/api/v1/me", As::Cli(&w.a)).await.body["operator"]["id"].clone();
+    let a_audit = w.h.get("/api/v1/audit", As::Cli(&w.a)).await.body;
+    let mut of_a = vec![
+        w.a_member.clone(),
+        w.a_fleet.clone(),
+        w.a_ca.clone(),
+        a_owner.as_str().unwrap().to_string(),
+        "alpha".to_string(),
+        "alpha-secret-id".to_string(),
+        "val".to_string(),
+        public(&key(1)),
+        public(&key(3)),
+        public(&key(5)),
+    ];
+    for row in a_audit["rows"].as_array().unwrap() {
+        of_a.push(row["hash"].as_str().unwrap().to_string());
+    }
+    // A's tenant id, as A's set-up gave it, found through A's own export.
+    let mine = w.h.get("/api/v1/export", As::Cli(&w.a)).await;
+    assert_eq!(mine.status, StatusCode::OK, "{}", mine.body);
+    let a_id = mine.body["tenant"]["id"].as_str().unwrap().to_string();
+    of_a.push(a_id.clone());
+
+    let b = As::Cli(&w.b);
+    for path in [
+        "/api/v1/export".to_string(),
+        format!("/api/v1/export?tenant={a_id}"),
+        format!("/api/v1/export?tenant_id={a_id}&tenant=alpha"),
+        "/api/v1/export?scope=all".to_string(),
+    ] {
+        // Past the export bucket's refill, so each path is answered, not rate-limited.
+        w.h.clock.advance(60);
+        let reply = w.h.get(&path, b).await;
+        assert_eq!(reply.status, StatusCode::OK, "{path}: {}", reply.body);
+        assert_eq!(reply.body["tenant"]["name"], "beta", "{path}");
+        let mut found = Vec::new();
+        strings(&reply.body, &mut found);
+        for text in &found {
+            for (i, secret) in of_a.iter().enumerate() {
+                assert!(
+                    !text.contains(secret.as_str()),
+                    "{path}: B's export holds A's secret number {i}"
+                );
+            }
+        }
+        let disposition = reply.headers.get("content-disposition").unwrap();
+        assert!(!disposition.to_str().unwrap().contains(&a_id), "{path}");
+    }
+    // A path that names A's tenant is no export at all.
+    not_found(
+        &w.h.get(&format!("/api/v1/export/{a_id}"), b).await,
+        "export by tenant id",
+    );
+    not_found(
+        &w.h.get("/api/v1/tenants/alpha/export", b).await,
+        "export by tenant name",
+    );
+}

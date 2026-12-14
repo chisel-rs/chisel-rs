@@ -34,6 +34,8 @@ pub enum Permission {
     ManageFleets,
     /// Read the tenant's audit.
     ReadAudit,
+    /// Export the whole tenant (0023 §3).
+    Export,
 }
 
 impl Role {
@@ -68,7 +70,9 @@ impl Role {
     pub fn allows(self, permission: Permission) -> bool {
         match permission {
             Permission::Read => true,
-            Permission::ManageMembers | Permission::ManageFleets => self == Role::TenantOwner,
+            Permission::ManageMembers | Permission::ManageFleets | Permission::Export => {
+                self == Role::TenantOwner
+            }
             Permission::ReadAudit => matches!(self, Role::TenantOwner | Role::Auditor),
         }
     }

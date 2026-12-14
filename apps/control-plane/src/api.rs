@@ -5,6 +5,7 @@
 //! of another tenant, or one that does not parse, is `not-found`, like one that does not exist.
 
 use std::sync::Arc;
+use std::time::Instant;
 
 use axum::Json;
 use axum::extract::{FromRequest, FromRequestParts, Path, Request, State};
@@ -19,6 +20,7 @@ use crate::audit;
 use crate::data::{
     self, AuditEvent, Lifetime, NewOperator, NewSession, Session, SessionKind, TenantScope,
 };
+use crate::export::{self, Bounds, Failed};
 use crate::frontend;
 use crate::guards::{self, PENDING_COOKIE, SESSION_COOKIE};
 use crate::ids::{CaId, FleetId, OperatorId, hex, random_bytes, secret, sha256_hex};
@@ -38,6 +40,8 @@ const BROWSER_LIFETIME: u64 = 7 * 24 * 3600;
 const STEP_UP: u64 = 15 * 60;
 /// The longest user agent kept for the audit and the CLI's prompt.
 const MAX_USER_AGENT: usize = 200;
+/// The audit rows an export reads at a time, so it holds the database only briefly.
+const EXPORT_PAGE: usize = 1000;
 
 type Shared = State<Arc<Inner>>;
 
@@ -78,6 +82,16 @@ impl ApiError {
 
     fn not_found() -> ApiError {
         ApiError::new(StatusCode::NOT_FOUND, "not-found", "not found")
+    }
+
+    /// A failure of the service's own, logged with `why` and never shown to the client.
+    fn internal(why: impl std::fmt::Display) -> ApiError {
+        eprintln!("control plane: {why}");
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            "internal error",
+        )
     }
 
     pub(crate) fn sign_in_required() -> ApiError {
@@ -149,14 +163,7 @@ impl From<data::Error> for ApiError {
             data::Error::NotFound => ApiError::not_found(),
             data::Error::Conflict(why) => ApiError::new(StatusCode::CONFLICT, "conflict", why),
             data::Error::Invalid(why) => ApiError::bad_request(why),
-            data::Error::Storage(why) => {
-                eprintln!("control plane: storage: {why}");
-                ApiError::new(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "internal",
-                    "internal error",
-                )
-            }
+            data::Error::Storage(why) => ApiError::internal(format_args!("storage: {why}")),
         }
     }
 }
@@ -1006,6 +1013,91 @@ pub(crate) async fn audit(State(inner): Shared, auth: Authed) -> ApiResult {
     Ok(Json(
         json!({"rows": rows, "head": {"seq": seq, "hash": hash}}),
     ))
+}
+
+/// The tenant's export (0023 §3), for its owner: a download of [`export::Document`], audited
+/// with its size and never its content. It is charged to a small bucket of its own besides the
+/// tenant's request rate, takes one of the service's few export places, and is given up past its
+/// size cap or its timeout.
+pub(crate) async fn export(State(inner): Shared, auth: Authed) -> Result<Response, ApiError> {
+    auth.require_fresh(Permission::Export, inner.now())?;
+    let tenant = auth.scope.tenant();
+    // A place first: a busy service turns the export away without spending the tenant's bucket.
+    let place = inner.start_export()?;
+    inner.take(Kind::TenantExport, Subject::Tenant(tenant))?;
+    let limits = &inner.config.limits;
+    let bounds = Bounds {
+        max_bytes: limits.max_export,
+        deadline: Instant::now() + limits.export_time(),
+        page: EXPORT_PAGE,
+    };
+    let now = inner.now();
+    let job = {
+        let inner = inner.clone();
+        let scope = auth.scope;
+        // The place goes with the build and comes back with its result, so it is held from the
+        // build's start to the send's end even when the client hangs up while the build runs.
+        tokio::task::spawn_blocking(move || {
+            let written = export::write(inner.store.as_ref(), scope, now, &bounds);
+            (written, place)
+        })
+    };
+    let (written, place) = job
+        .await
+        .map_err(|e| ApiError::internal(format_args!("export: {e}")))?;
+    let refusal = match written {
+        Ok(bytes) => return export_reply(&inner, &auth, bytes, place),
+        Err(Failed::Data(e)) => return Err(e.into()),
+        Err(Failed::TooLarge) => ApiError::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "too-large",
+            "the export is larger than this service allows",
+        ),
+        Err(Failed::Timeout) => ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "timeout",
+            "the export took longer than this service allows",
+        ),
+    };
+    let mut event = auth.event("tenant.export", tenant.to_string());
+    event.result = format!("refused: {}", refusal.code);
+    inner.store.audit(auth.scope, event, inner.now())?;
+    Err(refusal)
+}
+
+/// A made export: audited with its size, and sent as a private download.
+fn export_reply(
+    inner: &Inner,
+    auth: &Authed,
+    bytes: Vec<u8>,
+    place: tokio::sync::OwnedSemaphorePermit,
+) -> Result<Response, ApiError> {
+    let tenant = auth.scope.tenant();
+    auth.audit(
+        inner,
+        "tenant.export",
+        format!("{tenant} {} bytes", bytes.len()),
+    )?;
+    let name: String = tenant
+        .to_string()
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .collect();
+    let disposition = format!("attachment; filename=\"chisel-export-{name}.json\"");
+    let length = bytes.len();
+    let within = inner.config.limits.export_time();
+    let mut response = export::send(bytes, place, within).into_response();
+    let headers = response.headers_mut();
+    headers.insert(header::CONTENT_LENGTH, HeaderValue::from(length));
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    if let Ok(value) = HeaderValue::from_str(&disposition) {
+        headers.insert(header::CONTENT_DISPOSITION, value);
+    }
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(response)
 }
 
 /// Anything else: the frontend for a browser's GET, `not-found` for the API.

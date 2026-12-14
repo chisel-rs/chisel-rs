@@ -9,7 +9,8 @@ use ssh_key::{HashAlg, PublicKey};
 
 use super::{
     AuditEvent, AuditRow, Ca, Certified, Error, Fleet, LoginRecord, NewOperator, NewSession,
-    Operator, Result, Session, SessionKind, Storage, TenantScope,
+    Operator, Result, RevokedKeyId, Session, SessionKind, Snapshot, Storage, TenantRecord,
+    TenantScope,
 };
 use crate::audit;
 use crate::ids::{CaId, FleetId, OperatorId, SessionId, TenantId};
@@ -186,6 +187,85 @@ fn load_operator(conn: &Connection, tenant: TenantId, id: OperatorId) -> Result<
         role,
         keys,
     })
+}
+
+/// Every operator of `tenant`, by name, with their keys.
+fn list_members(conn: &Connection, tenant: TenantId) -> Result<Vec<Operator>> {
+    let ids = all(
+        conn,
+        "SELECT id FROM operators WHERE tenant_id = ?1 ORDER BY name",
+        params![tenant.to_string()],
+        |r| id_of(r.get(0)?, OperatorId::parse),
+    )?;
+    ids.into_iter()
+        .map(|id| load_operator(conn, tenant, id))
+        .collect()
+}
+
+/// Every CA of `tenant`, oldest first.
+fn list_cas(conn: &Connection, tenant: TenantId) -> Result<Vec<Ca>> {
+    all(
+        conn,
+        "SELECT id, public_key, fingerprint FROM cas WHERE tenant_id = ?1 ORDER BY created, id",
+        params![tenant.to_string()],
+        |r| {
+            Ok(Ca {
+                id: id_of(r.get(0)?, CaId::parse)?,
+                public_key: r.get(1)?,
+                fingerprint: r.get(2)?,
+            })
+        },
+    )
+}
+
+/// Every fleet of `tenant`, by name.
+fn list_fleets(conn: &Connection, tenant: TenantId) -> Result<Vec<Fleet>> {
+    all(
+        conn,
+        "SELECT id, name, created FROM fleets WHERE tenant_id = ?1 ORDER BY name",
+        params![tenant.to_string()],
+        |r| {
+            Ok(Fleet {
+                id: id_of(r.get(0)?, FleetId::parse)?,
+                name: r.get(1)?,
+                created: r.get(2)?,
+            })
+        },
+    )
+}
+
+/// At most `limit` of `tenant`'s audit rows after `after` and up to `through`, oldest first.
+fn audit_rows(
+    conn: &Connection,
+    tenant: TenantId,
+    after: u64,
+    through: u64,
+    limit: usize,
+) -> Result<Vec<AuditRow>> {
+    // SQLite's integers are signed: a bound past them is the end of the chain.
+    let through = i64::try_from(through).unwrap_or(i64::MAX);
+    let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+    all(
+        conn,
+        "SELECT seq, at, actor, action, object, source, result, prev_hash, hash FROM audit \
+         WHERE tenant_id = ?1 AND seq > ?2 AND seq <= ?3 ORDER BY seq LIMIT ?4",
+        params![tenant.to_string(), after, through, limit],
+        |r| {
+            Ok(AuditRow {
+                seq: r.get(0)?,
+                at: r.get(1)?,
+                event: AuditEvent {
+                    actor: r.get(2)?,
+                    action: r.get(3)?,
+                    object: r.get(4)?,
+                    source: r.get(5)?,
+                    result: r.get(6)?,
+                },
+                prev_hash: r.get(7)?,
+                hash: r.get(8)?,
+            })
+        },
+    )
 }
 
 fn insert_operator(
@@ -569,16 +649,7 @@ impl Storage for Sqlite {
     }
 
     fn members(&self, scope: TenantScope) -> Result<Vec<Operator>> {
-        let conn = self.conn();
-        let ids = all(
-            &conn,
-            "SELECT id FROM operators WHERE tenant_id = ?1 ORDER BY name",
-            params![scope.tenant.to_string()],
-            |r| id_of(r.get(0)?, OperatorId::parse),
-        )?;
-        ids.into_iter()
-            .map(|id| load_operator(&conn, scope.tenant, id))
-            .collect()
+        list_members(&self.conn(), scope.tenant)
     }
 
     fn add_member(
@@ -621,18 +692,7 @@ impl Storage for Sqlite {
     }
 
     fn cas(&self, scope: TenantScope) -> Result<Vec<Ca>> {
-        all(
-            &self.conn(),
-            "SELECT id, public_key, fingerprint FROM cas WHERE tenant_id = ?1 ORDER BY created, id",
-            params![scope.tenant.to_string()],
-            |r| {
-                Ok(Ca {
-                    id: id_of(r.get(0)?, CaId::parse)?,
-                    public_key: r.get(1)?,
-                    fingerprint: r.get(2)?,
-                })
-            },
-        )
+        list_cas(&self.conn(), scope.tenant)
     }
 
     fn remove_ca(&self, scope: TenantScope, id: CaId) -> Result<()> {
@@ -717,18 +777,7 @@ impl Storage for Sqlite {
     }
 
     fn fleets(&self, scope: TenantScope) -> Result<Vec<Fleet>> {
-        all(
-            &self.conn(),
-            "SELECT id, name, created FROM fleets WHERE tenant_id = ?1 ORDER BY name",
-            params![scope.tenant.to_string()],
-            |r| {
-                Ok(Fleet {
-                    id: id_of(r.get(0)?, FleetId::parse)?,
-                    name: r.get(1)?,
-                    created: r.get(2)?,
-                })
-            },
-        )
+        list_fleets(&self.conn(), scope.tenant)
     }
 
     fn audit(&self, scope: TenantScope, event: AuditEvent, now: u64) -> Result<()> {
@@ -739,27 +788,67 @@ impl Storage for Sqlite {
     }
 
     fn audit_log(&self, scope: TenantScope) -> Result<Vec<AuditRow>> {
-        all(
-            &self.conn(),
-            "SELECT seq, at, actor, action, object, source, result, prev_hash, hash FROM audit \
-             WHERE tenant_id = ?1 ORDER BY seq",
-            params![scope.tenant.to_string()],
+        audit_rows(&self.conn(), scope.tenant, 0, u64::MAX, usize::MAX)
+    }
+
+    fn export_snapshot(&self, scope: TenantScope) -> Result<Snapshot> {
+        let mut conn = self.conn();
+        // One transaction: the sections and the audit's length are of one moment.
+        let tx = conn.transaction().map_err(storage)?;
+        let tenant = scope.tenant.to_string();
+        let (name, created) = tx
+            .query_row(
+                "SELECT name, created FROM tenants WHERE id = ?1",
+                params![tenant],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(storage)?
+            .ok_or(Error::NotFound)?;
+        let members = list_members(&tx, scope.tenant)?;
+        let cas = list_cas(&tx, scope.tenant)?;
+        let revoked_key_ids = all(
+            &tx,
+            "SELECT key_id, created FROM revoked_key_ids WHERE tenant_id = ?1 ORDER BY key_id",
+            params![tenant],
             |r| {
-                Ok(AuditRow {
-                    seq: r.get(0)?,
-                    at: r.get(1)?,
-                    event: AuditEvent {
-                        actor: r.get(2)?,
-                        action: r.get(3)?,
-                        object: r.get(4)?,
-                        source: r.get(5)?,
-                        result: r.get(6)?,
-                    },
-                    prev_hash: r.get(7)?,
-                    hash: r.get(8)?,
+                Ok(RevokedKeyId {
+                    key_id: r.get(0)?,
+                    created: r.get(1)?,
                 })
             },
-        )
+        )?;
+        let fleets = list_fleets(&tx, scope.tenant)?;
+        let audit_seq = tx
+            .query_row(
+                "SELECT COALESCE(MAX(seq), 0) FROM audit WHERE tenant_id = ?1",
+                params![tenant],
+                |r| r.get(0),
+            )
+            .map_err(storage)?;
+        tx.commit().map_err(storage)?;
+        Ok(Snapshot {
+            tenant: TenantRecord {
+                id: scope.tenant,
+                name,
+                created,
+            },
+            members,
+            cas,
+            revoked_key_ids,
+            fleets,
+            audit_seq,
+        })
+    }
+
+    fn audit_page(
+        &self,
+        scope: TenantScope,
+        after: u64,
+        through: u64,
+        limit: usize,
+    ) -> Result<Vec<AuditRow>> {
+        audit_rows(&self.conn(), scope.tenant, after, through, limit)
     }
 }
 
@@ -916,6 +1005,54 @@ mod tests {
         assert_eq!(t.db.cas(t.a).unwrap().len(), 1);
         let (scope, session) = t.db.session("hash-a", 200).unwrap().unwrap();
         assert_eq!((scope, session.auth_time), (t.a, 100));
+    }
+
+    #[test]
+    fn b_exports_none_of_a() {
+        let t = two();
+        let snap = t.db.export_snapshot(t.b).unwrap();
+        assert_eq!(snap.tenant.name, "beta");
+        assert_eq!(snap.tenant.id, t.b.tenant());
+        let names: Vec<_> = snap.members.iter().map(|o| o.name.as_str()).collect();
+        assert_eq!(names, ["bob"]);
+        assert!(snap.cas.is_empty() && snap.fleets.is_empty());
+        assert!(snap.revoked_key_ids.is_empty());
+        let b_rows = t.db.audit_page(t.b, 0, u64::MAX, 1000).unwrap();
+        assert_eq!(snap.audit_seq, b_rows.len() as u64);
+        assert!(b_rows.iter().all(|r| r.event.action == "setup"));
+        // Asking past B's own chain, or over A's sequence numbers, finds only B's rows.
+        assert!(t.db.audit_page(t.b, 1, u64::MAX, 1000).unwrap().is_empty());
+
+        let snap = t.db.export_snapshot(t.a).unwrap();
+        assert_eq!(snap.tenant.name, "alpha");
+        assert_eq!(
+            (snap.members.len(), snap.cas.len(), snap.fleets.len()),
+            (2, 1, 1)
+        );
+        assert_eq!(snap.cas[0].id, t.a_ca);
+        assert_eq!(snap.fleets[0].id, t.a_fleet);
+        assert_eq!(
+            snap.revoked_key_ids,
+            [RevokedKeyId {
+                key_id: "ann-old".into(),
+                created: 100
+            }]
+        );
+        assert_eq!(snap.audit_seq, 2);
+    }
+
+    #[test]
+    fn an_audit_page_is_a_window_of_the_chain() {
+        let t = two();
+        for n in 0..5 {
+            t.db.audit(t.a, event(&format!("step.{n}")), 100).unwrap();
+        }
+        let whole = t.db.audit_log(t.a).unwrap();
+        assert_eq!(whole.len(), 7);
+        let page = t.db.audit_page(t.a, 2, 6, 3).unwrap();
+        assert_eq!(page, whole[2..5]);
+        let rest = t.db.audit_page(t.a, 5, 6, 3).unwrap();
+        assert_eq!(rest, whole[5..6], "nothing past `through`");
     }
 
     #[test]

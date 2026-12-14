@@ -85,11 +85,13 @@ pub fn certificate(
     b.sign(ca).unwrap()
 }
 
-/// A reply: status, headers and the JSON body (or the text, as a JSON string).
+/// A reply: status, headers and the JSON body (or the text, as a JSON string), and the body's
+/// bytes as they came.
 pub struct Reply {
     pub status: StatusCode,
     pub headers: HeaderMap,
     pub body: Value,
+    pub raw: Vec<u8>,
 }
 
 impl Reply {
@@ -178,6 +180,12 @@ impl Harness {
         self.send_from(None, request).await
     }
 
+    /// Sends a request and gives back the response with its body unread, for a test that reads
+    /// it slowly or not at all.
+    pub async fn response(&self, request: Request<Body>) -> axum::response::Response {
+        self.router.clone().oneshot(request).await.unwrap()
+    }
+
     /// Sends a request as if from `peer`, the socket's address the service sees.
     pub async fn send_from(&self, peer: Option<IpAddr>, mut request: Request<Body>) -> Reply {
         if let Some(peer) = peer {
@@ -195,6 +203,7 @@ impl Harness {
             status,
             headers,
             body,
+            raw: bytes.to_vec(),
         }
     }
 

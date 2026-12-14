@@ -66,6 +66,9 @@ pub(crate) fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|p| p.into_inner())
 }
 
+/// The seconds a client waits when every export place is taken.
+const EXPORT_RETRY: u64 = 10;
+
 /// What every request shares.
 pub(crate) struct Inner {
     pub config: Config,
@@ -85,6 +88,8 @@ pub(crate) struct Inner {
     pub sockets: Mutex<HashMap<SessionId, usize>>,
     /// The rate limits' buckets.
     pub limiter: Mutex<Limiter>,
+    /// The exports that may run at once, across every tenant.
+    pub exports: Arc<tokio::sync::Semaphore>,
 }
 
 impl Inner {
@@ -150,6 +155,16 @@ impl Inner {
             inner: self,
             buckets,
         })
+    }
+
+    /// A place for one export, held while it runs, or `rate-limited` while the service runs as
+    /// many as it allows: exports are the heaviest reads, so a few tenants exporting at once
+    /// cannot take every worker from the others.
+    pub fn start_export(&self) -> Result<tokio::sync::OwnedSemaphorePermit, ApiError> {
+        self.exports
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| ApiError::rate_limited(EXPORT_RETRY))
     }
 
     /// Runs `set_up` if `token` is the set-up token, and uses the token up only if it succeeds;
@@ -228,6 +243,7 @@ impl Service {
         config.limits.check().map_err(Error::Config)?;
         let pending = Pending::new(config.limits.pending, config.limits.pending_per_address);
         let limiter = Mutex::new(Limiter::new(config.limits.clone()));
+        let exports = Arc::new(tokio::sync::Semaphore::new(config.limits.exports));
         let inner = Inner {
             config,
             host,
@@ -238,6 +254,7 @@ impl Service {
             changes: tokio::sync::watch::channel(0).0,
             sockets: Mutex::default(),
             limiter,
+            exports,
         };
         Ok(Service {
             inner: Arc::new(inner),
@@ -311,6 +328,7 @@ impl Service {
             .route("/api/v1/fleets", get(api::fleets).post(api::create_fleet))
             .route("/api/v1/fleets/{id}", get(api::fleet))
             .route("/api/v1/audit", get(api::audit))
+            .route("/api/v1/export", get(api::export))
             .route("/api/v1/control", post(control::post))
             .route(
                 "/api/v1/control/events",
@@ -356,4 +374,112 @@ async fn guard(State(inner): State<Arc<Inner>>, request: Request, next: Next) ->
         headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     }
     response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exports_run_a_few_at_a_time_service_wide() {
+        let service = Service::open(Config {
+            origin: "https://control.test".into(),
+            domain: "chisel.test".into(),
+            database: None,
+            frontend: None,
+            clock: Clock::manual(0),
+            limits: Limits {
+                exports: 1,
+                ..Limits::default()
+            },
+        })
+        .unwrap();
+        let first = service.inner.start_export().unwrap();
+        let busy = service.inner.start_export().unwrap_err();
+        assert!(busy.is_rate_limited(), "{busy:?}");
+        drop(first);
+        assert!(service.inner.start_export().is_ok());
+    }
+
+    /// A client that hangs up while its export is being made: the build goes on to its end, so
+    /// it keeps its place until then, and the service still runs no more than `exports` at once.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_export_whose_client_hangs_up_mid_build_keeps_its_place_until_the_build_ends() {
+        use std::time::Duration;
+
+        use axum::body::Body;
+        use axum::http::{Request, StatusCode};
+        use tower::ServiceExt;
+
+        use crate::data::testing::alpha_signed_in;
+        use crate::export::gate;
+        use crate::limits::Rate;
+
+        const NOW: u64 = 1_800_000_000;
+        let loose = Rate::new(1000, 1000);
+        let service = Service::open(Config {
+            origin: "https://control.test".into(),
+            domain: "chisel.test".into(),
+            database: None,
+            frontend: None,
+            clock: Clock::manual(NOW),
+            limits: Limits {
+                exports: 2,
+                tenant_export: loose,
+                ..Limits::default()
+            },
+        })
+        .unwrap();
+        let token = secret();
+        let scope = alpha_signed_in(
+            service.inner.store.as_ref(),
+            &sha256_hex(token.as_bytes()),
+            NOW,
+        );
+        let tenant = scope.tenant();
+        let router = service.router();
+        let export = || {
+            let request = Request::get("/api/v1/export")
+                .header("host", "control.test")
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap();
+            router.clone().oneshot(request)
+        };
+
+        let gate = gate::close(tenant);
+        let hung_up = [tokio::spawn(export()), tokio::spawn(export())];
+        for _ in 0..500 {
+            if gate.waiting() == 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(gate.waiting(), 2, "two builds under way");
+        for client in hung_up {
+            client.abort();
+            assert!(client.await.unwrap_err().is_cancelled());
+        }
+
+        let third = tokio::time::timeout(Duration::from_secs(2), export()).await;
+        gate.open();
+        let third = third.expect("answered at once, not left building").unwrap();
+        assert_eq!(third.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            third.headers()["retry-after"],
+            "10",
+            "turned away for a place"
+        );
+
+        // Once the orphaned builds end, their places are free again.
+        let mut status = StatusCode::TOO_MANY_REQUESTS;
+        for _ in 0..500 {
+            status = export().await.unwrap().status();
+            if status == StatusCode::OK {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(status, StatusCode::OK);
+    }
 }
