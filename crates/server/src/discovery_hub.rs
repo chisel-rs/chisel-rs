@@ -11,11 +11,13 @@ use chisel_core::discovery::{
     ssdp_query,
 };
 use chisel_core::offers::Offer;
-use chisel_core::vpn::VpnPolicy;
 use tokio::sync::mpsc;
 
-/// A live view of a consumer's policy: the identities file as of now.
-pub(crate) type PolicyView = Arc<dyn Fn() -> Option<VpnPolicy> + Send + Sync>;
+use crate::identities::VpnGrant;
+
+/// A live view of a consumer's grant, its policy and the global lists: the identities file as
+/// of now, so a reload applies from the next frame.
+pub(crate) type PolicyView = Arc<dyn Fn() -> Option<VpnGrant> + Send + Sync>;
 
 /// What a frame did, for the log and the tests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -114,24 +116,29 @@ impl Hub {
             Err(why) => return Delivered::dropped(why),
         };
         let hosts = addresses(kind, payload);
-        let consumers: Vec<(mpsc::Sender<Vec<u8>>, PolicyView)> = self
+        let consumers: Vec<(String, mpsc::Sender<Vec<u8>>, PolicyView)> = self
             .state
             .lock()
             .unwrap()
             .consumers
             .iter()
             .filter(|c| c.identity != identity)
-            .map(|c| (c.frames.clone(), c.extra.clone()))
+            .map(|c| (c.identity.clone(), c.frames.clone(), c.extra.clone()))
             .collect();
         let to = consumers
             .iter()
-            .filter(|(_, view)| {
-                view().is_some_and(|policy| {
-                    policy.discovers(identity, &offer.net)
-                        && hosts.iter().all(|ip| policy.sees(identity, *ip))
+            .filter(|(name, _, view)| {
+                view().is_some_and(|grant| {
+                    let (consumer, global) = (grant.consumer(name), &*grant.global);
+                    grant
+                        .policy
+                        .discovers(&consumer, global, identity, &offer.net)
+                        && hosts
+                            .iter()
+                            .all(|ip| grant.policy.sees(&consumer, global, identity, *ip))
                 })
             })
-            .filter(|(frames, _)| frames.try_send(body.to_vec()).is_ok())
+            .filter(|(_, frames, _)| frames.try_send(body.to_vec()).is_ok())
             .count();
         Delivered { to, dropped: None }
     }
@@ -160,15 +167,17 @@ impl Hub {
                 .collect();
             (me.extra.clone(), owners)
         };
-        let Some(policy) = view() else {
+        let Some(grant) = view() else {
             return Delivered::default();
         };
+        let consumer = grant.consumer(identity);
         let mut sent = Delivered::default();
         for (owner, queries) in owners {
             let held = offers(&owner);
             let verdict = query_within(kind, payload, &held).and_then(|offer| {
-                policy
-                    .discovers(&owner, &offer.net)
+                grant
+                    .policy
+                    .discovers(&consumer, &grant.global, &owner, &offer.net)
                     .then_some(())
                     .ok_or(Dropped::NotAllowed)
             });
@@ -238,6 +247,8 @@ fn query_within<'a>(kind: Kind, payload: &[u8], offers: &'a [Offer]) -> Result<&
 mod tests {
     use super::*;
     use chisel_core::discovery::{encode_frame, samples};
+    use chisel_core::policy::Lists;
+    use chisel_core::vpn::VpnPolicy;
 
     fn ip(s: &str) -> std::net::IpAddr {
         s.parse().unwrap()
@@ -248,13 +259,32 @@ mod tests {
     }
 
     /// A policy that reaches `lab` with discovery, minus the hosts in `deny`.
-    fn viewing(opt_in: bool, deny: &[&str]) -> PolicyView {
-        let policy: VpnPolicy = serde_json::from_value(serde_json::json!({
+    fn reaching(opt_in: bool, deny: &[&str]) -> VpnPolicy {
+        serde_json::from_value(serde_json::json!({
             "reach": [{"from": "lab", "to": "192.168.1.0/24", "discovery": opt_in}],
             "deny": deny.iter().map(|d| serde_json::json!({"to": d})).collect::<Vec<_>>(),
         }))
-        .unwrap();
-        Arc::new(move || Some(policy.clone()))
+        .unwrap()
+    }
+
+    /// [`reaching`] under the global lists `global`, as the identities file has them now.
+    fn viewing_under(opt_in: bool, deny: &[&str], global: Arc<Mutex<Lists>>) -> PolicyView {
+        let policy = reaching(opt_in, deny);
+        Arc::new(move || {
+            Some(VpnGrant {
+                policy: policy.clone(),
+                addresses: None,
+                global: Arc::new(global.lock().unwrap().clone()),
+            })
+        })
+    }
+
+    fn viewing(opt_in: bool, deny: &[&str]) -> PolicyView {
+        viewing_under(opt_in, deny, Arc::default())
+    }
+
+    fn lists(json: &str) -> Arc<Mutex<Lists>> {
+        Arc::new(Mutex::new(serde_json::from_str(json).unwrap()))
     }
 
     struct Wire {
@@ -264,20 +294,15 @@ mod tests {
         queries: mpsc::Receiver<Vec<u8>>,
     }
 
-    /// The owner `lab` and the consumers `alice` (opted in), `bob` (not), and `carol` (opted in,
-    /// with `192.168.1.66` denied).
-    fn wire() -> Wire {
+    /// The owner `lab` and each of `consumers`, a name and its view.
+    fn wire_of(consumers: Vec<(&'static str, PolicyView)>) -> Wire {
         let hub = Arc::new(Hub::default());
         let (q_tx, queries) = mpsc::channel(8);
         let mut held = vec![hub.attach_owner("lab", q_tx)];
         let mut answers = Vec::new();
-        for (who, policy) in [
-            ("alice", viewing(true, &[])),
-            ("bob", viewing(false, &[])),
-            ("carol", viewing(true, &["192.168.1.66/32"])),
-        ] {
+        for (who, view) in consumers {
             let (tx, rx) = mpsc::channel(8);
-            held.push(hub.attach_consumer(who, policy, tx));
+            held.push(hub.attach_consumer(who, view, tx));
             answers.push((who, rx));
         }
         Wire {
@@ -286,6 +311,16 @@ mod tests {
             answers,
             queries,
         }
+    }
+
+    /// The owner `lab` and the consumers `alice` (opted in), `bob` (not), and `carol` (opted in,
+    /// with `192.168.1.66` denied).
+    fn wire() -> Wire {
+        wire_of(vec![
+            ("alice", viewing(true, &[])),
+            ("bob", viewing(false, &[])),
+            ("carol", viewing(true, &["192.168.1.66/32"])),
+        ])
     }
 
     fn lab_offers() -> Vec<Offer> {
@@ -427,5 +462,89 @@ mod tests {
         w._held.clear();
         let frame = answer("_ipp._tcp.local", "192.168.1.20");
         assert_eq!(w.hub.relay_answer("lab", &lab_offers(), &frame).to, 0);
+    }
+
+    /// Alice and dave opt in to `lab`'s discovery under the global lists `global`.
+    fn two_under(global: &Arc<Mutex<Lists>>) -> Wire {
+        wire_of(
+            ["alice", "dave"]
+                .map(|who| (who, viewing_under(true, &[], global.clone())))
+                .into(),
+        )
+    }
+
+    /// Crs-evv1, 0013 §16.2 and §10: a global deny hides a host from the consumer it names, as
+    /// it refuses that consumer's hub flow to it (B-560); one naming only the owner hides
+    /// nothing.
+    #[test]
+    fn a_global_deny_hides_a_host_from_the_consumer_it_names() {
+        let global = lists(r#"{"deny": [{"from": "alice", "to": "192.168.1.66/32"}]}"#);
+        let mut w = two_under(&global);
+        let frame = answer("_ipp._tcp.local", "192.168.1.66");
+        assert_eq!(w.hub.relay_answer("lab", &lab_offers(), &frame).to, 1);
+        assert_eq!(got(&mut w, "alice"), None, "alice is denied the host");
+        assert_eq!(got(&mut w, "dave"), Some(frame));
+        *global.lock().unwrap() =
+            serde_json::from_str(r#"{"deny": [{"from": "lab", "to": "*"}]}"#).unwrap();
+        let frame = answer("_ipp._tcp.local", "192.168.1.66");
+        assert_eq!(w.hub.relay_answer("lab", &lab_offers(), &frame).to, 2);
+    }
+
+    /// Crs-evv1: a global allow list, when there is one, must cover the host for the consumer.
+    #[test]
+    fn a_global_allow_list_bounds_the_hosts_a_consumer_sees() {
+        let global = lists(r#"{"allow": [{"from": "dave", "to": "192.168.1.0/24"}]}"#);
+        let mut w = two_under(&global);
+        let frame = answer("_ipp._tcp.local", "192.168.1.20");
+        assert_eq!(w.hub.relay_answer("lab", &lab_offers(), &frame).to, 1);
+        assert_eq!(got(&mut w, "alice"), None, "not in the allow list");
+        assert_eq!(got(&mut w, "dave"), Some(frame));
+    }
+
+    /// Crs-evv1: the hub reads the live lists for every frame, so a reload that adds a global
+    /// deny hides the host from the next answer on, and one that drops it shows it again.
+    #[test]
+    fn a_reload_of_the_global_lists_hides_and_shows_a_host_again() {
+        let global = lists("{}");
+        let mut w = two_under(&global);
+        let frame = answer("_ipp._tcp.local", "192.168.1.66");
+        assert_eq!(w.hub.relay_answer("lab", &lab_offers(), &frame).to, 2);
+        assert_eq!(got(&mut w, "alice"), Some(frame.clone()));
+        *global.lock().unwrap() =
+            serde_json::from_str(r#"{"deny": [{"from": "alice", "to": "192.168.1.66/32"}]}"#)
+                .unwrap();
+        assert_eq!(w.hub.relay_answer("lab", &lab_offers(), &frame).to, 1);
+        assert_eq!(got(&mut w, "alice"), None, "hidden after the reload");
+        *global.lock().unwrap() = Lists::default();
+        assert_eq!(w.hub.relay_answer("lab", &lab_offers(), &frame).to, 2);
+        assert_eq!(got(&mut w, "alice"), Some(frame));
+    }
+
+    /// Crs-evv1 (the `discovers` half): a consumer's query reaches no owner whose whole offer
+    /// a global deny of that consumer covers, or that a global allow list leaves out; a deny
+    /// of part of the offer still lets it ask for the rest.
+    #[test]
+    fn the_global_lists_bound_the_owners_a_consumers_query_reaches() {
+        let q = encode_frame(Kind::Mdns, &samples::mdns_query("_ipp._tcp.local"));
+        for (global, to) in [
+            (
+                r#"{"deny": [{"from": "alice", "to": "192.168.0.0/16"}]}"#,
+                0,
+            ),
+            (r#"{"allow": [{"from": "alice", "to": "10.0.0.0/8"}]}"#, 0),
+            (
+                r#"{"deny": [{"from": "alice", "to": "192.168.1.66/32"}]}"#,
+                1,
+            ),
+            (r#"{"deny": [{"from": "lab", "to": "*"}]}"#, 1),
+        ] {
+            let mut w = two_under(&lists(global));
+            let sent = w.hub.relay_query("alice", &offers_of, &q);
+            assert_eq!(sent.to, to, "{global}");
+            assert_eq!(w.queries.try_recv().is_ok(), to == 1, "{global}");
+            if to == 0 {
+                assert_eq!(sent.dropped, Some(Dropped::NotAllowed), "{global}");
+            }
+        }
     }
 }

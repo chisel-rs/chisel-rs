@@ -739,7 +739,10 @@ Nothing is relayed unless all three agree; each is explicit, and each defaults t
    names (§15.1) **the prefix stays accepted without discovery**.
 3. **The consumer's `reach` rule opts in** (`"discovery": true` on the rule, §16.8):
    a consumer sees nothing it did not ask to see, and a deny rule that covers an address hides the
-   host it names.
+   host it names. Discovery is judged by the hub's decision (§6, §10): a host is seen only when a
+   hub flow with no port to it would be allowed, so the global policy file, whose `from` names the
+   consumer, hides a host as it refuses a flow there (crs-evv1, B-567); a query goes to an owner
+   only when no deny covers the whole offer and the global allow list covers some of it.
 
 The accepted offer carries **exactly what was asked** or nothing: a request that exceeds the rule
 (a kind it does not list, a service type beyond its list, `*` without `*` in the list) is refused
