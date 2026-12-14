@@ -220,19 +220,19 @@ async fn connecting_without_the_secrets_names_those_to_ask_for() {
     );
 }
 
-/// Asks status.get until the link is connected.
-async fn until_connected(app: &App) {
+/// Asks status.get until the link's state is `state`.
+async fn until_state(app: &App, state: &str) {
     timeout(LONG, async {
         loop {
             let status = call(app, json!({"cmd": "status.get"})).await;
-            if ok(&status)["client"]["state"] == "connected" {
+            if ok(&status)["client"]["state"] == state {
                 return;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
     .await
-    .expect("connected");
+    .unwrap_or_else(|_| panic!("the link never became {state}"));
 }
 
 /// A started server that takes alice's password, and its URL.
@@ -291,7 +291,7 @@ async fn a_saved_profile_connects_and_a_changed_one_reconnects() {
     set_office_secrets(&app, "keychain").await;
     let connect = call(&app, json!({"cmd": "link.connect", "profile": "office"})).await;
     assert_eq!(ok(&connect)["cmd"], "link.connect");
-    until_connected(&app).await;
+    until_state(&app, "connected").await;
     // Saving the profile with another mapping reconnects its link with it.
     let moved = free_port();
     call(
@@ -301,24 +301,9 @@ async fn a_saved_profile_connects_and_a_changed_one_reconnects() {
     )
     .await;
     until_mapping(&app, moved).await;
-    until_connected(&app).await;
+    until_state(&app, "connected").await;
     let off = call(&app, json!({"cmd": "link.disconnect"})).await;
     assert_eq!(ok(&off)["client"]["state"], "stopped");
-}
-
-/// Asks status.get until the link has stopped.
-async fn until_stopped(app: &App) {
-    timeout(LONG, async {
-        loop {
-            let status = call(app, json!({"cmd": "status.get"})).await;
-            if ok(&status)["client"]["state"] == "stopped" {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("stopped");
 }
 
 #[tokio::test]
@@ -335,7 +320,7 @@ async fn an_unpinned_profile_is_shown_its_key_and_connects_once_pinned() {
     // Unpinned, a connect needs no secret: it only learns the server's key, and stops.
     let probe = call(&app, json!({"cmd": "link.connect", "profile": "office"})).await;
     assert_eq!(ok(&probe)["cmd"], "link.connect");
-    until_stopped(&app).await;
+    until_state(&app, "stopped").await;
     assert!(
         server.sessions().is_empty(),
         "nothing went to an unconfirmed server"
@@ -362,7 +347,7 @@ async fn an_unpinned_profile_is_shown_its_key_and_connects_once_pinned() {
     set_office_secrets(&app, "keychain").await;
     let connect = call(&app, json!({"cmd": "link.connect", "profile": "office"})).await;
     assert_eq!(ok(&connect)["cmd"], "link.connect");
-    until_connected(&app).await;
+    until_state(&app, "connected").await;
     call(&app, json!({"cmd": "link.disconnect"})).await;
 }
 
@@ -395,7 +380,7 @@ async fn a_new_server_drops_the_pin_and_the_held_secrets_and_does_not_reconnect(
     .await;
     set_office_secrets(&app, "session").await;
     call(&app, json!({"cmd": "link.connect", "profile": "office"})).await;
-    until_connected(&app).await;
+    until_state(&app, "connected").await;
     let (other, elsewhere) = auth_server().await;
     let moved = call(
         &app,
@@ -437,7 +422,7 @@ async fn a_session_secret_lasts_only_as_long_as_its_connection() {
     set_office_secrets(&app, "session").await;
     let connect = call(&app, json!({"cmd": "link.connect", "profile": "office"})).await;
     assert_eq!(ok(&connect)["cmd"], "link.connect");
-    until_connected(&app).await;
+    until_state(&app, "connected").await;
     // The connection took the typed secrets: none is kept beside it, and the link holds each.
     let list = call(&app, json!({"cmd": "profiles.list"})).await;
     for state in ok(&list)["profiles"][0]["secrets"].as_array().unwrap() {
@@ -453,7 +438,7 @@ async fn a_session_secret_lasts_only_as_long_as_its_connection() {
     )
     .await;
     until_mapping(&app, moved).await;
-    until_connected(&app).await;
+    until_state(&app, "connected").await;
     // Once the connection ends, so do its secrets: the next connect asks again.
     call(&app, json!({"cmd": "link.disconnect"})).await;
     let list = call(&app, json!({"cmd": "profiles.list"})).await;

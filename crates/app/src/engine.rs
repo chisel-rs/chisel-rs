@@ -227,17 +227,15 @@ impl Engine {
 
     /// Stops the link, if there is one.
     pub async fn disconnect(&self) {
-        let Some(link) = self.inner.link.lock().unwrap().take() else {
+        let Some(link) = self.inner.link.lock().unwrap().clone() else {
             return;
         };
         link.client.close();
-        link.secrets.lock().unwrap().clear();
+        self.inner.end_link(&link, None);
         let _ = tokio::time::timeout(Duration::from_secs(5), link.client.wait()).await;
         if let Some(watcher) = link.watcher.lock().unwrap().take() {
             watcher.abort();
         }
-        let error = link.refused.lock().unwrap().clone();
-        *self.inner.last_client.lock().unwrap() = Some(ClientStatus::Stopped { error });
         self.inner.emit_status(None);
     }
 
@@ -407,8 +405,8 @@ impl Inner {
         }
     }
 
-    /// A link that stopped by itself is gone: its secrets wiped, its client dropped, and its
-    /// last status (the engine's refusal first) kept.
+    /// A link that ends, stopped or stopping by itself, is gone: its secrets wiped, its client
+    /// dropped, and its last status (the engine's refusal first) kept.
     fn end_link(&self, link: &Arc<Link>, error: Option<String>) {
         link.secrets.lock().unwrap().clear();
         let error = link.refused.lock().unwrap().clone().or(error);
