@@ -15,11 +15,23 @@ publish = false
 name = "chisel_app"
 
 [features]
-default = ["engine"]
+default = ["engine", "ui"]
 # The profile store, the engine manager and the app endpoint (crs-jnep.30). The control API's
 # types need none of it, so the control plane takes this crate with default-features = false
 # and builds no engine.
 engine = ["dep:chisel-core", "dep:chisel-rs", "dep:tokio"]
+# The node-served UI's guarded loopback transport (decision 0010 §5, crs-9ukk): HTTP and a
+# WebSocket over the app endpoint, behind a per-launch token and Host and Origin checks.
+ui = [
+    "engine",
+    "dep:futures-util",
+    "dep:getrandom",
+    "dep:http-body-util",
+    "dep:hyper",
+    "dep:hyper-util",
+    "dep:subtle",
+    "dep:tokio-tungstenite",
+]
 
 [dependencies]
 chisel-core = { workspace = true, optional = true }
@@ -34,6 +46,15 @@ tokio = { workspace = true, optional = true }
 ts-rs = "12.0.1"
 # Secrets are wiped from memory when dropped (decision 0010 §12).
 zeroize = "1.9.2"
+# The UI transport (crs-9ukk), all already in the tree: HTTP/1.1 and the WebSocket upgrade,
+# the per-launch token from the OS RNG and its constant-time comparison.
+futures-util = { workspace = true, optional = true }
+getrandom = { version = "0.4", optional = true }
+http-body-util = { version = "0.1.5", optional = true }
+hyper = { version = "1.13.0", features = ["http1", "server"], optional = true }
+hyper-util = { version = "0.1.21", features = ["tokio"], optional = true }
+subtle = { version = "2.6.1", optional = true }
+tokio-tungstenite = { workspace = true, optional = true }
 
 [[test]]
 name = "profiles"
@@ -50,3 +71,7 @@ required-features = ["engine"]
 [[test]]
 name = "app"
 required-features = ["engine"]
+
+[[test]]
+name = "ui"
+required-features = ["ui"]
