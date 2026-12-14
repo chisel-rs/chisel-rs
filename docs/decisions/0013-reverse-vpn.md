@@ -276,6 +276,12 @@ the offerer does not apply to B's flow.
 flows already open: each is re-checked against the consumer's new `reach` and `deny` rules and
 the new global lists, by the function that admitted it, and closed at both ends if it would now
 be refused. A hub flow is never re-checked against `allow`, since `allow` never admitted it.
+A flow that read its grant before a reload but registers only after the reload's sweep (it
+was waiting on the owner's channel, or on its dial for an egress flow) is not missed
+(crs-93d9): it takes a ticket, the session's sweep count, before its policy read, and a flow
+that finds the count moved when it registers is judged again by the same function against the
+grant current then, and closed and logged like a swept one if refused. The common path costs one
+comparison.
 
 **Not in v1:** ICMP and the packet channel (`vpn-packets@D`). A reverse VPN carries TCP and UDP.
 Ping to an offered host is out, since the proxies cannot carry it anyway; it would be a reverse
