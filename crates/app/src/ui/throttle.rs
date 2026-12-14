@@ -24,27 +24,40 @@ impl Throttle {
 
     /// How long until a token is tried again, if the bucket is empty now.
     pub(crate) fn wait(&self) -> Option<Duration> {
-        let mut state = self.state.lock().unwrap();
-        self.top_up(&mut state);
-        let (left, since) = *state;
-        (left == 0).then(|| self.refill.saturating_sub(since.elapsed()))
+        self.wait_at(Instant::now())
     }
 
     /// Takes one failure from the bucket.
     pub(crate) fn failed(&self) {
+        self.failed_at(Instant::now());
+    }
+
+    /// [`Throttle::wait`] as of `now`.
+    fn wait_at(&self, now: Instant) -> Option<Duration> {
         let mut state = self.state.lock().unwrap();
-        self.top_up(&mut state);
+        self.top_up(&mut state, now);
+        let (left, since) = *state;
+        (left == 0).then(|| {
+            self.refill
+                .saturating_sub(now.saturating_duration_since(since))
+        })
+    }
+
+    /// [`Throttle::failed`] as of `now`.
+    fn failed_at(&self, now: Instant) {
+        let mut state = self.state.lock().unwrap();
+        self.top_up(&mut state, now);
         state.0 = state.0.saturating_sub(1);
     }
 
-    fn top_up(&self, state: &mut (u32, Instant)) {
+    fn top_up(&self, state: &mut (u32, Instant), now: Instant) {
         let (left, since) = *state;
-        let earned = since.elapsed().as_nanos() / self.refill.as_nanos();
+        let earned = now.saturating_duration_since(since).as_nanos() / self.refill.as_nanos();
         if earned == 0 {
             return;
         }
         if left.saturating_add(u32::try_from(earned).unwrap_or(u32::MAX)) >= self.burst {
-            *state = (self.burst, Instant::now());
+            *state = (self.burst, now);
         } else {
             let earned = earned as u32;
             *state = (left + earned, since + self.refill * earned);
