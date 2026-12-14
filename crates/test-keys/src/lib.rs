@@ -230,6 +230,64 @@ pub fn free_port() -> u16 {
     }
 }
 
+/// Runs `command` to its end, or for at most `within`, with its stdout and stderr piped and
+/// read while it runs, and `input` (if any) written to its stdin, which is then closed. A child
+/// that writes more than a pipe holds blocks until someone reads it, so reading only after the
+/// exit hung any child with a long output, the more so when the kernel shrinks new pipes to
+/// 8 KiB on a busy machine (crs-8yvw). `Ok` once it exited; `Err` once it was killed at
+/// `within`, with what it had written by then.
+pub fn output_within(
+    command: &mut std::process::Command,
+    input: Option<&[u8]>,
+    within: std::time::Duration,
+) -> Result<std::process::Output, std::process::Output> {
+    use std::io::{Read, Write};
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+    fn drain(mut pipe: impl Read + Send + 'static) -> std::thread::JoinHandle<Vec<u8>> {
+        std::thread::spawn(move || {
+            let mut all = Vec::new();
+            let _ = pipe.read_to_end(&mut all);
+            all
+        })
+    }
+    if input.is_some() {
+        command.stdin(Stdio::piped());
+    }
+    let mut child = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("run the binary");
+    let stdout = drain(child.stdout.take().expect("stdout is piped"));
+    let stderr = drain(child.stderr.take().expect("stderr is piped"));
+    if let Some(input) = input {
+        // Its own thread too: a child that does not read its input must not block us.
+        let mut stdin = child.stdin.take().expect("stdin is piped");
+        let input = input.to_vec();
+        std::thread::spawn(move || {
+            let _ = stdin.write_all(&input);
+        });
+    }
+    let deadline = Instant::now() + within;
+    let (status, exited) = loop {
+        if let Some(status) = child.try_wait().expect("poll the child") {
+            break (status, true);
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            break (child.wait().expect("reap the child"), false);
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    let output = std::process::Output {
+        status,
+        stdout: stdout.join().expect("the stdout reader"),
+        stderr: stderr.join().expect("the stderr reader"),
+    };
+    if exited { Ok(output) } else { Err(output) }
+}
+
 /// The first port the OS may hand to a `bind(0)`: Linux reads its configured range, the
 /// others use the IANA one.
 pub fn ephemeral_start() -> u16 {
