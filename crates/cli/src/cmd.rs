@@ -13,6 +13,8 @@ pub mod control_plane;
 pub mod ext;
 pub mod follow;
 mod headers;
+#[cfg(all(test, feature = "vpn", target_os = "linux"))]
+mod helper_testing;
 pub mod invite;
 pub mod join;
 pub mod server;
