@@ -400,4 +400,105 @@ mod tests {
         drop(first);
         assert!(service.inner.start_export().is_ok());
     }
+
+    /// A client that hangs up while its export is being made: the build goes on to its end, so
+    /// it keeps its place until then, and the service still runs no more than `exports` at once.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_export_whose_client_hangs_up_mid_build_keeps_its_place_until_the_build_ends() {
+        use std::time::Duration;
+
+        use axum::body::Body;
+        use axum::http::{Request, StatusCode};
+        use tower::ServiceExt;
+
+        use crate::data::{AuditEvent, Lifetime, NewOperator, NewSession, SessionKind};
+        use crate::export::gate;
+        use crate::limits::Rate;
+        use crate::roles::Role;
+
+        const NOW: u64 = 1_800_000_000;
+        let loose = Rate::new(1000, 1000);
+        let service = Service::open(Config {
+            origin: "https://control.test".into(),
+            domain: "chisel.test".into(),
+            database: None,
+            frontend: None,
+            clock: Clock::manual(NOW),
+            limits: Limits {
+                exports: 2,
+                tenant_export: loose,
+                ..Limits::default()
+            },
+        })
+        .unwrap();
+        let store = &service.inner.store;
+        let key = ssh_key::PrivateKey::from(ssh_key::private::Ed25519Keypair::from_seed(&[1; 32]));
+        let owner = NewOperator {
+            name: "ann".into(),
+            role: Role::TenantOwner,
+            keys: vec![key.public_key().to_openssh().unwrap()],
+        };
+        let (tenant, _) = store
+            .create_tenant("alpha", owner, None, NOW, AuditEvent::default())
+            .unwrap();
+        let record = store.login_record("alpha", "ann").unwrap().unwrap();
+        let token = secret();
+        let session = NewSession {
+            kind: SessionKind::Cli,
+            token_hash: &sha256_hex(token.as_bytes()),
+            lifetime: Lifetime {
+                expires: NOW + 3600,
+                idle: None,
+            },
+            auth_time: NOW,
+            certified: None,
+        };
+        store
+            .create_session(&record, session, NOW, AuditEvent::default())
+            .unwrap();
+        let router = service.router();
+        let export = || {
+            let request = Request::get("/api/v1/export")
+                .header("host", "control.test")
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap();
+            router.clone().oneshot(request)
+        };
+
+        let gate = gate::close(tenant);
+        let hung_up = [tokio::spawn(export()), tokio::spawn(export())];
+        for _ in 0..500 {
+            if gate.waiting() == 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(gate.waiting(), 2, "two builds under way");
+        for client in hung_up {
+            client.abort();
+            assert!(client.await.unwrap_err().is_cancelled());
+        }
+
+        let third = tokio::time::timeout(Duration::from_secs(2), export()).await;
+        gate.open();
+        let third = third.expect("answered at once, not left building").unwrap();
+        assert_eq!(third.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(
+            third.headers()["retry-after"],
+            "10",
+            "turned away for a place"
+        );
+
+        // Once the orphaned builds end, their places are free again.
+        let mut status = StatusCode::TOO_MANY_REQUESTS;
+        for _ in 0..500 {
+            status = export().await.unwrap().status();
+            if status == StatusCode::OK {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(status, StatusCode::OK);
+    }
 }

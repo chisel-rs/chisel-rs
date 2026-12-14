@@ -214,6 +214,61 @@ pub(crate) fn send<H: Send + 'static>(document: Vec<u8>, hold: H, within: Durati
     Body::from_stream(stream)
 }
 
+/// A test seam: an export of a tenant whose gate is closed waits at its start until the gate
+/// opens, so a test can act while builds are in progress. Not in the service's build.
+#[cfg(test)]
+pub(crate) mod gate {
+    use std::sync::{Arc, Condvar, Mutex};
+
+    use crate::ids::TenantId;
+
+    /// A gate: whether it is open, and how many builds wait at it.
+    #[derive(Default)]
+    pub(crate) struct Gate {
+        state: Mutex<(bool, usize)>,
+        changed: Condvar,
+    }
+
+    static GATES: Mutex<Vec<(TenantId, Arc<Gate>)>> = Mutex::new(Vec::new());
+
+    /// Closes `tenant`'s gate.
+    pub(crate) fn close(tenant: TenantId) -> Arc<Gate> {
+        let gate = Arc::new(Gate::default());
+        GATES.lock().unwrap().push((tenant, gate.clone()));
+        gate
+    }
+
+    /// Waits while `tenant`'s gate, if it has one, is closed.
+    pub(crate) fn wait(tenant: TenantId) {
+        let gate = GATES
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|(t, _)| *t == tenant)
+            .map(|(_, g)| g.clone());
+        let Some(gate) = gate else { return };
+        let mut state = gate.state.lock().unwrap();
+        state.1 += 1;
+        while !state.0 {
+            state = gate.changed.wait(state).unwrap();
+        }
+        state.1 -= 1;
+    }
+
+    impl Gate {
+        /// The builds waiting at it.
+        pub(crate) fn waiting(&self) -> usize {
+            self.state.lock().unwrap().1
+        }
+
+        /// Lets every build through, now and later.
+        pub(crate) fn open(&self) {
+            self.state.lock().unwrap().0 = true;
+            self.changed.notify_all();
+        }
+    }
+}
+
 /// What bounds one export.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Bounds {
@@ -294,6 +349,8 @@ pub(crate) fn write(
     now: u64,
     bounds: &Bounds,
 ) -> Result<Vec<u8>, Failed> {
+    #[cfg(test)]
+    gate::wait(scope.tenant());
     let in_time = || {
         if Instant::now() < bounds.deadline {
             Ok(())
