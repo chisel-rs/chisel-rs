@@ -228,8 +228,13 @@ impl Bundle {
         fields
     }
 
-    /// The canonical bytes every signature covers: the document without `signatures`.
+    /// The canonical bytes every signature covers: the document without `signatures`. Its
+    /// `overrides` must pass the check a node makes at [`Bundle::parse`], so nothing signs a
+    /// bundle every node would refuse.
     pub fn signed_bytes(&self) -> Result<Vec<u8>, Error> {
+        if let Some(overrides) = &self.body.overrides {
+            check_overrides(overrides)?;
+        }
         canonical::encode(&self.body_fields().into()).map_err(Error::Invalid)
     }
 
@@ -401,12 +406,18 @@ impl Body {
 /// what its signers meant. The refusal names no key: it is the sender's text.
 fn overrides(value: Value) -> Result<Map<String, Value>, Error> {
     let overrides = object("overrides", value)?;
+    check_overrides(&overrides)?;
+    Ok(overrides)
+}
+
+/// What [`overrides`] holds `overrides` to, for a document read and for one about to be signed.
+fn check_overrides(overrides: &Map<String, Value>) -> Result<(), Error> {
     if overrides.len() > MAX_OVERRIDES {
         return Err(Error::Limit(format!(
             "more than {MAX_OVERRIDES} \"overrides\""
         )));
     }
-    for (node, patch) in &overrides {
+    for (node, patch) in overrides {
         if !is_node_id(node) {
             return Err(invalid("an \"overrides\" key is not a node id"));
         }
@@ -414,7 +425,7 @@ fn overrides(value: Value) -> Result<Map<String, Value>, Error> {
             return Err(invalid("an \"overrides\" entry is not an object"));
         }
     }
-    Ok(overrides)
+    Ok(())
 }
 
 fn too_large() -> Error {
