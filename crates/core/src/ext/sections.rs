@@ -353,9 +353,8 @@ impl ExtPolicy {
                     "ext {shown} is larger than {MAX_GLOBAL_SECTION_BYTES} bytes"
                 ));
             }
-            let section = known
-                .extension
-                .parse_global(&raw)
+            let section = caught("parse_global", || known.extension.parse_global(&raw))
+                .and_then(|parsed| parsed)
                 .map_err(|e| format!("ext {shown}: {}", crate::control::safe_text(&e, 500)))?;
             globals.insert(name, section);
         }
