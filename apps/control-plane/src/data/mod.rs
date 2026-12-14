@@ -10,6 +10,8 @@
 //! later implementation (C10).
 
 mod sqlite;
+#[cfg(test)]
+pub(crate) mod testing;
 
 pub use sqlite::Sqlite;
 

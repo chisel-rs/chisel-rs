@@ -411,10 +411,9 @@ mod tests {
         use axum::http::{Request, StatusCode};
         use tower::ServiceExt;
 
-        use crate::data::{AuditEvent, Lifetime, NewOperator, NewSession, SessionKind};
+        use crate::data::testing::alpha_signed_in;
         use crate::export::gate;
         use crate::limits::Rate;
-        use crate::roles::Role;
 
         const NOW: u64 = 1_800_000_000;
         let loose = Rate::new(1000, 1000);
@@ -431,31 +430,13 @@ mod tests {
             },
         })
         .unwrap();
-        let store = &service.inner.store;
-        let key = ssh_key::PrivateKey::from(ssh_key::private::Ed25519Keypair::from_seed(&[1; 32]));
-        let owner = NewOperator {
-            name: "ann".into(),
-            role: Role::TenantOwner,
-            keys: vec![key.public_key().to_openssh().unwrap()],
-        };
-        let (tenant, _) = store
-            .create_tenant("alpha", owner, None, NOW, AuditEvent::default())
-            .unwrap();
-        let record = store.login_record("alpha", "ann").unwrap().unwrap();
         let token = secret();
-        let session = NewSession {
-            kind: SessionKind::Cli,
-            token_hash: &sha256_hex(token.as_bytes()),
-            lifetime: Lifetime {
-                expires: NOW + 3600,
-                idle: None,
-            },
-            auth_time: NOW,
-            certified: None,
-        };
-        store
-            .create_session(&record, session, NOW, AuditEvent::default())
-            .unwrap();
+        let scope = alpha_signed_in(
+            service.inner.store.as_ref(),
+            &sha256_hex(token.as_bytes()),
+            NOW,
+        );
+        let tenant = scope.tenant();
         let router = service.router();
         let export = || {
             let request = Request::get("/api/v1/export")

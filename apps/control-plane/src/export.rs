@@ -457,44 +457,20 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::*;
-    use crate::data::{
-        AuditEvent, Lifetime, NewOperator, NewSession, SessionKind, Sqlite, Storage, TenantScope,
-    };
-    use crate::roles::Role;
+    use crate::data::testing::alpha_signed_in;
+    use crate::data::{AuditEvent, Sqlite, TenantScope};
 
     /// A store with tenant `alpha`, `audits` audit rows past its set-up, and its scope.
     fn alpha(audits: usize) -> (Sqlite, TenantScope) {
         let db = Sqlite::open(None).unwrap();
-        let key = ssh_key::PrivateKey::from(ssh_key::private::Ed25519Keypair::from_seed(&[1; 32]));
-        let owner = NewOperator {
-            name: "ann".into(),
-            role: Role::TenantOwner,
-            keys: vec![key.public_key().to_openssh().unwrap()],
-        };
-        let event = |action: &str| AuditEvent {
-            actor: "ann".into(),
-            action: action.into(),
-            ..AuditEvent::default()
-        };
-        db.create_tenant("alpha", owner, None, 100, event("setup"))
-            .unwrap();
-        let record = db.login_record("alpha", "ann").unwrap().unwrap();
-        let session = NewSession {
-            kind: SessionKind::Cli,
-            token_hash: "h",
-            lifetime: Lifetime {
-                expires: 1_000,
-                idle: None,
-            },
-            auth_time: 100,
-            certified: None,
-        };
-        db.create_session(&record, session, 100, event("sign-in"))
-            .unwrap();
-        let (scope, _) = db.session("h", 100).unwrap().unwrap();
+        let scope = alpha_signed_in(&db, "h", 100);
         for n in 0..audits {
-            db.audit(scope, event(&format!("step.{n}")), 100 + n as u64)
-                .unwrap();
+            let event = AuditEvent {
+                actor: "ann".into(),
+                action: format!("step.{n}"),
+                ..AuditEvent::default()
+            };
+            db.audit(scope, event, 100 + n as u64).unwrap();
         }
         (db, scope)
     }
