@@ -147,9 +147,9 @@ def zizmor_version():
 
 
 def feature_builds(packages=None):
-    """The `--features` builds of rust.yml's `rust` job (its other jobs repeat some of them),
+    """The `--features` builds of rust.yml's `features` job (its other jobs repeat some of them),
     narrowed to these packages; all of them as CI writes them without."""
-    found = [run for run in one_line_runs(job(workflow("rust.yml"), "rust"))
+    found = [run for run in one_line_runs(job(workflow("rust.yml"), "features"))
              if re.match(r"cargo (?:clippy|test) .*--features ", run)]
     if packages is None:
         return found
