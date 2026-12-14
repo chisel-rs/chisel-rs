@@ -19,14 +19,20 @@ async fn server() -> chisel_server::Server {
     server
 }
 
-/// A client of the server at `port`, retrying quickly.
-fn client(port: u16, retries: Option<u32>) -> Client {
+/// A client of the server at `port` that pins `fingerprint` (empty: none), retrying quickly.
+fn client_pinning(port: u16, fingerprint: &str, retries: Option<u32>) -> Client {
     let mut config = Config::default();
     config.server = format!("127.0.0.1:{port}");
+    config.fingerprint = fingerprint.into();
     config.max_retry_count = retries;
     config.min_retry_interval = Duration::from_millis(50);
     config.max_retry_interval = Duration::from_millis(50);
     Client::new(config).unwrap()
+}
+
+/// A client of the server at `port`, retrying quickly.
+fn client(port: u16, retries: Option<u32>) -> Client {
+    client_pinning(port, "", retries)
 }
 
 /// The statuses `changes` yields until one matches `last`, that one included.
@@ -125,15 +131,9 @@ async fn a_client_whose_listener_fails_stops_with_that_error() {
     assert_eq!(client.status(), Status::Stopped { error: Some(error) });
 }
 
-/// A client of `server` that pins `fingerprint` (empty: none), retrying quickly.
+/// A client of `server` that pins `fingerprint` (empty: none).
 fn pinned(server: &chisel_server::Server, fingerprint: &str, retries: Option<u32>) -> Client {
-    let mut config = Config::default();
-    config.server = format!("127.0.0.1:{}", server.local_addr().unwrap().port());
-    config.fingerprint = fingerprint.into();
-    config.max_retry_count = retries;
-    config.min_retry_interval = Duration::from_millis(50);
-    config.max_retry_interval = Duration::from_millis(50);
-    Client::new(config).unwrap()
+    client_pinning(server.local_addr().unwrap().port(), fingerprint, retries)
 }
 
 fn key(host_key: Option<HostKey>) -> (String, bool) {
