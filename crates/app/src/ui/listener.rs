@@ -159,7 +159,7 @@ impl Listener {
                 Err(e) => {
                     self.shared
                         .log(&format!("ui: accepting a connection failed: {e}"));
-                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    tokio::time::sleep(Duration::from_millis(50)).await;
                     continue;
                 }
             };
@@ -400,13 +400,7 @@ where
             message = incoming.next() => message,
             _ = ping.tick() => {
                 if heard.elapsed() >= idle {
-                    let _ = out
-                        .send(Message::Close(Some(CloseFrame {
-                            code: CloseCode::Away,
-                            reason: "idle".into(),
-                        })))
-                        .await;
-                    return;
+                    return close(&mut out, CloseCode::Away, "idle").await;
                 }
                 if out.send(Message::Ping(Bytes::new())).await.is_err() {
                     return;
@@ -424,7 +418,7 @@ where
         if matches!(message, Some(Ok(_))) {
             heard = Instant::now();
         }
-        let close = match message {
+        let refusal = match message {
             Some(Ok(Message::Text(text))) => {
                 let response = app.handle_json_as(text.as_bytes(), access).await;
                 if events.is_none() && matches!(response.outcome, Outcome::Ok(Reply::Watch)) {
@@ -442,15 +436,22 @@ where
             Some(Err(tungstenite::Error::Capacity(_))) => (CloseCode::Size, "too large"),
             Some(Err(_)) => return,
         };
-        let (code, reason) = close;
-        let _ = out
-            .send(Message::Close(Some(CloseFrame {
-                code,
-                reason: reason.into(),
-            })))
-            .await;
-        return;
+        let (code, reason) = refusal;
+        return close(&mut out, code, reason).await;
     }
+}
+
+/// Ends a socket with `code`: the close frame is sent, and whether it arrives is the client's.
+async fn close<S>(out: &mut S, code: CloseCode, reason: &'static str)
+where
+    S: futures_util::Sink<Message> + Unpin,
+{
+    let _ = out
+        .send(Message::Close(Some(CloseFrame {
+            code,
+            reason: reason.into(),
+        })))
+        .await;
 }
 
 async fn next_event(events: &mut Option<crate::engine::Events>) -> Option<crate::api::Event> {
