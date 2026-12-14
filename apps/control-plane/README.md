@@ -76,11 +76,14 @@ header is ignored.
 ## Exporting a tenant
 
 A tenant owner downloads everything the tenant has with `GET /api/v1/export` (behaviour B-539,
-B-540): one JSON document, `format` `chisel-control-export`, `version` 1, with the tenant and the
+B-540), with a fresh sign-in (step-up): one JSON document, `format` `chisel-control-export`, `version` 1, with the tenant and the
 sections `members`, `cas`, `revoked_key_ids`, `fleets` and `audit` (the whole chain with its
 head). A reader ignores sections it does not know, so later slices add theirs without a new
 version. `chisel_control_plane::export::check` verifies a document offline: its format and
-version, every link of the audit chain, and that the chain ends at its head. It holds no session,
+version, every link of the audit chain, and that the chain ends at its head. That catches damage
+and a cut-off chain, not a careful rewrite: the hashes are unkeyed and the head is in the same
+file. To make the chain tamper-evident, pin a head from `GET /api/v1/audit` at the time and check
+later exports against it with `export::check_pinned`. It holds no session,
 token or private key, and nothing of another tenant. It is the tenant's records in the clear:
 keep it as you keep the database.
 
