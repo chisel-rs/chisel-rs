@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use chisel_core::BUILD_VERSION;
 use chisel_core::admin;
+use chisel_core::control::{SHOWN_MAX, safe_text};
 use chisel_core::duration::{env_duration, format_duration};
 use chisel_core::extensions::{Answer, Capability, Extensions, Negotiation, Offer};
 use chisel_core::identities::{self, PeerCert};
@@ -626,17 +627,26 @@ async fn config_deadline(
 }
 
 /// Go's `Open (user=... addr=... remotes=...)` line, logged once a config is accepted. A key
-/// session adds `key=<fingerprint>` after the user (decision 0006 §5).
+/// session adds `key=<fingerprint>` after the user (decision 0006 §5); a certificate session
+/// `cert=<fingerprint>`, then the `uri=` or `dns=` that bound it, made safe (T-MTLS-7).
 fn open_line(
     user: Option<&User>,
     key: Option<&str>,
-    bound_sha256: Option<&str>,
+    cert: Option<&CertPrincipal>,
     addr: &str,
     remotes: &[Remote],
 ) -> String {
     let user = user.map_or("-", |u| u.name.as_str());
     let key = key.map_or(String::new(), |k| format!(" key={k}"));
-    let bound = bound_sha256.map_or(String::new(), |c| format!(" cert={c}"));
+    let bound = cert.map_or(String::new(), |c| {
+        let san = match c.binding.split_once(' ') {
+            Some((kind @ ("uri" | "dns"), value)) => {
+                format!(" {kind}={}", safe_text(value, SHOWN_MAX))
+            }
+            _ => String::new(),
+        };
+        format!(" cert={}{san}", c.fingerprint)
+    });
     let remotes: Vec<_> = remotes.iter().map(Remote::encode).collect();
     format!(
         "Open (user={user}{key}{bound} addr={addr} remotes={})",
@@ -848,7 +858,7 @@ impl ChiselHandler {
                     .as_ref()
                     .map(|p| p.fingerprint.as_str())
                     .filter(|k| !k.is_empty()),
-                self.cert_login.as_ref().map(|c| c.fingerprint.as_str()),
+                self.cert_login.as_ref(),
                 &self.peer,
                 &cfg.remotes
             )
