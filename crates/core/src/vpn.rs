@@ -1845,6 +1845,24 @@ mod tests {
         assert_eq!(me.split_dns(&[("lab", &lab)], &global), []);
     }
 
+    /// Crs-fu28, 0013 §10, §15.4: a global rule's `from` names the consumer, as for the hub
+    /// flow to the resolver itself, never the offerer: a global deny that names only the
+    /// offerer leaves the resolver granted.
+    #[test]
+    fn a_global_deny_that_names_only_the_offerer_leaves_the_resolver_granted() {
+        let lab = offerer(&["home.lan"], &["192.168.1.1"]);
+        let me = policy(serde_json::json!({"reach": [{"from": "lab", "to": "192.168.0.0/16"}]}));
+        let global = Lists {
+            allow: None,
+            deny: vec!["lab -> 192.168.1.0/24".parse().unwrap()],
+        };
+        assert_eq!(
+            me.split_dns(&[("lab", &lab)], &global).len(),
+            1,
+            "the offerer's name stripped the consumer's resolver"
+        );
+    }
+
     /// Two offerers with the same suffix cannot both be granted: overlap is refused at offer
     /// time, but the file alone must not hand a client two answers.
     #[test]
