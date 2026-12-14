@@ -376,7 +376,8 @@ async fn a_node_joins_by_certificate_end_to_end() {
 }
 
 /// An accepting server whose host certificate is from another CA is not the fleet's: the node
-/// joins nothing.
+/// joins nothing. (A chisel server so configured refuses the join itself, at sign-in, so the
+/// node never reads its answer; the node's own check of an answer is the in-process test's.)
 #[tokio::test]
 async fn a_node_refuses_an_accepting_server_from_another_ca() {
     let impostor = ed25519();
@@ -387,6 +388,9 @@ async fn a_node_refuses_an_accepting_server_from_another_ca() {
         .enrol_by_certificate(cert_dial(&config))
         .await
         .unwrap_err();
-    assert!(error.contains("host certificate"), "{error}");
+    assert!(error.contains("refused"), "{error}");
     assert!(!std::path::Path::new(&join.joined_file()).exists());
+    let hub_audit = audit(&format!("{}.admin-audit.jsonl", world.path("tokens.json")));
+    let refused = hub_audit.iter().find(|e| e["op"] == "join").unwrap();
+    assert_eq!(refused["code"], "host-cert", "{refused}");
 }
