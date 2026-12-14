@@ -60,6 +60,9 @@ pub enum AuthMethod {
     Key,
     /// A password.
     Password,
+    /// A client certificate alone (decision 0006 §11.2): no key was used. A certificate that
+    /// was one of two factors leaves the method `Key`; see [`Principal::certificate_fingerprint`].
+    Certificate,
 }
 
 /// Who authenticated: a snapshot, never a cached permission (0006 §8). Holds no key material.
@@ -70,6 +73,7 @@ pub struct Principal {
     fingerprint: String,
     algorithm: String,
     auth: AuthMethod,
+    certificate: Option<String>,
     has_remotes: bool,
     has_vpn: bool,
     has_mappings: bool,
@@ -88,10 +92,32 @@ impl Principal {
             fingerprint: fingerprint.into(),
             algorithm: algorithm.into(),
             auth,
+            certificate: None,
             has_remotes: false,
             has_vpn: false,
             has_mappings: false,
         }
+    }
+
+    /// An identity that signed in by its client certificate alone.
+    #[doc(hidden)]
+    pub fn certificate(identity: impl Into<String>, fingerprint: impl Into<String>) -> Principal {
+        let fingerprint = fingerprint.into();
+        Principal::new(
+            identity,
+            fingerprint.clone(),
+            "x509",
+            AuthMethod::Certificate,
+        )
+        .with_certificate(fingerprint)
+    }
+
+    /// The session's client certificate also bound the identity (a second factor).
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_certificate(mut self, fingerprint: impl Into<String>) -> Principal {
+        self.certificate = Some(fingerprint.into());
+        self
     }
 
     #[doc(hidden)]
@@ -106,12 +132,13 @@ impl Principal {
         &self.identity
     }
 
-    /// The public key fingerprint, `SHA256:…`.
+    /// The public key fingerprint, `SHA256:…`; for a [`AuthMethod::Certificate`] login, the
+    /// certificate's.
     pub fn fingerprint(&self) -> &str {
         &self.fingerprint
     }
 
-    /// The key algorithm, such as `ssh-ed25519`.
+    /// The key algorithm, such as `ssh-ed25519`; `x509` for a [`AuthMethod::Certificate`] login.
     pub fn algorithm(&self) -> &str {
         &self.algorithm
     }
@@ -119,6 +146,13 @@ impl Principal {
     /// How the session authenticated.
     pub fn auth_method(&self) -> AuthMethod {
         self.auth
+    }
+
+    /// The `SHA256:…` fingerprint of the client certificate that bound this identity (decision
+    /// 0006 §11.2), whether it signed in alone or as one of two factors; `None` if no
+    /// certificate bound it.
+    pub fn certificate_fingerprint(&self) -> Option<&str> {
+        self.certificate.as_deref()
     }
 
     /// The identity may ask for port-forwarding remotes.

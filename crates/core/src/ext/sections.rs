@@ -126,14 +126,15 @@ impl PolicyHandle {
     }
 
     /// `identity`'s section for a session authenticated as `principal`: password sessions and
-    /// sessions without a principal have none (0006 §8: extension features are for key
-    /// identities).
+    /// sessions without a principal have none (0006 §8: extension features are for
+    /// identities, signed in by key or by certificate, §11.2).
     pub(super) fn section_of<T: Send + Sync + 'static>(
         &self,
         principal: Option<&Principal>,
         identity: &str,
     ) -> Option<Arc<T>> {
-        principal.filter(|p| p.auth_method() == AuthMethod::Key)?;
+        principal
+            .filter(|p| matches!(p.auth_method(), AuthMethod::Key | AuthMethod::Certificate))?;
         self.store.view(&self.extension).section_of(identity)
     }
 }

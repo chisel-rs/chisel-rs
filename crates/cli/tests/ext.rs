@@ -38,6 +38,32 @@ fn a_principal_has_no_grants_until_given_some() {
 }
 
 #[test]
+fn a_principal_names_no_certificate_unless_one_bound_the_session() {
+    let p = Principal::new("alice", "SHA256:abc", "ssh-ed25519", AuthMethod::Key);
+    assert_eq!(p.certificate_fingerprint(), None);
+}
+
+#[test]
+fn a_certificate_login_names_its_certificate_and_no_key() {
+    let p = Principal::certificate("alice", "SHA256:cert").with_grants(true, false, false);
+    assert_eq!(p.identity(), "alice");
+    assert_eq!(p.auth_method(), AuthMethod::Certificate);
+    assert_eq!(p.fingerprint(), "SHA256:cert");
+    assert_eq!(p.algorithm(), "x509");
+    assert_eq!(p.certificate_fingerprint(), Some("SHA256:cert"));
+    assert!(p.has_remotes());
+}
+
+#[test]
+fn a_two_factor_login_is_a_key_login_that_names_its_certificate() {
+    let p = Principal::new("alice", "SHA256:key", "ssh-ed25519", AuthMethod::Key)
+        .with_certificate("SHA256:cert");
+    assert_eq!(p.auth_method(), AuthMethod::Key);
+    assert_eq!(p.fingerprint(), "SHA256:key");
+    assert_eq!(p.certificate_fingerprint(), Some("SHA256:cert"));
+}
+
+#[test]
 fn session_facts_hold_what_the_server_saw() {
     let peer = "192.0.2.7:4000".parse().unwrap();
     let f = SessionFacts::new(Some(peer), 2)

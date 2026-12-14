@@ -51,11 +51,27 @@ impl ExtPolicy {
     fn publish(&self, _: Staged) {}
 }
 
-/// Who a key session authenticated as: the identity's name and the key's fingerprint.
+/// Who a session authenticated as: the identity's name and the key's fingerprint, which is
+/// empty for a certificate-only login (decision 0006 §11.2; see [`Principal::key`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Principal {
     pub name: String,
     pub fingerprint: String,
+}
+
+impl Principal {
+    /// An identity signed in by its client certificate alone: no key.
+    pub fn certificate_only(name: impl Into<String>) -> Principal {
+        Principal {
+            name: name.into(),
+            fingerprint: String::new(),
+        }
+    }
+
+    /// The fingerprint of the key it signed in by; `None` for a certificate-only login.
+    pub fn key(&self) -> Option<&str> {
+        Some(self.fingerprint.as_str()).filter(|f| !f.is_empty())
+    }
 }
 
 /// Who a verified client certificate authenticated as (decision 0006 §11.2).

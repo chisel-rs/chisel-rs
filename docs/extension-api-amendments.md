@@ -114,3 +114,30 @@ are open failures: `UnknownChannelType` for a name the session did not agree, `R
 - **`Client::registered_extensions`**, not `extensions`: that name already reports what was agreed.
 - **Audit on a client goes to its log only** (`--audit` is a server setting); a dialer's lines say `by the
   server`.
+
+## A8. A certificate login, alone or as a factor (crs-tlev)
+
+0016 §4 lists two ways a session authenticated, `Key` and `Password`; 0006 §11.2 added a third, the client
+certificate, after it. As built:
+
+- **A certificate alone** gives `AuthMethod::Certificate`. `fingerprint()` is the certificate's `SHA256:…`
+  fingerprint (of the DER, as the `Open` line's `cert=`), and `algorithm()` is `x509`: never an empty key
+  fingerprint under a key algorithm the session did not use.
+- **Every principal** has `certificate_fingerprint()`: the certificate that bound the identity, or `None`.
+- **Both factors** (`require` `all`, and a `"require": "any"` key login whose connection certificate binds the
+  same identity) stay `AuthMethod::Key`, with the key's fingerprint and algorithm, and name the certificate
+  through `certificate_fingerprint()`. The key is what completed the sign-in and what grant files name;
+  0016 §4 wants an extension to decide from its section and the evaluator, and to use the principal's facts
+  as facts. An extension that wants a second factor checks `certificate_fingerprint().is_some()`, which works
+  for both shapes; one that matches `auth_method() == Key` keeps working for two-factor sessions. A combined
+  variant (`KeyAndCertificate`) was rejected for that reason: every existing `Key` check would miss it.
+- **Sections:** a certificate identity reads its own sections, as a key identity does (0006 §8 keeps them
+  from password users only).
+- **Additive** (decision 0004): `AuthMethod` is `non_exhaustive`, so the variant is not a break, and
+  `API_LEVEL` stays 2. Key-only and password sessions are unchanged.
+- **Logs:** the audit line's fingerprint and the "not agreed" line use the certificate's fingerprint, the
+  latter written `(certificate SHA256:…)`.
+- **No certificate material:** the principal carries the identity's name and fingerprints only, never the
+  certificate, its subject or its SANs (attacker-chosen text).
+- **Client:** a dialer builds no principal yet; the peers file (crs-0cfq) will, from pinned host keys, so a
+  dialer has no certificate peer today.

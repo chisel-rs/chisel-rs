@@ -147,7 +147,7 @@ impl Hub {
     /// Why `principal` may not administer this node now; the live grant otherwise.
     pub(crate) fn grant(&self, principal: Option<&Principal>) -> Result<AdminGrant, &'static str> {
         let principal = principal
-            .filter(|p| !p.fingerprint.is_empty())
+            .filter(|p| p.key().is_some())
             .ok_or("the session did not sign in by key")?;
         self.grant_of(&principal.name)
     }

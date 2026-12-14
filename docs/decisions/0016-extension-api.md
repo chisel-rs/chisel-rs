@@ -189,7 +189,8 @@ acceptor's listener limits) are the extension's own settings, not a second trait
 view of a dialer, from the identities file) or a **peer** (the dialer's view of an acceptor, from the peers
 file of 0017 §4). It holds: the **kind**, the **name** in that file, the **public key fingerprint**
 (`SHA256:…`; for a peer, the pinned host key), the key algorithm, how
-the session authenticated (`Key`, `Password`), and the built-in grants as booleans (`has_remotes`, `has_vpn`,
+the session authenticated (`Key`, `Password`; as built, also `Certificate`, with the certificate's fingerprint
+beside the key's: [amendment A8](../extension-api-amendments.md)), and the built-in grants as booleans (`has_remotes`, `has_vpn`,
 `has_mappings`: a coarse view that does not freeze the internal grant structs). The principal is a snapshot of
 who authenticated; the *current* permission is always read through `section` and `policy` (0006 §8: live
 lookups, never a cached decision). A session to an acceptor that matches no peers entry has **no principal**
