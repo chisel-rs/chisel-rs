@@ -204,6 +204,22 @@ impl Hub {
     }
 
     /// The node's limits now.
+    /// Audits a refused certificate login from `peer` (decision 0015 §14.6): the certificate's
+    /// id and why, which the peer is never told.
+    pub(crate) fn certificate_refused(&self, peer: &str, certificate: &str, why: &str) {
+        let entry = json!({
+            "op": "login",
+            "result": Code::Denied.as_str(),
+            "credential": "cert",
+            "certificate": certificate,
+            "peer": peer,
+            "reason": chisel_core::control::safe_text(why, 256),
+        });
+        if let Err(e) = self.audit.append(entry) {
+            info!(self.log, "Cannot write the admin audit file: {e}");
+        }
+    }
+
     pub(crate) fn limits(&self) -> Arc<Limits> {
         self.limits
             .read()

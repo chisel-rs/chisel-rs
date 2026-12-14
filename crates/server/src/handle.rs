@@ -1672,11 +1672,7 @@ fn load_identities(
         ext,
         config.admin.then_some(crate::identities::AdminLoad {
             max_days: config.admin_max_grant,
-            joined: Some(crate::identities::JoinedSource {
-                file: format!("{}/{}", admin_store(config), JOINED_FILE),
-                fleet: non_empty(&config.fleet_join).map(str::to_owned),
-                trust: non_empty(&config.fleet_trust).map(str::to_owned),
-            }),
+            joined: Some(joined_source(config)),
         }),
     )
     .map(|i| Some(Arc::new(i)))
@@ -1728,6 +1724,16 @@ pub(crate) fn admin_store(config: &Config) -> String {
     }
 }
 
+/// Where a node finds its joined grant, and what it must match (decision 0015 §14.4).
+pub(crate) fn joined_source(config: &Config) -> crate::identities::JoinedSource {
+    crate::identities::JoinedSource {
+        file: format!("{}/{}", admin_store(config), JOINED_FILE),
+        fleet: non_empty(&config.fleet_join).map(str::to_owned),
+        trust: non_empty(&config.fleet_trust).map(str::to_owned),
+        krl: non_empty(&config.fleet_krl).map(str::to_owned),
+    }
+}
+
 /// The auto-join settings of `config` that are set, by field name (decision 0015 §14).
 fn fleet_settings(config: &Config) -> Vec<&'static str> {
     let mut set = vec![
@@ -1736,6 +1742,7 @@ fn fleet_settings(config: &Config) -> Vec<&'static str> {
         (!config.fleet_join_cert.is_empty(), "fleet_join_cert"),
         (!config.fleet_join_url.is_empty(), "fleet_join_url"),
         (!config.fleet_tokens.is_empty(), "fleet_tokens"),
+        (!config.fleet_krl.is_empty(), "fleet_krl"),
     ];
     set.extend(fleet_accept_settings(config));
     set.into_iter()
@@ -1744,7 +1751,7 @@ fn fleet_settings(config: &Config) -> Vec<&'static str> {
 }
 
 /// The accepting side's settings apart from `fleet_tokens`: each needs it.
-fn fleet_accept_settings(config: &Config) -> [(bool, &'static str); 8] {
+fn fleet_accept_settings(config: &Config) -> [(bool, &'static str); 7] {
     [
         (config.fleet_accept_auto_join, "fleet_accept_auto_join"),
         (config.fleet_max_nodes != 0, "fleet_max_nodes"),
@@ -1759,7 +1766,6 @@ fn fleet_accept_settings(config: &Config) -> [(bool, &'static str); 8] {
             !config.fleet_join_host_cert.is_empty(),
             "fleet_join_host_cert",
         ),
-        (!config.fleet_krl.is_empty(), "fleet_krl"),
     ]
 }
 
@@ -1770,6 +1776,12 @@ pub(crate) fn check_fleet_settings(config: &Config) -> Result<(), String> {
         && let Some((_, name)) = fleet_accept_settings(config).iter().find(|(set, _)| *set)
     {
         return Err(format!("{name} requires fleet_tokens"));
+    }
+    if !config.fleet_krl.is_empty()
+        && config.fleet_tokens.is_empty()
+        && config.fleet_join.is_empty()
+    {
+        return Err("fleet_krl requires fleet_tokens or fleet_join".into());
     }
     if !config.fleet_join.is_empty() {
         if !config.admin {

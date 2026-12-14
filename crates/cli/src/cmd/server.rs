@@ -239,8 +239,9 @@ pub struct ServerArgs {
     /// enrolling nodes; requires --fleet-join-ca.
     #[arg(long)]
     pub fleet_join_host_cert: Option<String>,
-    /// An OpenSSH KRL of revoked node certificates, live-reloaded; unreadable refuses every
-    /// certificate; requires --fleet-join-ca.
+    /// An OpenSSH KRL of revoked certificates, read at every check: node certificates where
+    /// enrolments are taken, admin login certificates on a joined node; unreadable refuses
+    /// every certificate; requires --fleet-tokens or --fleet-join.
     #[arg(long)]
     pub fleet_krl: Option<String>,
     /// Serve a QUIC data path on the UDP port with the TCP port's number; requires --extended

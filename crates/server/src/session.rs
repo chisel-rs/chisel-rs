@@ -2532,13 +2532,16 @@ impl Handler for ChiselHandler {
                 return Ok(self.login_refused(user));
             }
             Err(why) => {
+                let id = chisel_core::fleet::cert::credential_id(certificate);
                 info!(
                     self.options.log,
-                    "Login failed for certificate {}: {} ({})",
-                    chisel_core::fleet::cert::credential_id(certificate),
+                    "Login failed for certificate {id}: {} ({})",
                     chisel_core::control::safe_text(&why, 256),
                     self.peer
                 );
+                if let Some(hub) = self.options.admin.as_ref() {
+                    hub.certificate_refused(&self.peer.to_string(), &id, &why);
+                }
                 return Ok(self.login_refused(user));
             }
         };

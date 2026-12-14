@@ -150,9 +150,10 @@
                  This node's own host certificate from the fleet CA (principal
                  FLEET), sent to enrolling nodes. Requires --fleet-join-ca.
   --fleet-krl FILE
-                 An OpenSSH KRL of revoked node certificates, reloaded when it
-                 changes; an unreadable one refuses every certificate. Requires
-                 --fleet-join-ca.
+                 An OpenSSH KRL of revoked certificates, read at every check: node
+                 certificates where enrolments are taken, admin login certificates
+                 on a joined node. An unreadable one refuses every certificate.
+                 Requires --fleet-tokens or --fleet-join.
 
   --require-pq   Offer only hybrid post-quantum key exchange: in SSH
                  mlkem768x25519-sha256, in TLS (--tls-key, --tls-cert, --tls-domain)

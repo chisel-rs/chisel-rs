@@ -116,6 +116,8 @@ pub(crate) struct JoinedSource {
     pub fleet: Option<String>,
     /// `--fleet-trust`: the grant's key must be this anchor.
     pub trust: Option<String>,
+    /// `--fleet-krl`: revoked certificates, read at every certificate login (§14.6, §17).
+    pub krl: Option<String>,
 }
 
 /// An identity's live VPN access: its policy and its addresses, read together.
@@ -594,6 +596,14 @@ impl Identities {
         )?;
         if cert.public_key().algorithm() != russh::keys::Algorithm::Ed25519 {
             return Err("the certificate does not certify an ed25519 key".into());
+        }
+        // Read at every login, so a change is live; one that cannot be read refuses.
+        if let Some(path) = self.joined.as_ref().and_then(|j| j.krl.as_deref()) {
+            let krl = chisel_core::fleet::krl::Krl::load(std::path::Path::new(path))
+                .map_err(|e| format!("the fleet KRL cannot be read: {e}"))?;
+            if krl.revokes(cert) {
+                return Err("the certificate is revoked by the fleet KRL".into());
+            }
         }
         let principal = Principal {
             name: joined.identity(),
