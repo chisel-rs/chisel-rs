@@ -632,3 +632,33 @@ async fn a_reverse_socks_connect_and_association_go_over_quic_once_attached() {
         p.client_log.lock().unwrap()
     );
 }
+
+/// crs-javd: attaching the QUIC path changes the client's transport addresses (a TUN of its
+/// VPN must keep the QUIC peer out of its routes), and the client says so.
+#[tokio::test]
+async fn attaching_quic_changes_the_transport_addresses() {
+    let (server_sink, _server_log) = capture();
+    let mut sconfig = chisel_server::Config::default();
+    sconfig.key_seed = "quic-test".into();
+    sconfig.extended = true;
+    sconfig.extension_domain = DOMAIN.into();
+    sconfig.quic = true;
+    sconfig.log = Some(server_sink);
+    let server = chisel_server::Server::new(sconfig).unwrap();
+    server.start("127.0.0.1", "0").await.unwrap();
+    let port = server.local_addr().unwrap().port();
+    let mut config = Config::default();
+    config.server = format!("http://127.0.0.1:{port}");
+    config.extended = true;
+    config.quic = true;
+    config.max_retry_count = Some(0);
+    config.fingerprint = server.fingerprint().to_owned();
+    let client = Client::new(config).unwrap();
+    let changed = client.transport_changed();
+    client.start().await.unwrap();
+    timeout(LONG, changed)
+        .await
+        .expect("the client says when its QUIC path attaches");
+    let addrs = timeout(LONG, client.transport_addrs()).await.unwrap();
+    assert!(addrs.contains(&"127.0.0.1".parse().unwrap()), "{addrs:?}");
+}
