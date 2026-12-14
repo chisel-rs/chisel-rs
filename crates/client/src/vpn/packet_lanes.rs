@@ -72,18 +72,30 @@ mod tests {
             .expect("in time")
     }
 
-    /// A QUIC listener whose exit side accepts the packet lane and keeps it, or refuses every
-    /// lane with `refusal`; its events, kept so that it attaches connections.
-    fn listener(refusal: Option<&'static str>) -> (Listener, mpsc::UnboundedReceiver<Event>) {
+    /// How a test listener answers a lane.
+    #[derive(Clone, Copy)]
+    enum Answer {
+        /// Accepts the packet lane and keeps it.
+        Accept,
+        /// Refuses every lane with this text.
+        Refuse(&'static str),
+        /// Never answers.
+        Silent,
+    }
+
+    /// A QUIC listener whose exit side answers lanes as `answer` says; its events, kept so
+    /// that it attaches connections.
+    fn listener(answer: Answer) -> (Listener, mpsc::UnboundedReceiver<Event>) {
         let handler: TunnelHandler = Arc::new(move |_, incoming: Incoming| {
             tokio::spawn(async move {
-                match refusal {
-                    None if incoming.lane_name() == Some(PACKETS) => {
+                match answer {
+                    Answer::Accept if incoming.lane_name() == Some(PACKETS) => {
                         let mut lane = incoming.accept_lane().await.unwrap();
                         while lane.recv().await.is_some() {}
                     }
-                    None => incoming.refuse("not the packet lane").await,
-                    Some(text) => incoming.refuse(text).await,
+                    Answer::Accept => incoming.refuse("not the packet lane").await,
+                    Answer::Refuse(text) => incoming.refuse(text).await,
+                    Answer::Silent => std::future::pending().await,
                 }
             });
         });
@@ -112,7 +124,7 @@ mod tests {
     /// 0018 §7: the lane is registered once QUIC is attached, and again on each new path.
     #[tokio::test]
     async fn a_lane_is_opened_once_quic_is_up_and_again_on_each_new_path() {
-        let (listener, _events) = listener(None);
+        let (listener, _events) = listener(Answer::Accept);
         let (state, slot) = watch::channel(State::Pending);
         let (tx, mut lanes) = mpsc::channel(1);
         let watcher = tokio::spawn(async move { watch(slot, tx, crate::log::stderr()).await });
@@ -129,11 +141,60 @@ mod tests {
     /// SSH channel, and the refusal is final.
     #[tokio::test]
     async fn a_refused_lane_leaves_the_packets_on_the_channel() {
-        let (listener, _events) = listener(Some("no such lane for this session"));
+        let (listener, _events) = listener(Answer::Refuse("no such lane for this session"));
         let (_state, slot) = watch::channel(State::Up(soon(path(&listener, 1)).await));
         let (tx, mut lanes) = mpsc::channel(1);
         let refused = soon(watch(slot, tx, crate::log::stderr())).await;
         assert_eq!(refused.as_deref(), Some("no such lane for this session"));
         assert!(soon(lanes.recv()).await.is_none(), "no lane was handed on");
+    }
+
+    /// A log that keeps its lines.
+    fn captured() -> (Logger, Arc<std::sync::Mutex<Vec<String>>>) {
+        let lines = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = lines.clone();
+        let log = Logger::new(
+            "client",
+            false,
+            Some(chisel_core::log::LogSink::new(move |r| {
+                sink.lock().unwrap().push(r.line());
+            })),
+        );
+        (log, lines)
+    }
+
+    /// The server's refusal text is quoted in the log, so a server cannot write lines of
+    /// its own into it.
+    #[tokio::test]
+    async fn a_refusal_is_logged_quoted_on_one_line() {
+        let (listener, _events) = listener(Answer::Refuse("no\nclient: forged"));
+        let (_state, slot) = watch::channel(State::Up(soon(path(&listener, 1)).await));
+        let (tx, _lanes) = mpsc::channel(1);
+        let (log, lines) = captured();
+        soon(watch(slot, tx, &log)).await;
+        let lines = lines.lock().unwrap();
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains(r#"refused ("no\nclient: forged")"#)),
+            "{lines:#?}"
+        );
+        assert!(!lines.iter().any(|l| l.contains('\n')), "{lines:#?}");
+    }
+
+    /// A server that never answers the lane holds nothing up: the next path still gets one.
+    #[tokio::test]
+    async fn an_unanswered_lane_gives_way_to_the_next_path() {
+        let (silent, _silent_events) = listener(Answer::Silent);
+        let (answering, _events) = listener(Answer::Accept);
+        let (state, slot) = watch::channel(State::Up(soon(path(&silent, 1)).await));
+        let (tx, mut lanes) = mpsc::channel(1);
+        let watcher = tokio::spawn(async move { watch(slot, tx, crate::log::stderr()).await });
+        state.send_replace(State::Up(soon(path(&answering, 1)).await));
+        assert!(
+            soon(lanes.recv()).await.is_some(),
+            "a lane on the next path"
+        );
+        watcher.abort();
     }
 }
