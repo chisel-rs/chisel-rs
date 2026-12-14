@@ -57,34 +57,29 @@ impl TunHelper {
 
     /// Give the TUN `name` the host address `addr` (`/32` or `/128`).
     pub fn add_addr(&mut self, name: &str, addr: IpAddr) -> io::Result<()> {
-        self.command(&format!("addr {name} {}", Prefix::host(addr)), false)
-            .map(drop)
+        self.simple(&format!("addr {name} {}", Prefix::host(addr)))
     }
 
     /// Route `prefix` through the TUN `name`.
     pub fn add_route(&mut self, name: &str, prefix: Prefix) -> io::Result<()> {
-        self.command(&format!("route-add {name} {prefix}"), false)
-            .map(drop)
+        self.simple(&format!("route-add {name} {prefix}"))
     }
 
     /// Remove the route to `prefix` this connection added through the TUN `name`.
     pub fn del_route(&mut self, name: &str, prefix: Prefix) -> io::Result<()> {
-        self.command(&format!("route-del {name} {prefix}"), false)
-            .map(drop)
+        self.simple(&format!("route-del {name} {prefix}"))
     }
 
     /// Switch the TUN's own IPv4 forwarding (the helper needs `--allow-nat`).
     pub fn forward(&mut self, name: &str, on: bool) -> io::Result<()> {
         let on = if on { "on" } else { "off" };
-        self.command(&format!("forward {name} {on}"), false)
-            .map(drop)
+        self.simple(&format!("forward {name} {on}"))
     }
 
     /// Masquerade traffic from `prefix` that came in on the TUN as it leaves through `oif` (the
     /// helper needs `--allow-nat` and `--nat-out`).
     pub fn nat(&mut self, name: &str, prefix: Prefix, oif: &str) -> io::Result<()> {
-        self.command(&format!("nat {name} {prefix} {oif}"), false)
-            .map(drop)
+        self.simple(&format!("nat {name} {prefix} {oif}"))
     }
 
     /// Resolves once the helper's end of the connection closes or fails: what the helper added
@@ -103,6 +98,11 @@ impl TunHelper {
         Ok(async move {
             let _ = heard.await;
         })
+    }
+
+    /// A command whose reply carries nothing: `ok`, or the helper's reason.
+    fn simple(&mut self, line: &str) -> io::Result<()> {
+        self.command(line, false).map(drop)
     }
 
     /// Send `line` and read the reply; the descriptor that came with it, if `takes_fd`. An
