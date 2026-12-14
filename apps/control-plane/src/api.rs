@@ -84,6 +84,16 @@ impl ApiError {
         ApiError::new(StatusCode::NOT_FOUND, "not-found", "not found")
     }
 
+    /// A failure of the service's own, logged with `why` and never shown to the client.
+    fn internal(why: impl std::fmt::Display) -> ApiError {
+        eprintln!("control plane: {why}");
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "internal",
+            "internal error",
+        )
+    }
+
     pub(crate) fn sign_in_required() -> ApiError {
         ApiError::new(
             StatusCode::UNAUTHORIZED,
@@ -153,14 +163,7 @@ impl From<data::Error> for ApiError {
             data::Error::NotFound => ApiError::not_found(),
             data::Error::Conflict(why) => ApiError::new(StatusCode::CONFLICT, "conflict", why),
             data::Error::Invalid(why) => ApiError::bad_request(why),
-            data::Error::Storage(why) => {
-                eprintln!("control plane: storage: {why}");
-                ApiError::new(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    "internal",
-                    "internal error",
-                )
-            }
+            data::Error::Storage(why) => ApiError::internal(format_args!("storage: {why}")),
         }
     }
 }
@@ -1036,41 +1039,34 @@ pub(crate) async fn export(State(inner): Shared, auth: Authed) -> Result<Respons
             export::write(inner.store.as_ref(), scope, now, &bounds)
         })
     };
-    let written = job.await.map_err(|e| {
-        eprintln!("control plane: export: {e}");
-        ApiError::new(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "internal",
-            "internal error",
-        )
-    })?;
-    let refused = |code: &str| {
-        let mut event = auth.event("tenant.export", tenant.to_string());
-        event.result = format!("refused: {code}");
-        inner.store.audit(auth.scope, event, inner.now())
-    };
-    let bytes = match written {
-        Ok(bytes) => bytes,
-        Err(Failed::TooLarge) => {
-            refused("too-large")?;
-            return Err(ApiError::new(
-                StatusCode::PAYLOAD_TOO_LARGE,
-                "too-large",
-                "the export is larger than this service allows",
-            ));
-        }
-        Err(Failed::Timeout) => {
-            refused("timeout")?;
-            return Err(ApiError::new(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "timeout",
-                "the export took longer than this service allows",
-            ));
-        }
+    let written = job
+        .await
+        .map_err(|e| ApiError::internal(format_args!("export: {e}")))?;
+    let refusal = match written {
+        Ok(bytes) => return export_reply(&inner, &auth, bytes),
         Err(Failed::Data(e)) => return Err(e.into()),
+        Err(Failed::TooLarge) => ApiError::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "too-large",
+            "the export is larger than this service allows",
+        ),
+        Err(Failed::Timeout) => ApiError::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "timeout",
+            "the export took longer than this service allows",
+        ),
     };
+    let mut event = auth.event("tenant.export", tenant.to_string());
+    event.result = format!("refused: {}", refusal.code);
+    inner.store.audit(auth.scope, event, inner.now())?;
+    Err(refusal)
+}
+
+/// A made export: audited with its size, and sent as a private download.
+fn export_reply(inner: &Inner, auth: &Authed, bytes: Vec<u8>) -> Result<Response, ApiError> {
+    let tenant = auth.scope.tenant();
     auth.audit(
-        &inner,
+        inner,
         "tenant.export",
         format!("{tenant} {} bytes", bytes.len()),
     )?;
