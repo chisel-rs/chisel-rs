@@ -109,7 +109,13 @@ fn go_cannot_round_trip(r: &chisel_core::remote::Remote) -> bool {
     // dropped (`tcp/3/tcp/tcp::53` → host `tcp/3`) or the remote is refused as cross-protocol
     // (`h/udp/tcp:1`).
     let protocol_remote_host = !chisel_core::remote::l4_proto(&r.remote_host).1.is_empty();
-    no_remote_port || keyword_local_host || protocol_remote_host
+    // A local host that ends in a protocol suffix, the same on the other side: the wire form
+    // starts with it as a bare token, which `DecodeRemote` reads as a port and protocol
+    // (`8080/tcp/tcp::<0/tcp::80/tcp`, local host `8080/tcp` port 80, → `8080/tcp:80:<0:80`,
+    // local `0.0.0.0:8080`). A stdio remote's wire form has no local side, so it is not one.
+    let protocol_local_host =
+        !r.stdio && !chisel_core::remote::l4_proto(&r.local_host).1.is_empty();
+    no_remote_port || keyword_local_host || protocol_remote_host || protocol_local_host
 }
 
 /// `r` without its local host and port, which a stdio remote's wire form does not carry.
