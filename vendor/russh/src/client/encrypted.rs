@@ -910,6 +910,8 @@ impl Session {
                     channel_params.recipient_window_size,
                     self.common.config.channel_buffer_size,
                 );
+                // CHISEL PATCH 18: the server opened it, under its own number.
+                let channel = channel.opened_by_peer(msg.recipient_channel);
 
                 let pending = crate::PendingChannelOpen {
                     recipient_channel: msg.recipient_channel,
