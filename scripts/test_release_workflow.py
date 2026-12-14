@@ -72,9 +72,10 @@ class ReleaseWorkflow(unittest.TestCase):
         self.assertIn("chisel-ui.exe", self.text)
 
     def test_the_tun_helper_is_not_a_separate_asset_and_stays_off_crates_io(self):
-        # Two SBOMs since crs-jnep.5: chisel's and chisel-ui's.
+        # Two SBOMs since crs-jnep.5: chisel's and chisel-ui's. Since crs-c0dy a macOS or
+        # Windows archive may be missing, so the count is nine less those, never more.
         self.assertIn("Seven archives and the two SBOMs", self.text)
-        self.assertIn('-eq 9', self.text)
+        self.assertIn('-eq $(( 9 - $(wc -w <<< "$missing") ))', self.text)
         manifest = (ROOT / "crates" / "tun-helper" / "Cargo.toml").read_text()
         self.assertIn("publish = false", manifest)
 
@@ -167,9 +168,10 @@ class SupplyChain(unittest.TestCase):
 
     def test_the_sbom_is_checksummed_and_attached_to_the_draft_release(self):
         self.assertIn("sbom", needs(self.checksums))
-        # `chisel-rs_*` takes both SBOMs' artifacts in with the seven archives: nine files.
+        # `chisel-rs_*` takes both SBOMs' artifacts in with the seven archives: nine files, less
+        # a macOS or Windows archive whose build failed (crs-c0dy).
         self.assertIn("sha256sum chisel-rs_* > SHA256SUMS", self.checksums)
-        self.assertIn("-eq 9", self.checksums)
+        self.assertIn('-eq $(( 9 - $(wc -w <<< "$missing") ))', self.checksums)
         # The release job downloads every artifact and uploads them all.
         self.assertIn("assets/*", self.release)
 
