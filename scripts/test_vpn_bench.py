@@ -607,6 +607,10 @@ class Workflow(unittest.TestCase):
         self.assertIn("--headscale", self.TEXT)
         self.assertIn("--tailscale-dir", self.TEXT)
 
+    def test_it_installs_a_pinned_boringtun_from_its_lockfile(self):
+        install = self.TEXT.split("Install the contenders")[1].split("- name:")[0]
+        self.assertRegex(install, r"cargo install --locked boringtun-cli --version \d+\.\d+\.\d+")
+
     def test_it_installs_iperf3_for_the_udp_rows(self):
         install = self.TEXT.split("Install the contenders")[1].split("- name:")[0]
         self.assertIn("iperf3", install)
