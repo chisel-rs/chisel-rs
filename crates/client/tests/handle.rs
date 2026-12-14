@@ -459,3 +459,25 @@ async fn dropping_the_client_ends_its_session_on_the_server() {
         lines.lock()
     );
 }
+
+/// crs-javd: the addresses the client's transports use (every hop's server, the proxy, and
+/// the QUIC path once attached), so a TUN of its VPN never routes them; known without
+/// connecting.
+#[tokio::test]
+async fn the_transport_addresses_are_every_hop_and_the_proxy() {
+    let mut hop = chisel_client::Hop::default();
+    hop.server = "http://127.0.0.2:2".into();
+    let mut config = Config::default();
+    config.server = "http://127.0.0.1:1".into();
+    config.proxy = "socks://[::1]:1080".into();
+    config.extended = true;
+    config.chain = vec![hop];
+    let client = Client::new(config).unwrap();
+    let addrs = timeout(Duration::from_secs(10), client.transport_addrs())
+        .await
+        .expect("resolved in time");
+    for want in ["127.0.0.1", "::1", "127.0.0.2"] {
+        assert!(addrs.contains(&want.parse().unwrap()), "{want} missing from {addrs:?}");
+    }
+    assert_eq!(addrs.len(), 3, "{addrs:?}");
+}
