@@ -207,6 +207,8 @@ impl App {
                     .connect(&found, &secrets)
                     .await
                     .map_err(engine_refusal)?;
+                // The connection holds the typed secrets now, and wipes them when it ends.
+                drop(self.secrets.take_session(&found));
                 Reply::LinkConnect(self.engine.status())
             }
             Command::LinkDisconnect => {
@@ -269,7 +271,8 @@ impl App {
             return;
         }
         // Without its secrets the link goes on with its old settings: the next connect asks.
-        if let Ok(secrets) = self.secrets.resolve(profile) {
+        let held = self.engine.held_secrets(&profile.id);
+        if let Ok(secrets) = self.secrets.resolve_with(profile, &held) {
             let _ = self.engine.update(profile, &secrets).await;
         }
     }

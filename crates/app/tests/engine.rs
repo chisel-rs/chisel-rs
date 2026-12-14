@@ -284,7 +284,10 @@ async fn a_link_lets_go_of_its_secrets_when_it_ends() {
     let (profile, _) = profile(&server, echo().await);
     engine.connect(&profile, &secrets()).await.unwrap();
     connected(&engine).await;
-    assert!(engine.holds_secrets(), "a live link keeps what it reconnects with");
+    assert!(
+        engine.holds_secrets(),
+        "a live link keeps what it reconnects with"
+    );
     engine.disconnect().await;
     assert!(!engine.holds_secrets(), "disconnected");
     // A link that stops by itself (here at a refused host key) lets go too.

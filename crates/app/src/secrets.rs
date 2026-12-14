@@ -25,6 +25,9 @@ impl Secret {
     }
 }
 
+/// `Secret`'s one field is a `Zeroizing<String>`, which wipes the string when dropped.
+impl zeroize::ZeroizeOnDrop for Secret {}
+
 impl std::fmt::Debug for Secret {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         // The form of `chisel_core::redact::Secret`, which the API's types cannot depend on.
@@ -79,6 +82,11 @@ pub struct MemoryStore(Mutex<BTreeMap<SecretId, Secret>>);
 impl MemoryStore {
     pub fn is_empty(&self) -> bool {
         self.0.lock().unwrap().is_empty()
+    }
+
+    /// Removes `id`'s secret and hands it over.
+    fn take(&self, id: &SecretId) -> Option<Secret> {
+        self.0.lock().unwrap().remove(id)
     }
 }
 
@@ -196,23 +204,47 @@ impl Secrets {
         }
     }
 
-    /// Keeps `secret` in memory until the app quits.
+    /// Keeps `secret` in memory for the next connect, which takes it ([`Secrets::take_session`]):
+    /// it then lives as long as that connection, and is wiped when the connection ends.
     pub fn remember_for_session(&self, id: &SecretId, secret: Secret) {
         let _ = self.session.set(id, &secret);
+    }
+
+    /// Removes the session's copies of `profile`'s secrets and hands them over, to the
+    /// connection that uses them.
+    pub fn take_session(&self, profile: &Profile) -> Vec<(SecretId, Secret)> {
+        profile
+            .secret_ids()
+            .into_iter()
+            .filter_map(|id| self.session.take(&id).map(|secret| (id, secret)))
+            .collect()
     }
 
     /// Every secret `profile` refers to, the session's first, then the keychain's; or the ids
     /// of those that are neither, for the app to ask for. A keychain that fails counts as not
     /// having them, so the user can type them for the session.
     pub fn resolve(&self, profile: &Profile) -> Result<Vec<(SecretId, Secret)>, Vec<SecretId>> {
+        self.resolve_with(profile, &[])
+    }
+
+    /// As [`Secrets::resolve`], taking first the secrets in `held` (a live connection's).
+    pub fn resolve_with(
+        &self,
+        profile: &Profile,
+        held: &[(SecretId, Secret)],
+    ) -> Result<Vec<(SecretId, Secret)>, Vec<SecretId>> {
         let mut found = Vec::new();
         let mut missing = Vec::new();
         for id in profile.secret_ids() {
+            let held = || held.iter().find(|(h, _)| *h == id).map(|(_, s)| s.clone());
             let saved = || match &self.keychain {
                 Some(k) => k.get(&id).ok().flatten(),
                 None => None,
             };
-            match self.session.get(&id).ok().flatten().or_else(saved) {
+            match held()
+                .or_else(|| self.session.get(&id).ok().flatten())
+                .or_else(saved)
+            {
                 Some(secret) => found.push((id, secret)),
                 None => missing.push(id),
             }

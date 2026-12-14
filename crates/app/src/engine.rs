@@ -128,6 +128,8 @@ struct Link {
     client: client::Client,
     /// Why the engine stopped it, when it refused the server's host key.
     refused: Mutex<Option<String>>,
+    /// The secrets it was started with, to reconnect with; wiped when it ends.
+    secrets: Mutex<Vec<(SecretId, Secret)>>,
     watcher: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -181,6 +183,7 @@ impl Engine {
             profile: profile.clone(),
             client,
             refused: Mutex::new(None),
+            secrets: Mutex::new(secrets.to_vec()),
             watcher: Mutex::new(None),
         });
         let watcher = tokio::spawn(watch_link(
@@ -216,6 +219,7 @@ impl Engine {
             return;
         };
         link.client.close();
+        link.secrets.lock().unwrap().clear();
         let _ = tokio::time::timeout(Duration::from_secs(5), link.client.wait()).await;
         if let Some(watcher) = link.watcher.lock().unwrap().take() {
             watcher.abort();
@@ -223,6 +227,23 @@ impl Engine {
         let error = link.refused.lock().unwrap().clone();
         *self.inner.last_client.lock().unwrap() = Some(ClientStatus::Stopped { error });
         self.inner.emit_status(None);
+    }
+
+    /// Whether a link holds secrets: from its connect until it ends (it is disconnected, or
+    /// stops by itself), when they are wiped.
+    pub fn holds_secrets(&self) -> bool {
+        let link = self.inner.link.lock().unwrap();
+        link.as_ref()
+            .is_some_and(|l| !l.secrets.lock().unwrap().is_empty())
+    }
+
+    /// The secrets the link for `profile` holds, to reconnect it with.
+    pub(crate) fn held_secrets(&self, profile: &str) -> Vec<(SecretId, Secret)> {
+        let link = self.inner.link.lock().unwrap();
+        match link.as_ref() {
+            Some(l) if l.profile.id == profile => l.secrets.lock().unwrap().clone(),
+            _ => Vec::new(),
+        }
     }
 
     /// The id of the profile whose link is up or being tried.
@@ -406,6 +427,9 @@ async fn watch_link(weak: Weak<Inner>, link: Arc<Link>, mut changes: client::Sta
             _ => {}
         }
         let stopped = matches!(status, client::Status::Stopped { .. });
+        if stopped {
+            link.secrets.lock().unwrap().clear();
+        }
         inner.emit_status(Some(client_status(status)));
         if stopped {
             return;
