@@ -17,7 +17,8 @@
     "check": "svelte-check --tsconfig ./tsconfig.json --fail-on-warnings",
     "lint": "eslint . && node --experimental-strip-types scripts/lint-design.ts",
     "test": "vitest run",
-    "test:e2e": "playwright test"
+    "test:e2e": "playwright test",
+    "test:e2e:node": "playwright test -c playwright.node.config.ts"
   },
   "devDependencies": {
     "@axe-core/playwright": "4.14.1",

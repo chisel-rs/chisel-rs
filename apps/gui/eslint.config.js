@@ -5,7 +5,7 @@ import ts from "typescript-eslint";
 import svelteConfig from "./svelte.config.js";
 
 export default ts.config(
-  { ignores: ["dist/", "dist-node/", "node_modules/", "test-results/", "playwright-report/"] },
+  { ignores: ["dist/", "dist-node/", "node_modules/", "test-results/", "test-results-node/", ".node-ui/", "playwright-report/"] },
   js.configs.recommended,
   ...ts.configs.recommended,
   ...svelte.configs.recommended,
