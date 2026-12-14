@@ -1046,7 +1046,7 @@ async fn no_command_reads_a_secret_back_over_the_transport() {
         "the secret was saved: {answers}"
     );
     for secret in ["pa55word", "t0ken"] {
-        assert!(!answers.contains(secret), "{secret} read back: {answers}");
+        assert!(!answers.contains(secret), "a saved secret was read back");
     }
 }
 
