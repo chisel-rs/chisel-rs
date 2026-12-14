@@ -165,7 +165,7 @@ pub fn fleets_of(cert: &Certificate) -> Vec<String> {
 }
 
 /// Whether `cert` holds for `principal` as a certificate of type `kind`, signed by `ca`, at
-/// `now` (Unix seconds). The error says why not: it goes to the log and the audit, never to the
+/// `now` (Unix seconds), with a non-zero serial (a KRL can revoke it by serial). The error says why not: it goes to the log and the audit, never to the
 /// peer.
 pub fn check(
     cert: &Certificate,
@@ -191,6 +191,13 @@ pub fn check(
             CertType::User => "a user certificate",
         };
         return Err(format!("the certificate is not {want}"));
+    }
+    // A KRL revokes nothing by serial 0, which `ssh-keygen -s` issues unless told otherwise.
+    if cert.serial() == 0 {
+        return Err(
+            "the certificate has serial 0, which a KRL cannot revoke; issue it with -z <serial>"
+                .into(),
+        );
     }
     if let Some((name, _)) = cert.critical_options().iter().next() {
         return Err(format!(
