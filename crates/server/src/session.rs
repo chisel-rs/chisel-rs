@@ -558,6 +558,7 @@ where
             joining: None,
             identity: None,
             identity_until: None,
+            identity_algorithm: None,
             conn_cert: peer_cert,
             cert_login: None,
             proxy_noted: false,
@@ -722,6 +723,33 @@ enum Phase {
     Refused,
 }
 
+/// The principal an extension sees for `identity` (0016 §4): a certificate login names the
+/// certificate (`x509`); a key login names its key, by the `algorithm` it signed in with, and
+/// the certificate that bound the identity too, if one did.
+#[cfg(feature = "ext")]
+fn extension_principal(
+    identity: &Principal,
+    algorithm: Option<&str>,
+    cert: Option<&str>,
+) -> chisel_core::ext::Principal {
+    use chisel_core::ext::{AuthMethod, Principal};
+    match (identity.key(), cert) {
+        (None, Some(cert)) => Principal::certificate(&identity.name, cert),
+        (key, cert) => {
+            let key = Principal::new(
+                &identity.name,
+                key.unwrap_or_default(),
+                algorithm.unwrap_or_default(),
+                AuthMethod::Key,
+            );
+            match cert {
+                Some(cert) => key.with_certificate(cert),
+                None => key,
+            }
+        }
+    }
+}
+
 struct ChiselHandler {
     /// Whether the session's key exchange has been logged (the initial one only).
     kex_logged: bool,
@@ -743,6 +771,9 @@ struct ChiselHandler {
     /// The end of the OpenSSH certificate the identity signed in by (decision 0015 §14.4): its
     /// admin grant ends there too.
     identity_until: Option<jiff::Timestamp>,
+    /// The algorithm of the key `identity`'s fingerprint names: the login key's, or for a
+    /// certificate login the CA's. `None` for a certificate-only login.
+    identity_algorithm: Option<String>,
     /// The client certificate the TLS layer verified on this connection (decision 0006 §11.2).
     conn_cert: Option<PeerCert>,
     /// What the certificate bound this session to, once it signed in by it.
@@ -1043,6 +1074,7 @@ impl ChiselHandler {
             principal: self.ext_principal(),
             peer: self.peer.parse().ok(),
             post_quantum: self.options.require_pq,
+            mtls_identity: self.cert_login.as_ref().map(|c| c.name.clone()),
         };
         self.ext = Some(
             host.negotiate(
@@ -1062,24 +1094,9 @@ impl ChiselHandler {
     /// sessions.
     #[cfg(feature = "ext")]
     fn ext_principal(&self) -> Option<chisel_core::ext::Principal> {
-        use chisel_core::ext::{AuthMethod, Principal};
-        let p = self.identity.as_ref()?;
+        let identity = self.identity.as_ref()?;
         let cert = self.cert_login.as_ref().map(|c| c.fingerprint.as_str());
-        let principal = match (p.key(), cert) {
-            (None, Some(cert)) => Principal::certificate(&p.name, cert),
-            (key, cert) => {
-                let key = Principal::new(
-                    &p.name,
-                    key.unwrap_or_default(),
-                    "ssh-ed25519",
-                    AuthMethod::Key,
-                );
-                match cert {
-                    Some(cert) => key.with_certificate(cert),
-                    None => key,
-                }
-            }
-        };
+        let principal = extension_principal(identity, self.identity_algorithm.as_deref(), cert);
         Some(principal.with_grants(
             self.acl().is_some_and(|u| !u.addrs.is_empty()),
             self.vpn_grant().is_some(),
@@ -2652,6 +2669,7 @@ impl Handler for ChiselHandler {
         if let Some(refused) = self.admin_listener_refuses(&principal, user) {
             return Ok(refused);
         }
+        self.identity_algorithm = Some(key.public_key.algorithm().as_str().to_owned());
         self.identity = Some(principal);
         Ok(self.login_accepted(user))
     }
@@ -2716,6 +2734,8 @@ impl Handler for ChiselHandler {
             chisel_core::fleet::cert::credential_id(certificate),
             principal.name
         );
+        // The session is held by the CA's key, which the principal's fingerprint names.
+        self.identity_algorithm = Some(certificate.signature_key().algorithm().as_str().to_owned());
         self.identity = Some(principal);
         self.identity_until = i64::try_from(certificate.valid_before())
             .ok()
@@ -5529,10 +5549,23 @@ pub(crate) mod tests {
             use super::*;
             use chisel_core::ext::{AuthMethod, BoxFuture, Decision, Error, Extension, SessionCtx};
 
-            /// An extension that records the principal each session gave it, and agrees
-            /// unless told to decline.
+            /// An extension that records the principal and the mTLS identity each session gave
+            /// it, and agrees unless told to decline.
             #[derive(Default)]
-            struct Spy(Mutex<Vec<Option<chisel_core::ext::Principal>>>, bool);
+            struct Spy {
+                principals: Mutex<Vec<Option<chisel_core::ext::Principal>>>,
+                mtls: Mutex<Vec<Option<String>>>,
+                decline: bool,
+            }
+
+            impl Spy {
+                /// The mTLS identity the one session it saw had in its facts.
+                fn mtls(&self) -> Option<String> {
+                    let seen = self.mtls.lock().unwrap();
+                    assert_eq!(seen.len(), 1, "{seen:?}");
+                    seen[0].clone()
+                }
+            }
 
             impl Extension for Spy {
                 fn capability(&self) -> chisel_core::ext::Capability {
@@ -5546,8 +5579,13 @@ pub(crate) mod tests {
                     ctx: &'a SessionCtx,
                     _: &'a [u32],
                 ) -> BoxFuture<'a, Decision> {
-                    self.0.lock().unwrap().push(ctx.principal().cloned());
-                    let decision = if self.1 {
+                    self.principals
+                        .lock()
+                        .unwrap()
+                        .push(ctx.principal().cloned());
+                    let mtls = ctx.facts().mtls_identity().map(str::to_owned);
+                    self.mtls.lock().unwrap().push(mtls);
+                    let decision = if self.decline {
                         Decision::decline("not today")
                     } else {
                         Decision::accept(1)
@@ -5597,7 +5635,7 @@ pub(crate) mod tests {
                     .await
                     .unwrap();
                 assert_eq!(answer(reply)["Accept"]["spy-x"], 1);
-                let seen = spy.0.lock().unwrap();
+                let seen = spy.principals.lock().unwrap();
                 assert_eq!(seen.len(), 1, "{seen:?}");
                 seen[0].clone()
             }
@@ -5617,6 +5655,7 @@ pub(crate) mod tests {
                 assert_eq!(p.fingerprint(), leaf.fingerprint());
                 assert_eq!(p.algorithm(), "x509");
                 assert_eq!(p.auth_method(), AuthMethod::Certificate);
+                assert_eq!(spy.mtls().as_deref(), Some("alice"), "the bound identity");
                 assert_eq!(
                     p.certificate_fingerprint(),
                     Some(leaf.fingerprint().as_str())
@@ -5645,6 +5684,23 @@ pub(crate) mod tests {
                     p.certificate_fingerprint(),
                     Some(leaf.fingerprint().as_str())
                 );
+                assert_eq!(spy.mtls().as_deref(), Some("alice"));
+            }
+
+            /// A key login of another identity over a certificate that binds alice: the
+            /// certificate is not this session's, so the facts name no mTLS identity (and
+            /// never the certificate's subject text).
+            #[tokio::test]
+            async fn another_identitys_certificate_is_not_the_sessions_mtls_identity() {
+                let rig = Rig::new();
+                let (_f, ids) = ids("ext-other", both());
+                let leaf = rig.leaf(DNS);
+                let (options, spy) = spied(rig.options(&ids));
+                let (mut handle, _stop) = rig.connect(options, &leaf).await;
+                assert!(with_key(&mut handle, "", ci()).await.success());
+                let p = principal_of(&handle, &spy, "[1]").await.unwrap();
+                assert_eq!(p.identity(), "ci");
+                assert_eq!(spy.mtls(), None);
             }
 
             /// Under `require` `any`, a key login over a connection whose certificate binds the
@@ -5680,7 +5736,13 @@ pub(crate) mod tests {
                     log,
                     ..rig.options(&ids)
                 };
-                let (options, _spy) = spied_with(options, Spy(Mutex::default(), true));
+                let (options, _spy) = spied_with(
+                    options,
+                    Spy {
+                        decline: true,
+                        ..Spy::default()
+                    },
+                );
                 let (mut handle, _stop) = rig.connect(options, &leaf).await;
                 assert!(handle.authenticate_none("").await.unwrap().success());
                 let reply = handle
@@ -5715,6 +5777,28 @@ pub(crate) mod tests {
                 assert_eq!(p.algorithm(), "ssh-ed25519");
                 assert_eq!(p.auth_method(), AuthMethod::Key);
                 assert_eq!(p.certificate_fingerprint(), None);
+                assert_eq!(spy.mtls(), None, "no certificate, no mTLS identity");
+            }
+
+            /// The principal names the algorithm of the key that signed in, not a constant: a
+            /// fleet CA may be a security-key ed25519 key, whose certificate logins the session
+            /// is held by (0015 §14.4). Identities take plain ed25519 keys today (B-186), so this
+            /// is pinned where the principal is built.
+            #[test]
+            fn the_principal_names_the_algorithm_of_the_key_that_signed_in() {
+                let identity = Principal {
+                    name: "fleet".into(),
+                    fingerprint: "SHA256:ca".into(),
+                };
+                for algorithm in ["ssh-ed25519", "sk-ssh-ed25519@openssh.com"] {
+                    let p = extension_principal(&identity, Some(algorithm), None);
+                    assert_eq!(p.algorithm(), algorithm);
+                    assert_eq!(p.fingerprint(), "SHA256:ca");
+                    assert_eq!(p.auth_method(), AuthMethod::Key);
+                }
+                let cert = Principal::certificate_only("alice");
+                let p = extension_principal(&cert, None, Some("SHA256:leaf"));
+                assert_eq!((p.algorithm(), p.fingerprint()), ("x509", "SHA256:leaf"));
             }
 
             /// A password user is no identity, so an extension sees no principal, as before.

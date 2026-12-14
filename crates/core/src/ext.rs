@@ -233,7 +233,11 @@ impl SessionFacts {
         self.post_quantum
     }
 
-    /// The identity string of a verified mTLS client certificate, if one was presented.
+    /// On a server, the identity a verified mTLS client certificate bound for this session: the
+    /// name of the identity the session signed in as, when its certificate (alone, or as one
+    /// factor) was verified for it. `None` without a certificate, for one that binds no
+    /// identity or another identity than the session's, and on a dialer. Never text from the
+    /// certificate itself (its subject is the presenter's to choose).
     pub fn mtls_identity(&self) -> Option<&str> {
         self.mtls_identity.as_deref()
     }
