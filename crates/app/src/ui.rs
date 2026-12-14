@@ -11,10 +11,14 @@
 //! - **Origin** must be the origin of that Host on the WebSocket upgrade (where a missing one
 //!   is refused too) and on every request but `GET` and `HEAD`, against cross-site requests.
 //! - **A per-launch token,** 256 bits from the OS RNG, held in memory only and compared in
-//!   constant time, on every request and on the upgrade: as `Authorization: Bearer`, or as
-//!   the launch URL's `?token=`, which works once and is swapped for an `HttpOnly`,
-//!   `SameSite=Strict` session cookie of its own 256 bits. A token in any other URL is
-//!   refused, so none is kept around in a history.
+//!   constant time, on every request to `/api` and on the upgrade, in a form only this
+//!   listener's own page can send: `Authorization: Bearer`, or on the upgrade (where a page
+//!   cannot set a header) the subprotocol `chisel-ui-token.<token>` beside `chisel-ui`, the
+//!   only one the answer chooses. No cookie: browsers send a cookie to every port of a host,
+//!   so another loopback server would learn it and could replay it. The launch URL carries the
+//!   token in its fragment (`/#token=…`), which never reaches a server; the page keeps it in
+//!   its origin's `sessionStorage`, which is per port, and clears the fragment. The frontend's
+//!   static files, public build output with no state, need no token.
 //! - **One refusal,** a bare `403`, for a bad Host, Origin or token alike: it says nothing
 //!   about why. Wrong tokens are throttled per listener (`429` once the bucket is empty); the
 //!   right token is compared first and always passes, so no page can lock the user out.
@@ -47,7 +51,7 @@ pub struct Options {
     pub limits: Limits,
     /// The frontend's static files, by path; every other `GET` is `404`.
     pub assets: fn(&str) -> Option<Asset>,
-    /// Where it reports refusals, one line each; never given a token or a cookie.
+    /// Where it reports refusals, one line each; never given a token.
     pub log: Option<Log>,
 }
 

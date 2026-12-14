@@ -7,8 +7,9 @@
 // for is dropped, an enum value or a field the types do not name passes through, and an error
 // code this client does not know is a plain failure with its text (`Refusal.known` is false).
 //
-// The client keeps no credential: the browser's HttpOnly session cookie goes with every
-// request and with the socket's upgrade, and no script can read it.
+// The client keeps no credential; its transport does (transport.ts): on the control plane the
+// browser's HttpOnly session cookie, which no script can read, and on a node's own UI the
+// per-launch credential the page holds in its origin's sessionStorage.
 import type { ErrorCode, Event, HelloReply, Reply, Request } from "./control.generated.ts";
 
 /** The control API version this client writes and reads. */
