@@ -1,5 +1,5 @@
 //! Panics outside the session handlers (decision 0016 §5; crs-mv7v): in `init`,
-//! `parse_section`, `validate_all` and `policy_changed`. A panic while starting or loading fails
+//! `parse_section`, `parse_global`, `validate_all` and `policy_changed`. A panic while starting or loading fails
 //! that start or load with the extension named; one in `policy_changed`, after the load is
 //! live, is reported and never stops later reloads.
 #![cfg(feature = "ext")]
@@ -17,6 +17,7 @@ use serde_json::{Value, json};
 enum In {
     Init,
     ParseSection,
+    ParseGlobal,
     ValidateAll,
     PolicyChanged,
 }
@@ -60,6 +61,11 @@ impl Extension for Boom {
 
     fn parse_section(&self, _: &str, _: &SectionSpec, _: &Value) -> Result<Section, String> {
         self.maybe(In::ParseSection);
+        Ok(Section::new(()))
+    }
+
+    fn parse_global(&self, _: &Value) -> Result<Section, String> {
+        self.maybe(In::ParseGlobal);
         Ok(Section::new(()))
     }
 
@@ -122,6 +128,16 @@ fn a_panic_in_parse_section_fails_the_load_naming_the_extension() {
         "Invalid identities file: identity \"alice\": extension \"fleet-x\": section \
          \"fleet-x\": parse_section panicked: boom"
     );
+}
+
+#[test]
+fn a_panic_in_parse_global_fails_the_load_naming_the_extension() {
+    let boom = Boom::new(In::ParseGlobal);
+    let err = policy(&boom)
+        .parse_global(Some(json!({"fleet-x": {}})))
+        .map(drop)
+        .expect_err("refused");
+    assert_eq!(err, "ext \"fleet-x\": parse_global panicked: boom");
 }
 
 #[test]
