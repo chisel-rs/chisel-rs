@@ -72,6 +72,24 @@ impl Prefix {
         self.len <= other.len && self.contains(other.addr)
     }
 
+    /// The prefixes that hold every address of this one but `ip`: one per bit past the
+    /// prefix length, widest first, none overlapping. This prefix itself when it lacks `ip`
+    /// (another family included), and none for a host prefix of `ip`.
+    pub fn without(&self, ip: IpAddr) -> Vec<Prefix> {
+        if !self.contains(ip) {
+            return vec![*self];
+        }
+        let width = Prefix::width(self.addr);
+        (self.len + 1..=width)
+            .map(|len| {
+                // The half at `len` bits that does not hold `ip`: `ip`'s own, its last bit flipped.
+                let own = bits(ip) & Prefix { addr: ip, len }.mask();
+                let sibling = own ^ (1u128 << (width - len));
+                Prefix::new(self.nth(sibling & !self.mask()), len)
+            })
+            .collect()
+    }
+
     /// Whether an allowlist entry of this prefix reaches `ip`: it contains `ip`, and if `ip`
     /// is a loopback, link-local or unspecified address, this prefix lies wholly within such
     /// a block, so `0.0.0.0/0` does not reach cloud metadata. Shared by VPN flows and
@@ -246,7 +264,11 @@ mod tests {
         let v6: Prefix = "::/0".parse().unwrap();
         let rest = v6.without("2001:db8::1".parse().unwrap());
         assert_eq!(rest.len(), 128);
-        assert!(!rest.iter().any(|r| r.contains("2001:db8::1".parse().unwrap())));
+        assert!(
+            !rest
+                .iter()
+                .any(|r| r.contains("2001:db8::1".parse().unwrap()))
+        );
     }
 
     /// crs-javd: an address outside the prefix, or of the other family, leaves it whole; a

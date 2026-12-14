@@ -247,6 +247,11 @@ impl Route {
     pub fn contains(&self, ip: IpAddr) -> bool {
         self.0.contains(ip)
     }
+
+    /// The network as a prefix, as the TUN helper routes it.
+    pub fn prefix(&self) -> Prefix {
+        self.0
+    }
 }
 
 impl FromStr for Route {
