@@ -31,7 +31,7 @@ class VpnFeature(unittest.TestCase):
 
     def test_ci_builds_lints_and_tests_it_on(self):
         text = workflow("rust.yml")
-        for name in ("rust", "os"):
+        for name in ("features", "os"):
             for command in (
                 "cargo clippy -p chisel-rs-client --all-targets --features vpn -- -D warnings",
                 "cargo test -p chisel-rs-client --features vpn",

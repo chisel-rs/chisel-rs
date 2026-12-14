@@ -27,7 +27,7 @@ from workflow_steps import steps
 # that report the required checks.
 MERGE_QUEUE = {
     # The control plane's own workspace is small, so its fmt, clippy and test join the fast gate.
-    "rust.yml": {"changes", "rust", "gate", "ci-gate", "semver-gate", "tun-gate", "crates-gate",
+    "rust.yml": {"changes", "rust", "test-build", "test", "doctest", "gate", "ci-gate", "semver-gate", "tun-gate", "crates-gate",
                  "fuzz-gate", "coverage-gate", "control-plane-changes", "control-plane",
                  "control-plane-gate", "required"},
     "conformance.yml": {"changes", "smoke", "gate", "e2e-gate"},
@@ -75,15 +75,20 @@ class MergeQueueRunsTheFastGate(unittest.TestCase):
             with self.subTest(workflow=name):
                 self.assertEqual(in_merge_queue(workflow(name)), expected)
 
-    def test_the_rust_job_runs_fmt_clippy_and_test_in_the_queue(self):
-        body = job(workflow("rust.yml"), "rust")
-        self.assertEqual(cargo_steps_in_merge_queue(body), [
+    def test_the_queue_runs_fmt_clippy_the_test_partitions_and_the_doctests(self):
+        rust = workflow("rust.yml")
+        self.assertEqual(cargo_steps_in_merge_queue(job(rust, "rust")), [
             "cargo fmt --all --check",
             "cargo clippy --workspace --all-targets -- -D warnings",
-            "cargo test --workspace",
         ])
-        # The feature builds still run on a pull request and a push.
-        self.assertGreater(len([s for s in steps(body) if "run: cargo" in s]), 3)
+        self.assertIn("cargo nextest archive --workspace", job(rust, "test-build"))
+        self.assertIn("cargo nextest run", job(rust, "test"))
+        self.assertEqual(cargo_steps_in_merge_queue(job(rust, "doctest")),
+                         ["cargo test --workspace --doc"])
+        # The feature builds still run on a pull request and a push (crs-pl8a).
+        features = job(rust, "features")
+        self.assertIn(SKIP_QUEUE, condition(features))
+        self.assertGreater(len([s for s in steps(features) if "run: cargo" in s]), 3)
 
     def test_codeql_reports_its_required_names_but_analyses_nothing_in_the_queue(self):
         """A matrix job skipped by its own `if:` reports one check under its unexpanded name,

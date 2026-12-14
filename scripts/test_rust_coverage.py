@@ -74,9 +74,9 @@ class CoverageJob(unittest.TestCase):
         # A feature run compiles feature-gated code into the report; the tests that cover that
         # code must run instrumented too, or the number counts it as unexercised (crs-2y5v).
         run = (ROOT / "scripts" / "coverage-tests").read_text()
-        rust = job(self.text, "rust") or ""
-        feature_runs = re.findall(r"- run: cargo test (.*--features .*)", rust)
-        self.assertTrue(feature_runs, "the rust job has no feature test runs")
+        features = job(self.text, "features") or ""
+        feature_runs = re.findall(r"- run: cargo test (.*--features .*)", features)
+        self.assertTrue(feature_runs, "the features job has no feature test runs")
         for args in feature_runs:
             self.assertIn(f"\nrun {args.strip()}\n", run,
                           f"the coverage job does not run `cargo test {args.strip()}`")
