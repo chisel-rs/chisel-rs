@@ -18,7 +18,7 @@ use chisel_core::fleet::store::{self, Generation, Kind, Pending, RolledBack, Sto
 use chisel_core::log::Logger;
 use serde_json::{Map, Value, json};
 
-use super::{Context, Hub, admit, audited, desired, refusal};
+use super::{Context, Hub, admit, audited, refusal};
 use crate::log::info;
 use chisel_core::watch::watch_file;
 
@@ -217,7 +217,7 @@ impl Hub {
         let bundle = Bundle::parse(document.as_bytes()).map_err(refusal)?;
         let need = limits.approvals_for(grant.approvals);
         let verified = self.verify(&bundle, grant, need, false, fleet)?;
-        let plan = self.plan_whole(&desired(&bundle, &verified), grant, login)?;
+        let plan = self.plan_whole(&verified.desired(), grant, login)?;
         let generation = Generation {
             seq: bundle.body.seq,
             hash: verified.hash,

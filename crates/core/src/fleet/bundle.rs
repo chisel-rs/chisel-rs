@@ -137,8 +137,19 @@ pub struct Verified<'a> {
     pub signers: Vec<String>,
     /// The bundle's [`Bundle::hash`]: the next bundle's `prev`.
     pub hash: String,
-    /// This node's entry of `overrides`, which the applier must merge into `config`.
+    /// This node's entry of `overrides`, which [`Verified::desired`] merges into `config`.
     pub node_override: Option<&'a Value>,
+    /// The bundle's shared `config`.
+    config: &'a Map<String, Value>,
+}
+
+impl Verified<'_> {
+    /// The config this node plans and applies (§5): the bundle's `config` merged with the
+    /// node's own entry of `overrides`, if it has one. Every check of §8 runs on this, so what a
+    /// plan shows is what an apply checks, whichever role applies it (decision 0017).
+    pub fn desired(&self) -> Map<String, Value> {
+        super::plan::merge_patch(self.config, self.node_override.unwrap_or(&Value::Null))
+    }
 }
 
 /// A bundle: the signed body and its signatures.
@@ -283,6 +294,7 @@ impl Bundle {
                 .overrides
                 .as_ref()
                 .and_then(|o| o.get(expect.node)),
+            config: &self.body.config,
         })
     }
 

@@ -767,7 +767,7 @@ impl Context {
         let need = limits.approvals_for(grant.approvals);
         let verified = self.hub.verify(&bundle, &grant, need, true, None)?;
         let have = u32::try_from(verified.signers.len()).unwrap_or(u32::MAX);
-        let desired = desired(&bundle, &verified);
+        let desired = verified.desired();
         let plan = self
             .hub
             .plan_of(&desired, &grant, &self.peer.principal.name)?;
@@ -895,16 +895,6 @@ fn admit(document: &[u8], limits: &Limits) -> Result<Form, Refusal> {
 }
 
 /// A bundle's refusal in the channel's shape: its code and its one-line reason.
-/// The config a node plans and applies of a verified `bundle` (0015 §5): its `config` merged
-/// with the node's own entry of `overrides`, if it has one. `plan` and `apply` both take it from
-/// here, so what a plan shows is what an apply checks.
-fn desired(bundle: &Bundle, verified: &Verified<'_>) -> Map<String, Value> {
-    planner::merge_patch(
-        &bundle.body.config,
-        verified.node_override.unwrap_or(&Value::Null),
-    )
-}
-
 fn refusal(error: bundle::Error) -> Refusal {
     let code = match error {
         bundle::Error::Denied(_) => Code::Denied,
