@@ -14,9 +14,7 @@ import {
   webSocketEvents,
 } from "../../src/lib/api/transport.ts";
 
-// A well-formed credential (64 lowercase hex digits), built at test time rather than written
-// as a key-shaped literal.
-const TOKEN = Array.from({ length: 64 }, (_, i) => (i % 16).toString(16)).join("");
+import { TOKEN, holdsToken, isToken } from "./credential.ts";
 
 afterEach(() => {
   sessionStorage.clear();
@@ -26,12 +24,12 @@ afterEach(() => {
 describe("the launch credential", () => {
   it("is read from the fragment, kept in sessionStorage, and the fragment is cleared", () => {
     history.replaceState(null, "", `/?view=links#token=${TOKEN}`);
-    expect(launchCredential()).toBe(TOKEN);
-    expect(location.hash).toBe("");
+    expect(isToken(launchCredential()), "the credential is the launch token").toBe(true);
+    expect(location.hash === "", "the fragment was not cleared").toBe(true);
     expect(location.pathname + location.search).toBe("/?view=links");
-    expect(location.href).not.toContain(TOKEN);
+    expect(holdsToken(location.href), "the URL still holds the token").toBe(false);
     // A reload of the page, with the fragment gone, finds it again; nothing is in a cookie.
-    expect(launchCredential()).toBe(TOKEN);
+    expect(isToken(launchCredential()), "the credential is the launch token").toBe(true);
     expect(document.cookie).toBe("");
     expect(localStorage.length).toBe(0);
   });
@@ -39,20 +37,20 @@ describe("the launch credential", () => {
   it("leaves a fragment that carries no token alone, and keeps the rest of one that does", () => {
     sessionStorage.setItem("chisel-ui-credential", TOKEN);
     history.replaceState(null, "", "/#/links/office");
-    expect(launchCredential()).toBe(TOKEN);
+    expect(isToken(launchCredential()), "the credential is the launch token").toBe(true);
     expect(location.hash).toBe("#/links/office");
     history.replaceState(null, "", `/#view=links&token=${TOKEN}`);
-    expect(launchCredential()).toBe(TOKEN);
-    expect(location.hash).toBe("#view=links");
-    expect(location.href).not.toContain(TOKEN);
+    expect(isToken(launchCredential()), "the credential is the launch token").toBe(true);
+    expect(location.hash === "#view=links", "the fragment lost more than its token").toBe(true);
+    expect(holdsToken(location.href), "the URL still holds the token").toBe(false);
   });
 
   it("is none without a launch, and a malformed one is cleared and never kept", () => {
     expect(launchCredential()).toBeNull();
     for (const bad of ["abc", TOKEN.toUpperCase(), `${TOKEN}0`, `${TOKEN}, evil`]) {
       history.replaceState(null, "", `/#token=${encodeURIComponent(bad)}`);
-      expect(launchCredential()).toBeNull();
-      expect(location.hash).toBe("");
+      expect(launchCredential() === null, "a malformed token was taken").toBe(true);
+      expect(location.hash === "", "a malformed token stayed in the fragment").toBe(true);
     }
     expect(sessionStorage.length).toBe(0);
   });
@@ -67,7 +65,9 @@ describe("the node UI's transport", () => {
     expect(fetch).toHaveBeenCalledTimes(2);
     for (const [url, init] of fetch.mock.calls as unknown as [string, RequestInit][]) {
       expect(url).toBe("/api");
-      expect(init.headers).toEqual({ "content-type": "application/json", authorization: `Bearer ${TOKEN}` });
+      const { authorization, ...rest } = init.headers as Record<string, string>;
+      expect(rest).toEqual({ "content-type": "application/json" });
+      expect(authorization === `Bearer ${TOKEN}`, "the request carries the bearer credential").toBe(true);
     }
   });
 
@@ -79,9 +79,13 @@ describe("the node UI's transport", () => {
     };
     const open = webSocketEvents(new URL("http://127.0.0.1:7000/"), make, NODE_EVENTS_PATH, TOKEN);
     open({ open() {}, message() {}, close() {} });
-    expect(made).toEqual([
-      { url: "ws://127.0.0.1:7000/api/ws", protocols: [UI_PROTOCOL, `${UI_CREDENTIAL_PROTOCOL}${TOKEN}`] },
-    ]);
+    expect(made.map((m) => m.url)).toEqual(["ws://127.0.0.1:7000/api/ws"]);
+    const protocols = made[0]?.protocols;
+    expect(Array.isArray(protocols) && protocols.length === 2 && protocols[0] === UI_PROTOCOL).toBe(true);
+    expect(
+      Array.isArray(protocols) && protocols[1] === `${UI_CREDENTIAL_PROTOCOL}${TOKEN}`,
+      "the socket offers the credential subprotocol",
+    ).toBe(true);
     expect(UI_PROTOCOL).toBe("chisel-ui");
     expect(UI_CREDENTIAL_PROTOCOL).toBe("chisel-ui-token.");
   });

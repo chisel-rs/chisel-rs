@@ -2,10 +2,11 @@ import { resolve } from "node:path";
 import { svelte } from "@sveltejs/vite-plugin-svelte";
 import { defineConfig } from "vitest/config";
 
-// Two static pages, no server-side rendering (decision 0010 section 3): the shell and the
-// living component catalogue. The control plane and, later, the desktop and node shells serve
-// the built files.
-export default defineConfig({
+// Static pages, no server-side rendering (decision 0010 section 3): the shell and the living
+// component catalogue. The control plane and, later, the desktop shell serve the built files. A
+// node's own UI (`--mode node`, B-559) builds the shell alone: the catalogue never takes the
+// launch credential, so a launch URL pointed at it would leave the token in the address bar.
+export default defineConfig(({ mode }) => ({
   plugins: [svelte()],
   base: "./",
   build: {
@@ -13,7 +14,7 @@ export default defineConfig({
     rollupOptions: {
       input: {
         index: resolve(import.meta.dirname, "index.html"),
-        catalogue: resolve(import.meta.dirname, "catalogue.html"),
+        ...(mode === "node" ? {} : { catalogue: resolve(import.meta.dirname, "catalogue.html") }),
       },
     },
   },
@@ -24,4 +25,4 @@ export default defineConfig({
     include: ["tests/unit/**/*.test.ts"],
     setupFiles: ["tests/unit/setup.ts"],
   },
-});
+}));

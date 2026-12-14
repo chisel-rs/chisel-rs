@@ -1,5 +1,13 @@
 <script lang="ts">
   import { Button, Card, EmptyState, Inspector, Shell, StatusMark, t, type Command } from "../lib/index.ts";
+  import type { Booted } from "./boot.ts";
+
+  interface Props {
+    /** What the page booted into: the control plane's, unless told otherwise. */
+    booted?: Booted;
+  }
+
+  let { booted = { shell: "control-plane" } }: Props = $props();
 
   let current = $state("home");
   let selected = $state<string | null>("gw-a");
@@ -27,37 +35,43 @@
   }
 </script>
 
-<Shell
-  {current}
-  {commands}
-  status={[
-    { id: "links", status: "up", label: t("statusbar.links", { count: 3 }) },
-    { id: "vpn", status: "up", label: t("demo.vpn") },
-  ]}
-  traffic={t("demo.traffic")}
-  draftEdits={4}
-  onnavigate={(id) => (current = id)}
-  onrun={run}
-  inspector={selected ? inspector : undefined}
->
-  {#if current === "links"}
-    <EmptyState title={t("demo.noLinks")} body={t("demo.noLinksBody")} actionLabel={t("demo.newLink")} />
-  {:else}
-    <div class="screen">
-      <h1>{t("demo.homeTitle")}</h1>
-      <p class="lede">{t("demo.homeBody")}</p>
-      <div class="cards">
-        {#each nodes as node (node.id)}
-          <div class="card-slot" class:selected={selected === node.id}>
-            <Card title={node.id} subtitle={node.subtitle} status={node.status} level={2}>
-              <div><Button label={t("demo.open", { name: node.id })} variant="quiet" onclick={() => (selected = node.id)} /></div>
-            </Card>
-          </div>
-        {/each}
+{#if booted.shell === "node" && booted.api === null}
+  <main>
+    <EmptyState title={t("app.launchAgainTitle")} body={t("app.launchAgainBody")} level={2} />
+  </main>
+{:else}
+  <Shell
+    {current}
+    {commands}
+    status={[
+      { id: "links", status: "up", label: t("statusbar.links", { count: 3 }) },
+      { id: "vpn", status: "up", label: t("demo.vpn") },
+    ]}
+    traffic={t("demo.traffic")}
+    draftEdits={4}
+    onnavigate={(id) => (current = id)}
+    onrun={run}
+    inspector={selected ? inspector : undefined}
+  >
+    {#if current === "links"}
+      <EmptyState title={t("demo.noLinks")} body={t("demo.noLinksBody")} actionLabel={t("demo.newLink")} />
+    {:else}
+      <div class="screen">
+        <h1>{t("demo.homeTitle")}</h1>
+        <p class="lede">{t("demo.homeBody")}</p>
+        <div class="cards">
+          {#each nodes as node (node.id)}
+            <div class="card-slot" class:selected={selected === node.id}>
+              <Card title={node.id} subtitle={node.subtitle} status={node.status} level={2}>
+                <div><Button label={t("demo.open", { name: node.id })} variant="quiet" onclick={() => (selected = node.id)} /></div>
+              </Card>
+            </div>
+          {/each}
+        </div>
       </div>
-    </div>
-  {/if}
-</Shell>
+    {/if}
+  </Shell>
+{/if}
 
 {#snippet inspector()}
   <Inspector title={selected ?? ""} subtitle={t("demo.node")} onclose={() => (selected = null)}>
