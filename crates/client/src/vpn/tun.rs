@@ -579,7 +579,7 @@ impl Device {
 impl Drop for TunTasks {
     /// Stop the tasks and release the device now. An abort only takes effect when the runtime
     /// next runs the tasks, and until then they keep the descriptor, so a reopen of the same
-    /// device would answer busy. [`Device::release`] closes the TUN itself here and then, once
+    /// device would answer busy. `Device::release` closes the TUN itself here and then, once
     /// no call is in flight on it (crs-siln); the tasks, which `held` keeps clear of a reused
     /// number, fail on their next call, or are gone.
     fn drop(&mut self) {
