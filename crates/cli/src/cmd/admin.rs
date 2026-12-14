@@ -105,11 +105,15 @@ pub enum AdminOp {
     },
     /// Rolls a node back to its previous generation.
     Rollback { node: String },
-    /// Makes what a node has in force the base of the next push, and shows it against yours.
+    /// Shows what a node has in force against your desired config; with --yes, makes it the
+    /// base of the next push.
     Adopt {
         node: String,
         #[arg(long)]
         desired: String,
+        /// Record it: without this, nothing is.
+        #[arg(long)]
+        yes: bool,
     },
     /// Tells each node's state and drift, then what changes, until interrupted.
     Watch {
@@ -190,9 +194,10 @@ fn request(op: &AdminOp) -> Result<Request, String> {
             repush: repush.clone(),
         },
         AdminOp::Rollback { node } => Request::Rollback { node: node.clone() },
-        AdminOp::Adopt { node, desired } => Request::Adopt {
+        AdminOp::Adopt { node, desired, yes } => Request::Adopt {
             node: node.clone(),
             desired: read_desired(desired)?,
+            confirm: *yes,
         },
         AdminOp::Watch { interval } => Request::Watch {
             interval: interval.clone(),

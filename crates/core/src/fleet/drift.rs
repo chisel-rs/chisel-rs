@@ -505,6 +505,22 @@ impl Fleet {
         call_timeout: Duration,
     ) -> Result<Adopted, Failure> {
         let drift = self.drift_file().ok_or_else(|| Failure::Error(off()))?;
+        let adopted = self.claim(admin, name, ceiling, call_timeout).await?;
+        drift
+            .record(name, adopted.pushed.clone())
+            .map_err(Failure::Error)?;
+        Ok(adopted)
+    }
+
+    /// What [`Fleet::adopt`] would record for node `name`, and the config it claims, checked as
+    /// adopt checks them; nothing is recorded, so it can be shown before it is adopted.
+    pub async fn claim(
+        &self,
+        admin: Arc<dyn Admin>,
+        name: &str,
+        ceiling: &Ceiling,
+        call_timeout: Duration,
+    ) -> Result<Adopted, Failure> {
         let route = self
             .file()
             .route(name)
@@ -532,7 +548,6 @@ impl Fleet {
             bundle: seen.applied,
             local: seen.local.expect("read gives a local hash"),
         };
-        drift.record(name, pushed.clone()).map_err(Failure::Error)?;
         Ok(Adopted {
             pushed,
             config: Claimed(config),

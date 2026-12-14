@@ -174,12 +174,17 @@ pub fn reply(reply: &Reply) -> Shown {
         Some("fleet.push") => push(&mut shown, &r),
         Some("fleet.rollback") => match r.get("error") {
             Some(f) => shown.err(format!("{}: {}", text(&r, "node"), failure(f))),
-            None => shown.out(format!(
-                "{}: rolled back to generation {}, as generation {}",
-                text(&r, "node"),
-                r["answer"]["to"],
-                r["answer"]["generation"]
-            )),
+            None => {
+                let name = text(&r, "node");
+                shown.out(format!(
+                    "{name}: rolled back to generation {}, as generation {}",
+                    r["answer"]["to"], r["answer"]["generation"]
+                ));
+                // The drift record still holds the push it went back from.
+                if r["drifted"] == true {
+                    shown.out(format!("{name}: now DRIFTED: adopt it or re-push it"));
+                }
+            }
         },
         Some("fleet.adopt") => adopt(&mut shown, &r),
         _ => {}
@@ -359,12 +364,15 @@ fn adopt(shown: &mut Shown, r: &Value) {
         return;
     }
     let pushed = &r["pushed"];
-    shown.out(format!(
-        "{name}: adopted: what it has in force is the base of the next push (bundle {}, its own \
-         config {})",
-        pushed["bundle"].as_str().unwrap_or("none"),
-        text(pushed, "local")
-    ));
+    let recorded = r["recorded"] == true;
+    if recorded {
+        shown.out(format!(
+            "{name}: adopted: what it has in force is the base of the next push (bundle {}, its \
+             own config {})",
+            pushed["bundle"].as_str().unwrap_or("none"),
+            text(pushed, "local")
+        ));
+    }
     shown.out(format!(
         "the config {name} claims (unverified: the node's own word; it checks every bundle \
          itself), against your desired config:"
@@ -384,6 +392,12 @@ fn adopt(shown: &mut Shown, r: &Value) {
             text(c, "path"),
             c["from"],
             c["to"]
+        ));
+    }
+    if !recorded {
+        shown.out(format!(
+            "{name}: not adopted: nothing is recorded. Run it again with --yes to make what it \
+             has in force the base of the next push"
         ));
     }
 }

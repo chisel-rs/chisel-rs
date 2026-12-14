@@ -68,9 +68,15 @@ pub enum Request {
     /// Roll one node back to its previous generation.
     #[serde(rename = "fleet.rollback")]
     Rollback { node: String },
-    /// Make what one node has in force the base of the next push.
+    /// Show what one node has in force against its desired config, and only when confirmed
+    /// make it the base of the next push.
     #[serde(rename = "fleet.adopt")]
-    Adopt { node: String, desired: Desired },
+    Adopt {
+        node: String,
+        desired: Desired,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        confirm: bool,
+    },
     /// Tell each node's state and drift, then whatever changes, until the caller stops.
     #[serde(rename = "fleet.watch")]
     Watch {
@@ -309,7 +315,11 @@ impl Ops {
                 self.push(&desired, options, events).await
             }
             Request::Rollback { node } => self.rollback(&node).await,
-            Request::Adopt { node, desired } => self.adopt(&node, &desired).await,
+            Request::Adopt {
+                node,
+                desired,
+                confirm,
+            } => self.adopt(&node, &desired, confirm).await,
             Request::Watch { interval } => self.watch(interval.as_deref(), events).await,
         };
         match ran {
@@ -468,12 +478,23 @@ impl Ops {
             .rollback(self.admin.clone(), name, self.call_timeout)
             .await;
         Ok(match rolled {
-            Ok(answer) => (Status::Ok, json!({"node": name, "answer": answer})),
+            Ok(answer) => {
+                // A rollback leaves the drift record as it was: the node now runs something
+                // other than what it says was last pushed.
+                let drifted = self.fleet.drift_file().is_some();
+                let result = json!({"node": name, "answer": answer, "drifted": drifted});
+                (Status::Ok, result)
+            }
             Err(f) => (Status::Refused, json!({"node": name, "error": failure(&f)})),
         })
     }
 
-    async fn adopt(&self, name: &str, desired: &Desired) -> Result<(Status, Value), String> {
+    async fn adopt(
+        &self,
+        name: &str,
+        desired: &Desired,
+        confirm: bool,
+    ) -> Result<(Status, Value), String> {
         if self.fleet.drift_file().is_none() {
             return Err(
                 "adopt records what a node has in force, so it needs drift tracking: \
@@ -482,10 +503,12 @@ impl Ops {
             );
         }
         self.pinned([&name.to_owned()])?;
-        let adopted = self
-            .fleet
-            .adopt(self.admin.clone(), name, &self.ceiling, self.call_timeout)
-            .await;
+        let (admin, ceiling, limit) = (self.admin.clone(), &self.ceiling, self.call_timeout);
+        let adopted = if confirm {
+            self.fleet.adopt(admin, name, ceiling, limit).await
+        } else {
+            self.fleet.claim(admin, name, ceiling, limit).await
+        };
         let adopted = match adopted {
             Ok(adopted) => adopted,
             Err(f) => {
@@ -508,6 +531,7 @@ impl Ops {
                 "diff": diff,
                 "claimed": adopted.config.unverified(),
                 "desired": want.is_some(),
+                "recorded": confirm,
             }),
         ))
     }
