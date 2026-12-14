@@ -292,7 +292,7 @@ fn warn(err: &str) {
 #[cfg(any(unix, windows))]
 fn through(socket: &str, request: Request, json: bool) -> Result<u8, String> {
     let fail = |e: &dyn std::fmt::Display| format!("control socket {socket}: {e}");
-    let mut conn = super::control::connect(socket).map_err(|e| fail(&e))?;
+    let mut conn = super::control::connect_owned(socket).map_err(|e| fail(&e))?;
     let mut line = serde_json::to_string(&request).map_err(|e| fail(&e))?;
     line.push('\n');
     conn.write_all(line.as_bytes()).map_err(|e| fail(&e))?;

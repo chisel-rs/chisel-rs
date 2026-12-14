@@ -77,3 +77,49 @@ impl Drop for Control {
         let _ = std::fs::remove_file(&self.path);
     }
 }
+
+/// Connects to the socket at `path` only if this user serves it: its directory belongs to this
+/// user and no other user can write to it (so nobody else could have put a socket there: not
+/// everyone, nor a group other than the user's own, as a umask of 002 leaves it), and the
+/// process that answers runs as this user. Nothing is sent on a refused socket.
+pub(crate) fn connect_owned(path: &str) -> Result<std::os::unix::net::UnixStream, String> {
+    use std::os::unix::fs::MetadataExt;
+    let pair = std::os::unix::net::UnixStream::pair().map_err(|e| e.to_string())?;
+    let (me, my_group) = peer(&pair.0)?;
+    let dir = match Path::new(path).parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let meta = std::fs::metadata(dir).map_err(|e| format!("its directory: {e}"))?;
+    if meta.uid() != me {
+        return Err("its directory belongs to another user".into());
+    }
+    let by_group = meta.mode() & 0o020 != 0 && meta.gid() != my_group;
+    if meta.mode() & 0o002 != 0 || by_group {
+        return Err("its directory can be written by other users".into());
+    }
+    let stream = std::os::unix::net::UnixStream::connect(path).map_err(|e| e.to_string())?;
+    match peer(&stream)?.0 {
+        uid if uid == me => Ok(stream),
+        uid => Err(format!("it is served by another user (uid {uid})")),
+    }
+}
+
+/// The uid and gid of the process at the other end of `stream`, through tokio's safe
+/// `peer_cred`.
+fn peer(stream: &std::os::unix::net::UnixStream) -> Result<(u32, u32), String> {
+    let fail = |e: std::io::Error| format!("who serves it: {e}");
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .build()
+        .map_err(fail)?;
+    let _context = runtime.enter();
+    // The clone shares the stream's non-blocking flag, which tokio needs: set back after.
+    let clone = stream.try_clone().map_err(fail)?;
+    clone.set_nonblocking(true).map_err(fail)?;
+    let cred = tokio::net::UnixStream::from_std(clone)
+        .and_then(|s| s.peer_cred())
+        .map(|c| (c.uid(), c.gid()));
+    stream.set_nonblocking(false).map_err(fail)?;
+    cred.map_err(fail)
+}
