@@ -354,17 +354,15 @@ impl Accept {
 /// The rate limit's key for `peer`: its IPv4 address, or its IPv6 /64, which one host often
 /// holds whole.
 fn rate_source(peer: &str) -> String {
-    match peer.parse::<SocketAddr>().map(|a| a.ip()) {
-        // An IPv4 client of a server on `[::]` is one client, not one /64 of all of them.
-        Ok(IpAddr::V6(ip)) if ip.to_ipv4_mapped().is_some() => ip
-            .to_ipv4_mapped()
-            .map(|v4| v4.to_string())
-            .unwrap_or_default(),
+    // `to_canonical`: an IPv4 client of a server on `[::]` (`::ffff:a.b.c.d`) is one IPv4
+    // client, not one /64 of all of them.
+    match peer.parse::<SocketAddr>().map(|a| a.ip().to_canonical()) {
+        Ok(IpAddr::V4(ip)) => ip.to_string(),
         Ok(IpAddr::V6(ip)) => {
             let s = ip.segments();
             format!("{:x}:{:x}:{:x}:{:x}::/64", s[0], s[1], s[2], s[3])
         }
-        _ => address(peer),
+        Err(_) => address(peer),
     }
 }
 
