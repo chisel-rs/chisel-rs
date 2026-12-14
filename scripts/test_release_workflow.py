@@ -62,6 +62,9 @@ class ReleaseWorkflow(unittest.TestCase):
         chisel, so every archive holds both. Its frontend is the node build, embedded at build
         time; the verify step checks it reports the version, and that `chisel ui` reaches it."""
         self.assertIn("npm run build:node", self.text)
+        # No npm package's install script runs in a release build (the build needs none).
+        self.assertIn("npm ci --ignore-scripts", self.text)
+        self.assertNotRegex(self.text, r"npm ci(?! --ignore-scripts)")
         self.assertIn("CHISEL_UI_DIST", self.text)
         self.assertIn("cargo build --release --locked -p chisel-rs-app --features ui --bin chisel-ui", self.text)
         self.assertRegex(self.text, r'unpack/\$NAME/\$UI_BIN" --version')

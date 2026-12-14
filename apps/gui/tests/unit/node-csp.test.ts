@@ -45,8 +45,15 @@ describe("the node UI's own policy", () => {
 
   it("allows nothing by default, and only this origin's own scripts, styles and connections", () => {
     expect(policy.get("default-src")).toEqual(["'none'"]);
-    for (const name of ["script-src", "style-src", "img-src", "font-src", "connect-src"]) {
+    for (const name of ["script-src", "style-src", "connect-src"]) {
       expect(policy.get(name), name).toEqual(["'self'"]);
+    }
+  });
+
+  it("allows no image or font while the build ships none", () => {
+    // Loosen these to 'self' in the change that first ships an image or a font.
+    for (const name of ["img-src", "font-src"]) {
+      expect(policy.get(name), name).toEqual(["'none'"]);
     }
   });
 

@@ -105,6 +105,26 @@ fn exit_code(status: ExitStatus) -> u8 {
 mod tests {
     use super::*;
 
+    /// A failure never reads as success: on Windows an exit code is 32 bits (an NTSTATUS such
+    /// as 0xC0000100, or 256), and its low byte alone may be 0.
+    #[test]
+    fn an_exit_code_is_narrowed_without_turning_a_failure_into_success() {
+        for (code, want) in [
+            (0, 0),
+            (1, 1),
+            (7, 7),
+            (255, 255),
+            (256, 1),
+            (512, 1),
+            (0xC000_0100_u32 as i32, 1),
+            (0xC000_0005_u32 as i32, 5),
+            (-1, 255),
+            (i32::MIN, 1),
+        ] {
+            assert_eq!(narrow(code), want, "{code:#x}");
+        }
+    }
+
     #[test]
     fn chisel_ui_belongs_beside_the_binary() {
         let exe =
