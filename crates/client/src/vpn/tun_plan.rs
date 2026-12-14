@@ -54,7 +54,8 @@ mod tests {
     /// More routes than the helper keeps per connection is an error, never a cut-short plan.
     #[test]
     fn a_plan_beyond_the_helpers_route_limit_is_an_error() {
-        let transport = [ip("203.0.113.5"), ip("2001:db8::5"), ip("2001:db8:1::5")];
+        // Addresses that part at their first bits share almost no prefix once split.
+        let transport = [ip("203.0.113.5"), ip("2001:db8::5"), ip("fd00::5")];
         let e = tun_plan(&setup(&["0.0.0.0/0", "::/0"]), &transport).unwrap_err();
         assert!(e.to_string().contains("256"), "{e}");
     }
