@@ -205,7 +205,7 @@ impl AuditSink for ExtAudit {
             (Some(name), Some(key)) => format!("{name} ({key})"),
             _ => self.anonymous.to_owned(),
         };
-        let mut line = format!("session#{session}: extension {extension}: {}", event.op());
+        let mut line = event.op().to_owned();
         if let Some(remote) = event.remote() {
             line.push_str(&format!(" {remote}"));
         }
@@ -216,7 +216,10 @@ impl AuditSink for ExtAudit {
         if repeated > 0 {
             line.push_str(&format!(" ({repeated} repeats not logged)"));
         }
-        info!(self.log, "{line}");
+        info!(
+            super::host::extension_log(&self.log, session, extension),
+            "{line}"
+        );
         let Some(file) = &self.file else {
             return;
         };

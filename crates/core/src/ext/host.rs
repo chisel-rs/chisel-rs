@@ -347,11 +347,7 @@ impl Host {
         )
         .with_role(who.role)
         .with_policy(self.policy.handle(name))
-        .with_log(
-            self.log
-                .fork(format_args!("session#{}", who.id))
-                .fork(format_args!("extension {name}")),
-        );
+        .with_log(extension_log(&self.log, who.id, name));
         let ctx = match self.entry(name) {
             Some(entry) => ctx.with_counters(entry.counters.clone()),
             None => ctx,
@@ -997,7 +993,14 @@ fn logged(refusal: &Refusal) -> &str {
 }
 
 fn note(log: &Logger, id: u32, ext: &str, local: &str, what: &str) {
-    info!(log, "session#{id}: extension {ext}: {local}: {what}");
+    info!(extension_log(log, id, ext), "{local}: {what}");
+}
+
+/// `log` scoped to extension `ext` in session `id`: every line it writes starts
+/// `session#N: extension <ext>: `, the core's, the audit's and the extension's own alike.
+pub(super) fn extension_log(log: &Logger, id: u32, ext: &str) -> Logger {
+    log.fork(format_args!("session#{id}"))
+        .fork(format_args!("extension {ext}"))
 }
 
 /// One counted place, given back on drop.
