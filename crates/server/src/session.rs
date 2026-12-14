@@ -6251,7 +6251,9 @@ pub(crate) mod tests {
         /// connection, is taken only while that session's packet channel is served.
         mod packet_lane {
             use super::*;
+            use chisel_tunnel::flow_lanes::lane_name;
             use chisel_tunnel::quic::{OpenError, Path};
+            use chisel_tunnel::quic_flows::Sent;
 
             /// `f`, or a failure after ten seconds: a red test fails, it never hangs.
             async fn soon<T>(f: impl std::future::Future<Output = T>) -> T {
@@ -6260,13 +6262,14 @@ pub(crate) mod tests {
                     .expect("in time")
             }
 
-            /// Alice may reach 10.0.0.0/8 and 2001:db8::/32, has the L3 mode, and has pool
-            /// addresses of both families.
+            /// Alice may open any remote, her VPN may reach 10.0.0.0/8, 2001:db8::/32 and
+            /// 127.0.0.1, she has the L3 mode, and has pool addresses of both families.
             fn pooled(tag: &str) -> (File, Arc<Identities>) {
                 let file = File::new(
                     &format!("session-vpn-lane-{tag}"),
-                    &serde_json::json!({"alice": {"keys": [alice().line], "vpn": {
-                        "allow": ["10.0.0.0/8", "2001:db8::/32"], "l3": true}}}),
+                    &serde_json::json!({"alice": {"keys": [alice().line], "remotes": ["*"],
+                        "vpn": {"allow": ["10.0.0.0/8", "2001:db8::/32", "127.0.0.1/32"],
+                        "l3": true}}}),
                 );
                 let pool = chisel_core::vpn::pool::Pool::derived("session-lane-test")
                     .with(&["100.99.0.0/16".into(), "fd00:99::/48".into()])
@@ -6399,6 +6402,93 @@ pub(crate) mod tests {
                 .await;
                 let lane = soon(s.path.open_lane(vpn::PACKETS)).await;
                 assert_eq!(lane.err(), no_such_lane());
+            }
+
+            /// The lane of the flow whose channel this end opened as `channel`.
+            async fn flow_lane(
+                s: &Session,
+                channel: &russh::Channel<client::Msg>,
+            ) -> Result<chisel_tunnel::quic_flows::Lane, OpenError> {
+                soon(s.path.open_lane(&lane_name(channel.id().into()))).await
+            }
+
+            /// 0018 §7: a UDP remote's channel opened on SSH takes the lane named by its
+            /// channel number, and its datagrams cross it both ways.
+            #[tokio::test]
+            async fn a_udp_remote_takes_the_lane_named_by_its_channel() {
+                let s = session("udp-remote", false).await;
+                let target = udp_echo_server().await;
+                let channel = s
+                    .handle
+                    .channel_open_custom("chisel", format!("{target}/udp").as_bytes())
+                    .await
+                    .unwrap();
+                let mut lane = flow_lane(&s, &channel).await.unwrap();
+                let mut enc = chisel_tunnel::udp::Encoder::new();
+                let frame = enc.encode("127.0.0.1:5", b"over the lane");
+                assert_eq!(lane.send(&frame), Sent::Sent);
+                let reply = soon(lane.recv()).await.unwrap();
+                let packet = chisel_tunnel::udp::read_packet(&mut &reply[..]).await;
+                assert_eq!(packet.unwrap().unwrap().payload, b"over the lane");
+            }
+
+            /// 0018 §7: a `vpn-udp@D` flow takes its lane the same way, judged at its
+            /// admission as the channel was.
+            #[tokio::test]
+            async fn a_vpn_udp_flow_takes_the_lane_named_by_its_channel() {
+                let s = session("vpn-udp", false).await;
+                let target = udp_echo_server().await;
+                let channel = s
+                    .handle
+                    .channel_open_custom(udp_channel(), &flow_bytes(target)[..])
+                    .await
+                    .unwrap();
+                let mut lane = flow_lane(&s, &channel).await.unwrap();
+                let frame = datagrams(&[b"over the lane"]);
+                assert_eq!(lane.send(&frame), Sent::Sent);
+                assert_eq!(soon(lane.recv()).await.unwrap(), frame);
+            }
+
+            /// A lane names a datagram flow of the session: the packet channel's number, or
+            /// one no channel has, is no such flow.
+            #[tokio::test]
+            async fn a_lane_for_no_flow_of_the_session_is_refused() {
+                let s = session("no-flow", false).await;
+                let packets = s
+                    .handle
+                    .channel_open_custom(packets_channel(), b"")
+                    .await
+                    .unwrap();
+                assert_eq!(flow_lane(&s, &packets).await.err(), no_such_lane());
+                let none = soon(s.path.open_lane(&lane_name(4_000_000_000))).await;
+                assert_eq!(none.err(), no_such_lane());
+            }
+
+            /// Once a flow's channel has closed, its lane is refused.
+            #[tokio::test]
+            async fn a_flow_lane_is_refused_once_its_channel_has_closed() {
+                let s = session("flow-closed", false).await;
+                let target = udp_echo_server().await;
+                let channel = s
+                    .handle
+                    .channel_open_custom("chisel", format!("{target}/udp").as_bytes())
+                    .await
+                    .unwrap();
+                let name = lane_name(channel.id().into());
+                let open = flow_lane(&s, &channel).await;
+                assert!(
+                    open.is_ok(),
+                    "taken while the flow is open: {:?}",
+                    open.err()
+                );
+                channel.close().await.unwrap();
+                soon(async {
+                    while s.path.open_lane(&name).await.is_ok() {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                })
+                .await;
+                assert_eq!(soon(s.path.open_lane(&name)).await.err(), no_such_lane());
             }
 
             /// An L3 session (0019) carries its packets on its own lane and opens no packet
