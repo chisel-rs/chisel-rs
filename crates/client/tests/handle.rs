@@ -477,7 +477,10 @@ async fn the_transport_addresses_are_every_hop_and_the_proxy() {
         .await
         .expect("resolved in time");
     for want in ["127.0.0.1", "::1", "127.0.0.2"] {
-        assert!(addrs.contains(&want.parse().unwrap()), "{want} missing from {addrs:?}");
+        assert!(
+            addrs.contains(&want.parse().unwrap()),
+            "{want} missing from {addrs:?}"
+        );
     }
     assert_eq!(addrs.len(), 3, "{addrs:?}");
 }

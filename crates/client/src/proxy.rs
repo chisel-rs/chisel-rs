@@ -33,6 +33,11 @@ impl Proxy {
         &self.redacted
     }
 
+    /// `host:port` of the proxy itself: where the client's TCP connection goes.
+    pub(crate) fn host_port(&self) -> &str {
+        &self.host_port
+    }
+
     /// Mirrors Go's `url.Parse` failure for the proxy flag: `Invalid proxy URL (<reason>)`.
     /// The URL in it is redacted: this text is logged.
     pub fn parse(raw: &str) -> Result<Self, String> {
