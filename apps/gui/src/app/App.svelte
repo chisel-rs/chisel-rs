@@ -1,6 +1,8 @@
 <script lang="ts">
   import { Button, Card, EmptyState, Inspector, Shell, StatusMark, t, type Command } from "../lib/index.ts";
+  import { sections } from "../lib/shell/sections.ts";
   import type { Booted } from "./boot.ts";
+  import VpnPage from "./VpnPage.svelte";
 
   interface Props {
     /** What the page booted into: the control plane's, unless told otherwise. */
@@ -11,6 +13,26 @@
 
   let current = $state("home");
   let selected = $state<string | null>("gw-a");
+
+  // A node's own UI: its API, and whether a saved link runs extended mode (Networks appears).
+  // Booting calls nothing; the shell looks at the saved links when the user moves.
+  const api = $derived(booted.shell === "node" ? booted.api : null);
+  let extended = $state(false);
+
+  async function look() {
+    if (!api) return;
+    try {
+      const list = await api.invoke({ cmd: "profiles.list" });
+      extended = list.profiles.some((entry) => entry.profile.extended);
+    } catch {
+      // The screens say what went wrong; the sections stay as they were.
+    }
+  }
+
+  function navigate(id: string) {
+    current = id;
+    void look();
+  }
 
   const commands: Command[] = [
     { id: "new-link", label: t("demo.cmdNewLink"), group: t("demo.groupLinks") },
@@ -43,17 +65,22 @@
   <Shell
     {current}
     {commands}
+    sections={sections({ extended })}
     status={[
       { id: "links", status: "up", label: t("statusbar.links", { count: 3 }) },
       { id: "vpn", status: "up", label: t("demo.vpn") },
     ]}
     traffic={t("demo.traffic")}
     draftEdits={4}
-    onnavigate={(id) => (current = id)}
+    onnavigate={navigate}
     onrun={run}
     inspector={selected ? inspector : undefined}
   >
-    {#if current === "links"}
+    {#if api && (current === "vpn" || current === "networks")}
+      {#key current}
+        <VpnPage {api} view={current} />
+      {/key}
+    {:else if current === "links"}
       <EmptyState title={t("demo.noLinks")} body={t("demo.noLinksBody")} actionLabel={t("demo.newLink")} />
     {:else}
       <div class="screen">
@@ -84,11 +111,6 @@
   .screen {
     display: grid;
     gap: var(--space-4);
-  }
-  h1 {
-    margin: 0;
-    font-size: var(--font-size-screen);
-    font-weight: var(--weight-semibold);
   }
   .lede,
   .muted {

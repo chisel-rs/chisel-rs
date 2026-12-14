@@ -4,52 +4,11 @@
 // holds with nothing blocked; the page's origin reaches the API with its credential and nothing
 // else does; a reload keeps working; a page that was not launched calls nothing; read-only
 // refuses every change; and the shell's tasks work by pointer and by keyboard alone, axe-clean.
-import { expect, test, type Browser, type Page } from "@playwright/test";
+import { expect, test } from "@playwright/test";
 import { axe } from "../axe.ts";
 import { NODE_CSP } from "../../src/app/csp.ts";
-import { FULL, READ_ONLY, launchUrl, origin, tokenOf, type Harness } from "./harness.ts";
-
-/** What a page did: every request it made, and every policy violation or error it met. */
-interface Watched {
-  requests: { url: string; headers: Record<string, string> }[];
-  problems: string[];
-}
-
-function watch(page: Page): Watched {
-  const watched: Watched = { requests: [], problems: [] };
-  page.on("request", (request) => watched.requests.push({ url: request.url(), headers: request.headers() }));
-  page.on("console", (message) => {
-    if (message.type() === "error" || /Content Security Policy/i.test(message.text())) watched.problems.push(message.text());
-  });
-  page.on("pageerror", (error) => watched.problems.push(error.message));
-  return watched;
-}
-
-/** A fresh tab opened at `harness`'s launch URL, its shell up. */
-async function launched(browser: Browser, harness: Harness, search = ""): Promise<{ page: Page; watched: Watched }> {
-  const page = await (await browser.newContext()).newPage();
-  const watched = watch(page);
-  const url = new URL(launchUrl(harness));
-  url.search = search;
-  await page.goto(url.href);
-  await expect(page.getByRole("navigation", { name: "Sections" })).toBeVisible();
-  return { page, watched };
-}
-
-/** Sends `request` to the API from the page's own origin, with its stored credential or none. */
-async function call(page: Page, request: object, credential = true): Promise<{ status: number; body: unknown }> {
-  return page.evaluate(
-    async ({ request, credential }) => {
-      const token = sessionStorage.getItem("chisel-ui-credential");
-      const headers: Record<string, string> = { "Content-Type": "application/json" };
-      if (credential && token) headers.Authorization = `Bearer ${token}`;
-      const answer = await fetch("/api", { method: "POST", headers, body: JSON.stringify({ v: 1, id: 1, ...request }) });
-      const text = await answer.text();
-      return { status: answer.status, body: text ? JSON.parse(text) : null };
-    },
-    { request, credential },
-  );
-}
+import { FULL, READ_ONLY, launchUrl, origin, tokenOf } from "./harness.ts";
+import { call, launched, tabTo, watch } from "./page.ts";
 
 test("the launch URL opens the shell and leaves the token in no address, request or Referer", async ({ browser }) => {
   const token = tokenOf(launchUrl(FULL));
@@ -166,14 +125,7 @@ test("the shell's tasks work by pointer", async ({ browser }) => {
 test("the shell's tasks work by keyboard alone", async ({ browser }) => {
   const { page, watched } = await launched(browser, FULL);
   // Tab, never a click, to the Links section, and Enter on it.
-  let reached = false;
-  for (let i = 0; i < 30 && !reached; i++) {
-    await page.keyboard.press("Tab");
-    reached = await page.evaluate(() => document.activeElement?.textContent?.trim() === "Links");
-  }
-  expect(reached).toBe(true);
-  await page.keyboard.press("Enter");
-  await expect(page.getByRole("link", { name: "Links" })).toHaveAttribute("aria-current", "page");
+  await tabTo(page, "Links");
   // The command palette: open, find, run, and the theme changes.
   const before = await page.locator("html").getAttribute("data-theme");
   await page.keyboard.press("Control+k");

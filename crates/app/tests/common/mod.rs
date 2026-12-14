@@ -3,6 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use chisel_app::app::{Access, App};
 use chisel_app::engine::{Engine, EngineOptions};
 use serde_json::{Value, json};
 
@@ -86,4 +87,36 @@ impl Drop for TempDir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
+}
+
+/// The response to `request` (an object without `v` and `id`, which are added), as JSON, from
+/// a caller with `access`.
+pub async fn call_as(app: &App, mut request: Value, access: Access) -> Value {
+    request["v"] = json!(1);
+    request["id"] = json!(9);
+    let response = app
+        .handle_json_as(request.to_string().as_bytes(), access)
+        .await;
+    let response = serde_json::to_value(&response).unwrap();
+    assert_eq!(response["id"], 9, "{response}");
+    response
+}
+
+/// [`call_as`] with full access.
+pub async fn call(app: &App, request: Value) -> Value {
+    call_as(app, request, Access::Full).await
+}
+
+/// A response's answer; fails the test on a refusal.
+pub fn ok(response: &Value) -> &Value {
+    response
+        .get("ok")
+        .unwrap_or_else(|| panic!("refused: {response}"))
+}
+
+/// A refusal's code; fails the test on an answer.
+pub fn refused(response: &Value) -> &str {
+    response["error"]["code"]
+        .as_str()
+        .unwrap_or_else(|| panic!("not refused: {response}"))
 }

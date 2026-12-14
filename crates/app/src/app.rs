@@ -34,6 +34,8 @@ pub const COMMANDS: &[&str] = &[
     "secret.forget",
     "link.connect",
     "link.disconnect",
+    "vpn.get",
+    "vpn.set",
 ];
 
 /// What a caller may do: everything its OS user may, or only look (decision 0010 §5.6, the
@@ -279,6 +281,14 @@ impl App {
             Command::LinkDisconnect => {
                 self.engine.disconnect().await;
                 Reply::LinkDisconnect(self.engine.status())
+            }
+            Command::VpnGet => Reply::VpnGet(Box::new(self.engine.vpn())),
+            Command::VpnSet { profile, vpn } => {
+                let mut changed = self.profile(&profile)?;
+                changed.vpn = Some(vpn);
+                self.change(|file| file.upsert(changed.clone()).map_err(Into::into))?;
+                self.reapply(&changed).await;
+                Reply::VpnSet(Box::new(self.engine.vpn()))
             }
             Command::FleetsList
             | Command::NodesList { .. }

@@ -16,6 +16,8 @@ mod node_config;
 mod rules;
 #[cfg(feature = "engine")]
 mod store;
+#[cfg(feature = "engine")]
+mod vpn;
 
 #[cfg(feature = "engine")]
 pub use node_config::{ImportError, Imported, export_node_config, import_node_config};
@@ -24,8 +26,8 @@ pub use rules::{ProfileError, is_sha256_fingerprint};
 #[cfg(feature = "engine")]
 pub use store::Profiles;
 
-/// The schema this build writes.
-pub const SCHEMA: u32 = 2;
+/// The schema this build writes: 3 added the VPN settings.
+pub const SCHEMA: u32 = 3;
 
 /// The largest profile file, or node config to import, that is read.
 pub const MAX_FILE_BYTES: usize = 1 << 20;
@@ -36,6 +38,9 @@ pub const MAX_PROFILES: usize = 256;
 /// The most remotes, and headers, a profile holds.
 pub const MAX_REMOTES: usize = 256;
 pub const MAX_HEADERS: usize = 64;
+
+/// The most routes in a VPN's include or exclude list, and offers in its offer list.
+pub const MAX_ROUTES: usize = 256;
 
 /// The longest text field (a URL, a path, a header value), in bytes.
 pub const MAX_TEXT: usize = 2048;
@@ -165,6 +170,38 @@ pub struct Mapping {
     pub stdio: bool,
 }
 
+/// How the VPN carries traffic (decision 0019): as streams, or as packets when the engine has
+/// a packet device and the server grants L3. Packets fall back to streams, and say so.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, TS)]
+#[ts(rename = "ProfileVpnMode")]
+#[serde(rename_all = "kebab-case")]
+pub enum VpnMode {
+    /// Each connection and flow on its own (0007): the default.
+    #[default]
+    Streams,
+    /// Raw IP packets (0019, L3).
+    Packets,
+}
+
+/// A profile's VPN (decision 0007, 0013, 0019): off until the user turns it on.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, TS)]
+#[ts(rename = "ProfileVpn")]
+#[serde(deny_unknown_fields)]
+pub struct Vpn {
+    /// Whether the link asks for the VPN.
+    pub on: bool,
+    pub mode: VpnMode,
+    /// The networks to route; empty for every one the server grants.
+    pub include: Vec<String>,
+    /// Networks never routed, whatever is granted.
+    pub exclude: Vec<String>,
+    /// Networks this node offers (`NET[:PORTS][/PROTO]`, or `REAL=NET` for a translated
+    /// offer): its own, so never routed through the VPN either.
+    pub offers: Vec<String>,
+    /// A SOCKS5 proxy into the VPN, on a loopback `host:port`; `None` for none.
+    pub socks: Option<String>,
+}
+
 /// A saved link: what `client::Config` needs, with its secrets referred to, not held.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(deny_unknown_fields)]
@@ -193,6 +230,10 @@ pub struct Profile {
     pub identity: bool,
     pub auto_connect: bool,
     pub engine_host: EngineHost,
+    /// The VPN's settings; `None` for none, which is off. Schema 3, and optional in the API.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub vpn: Option<Vpn>,
 }
 
 impl Profile {
@@ -215,6 +256,7 @@ impl Profile {
             identity: false,
             auto_connect: false,
             engine_host: EngineHost::InProcess,
+            vpn: None,
         }
     }
 

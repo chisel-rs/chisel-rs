@@ -161,6 +161,10 @@ impl Profile {
         if self.identity {
             config.identity = get(SecretKind::Identity)?.to_owned();
         }
+        config.vpn = match &self.vpn {
+            Some(vpn) => vpn.to_config()?,
+            None => None,
+        };
         Ok(config)
     }
 
@@ -261,6 +265,9 @@ impl Profile {
         }
         for m in &self.remotes {
             m.check().map_err(invalid)?;
+        }
+        if let Some(vpn) = &self.vpn {
+            vpn.check(self.extended)?;
         }
         Ok(())
     }

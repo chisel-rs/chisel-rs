@@ -285,6 +285,35 @@ export const requests: { name: string; json: Request }[] = [
       "v": 1
     },
     "name": "disconnect"
+  },
+  {
+    "json": {
+      "cmd": "vpn.get",
+      "id": 30,
+      "v": 1
+    },
+    "name": "the VPN"
+  },
+  {
+    "json": {
+      "cmd": "vpn.set",
+      "id": 31,
+      "profile": "office",
+      "v": 1,
+      "vpn": {
+        "exclude": [
+          "10.20.9.0/24"
+        ],
+        "include": [],
+        "mode": "packets",
+        "offers": [
+          "192.168.1.0/24=10.201.1.0/24"
+        ],
+        "on": true,
+        "socks": "127.0.0.1:1080"
+      }
+    },
+    "name": "turn the VPN on"
   }
 ];
 
@@ -1226,6 +1255,106 @@ export const responses: { name: string; json: Response }[] = [
   },
   {
     "json": {
+      "id": 30,
+      "ok": {
+        "address4": "100.64.0.7",
+        "address6": null,
+        "asked": "packets",
+        "cmd": "vpn.get",
+        "dns": [
+          "10.20.0.53"
+        ],
+        "fallback": "packets need a packet device, and this engine runs the VPN in userspace: it carries streams (the system VPN comes with the daemon)",
+        "mode": "streams",
+        "mtu": 1400,
+        "offers": [
+          {
+            "network": "10.201.1.0/24",
+            "offer": "192.168.1.0/24=10.201.1.0/24",
+            "real": "192.168.1.0/24",
+            "state": "accepted"
+          }
+        ],
+        "profile": "office",
+        "reason": null,
+        "routes": [
+          "10.0.0.0/9",
+          "10.128.0.0/10"
+        ],
+        "skipped": [
+          {
+            "network": "10.20.9.0/24",
+            "overlaps": "0.0.0.0/0",
+            "reason": {
+              "kind": "excluded"
+            }
+          },
+          {
+            "network": "10.201.1.0/24",
+            "overlaps": "0.0.0.0/0",
+            "reason": {
+              "kind": "own-network",
+              "offer": "192.168.1.0/24=10.201.1.0/24"
+            }
+          },
+          {
+            "network": "192.168.1.0/24",
+            "overlaps": "0.0.0.0/0",
+            "reason": {
+              "kind": "own-network",
+              "offer": "192.168.1.0/24=10.201.1.0/24"
+            }
+          }
+        ],
+        "socks": "127.0.0.1:1080",
+        "split": [
+          {
+            "domain": "office.example",
+            "resolvers": [
+              "10.20.0.53"
+            ]
+          }
+        ],
+        "state": "on"
+      },
+      "v": 1
+    },
+    "name": "the VPN"
+  },
+  {
+    "json": {
+      "id": 31,
+      "ok": {
+        "address4": null,
+        "address6": null,
+        "asked": "packets",
+        "cmd": "vpn.set",
+        "dns": [],
+        "fallback": null,
+        "mode": null,
+        "mtu": null,
+        "offers": [
+          {
+            "network": "10.201.1.0/24",
+            "offer": "192.168.1.0/24=10.201.1.0/24",
+            "real": "192.168.1.0/24",
+            "state": "pending"
+          }
+        ],
+        "profile": "office",
+        "reason": null,
+        "routes": [],
+        "skipped": [],
+        "socks": "127.0.0.1:1080",
+        "split": [],
+        "state": "connecting"
+      },
+      "v": 1
+    },
+    "name": "turn the VPN on"
+  },
+  {
+    "json": {
       "error": {
         "code": "secret-required",
         "missing": [
@@ -1420,5 +1549,35 @@ export const events: { name: string; json: Event }[] = [
       "v": 1
     },
     "name": "release"
+  },
+  {
+    "json": {
+      "address4": null,
+      "address6": null,
+      "asked": "streams",
+      "dns": [],
+      "event": "vpn",
+      "fallback": null,
+      "mode": null,
+      "mtu": null,
+      "offers": [
+        {
+          "code": "overlap",
+          "network": "10.9.0.0/16",
+          "offer": "10.9.0.0/16",
+          "reason": "the range is offered by another client",
+          "state": "refused"
+        }
+      ],
+      "profile": "office",
+      "reason": "vpn-setup refused: vpn not allowed for this user",
+      "routes": [],
+      "skipped": [],
+      "socks": null,
+      "split": [],
+      "state": "refused",
+      "v": 1
+    },
+    "name": "the VPN changed"
   }
 ];

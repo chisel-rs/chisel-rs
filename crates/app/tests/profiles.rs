@@ -6,8 +6,8 @@
 use std::sync::LazyLock;
 
 use chisel_app::profile::{
-    EngineHost, Header, ImportError, MAX_FILE_BYTES, Mapping, Profile, ProfileError, Profiles,
-    SCHEMA, SecretId, export_node_config, import_node_config,
+    EngineHost, Header, ImportError, MAX_FILE_BYTES, MAX_ROUTES, Mapping, Profile, ProfileError,
+    Profiles, SCHEMA, SecretId, Vpn, VpnMode, export_node_config, import_node_config,
 };
 use chisel_app::secrets::Secret;
 use serde_json::{Value, json};
@@ -277,6 +277,7 @@ fn a_profile_becomes_a_client_config() {
         config.remotes,
         ["0.0.0.0:3000:127.0.0.1:3000", "R:0.0.0.0:2222:localhost:22"]
     );
+    assert!(config.vpn.is_none(), "the golden profile's VPN is off");
 }
 
 #[test]
@@ -500,4 +501,157 @@ fn engine_host_and_headers_have_their_defaults() {
     assert!(!profile.auto_connect);
     let header = Header::plain("X-A", "b");
     assert!(!header.secret);
+}
+
+// The VPN settings (decision 0010 §6.3, §7, crs-jnep.7): saved with the profile, off by
+// default, checked as strictly as the rest of it.
+
+/// The golden profile with its VPN settings changed by `edit`.
+fn with_vpn(edit: impl FnOnce(&mut Profile, &mut Vpn)) -> Profile {
+    let mut profile = full();
+    let mut vpn = profile
+        .vpn
+        .clone()
+        .expect("the golden profile has VPN settings");
+    edit(&mut profile, &mut vpn);
+    profile.vpn = Some(vpn);
+    profile
+}
+
+/// Asserts that saving `profile` is refused with a reason holding `why`.
+fn refused(profile: Profile, why: &str) {
+    let err = Profiles::default().upsert(profile).unwrap_err();
+    assert!(err.to_string().contains(why), "{err}");
+}
+
+#[test]
+fn a_new_profile_has_no_vpn() {
+    assert_eq!(Profile::new("p", "P", "http://h:1").vpn, None);
+}
+
+#[test]
+fn a_schema_2_file_loads_with_no_vpn_and_keeps_every_field() {
+    let old = Profiles::parse(GOLDEN["v2"].to_string().as_bytes()).unwrap();
+    assert!(old.profiles().iter().all(|p| p.vpn.is_none()));
+    let written: Value = serde_json::from_slice(&old.to_json()).unwrap();
+    let mut want = GOLDEN["v2"].clone();
+    want["schema"] = json!(SCHEMA);
+    assert_eq!(written, want);
+}
+
+#[test]
+fn the_golden_vpn_settings_are_read() {
+    let vpn = full().vpn.unwrap();
+    assert!(!vpn.on);
+    assert_eq!(vpn.mode, VpnMode::Packets);
+    assert_eq!(vpn.include, ["10.20.0.0/16", "172.31.0.0/16"]);
+    assert_eq!(vpn.exclude, ["10.20.9.0/24"]);
+    assert_eq!(vpn.offers, ["192.168.1.0/24=10.201.1.0/24"]);
+    assert_eq!(vpn.socks.as_deref(), Some("127.0.0.1:1080"));
+    assert_eq!(Vpn::default().mode, VpnMode::Streams);
+    assert!(!Vpn::default().on);
+}
+
+#[test]
+fn the_vpn_needs_extended_mode() {
+    refused(
+        with_vpn(|p, v| {
+            p.extended = false;
+            v.on = true;
+        }),
+        "extended",
+    );
+}
+
+#[test]
+fn a_vpn_route_must_be_a_network() {
+    refused(
+        with_vpn(|_, v| v.include = vec!["10.0.0.1/8".into()]),
+        "10.0.0.1/8",
+    );
+    refused(
+        with_vpn(|_, v| v.exclude = vec!["not a network".into()]),
+        "not a network",
+    );
+}
+
+#[test]
+fn the_vpn_lists_are_bounded() {
+    let many: Vec<String> = (0..=MAX_ROUTES)
+        .map(|i| format!("10.{}.{}.0/24", i / 256, i % 256))
+        .collect();
+    refused(with_vpn(|_, v| v.include = many.clone()), "more than");
+    refused(with_vpn(|_, v| v.exclude = many.clone()), "more than");
+    refused(with_vpn(|_, v| v.offers = many.clone()), "more than");
+}
+
+#[test]
+fn a_vpn_offer_must_parse() {
+    // A translated offer's two ranges are the same size.
+    refused(
+        with_vpn(|_, v| v.offers = vec!["192.168.1.0/24=10.201.0.0/16".into()]),
+        "192.168.1.0/24=10.201.0.0/16",
+    );
+}
+
+#[test]
+fn the_vpn_proxy_listens_on_loopback_only() {
+    refused(
+        with_vpn(|_, v| v.socks = Some("0.0.0.0:1080".into())),
+        "loopback",
+    );
+    refused(
+        with_vpn(|_, v| v.socks = Some("192.168.1.5:1080".into())),
+        "loopback",
+    );
+    refused(
+        with_vpn(|_, v| v.socks = Some("localhost:1080".into())),
+        "loopback",
+    );
+    let mut profiles = Profiles::default();
+    profiles
+        .upsert(with_vpn(|_, v| v.socks = Some("[::1]:1080".into())))
+        .unwrap();
+}
+
+#[test]
+fn a_vpn_that_is_on_asks_as_its_profile_says() {
+    use chisel_rs::client::vpn::L3Preference;
+    let packets = with_vpn(|_, v| {
+        v.on = true;
+        v.exclude.clear();
+        v.offers.clear();
+    });
+    let config = packets.to_client_config(&office_secrets()).unwrap();
+    let vpn = config.vpn.expect("a VPN that is on is configured");
+    assert_eq!(
+        vpn.l3,
+        L3Preference::Auto,
+        "packets fall back to streams, never fail"
+    );
+    assert!(vpn.device.is_none(), "the in-process engine is userspace");
+    let routes: Vec<String> = vpn.routes.iter().map(ToString::to_string).collect();
+    assert_eq!(routes, ["10.20.0.0/16", "172.31.0.0/16"]);
+    assert_eq!(vpn.socks, Some("127.0.0.1:1080".parse().unwrap()));
+
+    let streams = with_vpn(|_, v| {
+        v.on = true;
+        v.mode = VpnMode::Streams;
+    });
+    let vpn = streams
+        .to_client_config(&office_secrets())
+        .unwrap()
+        .vpn
+        .unwrap();
+    assert_eq!(vpn.l3, L3Preference::Off);
+    assert_eq!(vpn.offers.len(), 1);
+}
+
+#[test]
+fn a_probe_asks_for_no_vpn() {
+    let probe = with_vpn(|p, v| {
+        p.fingerprint.clear();
+        v.on = true;
+    });
+    assert!(probe.to_probe_config().unwrap().vpn.is_none());
 }

@@ -23,7 +23,7 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 #[allow(dead_code)]
 mod common;
-use common::{FP, TempDir, engine, free_port};
+use common::{FP, TempDir, engine, free_port, refused};
 
 const LONG: Duration = Duration::from_secs(10);
 
@@ -246,12 +246,6 @@ async fn api(ui: &Ui, mut request: Value) -> Value {
     .await;
     assert_eq!(answer.status, 200, "{}", answer.all());
     serde_json::from_str(&answer.body).unwrap()
-}
-
-fn refused(response: &Value) -> &str {
-    response["error"]["code"]
-        .as_str()
-        .unwrap_or_else(|| panic!("not refused: {response}"))
 }
 
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
@@ -1307,6 +1301,9 @@ async fn no_command_reads_a_secret_back_over_the_transport() {
         json!({"cmd": "link.connect", "profile": "office"}),
         json!({"cmd": "status.get"}),
         json!({"cmd": "link.disconnect"}),
+        json!({"cmd": "vpn.get"}),
+        json!({"cmd": "vpn.set", "profile": "office", "vpn": {"on": false, "mode": "streams",
+            "include": [], "exclude": [], "offers": [], "socks": null}}),
         json!({"cmd": "profile.save", "profile": profile(&nowhere())}),
         json!({"cmd": "profile.import", "profile": "home", "name": "Home",
             "config": "{\"client\":{\"server\":\"https://chisel.example.com\"}}"}),

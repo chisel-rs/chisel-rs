@@ -25,6 +25,7 @@ use tokio::task::JoinHandle;
 use crate::api::{
     ClientStatus, Event, EventKind, FingerprintEvent, Mapping, MappingState, MappingTraffic,
     MappingsReply, ServerStatus, Session, SessionTraffic, SessionsReply, StatusReply, Traffic,
+    VpnReply,
 };
 use crate::profile::{Profile, ProfileError, SecretId};
 use crate::secrets::Secret;
@@ -355,6 +356,11 @@ impl Engine {
         }
     }
 
+    /// The link's VPN: off with no link, or a link whose profile does not ask for one.
+    pub fn vpn(&self) -> VpnReply {
+        self.inner.vpn()
+    }
+
     /// The server's sessions and their counters.
     pub fn sessions(&self) -> SessionsReply {
         SessionsReply {
@@ -423,6 +429,14 @@ impl Inner {
         let link = self.link.lock().unwrap().clone();
         link.map(|l| l.client.mappings().into_iter().map(mapping).collect())
             .unwrap_or_default()
+    }
+
+    fn vpn(&self) -> VpnReply {
+        let link = self.link.lock().unwrap().clone();
+        match link {
+            Some(l) => crate::vpn::reply(Some(&l.profile), Some(&l.client), l.probe),
+            None => crate::vpn::reply(None, None, false),
+        }
     }
 
     fn sessions(&self) -> Vec<Session> {
@@ -494,9 +508,15 @@ async fn sample(weak: Weak<Inner>, every: Duration) {
     let mut mapping_deltas = Deltas::default();
     let mut session_deltas = Deltas::default();
     let mut last_shape: Vec<Mapping> = Vec::new();
+    let mut last_vpn = VpnReply::default();
     loop {
         tick.tick().await;
         let Some(inner) = weak.upgrade() else { return };
+        let vpn = inner.vpn();
+        if vpn != last_vpn {
+            inner.emit(EventKind::Vpn(Box::new(vpn.clone())));
+            last_vpn = vpn;
+        }
         let mappings = inner.mappings();
         let shape: Vec<Mapping> = mappings.iter().map(without_counters).collect();
         if shape != last_shape {

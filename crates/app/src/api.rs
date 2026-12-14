@@ -19,12 +19,13 @@
 mod fleet;
 mod node;
 mod profiles;
+mod vpn;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use ts_rs::TS;
 
-use crate::profile::Profile;
+use crate::profile::{Profile, Vpn};
 
 pub use fleet::{
     ApplyOutcome, Approval, Exception, Fleet, FleetsReply, GroupChange, Halt, HaltAction,
@@ -40,6 +41,7 @@ pub use profiles::{
     ExportReply, ImportReply, Keep, ProfileDeleted, ProfileEntry, ProfilesReply, SecretRef,
     SecretState, SecretText,
 };
+pub use vpn::{OfferDecision, OfferState, SkipReason, SkippedRoute, SplitDns, VpnReply, VpnState};
 
 /// The version this crate writes.
 pub const VERSION: u32 = 1;
@@ -158,6 +160,13 @@ pub enum Command {
     /// Stops the link.
     #[serde(rename = "link.disconnect")]
     LinkDisconnect,
+    /// The link's VPN: what was asked, granted and left out, and the offers.
+    #[serde(rename = "vpn.get")]
+    VpnGet,
+    /// Saves a profile's VPN settings (turning it on or off, its mode, its lists); a link of
+    /// the profile reconnects with them.
+    #[serde(rename = "vpn.set")]
+    VpnSet { profile: String, vpn: Vpn },
 }
 
 impl Command {
@@ -187,6 +196,8 @@ impl Command {
         "secret.forget",
         "link.connect",
         "link.disconnect",
+        "vpn.get",
+        "vpn.set",
     ];
 
     /// Whether the command changes anything: a profile, a secret, a link or a rollout. A
@@ -205,7 +216,8 @@ impl Command {
             | Command::ReleaseGet { .. }
             | Command::RolloutGet { .. }
             | Command::ProfilesList
-            | Command::ProfileExport { .. } => false,
+            | Command::ProfileExport { .. }
+            | Command::VpnGet => false,
             Command::RolloutPause { .. }
             | Command::RolloutResume { .. }
             | Command::HaltRequest { .. }
@@ -216,7 +228,8 @@ impl Command {
             | Command::SecretSet { .. }
             | Command::SecretForget { .. }
             | Command::LinkConnect { .. }
-            | Command::LinkDisconnect => true,
+            | Command::LinkDisconnect
+            | Command::VpnSet { .. } => true,
         }
     }
 }
@@ -313,6 +326,10 @@ pub enum Reply {
     LinkConnect(StatusReply),
     #[serde(rename = "link.disconnect")]
     LinkDisconnect(StatusReply),
+    #[serde(rename = "vpn.get")]
+    VpnGet(Box<VpnReply>),
+    #[serde(rename = "vpn.set")]
+    VpnSet(Box<VpnReply>),
 }
 
 /// What an endpoint speaks.
@@ -456,6 +473,9 @@ pub enum EventKind {
     /// A release of a watched fleet changed state.
     #[serde(rename = "release")]
     Release(ReleaseEvent),
+    /// The link's VPN changed: turned on or off, granted, refused, or an offer decided.
+    #[serde(rename = "vpn")]
+    Vpn(Box<VpnReply>),
 }
 
 impl EventKind {
@@ -470,6 +490,7 @@ impl EventKind {
         "node.report",
         "rollout",
         "release",
+        "vpn",
     ];
 }
 

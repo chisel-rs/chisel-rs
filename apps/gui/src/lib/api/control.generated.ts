@@ -51,7 +51,7 @@ export type Event = {
 /**
  * The API version the event is written in.
  */
-v: number, } & ({ "event": "status" } & StatusReply | { "event": "mappings" } & MappingsReply | { "event": "sessions" } & SessionsReply | { "event": "traffic" } & Traffic | { "event": "fingerprint.mismatch" } & FingerprintEvent | { "event": "fingerprint.unpinned" } & FingerprintEvent | { "event": "node.report" } & NodeEvent | { "event": "rollout" } & RolloutEvent | { "event": "release" } & ReleaseEvent);
+v: number, } & ({ "event": "status" } & StatusReply | { "event": "mappings" } & MappingsReply | { "event": "sessions" } & SessionsReply | { "event": "traffic" } & Traffic | { "event": "fingerprint.mismatch" } & FingerprintEvent | { "event": "fingerprint.unpinned" } & FingerprintEvent | { "event": "node.report" } & NodeEvent | { "event": "rollout" } & RolloutEvent | { "event": "release" } & ReleaseEvent | { "event": "vpn" } & VpnReply);
 
 /**
  * A node that needs a look.
@@ -301,6 +301,32 @@ export type NodeState = "pending" | "fetched" | "applied" | "confirmed" | "refus
 export type NodesReply = { nodes: Array<Node>, };
 
 /**
+ * What the server decided on an offer.
+ */
+export type OfferDecision = "pending" | "accepted" | "refused";
+
+/**
+ * One network this node offers, and the server's decision on it.
+ */
+export type OfferState = { 
+/**
+ * The offer as the profile writes it.
+ */
+offer: string, 
+/**
+ * The network the server and every other node see.
+ */
+network: string, 
+/**
+ * For a translated offer, the real range on this node's side (decision 0013 §17).
+ */
+real?: string, state: OfferDecision, 
+/**
+ * For a refusal: the server's code (`not-authorised`, `overlap`, `invalid`) and reason.
+ */
+code?: string, reason?: string, };
+
+/**
  * A saved link: what `client::Config` needs, with its secrets referred to, not held.
  */
 export type Profile = { 
@@ -335,7 +361,11 @@ keepalive: string | null, extended: boolean, require_pq: boolean,
 /**
  * Whether an identity key is saved (the [`SecretKind::Identity`] secret).
  */
-identity: boolean, auto_connect: boolean, engine_host: EngineHost, };
+identity: boolean, auto_connect: boolean, engine_host: EngineHost, 
+/**
+ * The VPN's settings; `None` for none, which is off. Schema 3, and optional in the API.
+ */
+vpn?: ProfileVpn, };
 
 /**
  * A profile that was deleted, with its secrets.
@@ -351,6 +381,38 @@ export type ProfileEntry = { profile: Profile, secrets: Array<SecretState>, };
  * A remote as a structured mapping: the fields of Go's `settings.Remote`.
  */
 export type ProfileMapping = { local_host: string, local_port: string, local_proto: string, remote_host: string, remote_port: string, remote_proto: string, socks: boolean, udpsocks: boolean, reverse: boolean, stdio: boolean, };
+
+/**
+ * A profile's VPN (decision 0007, 0013, 0019): off until the user turns it on.
+ */
+export type ProfileVpn = { 
+/**
+ * Whether the link asks for the VPN.
+ */
+on: boolean, mode: ProfileVpnMode, 
+/**
+ * The networks to route; empty for every one the server grants.
+ */
+include: Array<string>, 
+/**
+ * Networks never routed, whatever is granted.
+ */
+exclude: Array<string>, 
+/**
+ * Networks this node offers (`NET[:PORTS][/PROTO]`, or `REAL=NET` for a translated
+ * offer): its own, so never routed through the VPN either.
+ */
+offers: Array<string>, 
+/**
+ * A SOCKS5 proxy into the VPN, on a loopback `host:port`; `None` for none.
+ */
+socks: string | null, };
+
+/**
+ * How the VPN carries traffic (decision 0019): as streams, or as packets when the engine has
+ * a packet device and the server grants L3. Packets fall back to streams, and say so.
+ */
+export type ProfileVpnMode = "streams" | "packets";
 
 /**
  * The saved profiles.
@@ -398,7 +460,7 @@ export type ReleasesReply = { releases: Array<Release>, };
 /**
  * An answer, by the `cmd` it answers.
  */
-export type Reply = { "cmd": "hello" } & HelloReply | { "cmd": "status.get" } & StatusReply | { "cmd": "mappings.list" } & MappingsReply | { "cmd": "sessions.list" } & SessionsReply | { "cmd": "watch" } | { "cmd": "fleets.list" } & FleetsReply | { "cmd": "nodes.list" } & NodesReply | { "cmd": "node.get" } & NodeReply | { "cmd": "releases.list" } & ReleasesReply | { "cmd": "release.get" } & ReleaseReply | { "cmd": "rollout.get" } & RolloutReply | { "cmd": "rollout.pause" } & RolloutReply | { "cmd": "rollout.resume" } & RolloutReply | { "cmd": "halt.request" } & HaltReply | { "cmd": "profiles.list" } & ProfilesReply | { "cmd": "profile.save" } & ProfileEntry | { "cmd": "profile.delete" } & ProfileDeleted | { "cmd": "profile.import" } & ImportReply | { "cmd": "profile.export" } & ExportReply | { "cmd": "profile.pin" } & ProfileEntry | { "cmd": "secret.set" } & SecretState | { "cmd": "secret.forget" } & SecretState | { "cmd": "link.connect" } & StatusReply | { "cmd": "link.disconnect" } & StatusReply;
+export type Reply = { "cmd": "hello" } & HelloReply | { "cmd": "status.get" } & StatusReply | { "cmd": "mappings.list" } & MappingsReply | { "cmd": "sessions.list" } & SessionsReply | { "cmd": "watch" } | { "cmd": "fleets.list" } & FleetsReply | { "cmd": "nodes.list" } & NodesReply | { "cmd": "node.get" } & NodeReply | { "cmd": "releases.list" } & ReleasesReply | { "cmd": "release.get" } & ReleaseReply | { "cmd": "rollout.get" } & RolloutReply | { "cmd": "rollout.pause" } & RolloutReply | { "cmd": "rollout.resume" } & RolloutReply | { "cmd": "halt.request" } & HaltReply | { "cmd": "profiles.list" } & ProfilesReply | { "cmd": "profile.save" } & ProfileEntry | { "cmd": "profile.delete" } & ProfileDeleted | { "cmd": "profile.import" } & ImportReply | { "cmd": "profile.export" } & ExportReply | { "cmd": "profile.pin" } & ProfileEntry | { "cmd": "secret.set" } & SecretState | { "cmd": "secret.forget" } & SecretState | { "cmd": "link.connect" } & StatusReply | { "cmd": "link.disconnect" } & StatusReply | { "cmd": "vpn.get" } & VpnReply | { "cmd": "vpn.set" } & VpnReply;
 
 /**
  * A request: `{"v", "id", "cmd", …arguments}`.
@@ -416,7 +478,7 @@ id: number, } & ({ "cmd": "hello" } | { "cmd": "status.get" } | { "cmd": "mappin
  * The user checked this key another way (out of band): it may differ from the one
  * the server last presented.
  */
-verified?: boolean, } | { "cmd": "secret.set", profile: string, secret: SecretRef, value: string, keep: Keep, } | { "cmd": "secret.forget", profile: string, secret: SecretRef, } | { "cmd": "link.connect", profile: string, } | { "cmd": "link.disconnect" });
+verified?: boolean, } | { "cmd": "secret.set", profile: string, secret: SecretRef, value: string, keep: Keep, } | { "cmd": "secret.forget", profile: string, secret: SecretRef, } | { "cmd": "link.connect", profile: string, } | { "cmd": "link.disconnect" } | { "cmd": "vpn.get" } | { "cmd": "vpn.set", profile: string, vpn: ProfileVpn, });
 
 /**
  * A response: the request's `id`, and `{"ok": …}` or `{"error": …}`.
@@ -559,6 +621,30 @@ sent: number, received: number, };
 export type SessionsReply = { sessions: Array<Session>, };
 
 /**
+ * Why a network is not routed.
+ */
+export type SkipReason = { "kind": "excluded" } | { "kind": "own-network", offer: string, };
+
+/**
+ * A network the link does not route, and why: a route the user asked for, or one the server
+ * may grant, overlaps it.
+ */
+export type SkippedRoute = { 
+/**
+ * The network left out.
+ */
+network: string, 
+/**
+ * The route it overlaps: one of the include list, or `0.0.0.0/0` or `::/0` for everything.
+ */
+overlaps: string, reason: SkipReason, };
+
+/**
+ * Resolvers for the names at or under a suffix (decision 0013 §15.3).
+ */
+export type SplitDns = { domain: string, resolvers: Array<string>, };
+
+/**
  * The engine's status, per role: `null` for a role it does not run (decision 0017: a node may
  * dial, accept, or both).
  */
@@ -573,6 +659,61 @@ export type Tls = { skip_verify: boolean, ca: string, cert: string, key: string,
  * The counters' change over the last `interval_ms` (decision 0010 §4: sampled, sent as deltas).
  */
 export type Traffic = { interval_ms: number, mappings: Array<MappingTraffic>, sessions: Array<SessionTraffic>, };
+
+/**
+ * The VPN of the link, as `vpn.get` answers and the `vpn` event sends: what was asked, what
+ * the server granted, what was left out, and the offers.
+ */
+export type VpnReply = { 
+/**
+ * The profile whose link this is; `None` with no link.
+ */
+profile: string | null, state: VpnState, 
+/**
+ * Why it is refused, failed or unavailable, as the server or the client said.
+ */
+reason: string | null, 
+/**
+ * The mode the profile asks for.
+ */
+asked: ProfileVpnMode, 
+/**
+ * The mode in effect, once on.
+ */
+mode: ProfileVpnMode | null, 
+/**
+ * Why packets were asked for and streams are carried: never a silent fallback.
+ */
+fallback: string | null, address4: string | null, address6: string | null, mtu: number | null, 
+/**
+ * The routes the server granted.
+ */
+routes: Array<string>, 
+/**
+ * The networks the link left out of what it asked for, and why.
+ */
+skipped: Array<SkippedRoute>, 
+/**
+ * The resolvers granted for every name.
+ */
+dns: Array<string>, 
+/**
+ * The resolvers granted for names under a suffix.
+ */
+split: Array<SplitDns>, 
+/**
+ * The SOCKS proxy into the VPN, on loopback.
+ */
+socks: string | null, 
+/**
+ * The networks this node offers, and what the server decided on each.
+ */
+offers: Array<OfferState>, };
+
+/**
+ * Where the VPN is.
+ */
+export type VpnState = "off" | "connecting" | "on" | "nothing-to-route" | "unavailable" | "refused" | "failed";
 
 /**
  * One wave.
