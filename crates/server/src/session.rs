@@ -32,7 +32,7 @@ use crate::acme::Manager;
 use crate::env;
 use crate::handshake::{channel_allowed, check_config, version_mismatch};
 use crate::http::{Backend, Head, RequestLog, Route, not_found, reject, serve_plain};
-use crate::identities::{CertLookup, CertPrincipal, Identities, Principal, VpnGrant};
+use crate::identities::{CertLookup, CertPrincipal, GrantRef, Identities, Principal, VpnGrant};
 use crate::log::{debug, info};
 use crate::offer_flows::{Flow as HubFlow, FlowError, Origin as HubOrigin};
 use crate::reverse::bind_reverse;
@@ -1555,9 +1555,13 @@ impl ChiselHandler {
             offers.hub.attach_owner(&name, frames)
         } else {
             let (ids, who) = (ids.clone(), name.clone());
-            offers
-                .hub
-                .attach_consumer(&name, Arc::new(move || ids.vpn_grant(&who)), frames)
+            offers.hub.attach_consumer(
+                &name,
+                Arc::new(move |check: &mut dyn FnMut(GrantRef<'_>)| {
+                    ids.with_vpn_grant(&who, check);
+                }),
+                frames,
+            )
         };
         reply.accept().await;
         let (log, id) = (self.options.log.clone(), self.id);
