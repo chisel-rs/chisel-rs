@@ -71,9 +71,12 @@ async fn a_client_connects_and_reports_the_latency_go_logs() {
         Status::Idle,
         "the first is the status at subscription"
     );
-    assert!(seen.contains(&Status::Connecting), "{seen:?}");
+    assert!(
+        seen.contains(&Status::Connecting),
+        "the client never reported Connecting"
+    );
     let Status::Connected { latency, .. } = client.status() else {
-        panic!("{:?}", client.status());
+        panic!("the client is not connected after Connected was seen");
     };
     assert!(latency > Duration::ZERO && latency < LONG, "{latency:?}");
 }
