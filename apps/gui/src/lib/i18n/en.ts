@@ -5,6 +5,9 @@ export type Message = string | { one?: string; other: string; zero?: string; two
 export const en = {
   "app.name": "chisel",
   "app.skip": "Skip to content",
+  "app.launchAgainTitle": "Open the launch URL again",
+  "app.launchAgainBody":
+    "This page has no key for this node, so it shows nothing. Open the URL that chisel ui printed, or run chisel ui again for a new one.",
 
   "status.up": "Up",
   "status.degraded": "Degraded",

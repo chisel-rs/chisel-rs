@@ -3,5 +3,5 @@
 # category and script names (Nd, Vai, ...) are not words. The authfile fixtures
 # use category names in \p{...} patterns too, so nd (Nd) is ignored everywhere.
 # Lock files and node_modules hold package names, not prose (apps/gui pins "sade").
-skip = go.sum,go.mod,.git,dist,TASKS.md,Cargo.lock,package-lock.json,node_modules,./vendor,./crates/core/src/go_regex/unicode_tables.rs
+skip = go.sum,go.mod,.git,dist,dist-node,TASKS.md,Cargo.lock,package-lock.json,node_modules,./vendor,./crates/core/src/go_regex/unicode_tables.rs
 ignore-words-list = unparseable,fo,ser,nd
