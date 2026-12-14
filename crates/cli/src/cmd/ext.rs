@@ -85,7 +85,11 @@ impl ExtArgs {
     /// short lowercase identifier (0005 §4), a settings path that is empty or holds a control
     /// character. Each names its flag and shows the value escaped.
     pub fn usage_errors(&self) -> Result<(), String> {
-        if let Some(name) = self.extension.iter().find(|n| !is_identifier(n)) {
+        if let Some(name) = self
+            .extension
+            .iter()
+            .find(|n| !chisel_core::extensions::is_identifier(n))
+        {
             return Err(format!(
                 "flag --extension: invalid name {name:?}: a short lowercase identifier (a-z, \
                  0-9 and -, starting with a letter, at most 32)"
@@ -158,15 +162,6 @@ macro_rules! ext_config {
     )*};
 }
 ext_config!(chisel_rs::server::Config, chisel_rs::client::Config);
-
-/// A short lowercase identifier (0005 §4): `a-z`, digits and `-`, starting with a letter, at
-/// most 32 bytes. The library checks the registered names the same way.
-fn is_identifier(s: &str) -> bool {
-    s.len() <= 32
-        && s.starts_with(|c: char| c.is_ascii_lowercase())
-        && s.chars()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
-}
 
 /// `--extension-settings FILE`: a JSON object keyed by extension name, at most
 /// [`MAX_SETTINGS_BYTES`]. It may hold an extension's secrets, so it is warned about as the

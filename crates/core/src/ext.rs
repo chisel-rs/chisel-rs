@@ -22,6 +22,7 @@ mod host;
 mod lifecycle;
 pub mod policy;
 mod sections;
+use crate::extensions::is_identifier;
 use audit::Auditor;
 pub use audit::{AuditEvent, AuditOutcome, AuditSink};
 #[doc(hidden)]
@@ -1057,14 +1058,6 @@ const RESERVED_WIRE_NAMES: [&str; 12] = [
     "vpn-tcp",
     "vpn-udp",
 ];
-
-/// A short lowercase identifier (0005 §4): `a-z`, digits and `-`, starting with a letter.
-fn is_identifier(s: &str) -> bool {
-    s.len() <= 32
-        && s.starts_with(|c: char| c.is_ascii_lowercase())
-        && s.chars()
-            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
-}
 
 fn config_error(extension: &str, message: impl fmt::Display) -> Error {
     Error::Config(format!("extension \"{extension}\": {message}"))
