@@ -201,15 +201,22 @@ pub fn cert_pem(der: &[u8]) -> String {
 }
 
 /// A port that is free on TCP and UDP, that no other call of this test process has been
-/// given, and that lies below the OS's ephemeral range. Windows hands a just-closed ephemeral
-/// port out again at once, so two parallel tests asking for one got the same number; a test
-/// that frees its port and rebinds it later (a reconnect) lost it to another test's `bind(0)`
-/// (crs-k0bj, crs-3m9r); and Windows reserves port ranges per protocol, so a port free on TCP
-/// may be forbidden on UDP (crs-xr0u). Nothing draws from below that range but this function.
+/// given, that no other test process holds, and that lies below the OS's ephemeral range.
+/// Windows hands a just-closed ephemeral port out again at once, so two parallel tests asking
+/// for one got the same number; a test that frees its port and rebinds it later (a reconnect)
+/// lost it to another test's `bind(0)` (crs-k0bj, crs-3m9r); Windows reserves port ranges per
+/// protocol, so a port free on TCP may be forbidden on UDP (crs-xr0u); and nextest runs each
+/// test in a process of its own, so a port is reserved across processes too, by a lock on
+/// `<temp>/chisel-test-ports/<port>.lock` held until this process exits (crs-pl8a). Nothing
+/// draws from below that range but this function.
 pub fn free_port() -> u16 {
     const LOWEST: u16 = 10_000;
-    static GIVEN: std::sync::Mutex<Vec<u16>> = std::sync::Mutex::new(Vec::new());
+    // Each port given, with its lock file (kept open, so the lock is held) when there is one.
+    static GIVEN: std::sync::Mutex<Vec<(u16, Option<std::fs::File>)>> =
+        std::sync::Mutex::new(Vec::new());
     let span = ephemeral_start() - LOWEST;
+    let locks = std::env::temp_dir().join("chisel-test-ports");
+    let _ = std::fs::create_dir_all(&locks);
     loop {
         // The OS's own random port, folded into the range, spreads the tests of other
         // processes apart too.
@@ -220,13 +227,49 @@ pub fn free_port() -> u16 {
             .port();
         let port = LOWEST + seed % span;
         let mut given = GIVEN.lock().unwrap();
-        if !given.contains(&port)
-            && std::net::TcpListener::bind(("127.0.0.1", port)).is_ok()
+        if given.iter().any(|(p, _)| *p == port) {
+            continue;
+        }
+        let lock = match lock_port(&locks, port) {
+            PortLock::Held => continue,
+            PortLock::Ours(file) => Some(file),
+            PortLock::Unavailable => None,
+        };
+        if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok()
             && std::net::UdpSocket::bind(("127.0.0.1", port)).is_ok()
         {
-            given.push(port);
+            given.push((port, lock));
             return port;
         }
+    }
+}
+
+/// Whether this process now holds a port's cross-process lock.
+enum PortLock {
+    /// Locked by this process: keep the file open to keep the lock.
+    Ours(std::fs::File),
+    /// Another process holds it: the port is that process's.
+    Held,
+    /// No lock file can be made here (no writable temp dir): only the in-process memory
+    /// guards the port.
+    Unavailable,
+}
+
+/// Takes `port`'s lock in `dir` without waiting. The OS drops it when the process exits,
+/// however it exits, so a crashed test leaves no port taken.
+fn lock_port(dir: &std::path::Path, port: u16) -> PortLock {
+    let Ok(file) = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join(format!("{port}.lock")))
+    else {
+        return PortLock::Unavailable;
+    };
+    match file.try_lock() {
+        Ok(()) => PortLock::Ours(file),
+        Err(std::fs::TryLockError::WouldBlock) => PortLock::Held,
+        Err(std::fs::TryLockError::Error(_)) => PortLock::Unavailable,
     }
 }
 
