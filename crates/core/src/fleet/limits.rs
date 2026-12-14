@@ -6,6 +6,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::admin::{DEFAULT_SCOPES, SCOPES};
+use crate::fleet::enrol::JoinRole;
 use crate::fleet::pull::{Pull, RawPull};
 use crate::fleet::release::{MAX_PART_BYTES, MIN_PART_BYTES};
 use crate::prefix::Prefix;
@@ -30,6 +31,12 @@ pub struct Limits {
     pub max_bundle_bytes: usize,
     /// The node-side pull (0015 §11); `None`: the node never fetches.
     pub pull: Option<Pull>,
+    /// The most a join grants (0015 §14.1): `reader` unless the file says `operator`.
+    pub join_role: JoinRole,
+    /// The longest grant a join makes, in days; `max_grant_days` lowers it.
+    pub join_max_days: u32,
+    /// The scopes a join may grant, before the §7 scopes bound them; `None`: the §7 defaults.
+    pub join_scopes: Option<Vec<String>>,
 }
 
 /// Which forms of push a node takes: under `accept: ["release"]` one stolen key cannot change
@@ -68,6 +75,9 @@ impl Accept {
         Ok(accept)
     }
 }
+
+/// What a node without `join_max_days` takes (0015 §14.1).
+const DEFAULT_JOIN_MAX_DAYS: u32 = 7;
 
 /// What a node without `max_release_days` takes (0021, question 6).
 const DEFAULT_MAX_RELEASE_DAYS: u32 = 7;
@@ -110,6 +120,9 @@ impl Default for Limits {
             max_release_days: DEFAULT_MAX_RELEASE_DAYS,
             max_bundle_bytes: crate::fleet::bundle::MAX_BYTES,
             pull: None,
+            join_role: JoinRole::Reader,
+            join_max_days: DEFAULT_JOIN_MAX_DAYS,
+            join_scopes: None,
         }
     }
 }
@@ -143,6 +156,9 @@ struct RawLimits {
     max_bundle_bytes: Option<usize>,
     /// Read as a value first: serde would take a struct from an array of its fields too.
     pull: Option<Value>,
+    join_role: Option<String>,
+    join_max_days: Option<u32>,
+    join_scopes: Option<Vec<String>>,
 }
 
 #[derive(Default, Deserialize)]
@@ -163,8 +179,16 @@ impl Limits {
         let raw: RawLimits = serde_json::from_str(text).map_err(|e| e.to_string())?;
         let defaults = Limits::default();
         let scopes = raw.scopes.unwrap_or(defaults.scopes);
-        if let Some(scope) = scopes.iter().find(|s| !SCOPES.contains(&s.as_str())) {
+        let unknown = scopes.iter().chain(raw.join_scopes.iter().flatten());
+        if let Some(scope) = unknown.into_iter().find(|s| !SCOPES.contains(&s.as_str())) {
             return Err(format!("unknown scope {scope:?}"));
+        }
+        let join_role = match raw.join_role.as_deref() {
+            None => JoinRole::Reader,
+            Some(role) => JoinRole::parse(role).map_err(|e| format!("join_role: {e}"))?,
+        };
+        if raw.join_max_days == Some(0) {
+            return Err("join_max_days must be at least 1".into());
         }
         let approvals = raw.approvals.unwrap_or(1);
         if approvals == 0 {
@@ -204,7 +228,23 @@ impl Limits {
             max_release_days: raw.max_release_days.unwrap_or(DEFAULT_MAX_RELEASE_DAYS),
             max_bundle_bytes,
             pull: raw.pull.map(RawPull::from_value).transpose()?,
+            join_role,
+            join_max_days: raw.join_max_days.unwrap_or(DEFAULT_JOIN_MAX_DAYS),
+            join_scopes: raw.join_scopes,
         })
+    }
+
+    /// The scopes a join grants here: `join_scopes` (or the §7 defaults) within `scopes`.
+    pub fn join_scopes(&self) -> Vec<String> {
+        let defaults: Vec<String> = DEFAULT_SCOPES.iter().map(|s| (*s).to_owned()).collect();
+        self.scopes_for(self.join_scopes.as_ref().unwrap_or(&defaults))
+    }
+
+    /// The longest grant a join makes here, in days: `join_max_days`, lowered by
+    /// `max_grant_days`.
+    pub fn join_days(&self) -> u32 {
+        self.join_max_days
+            .min(self.max_grant_days.unwrap_or(u32::MAX))
     }
 
     /// The scopes an admin whose grant names `grant` may touch on this node: each scope both
@@ -354,13 +394,12 @@ mod tests {
     }
 
     /// The file is strict, as the identities file is: a mistake fails the load, never a
-    /// silent default. Keys designed for later slices (`join_*`) are refused too until a node
-    /// acts on them.
+    /// silent default. The keys of later slices (`pull`, `join_*`) are read now; their own
+    /// tests say what a bad one does.
     #[test]
     fn a_bad_file_fails_the_load() {
         let cases = [
             (json!({"scope": []}), "unknown field `scope`"),
-            (json!({"join_role": "reader"}), "unknown field `join_role`"),
             (json!({"scopes": ["keys"]}), "unknown scope \"keys\""),
             (json!({"approvals": 0}), "approvals must be at least 1"),
             (json!({"apply": "always"}), "apply is \"always\""),
@@ -595,6 +634,43 @@ mod tests {
             ),
         ];
         for (file, expected) in cases {
+            let err = Limits::parse(&file.to_string()).unwrap_err();
+            assert!(err.contains(expected), "{file}: {err}");
+        }
+    }
+
+    /// 0015 §14.1: the join keys read with their defaults (`reader`, 7 days, the §7 scopes),
+    /// `operator` is the most `join_role` takes, and `owner`, a zero `join_max_days` or an
+    /// unknown scope fail the load.
+    #[test]
+    fn the_join_keys_read_and_never_take_owner() {
+        use crate::fleet::enrol::JoinRole;
+        let limits = Limits::default();
+        assert_eq!(limits.join_role, JoinRole::Reader);
+        assert_eq!(limits.join_max_days, 7);
+        assert_eq!(
+            limits.join_scopes(),
+            strings(&["identities.mappings", "identities.vpn", "policy"])
+        );
+        let limits = Limits::parse(
+            &json!({"join_role": "operator", "join_max_days": 2,
+                    "join_scopes": ["policy", "listen"]})
+            .to_string(),
+        )
+        .unwrap();
+        assert_eq!(limits.join_role, JoinRole::Operator);
+        assert_eq!(limits.join_max_days, 2);
+        // `listen` is not in the node's §7 scopes, so a join never gets it.
+        assert_eq!(limits.join_scopes(), strings(&["policy"]));
+        for (file, expected) in [
+            (json!({"join_role": "owner"}), "never"),
+            (json!({"join_role": "admin"}), "join_role"),
+            (
+                json!({"join_max_days": 0}),
+                "join_max_days must be at least 1",
+            ),
+            (json!({"join_scopes": ["everything"]}), "unknown scope"),
+        ] {
             let err = Limits::parse(&file.to_string()).unwrap_err();
             assert!(err.contains(expected), "{file}: {err}");
         }

@@ -14,14 +14,14 @@ const MAX_LIMIT: u32 = 1000;
 /// The bytes of entries one answer holds, under the frame's cap.
 const MAX_BYTES: usize = 768 * 1024;
 
-pub(super) struct Log {
+pub(crate) struct Log {
     path: String,
     /// The file and the last `seq` written.
     file: Mutex<(File, u64)>,
 }
 
 impl Log {
-    pub(super) fn open(path: &str) -> Result<Log, String> {
+    pub(crate) fn open(path: &str) -> Result<Log, String> {
         let failed = |e: std::io::Error| format!("Failed to open the admin audit file {path}: {e}");
         let file = chisel_core::fsperm::private_options()
             .create(true)
@@ -60,7 +60,7 @@ impl Log {
     }
 
     /// Append `entry`, giving it the next `seq` and the time.
-    fn append(&self, mut entry: Value) -> std::io::Result<()> {
+    pub(crate) fn append(&self, mut entry: Value) -> std::io::Result<()> {
         let mut file = self.file.lock().unwrap_or_else(|e| e.into_inner());
         file.1 += 1;
         entry["seq"] = file.1.into();

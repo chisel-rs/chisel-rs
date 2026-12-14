@@ -144,8 +144,8 @@ mod ext_is_off_by_default {}
 #[cfg(feature = "server")]
 pub mod server {
     pub use chisel_server::{
-        Config, DeviceEnd, Error, PacketDevice, Server, SessionChanges, SessionStats, Status,
-        StatusChanges, TlsConfig, User, packet_device,
+        Config, DeviceEnd, Dial, Error, NodeJoin, PacketDevice, Server, SessionChanges,
+        SessionStats, Status, StatusChanges, TlsConfig, User, packet_device,
     };
 }
 

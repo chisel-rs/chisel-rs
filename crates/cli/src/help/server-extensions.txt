@@ -109,6 +109,31 @@
                  server or direct path reaches the node. PORT alone binds loopback;
                  name an IP (IPv6 in brackets) to expose it. The same keys, grants,
                  limits and audit as --admin, which it implies.
+  --fleet-join FLEET
+                 Consent to join FLEET by enrolment token; implies --admin
+                 ($CHISEL_FLEET_JOIN).
+  --fleet-trust FILE
+                 The fleet admin's public key: the only signer of a token. Requires
+                 --fleet-join ($CHISEL_FLEET_TRUST).
+  --fleet-join-token FILE
+                 Enrol at start with the token in FILE (- reads standard input),
+                 never on the command line. Requires --fleet-join.
+  --fleet-tokens FILE
+                 The token store of a node that takes enrolments (chisel admin token).
+                 Requires --extension-domain.
+  --fleet-accept-auto-join
+                 Take enrolments; off by default, audited either way. Requires
+                 --fleet-tokens.
+  --fleet-max-nodes N
+                 The most nodes that may join. Requires --fleet-tokens.
+  --fleet-join-from CIDR
+                 A source range enrolments may come from (repeatable). Requires
+                 --fleet-tokens.
+  --fleet-join-credentials token|cert
+                 The credential types taken (default token). Requires --fleet-tokens.
+  --fleet-join-confirm
+                 Hold each joined node until chisel admin token accept. Requires
+                 --fleet-tokens.
 
   --require-pq   Offer only hybrid post-quantum key exchange: in SSH
                  mlkem768x25519-sha256, in TLS (--tls-key, --tls-cert, --tls-domain)

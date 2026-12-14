@@ -3,6 +3,27 @@
 
 use std::fmt;
 
+/// Go's `subtle.ConstantTimeCompare`: whether `a` and `b` are equal, with no early exit on the
+/// first differing byte.
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+/// The index of the first of `hashes` equal to `hash`, every one compared in constant time and
+/// none skipped, so the time taken says nothing of where, or whether, a stored secret matched.
+pub fn find_constant_time<'a>(
+    hashes: impl IntoIterator<Item = &'a str>,
+    hash: &str,
+) -> Option<usize> {
+    let mut found = None;
+    for (i, stored) in hashes.into_iter().enumerate() {
+        if constant_time_eq(stored.as_bytes(), hash.as_bytes()) && found.is_none() {
+            found = Some(i);
+        }
+    }
+    found
+}
+
 /// A secret string: `""` when unset, `"[redacted]"` when set, so a log still says whether it was.
 pub struct Secret<'a>(pub &'a str);
 

@@ -18,6 +18,7 @@ pub mod release;
 pub mod render;
 #[cfg(unix)]
 pub mod serve;
+pub mod token;
 
 use std::collections::BTreeMap;
 use std::io::{BufRead, Write};
@@ -137,6 +138,58 @@ pub enum AdminOp {
     },
     /// Serves these operations on the `--control` socket.
     Serve,
+    /// Enrolment tokens for auto-join (decision 0015 §14.3), kept on the accepting node.
+    Token {
+        #[command(subcommand)]
+        op: TokenOp,
+    },
+}
+
+/// `chisel admin token`: the accepting node's token store.
+#[derive(Subcommand, Debug)]
+pub enum TokenOp {
+    /// Makes a token for one node, signed by --key for the fleet of --fleet, and writes it to
+    /// a private file: it is never printed.
+    Create {
+        /// The node name the token is bound to.
+        #[arg(long = "node-name")]
+        node: String,
+        /// The role asked: reader (default) or operator; never owner.
+        #[arg(long)]
+        role: Option<String>,
+        /// How long it lives (default 15m, at most 24h).
+        #[arg(long)]
+        ttl: Option<String>,
+        /// The accepting node's token store (its --fleet-tokens).
+        #[arg(long)]
+        tokens: String,
+        /// The accepting node's server URL.
+        #[arg(long)]
+        url: String,
+        /// The accepting node's host key fingerprint, which the joining node pins.
+        #[arg(long)]
+        fingerprint: String,
+        /// The file the token is written to, readable only by you.
+        #[arg(long)]
+        out: String,
+    },
+    /// Revokes a node's pending tokens, or one token by its id, in the --fleet file's fleet.
+    Revoke {
+        target: String,
+        #[arg(long)]
+        tokens: String,
+    },
+    /// Lists the tokens and joined nodes, without secrets or hashes.
+    List {
+        #[arg(long)]
+        tokens: String,
+    },
+    /// Accepts a node of the --fleet file's fleet held by --fleet-join-confirm.
+    Accept {
+        node: String,
+        #[arg(long)]
+        tokens: String,
+    },
 }
 
 #[derive(Subcommand, Debug)]
@@ -203,6 +256,9 @@ pub fn run(args: AdminArgs) -> u8 {
 fn run_or_fail(args: AdminArgs) -> Result<u8, String> {
     if matches!(args.op, AdminOp::Serve) {
         return serve_on(&args);
+    }
+    if matches!(args.op, AdminOp::Token { .. }) {
+        return token::run(&args, &mut std::io::stdout());
     }
     let request = request(&args.op)?;
     if let Some(socket) = &args.control {
@@ -298,6 +354,7 @@ fn request(op: &AdminOp) -> Result<Request, String> {
             ReleaseOp::List => Request::ReleaseList {},
         },
         AdminOp::Serve => return Err("serve is not an operation to send".into()),
+        AdminOp::Token { .. } => return Err("token is not an operation to send".into()),
     })
 }
 

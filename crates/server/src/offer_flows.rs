@@ -15,6 +15,7 @@ use chisel_core::mappings::Proto;
 use chisel_core::offers::Route;
 use chisel_core::policy::{self, Consumer, Lists, Rule};
 use chisel_core::prefix::Prefix;
+use chisel_core::redact::constant_time_eq;
 use chisel_core::vpn::VpnPolicy;
 use chisel_tunnel::socks;
 use russh::ChannelOpenFailure;
@@ -393,8 +394,8 @@ impl Offers {
         let mut found = None;
         let consumers = self.consumers();
         for (name, entry) in consumers.iter().flat_map(|c| c.iter()) {
-            let named = crate::users::constant_time_eq(name.as_bytes(), user);
-            let right = crate::users::constant_time_eq(entry.password.as_bytes(), pass);
+            let named = constant_time_eq(name.as_bytes(), user);
+            let right = constant_time_eq(entry.password.as_bytes(), pass);
             if named & right {
                 found = Some(name.clone());
             }

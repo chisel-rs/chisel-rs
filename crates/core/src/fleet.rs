@@ -4,6 +4,7 @@ pub mod bundle;
 pub mod canonical;
 pub mod compile;
 pub mod drift;
+pub mod enrol;
 pub mod index;
 pub mod limits;
 pub mod model;

@@ -12,6 +12,7 @@ mod discovery_hub;
 mod env;
 #[cfg(feature = "ext")]
 mod ext;
+mod fleet_join;
 mod handle;
 mod handshake;
 mod http;
@@ -35,6 +36,7 @@ mod users;
 mod vpn;
 
 pub use chisel_tunnel::packet_device::{DeviceEnd, PacketDevice, packet_device};
+pub use fleet_join::{Dial, NodeJoin};
 pub use handle::{Config, Error, Server, TlsConfig, User};
 pub use sessions::{SessionChanges, SessionStats};
 pub use status::{Status, StatusChanges};

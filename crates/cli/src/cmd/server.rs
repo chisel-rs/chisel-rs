@@ -191,6 +191,37 @@ pub struct ServerArgs {
     /// API, for when no server or direct path reaches the node; implies --admin.
     #[arg(long)]
     pub admin_listen: Option<String>,
+    /// Consent to join this fleet by enrolment token (decision 0015 §14); implies --admin
+    /// ($CHISEL_FLEET_JOIN).
+    #[arg(long)]
+    pub fleet_join: Option<String>,
+    /// The trust anchor: the fleet admin's public key file, the only signer of a token;
+    /// requires --fleet-join ($CHISEL_FLEET_TRUST).
+    #[arg(long)]
+    pub fleet_trust: Option<String>,
+    /// Enrol at start with the token in this file (`-`: standard input), never on the command
+    /// line; requires --fleet-join.
+    #[arg(long)]
+    pub fleet_join_token: Option<String>,
+    /// The token store of the node that takes enrolments (`chisel admin token`); requires
+    /// --extension-domain.
+    #[arg(long)]
+    pub fleet_tokens: Option<String>,
+    /// Take enrolments (off by default, audited either way); requires --fleet-tokens.
+    #[arg(long)]
+    pub fleet_accept_auto_join: bool,
+    /// The most nodes that may join; requires --fleet-tokens.
+    #[arg(long)]
+    pub fleet_max_nodes: Option<usize>,
+    /// A source range enrolments may come from (CIDR, repeatable); requires --fleet-tokens.
+    #[arg(long)]
+    pub fleet_join_from: Vec<String>,
+    /// The credential types taken: `token` (default) or `cert`; requires --fleet-tokens.
+    #[arg(long)]
+    pub fleet_join_credentials: Vec<String>,
+    /// Hold each joined node until `chisel admin token accept`; requires --fleet-tokens.
+    #[arg(long)]
+    pub fleet_join_confirm: bool,
     /// Serve a QUIC data path on the UDP port with the TCP port's number; requires --extended
     /// and --extension-domain.
     #[arg(long)]
@@ -256,6 +287,18 @@ impl ServerArgs {
             (self.admin_store.is_some(), "--admin-store"),
             (self.admin_freeze_file.is_some(), "--admin-freeze-file"),
             (self.admin_listen.is_some(), "--admin-listen"),
+            (self.fleet_join.is_some(), "--fleet-join"),
+            (self.fleet_trust.is_some(), "--fleet-trust"),
+            (self.fleet_join_token.is_some(), "--fleet-join-token"),
+            (self.fleet_tokens.is_some(), "--fleet-tokens"),
+            (self.fleet_accept_auto_join, "--fleet-accept-auto-join"),
+            (self.fleet_max_nodes.is_some(), "--fleet-max-nodes"),
+            (!self.fleet_join_from.is_empty(), "--fleet-join-from"),
+            (
+                !self.fleet_join_credentials.is_empty(),
+                "--fleet-join-credentials",
+            ),
+            (self.fleet_join_confirm, "--fleet-join-confirm"),
             (self.require_pq, "--require-pq"),
         ]);
         used.extend(self.quic_flags());
@@ -283,6 +326,9 @@ impl ServerArgs {
         used.extend(self.quic_flags());
         if self.invites.is_some() {
             used.push("--invites");
+        }
+        if self.fleet_tokens.is_some() {
+            used.push("--fleet-tokens");
         }
         used
     }
@@ -462,6 +508,16 @@ fn config(
     config.admin_limits = args.admin_limits.clone().unwrap_or_default();
     config.admin_store = args.admin_store.clone().unwrap_or_default();
     config.admin_freeze_file = args.admin_freeze_file.clone().unwrap_or_default();
+    config.fleet_join = or_env(&args.fleet_join, "CHISEL_FLEET_JOIN");
+    config.fleet_trust = or_env(&args.fleet_trust, "CHISEL_FLEET_TRUST");
+    // Consenting to join a fleet is consenting to its admin API (§14.1).
+    config.admin |= !config.fleet_join.is_empty();
+    config.fleet_tokens = args.fleet_tokens.clone().unwrap_or_default();
+    config.fleet_accept_auto_join = args.fleet_accept_auto_join;
+    config.fleet_max_nodes = args.fleet_max_nodes.unwrap_or_default();
+    config.fleet_join_from = args.fleet_join_from.clone();
+    config.fleet_join_credentials = args.fleet_join_credentials.clone();
+    config.fleet_join_confirm = args.fleet_join_confirm;
     config.quic = args.quic;
     config.quic_advertise = args.quic_advertise.clone().unwrap_or_default();
     config.vpn_pool = args.vpn_pool.clone();
@@ -513,6 +569,9 @@ pub fn run(args: ServerArgs) -> Result<(), String> {
         let _tun = tun_device(args.vpn_tun_fd, &mut config)?;
         // Held while the server runs: the helper removes its routes and rules when it goes.
         let mut l3 = l3_helper(args.vpn_helper.as_deref(), &mut config)?;
+        if let Some(path) = args.fleet_join_token.as_deref() {
+            enrol(&config, path).await?;
+        }
         let server = Server::new(config).map_err(|e| e.to_string())?;
         if let Some(l3) = l3.as_mut() {
             let pool = server
@@ -547,6 +606,81 @@ pub fn run(args: ServerArgs) -> Result<(), String> {
             }
         }
     })
+}
+
+/// The token of `--fleet-join-token`: from the file at `path`, or standard input for `-`,
+/// within bounds (decision 0015 §14.3).
+fn read_join_token(path: &str) -> Result<String, String> {
+    use chisel_core::fleet::enrol::MAX_TOKEN_BYTES;
+    use std::io::Read;
+    let fail = |e: &dyn std::fmt::Display| format!("--fleet-join-token {path}: {e}");
+    let mut text = String::new();
+    let limit = MAX_TOKEN_BYTES as u64 + 1;
+    if path == "-" {
+        std::io::stdin()
+            .lock()
+            .take(limit)
+            .read_to_string(&mut text)
+    } else {
+        std::fs::File::open(path).and_then(|f| f.take(limit).read_to_string(&mut text))
+    }
+    .map_err(|e| fail(&e))?;
+    if text.len() > MAX_TOKEN_BYTES {
+        return Err(fail(&format!("longer than {MAX_TOKEN_BYTES} bytes")));
+    }
+    Ok(text.trim().to_owned())
+}
+
+/// `--fleet-join-token`: enrols this node with the token's accepting node before the server
+/// starts, so it starts with the joined grant (decision 0015 §14). A node already joined keeps
+/// its grant whatever the token says now; a refused enrolment is logged (and audited by
+/// [`chisel_rs::server::NodeJoin::enrol`]) and the node starts without the grant. Only a
+/// setting that cannot work stops the start.
+async fn enrol(config: &Config, path: &str) -> Result<(), String> {
+    let join = chisel_rs::server::NodeJoin::from_config(config)
+        .map_err(|e| e.to_string())?
+        .ok_or("flag --fleet-join-token requires --fleet-join")?;
+    let not_joined = |e: &str| {
+        chisel_core::log::print_stamped(&format!(
+            "Not joined to fleet {}: {e}; starting without the joined grant",
+            join.fleet
+        ));
+    };
+    let text = match read_join_token(path) {
+        Ok(text) => text,
+        Err(e) => {
+            not_joined(&e);
+            return Ok(());
+        }
+    };
+    let joined = join
+        .enrol(&text, |dial| async move {
+            let mut client = chisel_rs::client::Config::default();
+            client.server = dial.url.clone();
+            client.fingerprint = dial.fingerprint.clone();
+            client.auth = format!("{}:{}", chisel_core::join::JOIN_USER, dial.secret());
+            client.extended = true;
+            client.extension_domain = dial.domain.clone();
+            client.tls.ca = config.tls.ca.clone();
+            client.require_pq = config.require_pq;
+            chisel_rs::client::Client::new(client)
+                .map_err(|e| e.to_string())?
+                .join_fleet(&dial.payload)
+                .await
+                .map_err(|e| e.to_string())
+        })
+        .await;
+    match joined {
+        Ok(joined) => chisel_core::log::print_stamped(&format!(
+            "Joined fleet {} as {} ({}, until {})",
+            joined.fleet,
+            joined.node,
+            joined.role.as_str(),
+            joined.not_after
+        )),
+        Err(e) => not_joined(&e),
+    }
+    Ok(())
 }
 
 /// The L3 device's name when the server opens it through the TUN helper (`--vpn-helper`).
@@ -1231,6 +1365,137 @@ mod tests {
             (default.login_throttle, default.max_unauthenticated),
             (5, 32)
         );
+    }
+
+    /// Decision 0015 §14, §15: the auto-join flags are extension flags passed to the config;
+    /// `--fleet-join` implies `--admin`; `$CHISEL_FLEET_JOIN` and `$CHISEL_FLEET_TRUST` are
+    /// read; `--fleet-tokens` needs a domain.
+    #[test]
+    fn fleet_flags_are_extension_flags_passed_to_the_config() {
+        let args = ServerArgs {
+            fleet_join: Some("home".into()),
+            fleet_trust: Some("anchor.pub".into()),
+            fleet_join_token: Some("token.txt".into()),
+            fleet_tokens: Some("tokens.json".into()),
+            fleet_accept_auto_join: true,
+            fleet_max_nodes: Some(5),
+            fleet_join_from: vec!["10.0.0.0/8".into()],
+            fleet_join_credentials: vec!["token".into()],
+            fleet_join_confirm: true,
+            ..ServerArgs::default()
+        };
+        assert_eq!(
+            args.extension_flags(),
+            [
+                "--fleet-join",
+                "--fleet-trust",
+                "--fleet-join-token",
+                "--fleet-tokens",
+                "--fleet-accept-auto-join",
+                "--fleet-max-nodes",
+                "--fleet-join-from",
+                "--fleet-join-credentials",
+                "--fleet-join-confirm"
+            ]
+        );
+        assert!(
+            args.flags_need_domain()
+                .unwrap_err()
+                .contains("--fleet-tokens")
+        );
+        let config = config_of(&args);
+        assert!(config.admin, "--fleet-join implies --admin");
+        assert_eq!(config.fleet_join, "home");
+        assert_eq!(config.fleet_trust, "anchor.pub");
+        assert_eq!(config.fleet_tokens, "tokens.json");
+        assert!(config.fleet_accept_auto_join);
+        assert_eq!(config.fleet_max_nodes, 5);
+        assert_eq!(config.fleet_join_from, ["10.0.0.0/8"]);
+        assert_eq!(config.fleet_join_credentials, ["token"]);
+        assert!(config.fleet_join_confirm);
+        let off = config_of(&ServerArgs::default());
+        assert!(!off.admin && !off.fleet_accept_auto_join && off.fleet_join.is_empty());
+        let env = super::config(
+            &ServerArgs::default(),
+            std::time::Duration::ZERO,
+            &|k| match k {
+                "CHISEL_FLEET_JOIN" => Some("home".to_owned()),
+                "CHISEL_FLEET_TRUST" => Some("anchor.pub".to_owned()),
+                _ => None,
+            },
+        );
+        assert_eq!(
+            (env.fleet_join.as_str(), env.fleet_trust.as_str()),
+            ("home", "anchor.pub")
+        );
+        assert!(env.admin);
+    }
+
+    /// Decision 0015 §14: a refused enrolment (here an expired token) is logged and audited, and
+    /// the node starts without the joined grant rather than not at all.
+    #[tokio::test]
+    async fn a_refused_enrolment_does_not_stop_the_start() {
+        use chisel_core::fleet::enrol::{Claims, JoinRole, Token};
+        let dir = std::env::temp_dir().join(format!("chisel-enrol-start-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let at = |name: &str| dir.join(name).to_str().unwrap().to_owned();
+        let admin = chisel_test_keys::ed25519();
+        std::fs::write(at("anchor.pub"), admin.public_key().to_openssh().unwrap()).unwrap();
+        std::fs::write(at("identities.json"), "{}").unwrap();
+        let expired = Token::mint(
+            &admin,
+            Claims {
+                url: "https://hub.example.org".into(),
+                fingerprint: "SHA256:UTXqlGzLMuawGSLz8jz6ubSy1JvHYqHJBQ5eXIixnC4".into(),
+                domain: "example.org".into(),
+                fleet: "home".into(),
+                node: "edge-1".into(),
+                role: JoinRole::Reader,
+                expires: 1,
+            },
+            "an-expired-secret".into(),
+        )
+        .unwrap();
+        std::fs::write(at("edge-1.token"), expired.encode()).unwrap();
+        let mut config = Config::default();
+        config.key_seed = "enrol-start".into();
+        config.extended = true;
+        config.extension_domain = "example.org".into();
+        config.identities = at("identities.json");
+        config.admin = true;
+        config.admin_store = at("fleet.d");
+        config.fleet_join = "home".into();
+        config.fleet_trust = at("anchor.pub");
+        super::enrol(&config, &at("edge-1.token"))
+            .await
+            .expect("the start goes on");
+        let audit = std::fs::read_to_string(at("identities.json.admin-audit.jsonl")).unwrap();
+        assert!(audit.contains("\"refused\""), "{audit}");
+        assert!(audit.contains("expired"), "{audit}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Decision 0015 §14.3: the token is read from a file or standard input, never argv, and
+    /// within bounds.
+    #[test]
+    fn the_join_token_is_read_from_a_file_within_bounds() {
+        let dir = std::env::temp_dir().join(format!("chisel-join-token-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("token.txt");
+        std::fs::write(&path, "chisel-fleet-1:abc\n").unwrap();
+        assert_eq!(
+            super::read_join_token(path.to_str().unwrap()).unwrap(),
+            "chisel-fleet-1:abc"
+        );
+        std::fs::write(
+            &path,
+            "x".repeat(chisel_core::fleet::enrol::MAX_TOKEN_BYTES + 2),
+        )
+        .unwrap();
+        assert!(super::read_join_token(path.to_str().unwrap()).is_err());
+        assert!(super::read_join_token(dir.join("missing").to_str().unwrap()).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Decision 0015 §2, §15: `--admin` and its settings are extension flags passed to the

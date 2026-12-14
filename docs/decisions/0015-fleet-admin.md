@@ -659,6 +659,37 @@ what the node's ceiling accepts, and the owner's last word stays local. If the m
 lets an owner change limits remotely (question 5), the join grant still cannot be `owner`, and the
 change still needs two-person approval and the node's own floor.
 
+**14.9 As built (crs-rdqf.9.1, token credential).** Where the first build differs from the above:
+
+- **The accepting side is a `chisel server`** with `--fleet-tokens <file>` (the token store) and
+  `--fleet-accept-auto-join`, since there is no admin service process yet. The settings of §14.2 are
+  its flags only: the fleet-file keys (`accept_auto_join`, `max_nodes`, `join_from`,
+  `join_credentials`, `join_confirm`) are not read yet. Its audit is `<tokens>.admin-audit.jsonl`. It needs
+  no `--admin`: it grants nothing on itself. `chisel admin token create` needs the admin's private
+  key on the host that holds the store.
+- **The token is signed by the anchor key** (SSHSIG, namespace `chisel-fleet-join@<domain>`) over its
+  claims: the accepting node's URL and host-key pin, the domain, fleet, node name, role and expiry. The
+  node verifies it against `--fleet-trust` before it sends anything, then pins the accepting node's
+  host key from the token; this replaces the admin signing the enrolment answer, so the accepting node
+  never holds the admin's key, only token hashes (accepted in the review of PR 464). The token is
+  `chisel-fleet-1:` and base64url JSON.
+- **The token is bound to a role** as well, `reader` by default and `operator` at most; the node grants
+  the lower of it and `join_role`, and re-bounds the grant by its current limits at every use.
+- **`chisel admin token create`** takes `--node-name`, `--role`, `--ttl`, `--tokens`, `--url`,
+  `--fingerprint` and `--out` (a private file: the token is never printed), with the fleet from the
+  global `--fleet` file and the signing key from `--key`. `token list` and `token accept <node>` (for
+  `--fleet-join-confirm`) are added; `token revoke` takes a node name or a token id.
+- **The node enrols at start** from `--fleet-join-token <file|->`, never argv. A node that already
+  holds a valid joined grant keeps it without reading the token, and a refused enrolment is logged
+  and audited without stopping the start. The grant is loaded as the identity `fleet-<fleet>`; a
+  local identity of that name refuses the join, naming it.
+- **`fleet-join@D` is shared with §16's invites**: one request name, and the server routes a
+  `chisel-join` sign-in by which store knows the secret.
+- **Each source address** may try 10 enrolments a minute.
+
+Not built yet: the CA credential (crs-rdqf.9.2), pinning a joined node into the admin's fleet file,
+`chisel admin remove`, and a client node joining (0017 §3.8).
+
 ### 15. Names
 
 Every new flag and key follows what exists: **flags** are kebab-case long options grouped by a
@@ -685,6 +716,9 @@ and `policy.fleet`); **wire names** are `name@D` (0005 §4).
 | `--fleet-join-from <cidr>` | flag | admin side | accept enrolments only from these addresses; file key `join_from` |
 | `--fleet-join-credentials <list>` | flag | admin side | `token`, `cert` or both; file key `join_credentials` |
 | `--fleet-join-confirm` | flag | admin side | hold each new node as pending; file key `join_confirm` |
+| `--fleet-tokens <file>` | flag | admin side | the enrolment token store (§14.9) |
+| `--fleet-join-token <file\|->` | flag | node | enrol at start with this token (§14.9) |
+| `chisel-fleet-join@D` | namespace | SSHSIG | the enrolment token signature namespace (§14.9) |
 | `chisel admin <sub>` | subcommands | any | `plan`, `apply`, `accept`, `freeze`, `revoke`, `remove`, `token create`, `token revoke`, `rollback`; their options are unprefixed, like `chisel mapping add --replace` |
 | identity `admin` | key | identities file | `role`, `scopes`, `not_after`, `signers`, `approvals` (§2) |
 | limits file | keys | `admin-limits` | `scopes`, `ceiling` (`vpn_allow_within`, `listen_within`, `listen_ports`, `mappings_max`, `never_internal`), `approvals`, `apply`, `max_grant_days`, `pull` (`endpoint`, `fingerprint`, `every`, `fleet`, `identity`), `join_role`, `join_max_days`, `join_scopes` (§7, §11, §14) |

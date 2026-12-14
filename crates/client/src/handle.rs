@@ -834,6 +834,19 @@ impl Client {
     /// [`Config::extended`] and [`Config::extension_domain`], and should pin
     /// [`Config::fingerprint`].
     pub async fn enrol(&self, public_key: &str) -> Result<String, Error> {
+        let payload = serde_json::to_vec(&chisel_core::join::Request {
+            key: public_key.to_owned(),
+        })
+        .expect("plain data");
+        let reply = self.join_fleet(&payload).await?;
+        String::from_utf8(reply).map_err(|e| Error::Connection(e.to_string()))
+    }
+
+    /// A chisel-rs extension: sends `payload` as the one `fleet-join@D` request of an
+    /// enrolment session and returns the reply (decision 0015 §14, §16). [`Client::enrol`]
+    /// sends an invite's; a node auto-joining a fleet sends its own (`chisel_server::NodeJoin`).
+    /// It signs in and pins as [`Client::enrol`] does, and opens no tunnel.
+    pub async fn join_fleet(&self, payload: &[u8]) -> Result<Vec<u8>, Error> {
         let p = &*self.prepared;
         let domain = p
             .extensions
@@ -841,10 +854,6 @@ impl Client {
             .and_then(|n| n.domain.as_deref())
             .ok_or_else(|| Error::Extension("enrol requires extension_domain".into()))?;
         let request = chisel_core::vpn::wire_name(chisel_core::join::REQUEST, domain);
-        let payload = serde_json::to_vec(&chisel_core::join::Request {
-            key: public_key.to_owned(),
-        })
-        .expect("plain data");
         let env = |k: &str| std::env::var(k).ok();
         let mut opts = p.last.options(connect::Options {
             ws_timeout: Some(env_duration(&env, "WS_TIMEOUT", Duration::from_secs(45))),
@@ -853,10 +862,9 @@ impl Client {
             ..connect::Options::default()
         });
         opts.proxy = p.proxy.as_ref();
-        let reply = connect::once(&p.last.server, opts, &request, &payload)
+        connect::once(&p.last.server, opts, &request, payload)
             .await
-            .map_err(Error::Connection)?;
-        String::from_utf8(reply).map_err(|e| Error::Connection(e.to_string()))
+            .map_err(Error::Connection)
     }
 
     /// Wait for a live connection to the server (Go `Ready`): `true` once connected, `false`

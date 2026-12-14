@@ -29,7 +29,7 @@ use crate::log::info;
 use chisel_core::watch::watch_file;
 
 mod apply;
-mod audit;
+pub(crate) mod audit;
 mod pull;
 mod pushable;
 pub(crate) use pushable::{Pushable, identity_policy, pick};
@@ -185,6 +185,11 @@ impl Hub {
             .filter(|g| g.role.is_some())
             .ok_or("the identity has no admin grant")?;
         let now = jiff::Timestamp::now();
+        // A joined grant is as much as the node's limits allow now (0015 §14.4, §14.8).
+        let grant = match self.ids.joined().filter(|j| j.identity() == name) {
+            Some(joined) => joined.grant(&self.limits(), now),
+            None => grant,
+        };
         if grant.expired(now) {
             return Err("the grant has expired");
         }
@@ -910,7 +915,7 @@ fn refusal(error: bundle::Error) -> Refusal {
 
 /// Read the limits file at `path`, on a node that can fetch or not: `pull` is refused on one
 /// that cannot, rather than taken and never acted on.
-fn read_limits(path: &str, can_fetch: bool) -> Result<Limits, String> {
+pub(crate) fn read_limits(path: &str, can_fetch: bool) -> Result<Limits, String> {
     let text = std::fs::read_to_string(path)
         .map_err(|e| format!("Failed to read admin limits file: {path}, error: {e}"))?;
     let limits =

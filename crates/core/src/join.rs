@@ -110,10 +110,8 @@ struct Pending {
 impl Pending {
     fn find(&self, secret: &str, now: u64) -> Result<usize, String> {
         let hash = hash(secret);
-        let i = self
-            .invites
-            .iter()
-            .position(|i| i.secret_sha256 == hash)
+        let stored = self.invites.iter().map(|i| i.secret_sha256.as_str());
+        let i = crate::redact::find_constant_time(stored, &hash)
             .ok_or("unknown or already used invite")?;
         if self.invites[i].expires <= now {
             return Err("the invite has expired".into());
