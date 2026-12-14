@@ -24,12 +24,12 @@ use crate::log::{debug, info};
 
 /// What the node has in force: the generation and its hash, and the release record while it
 /// speaks for that generation.
-struct InForce {
+struct Applied {
     generation: Option<(u64, String)>,
     release: Option<store::Release>,
 }
 
-impl InForce {
+impl Applied {
     fn have(&self) -> Have<'_> {
         Have {
             generation: self.generation.as_ref().map(|(n, h)| (*n, h.as_str())),
@@ -83,7 +83,6 @@ impl Hub {
         let pull = limits.pull.clone()?;
         let fetch = self.fetch.clone()?;
         if let Err(refused) = self.pull_grant(&pull) {
-            self.record_pull(&pull, "pull", Err((&refused, "")), None);
             return Some(Err(refused));
         }
         let largest = limits.largest_document();
@@ -137,10 +136,7 @@ impl Hub {
         // The grant again: it may have been revoked while the fetch was in flight.
         let grant = match self.pull_grant(&pull) {
             Ok(grant) => grant,
-            Err(refused) => {
-                self.record_pull(&pull, "pull", Err((&refused, "")), None);
-                return Some(Err(refused));
-            }
+            Err(refused) => return Some(Err(refused)),
         };
         let mut detail = None;
         let result = self.apply_pulled(&document, &grant, &pull, &mut detail);
@@ -154,7 +150,7 @@ impl Hub {
     }
 
     /// What is in force now, for [`Wanted::have`] and to tell a document already applied.
-    fn pull_in_force(&self) -> InForce {
+    fn pull_in_force(&self) -> Applied {
         let store = self.store();
         let current = store.current().ok().flatten();
         let generation = current.as_ref().map(|g| (g.seq, g.hash.clone()));
@@ -163,18 +159,23 @@ impl Hub {
                 .as_ref()
                 .is_some_and(|g| g.seq == r.generation && g.hash == r.view)
         });
-        InForce {
+        Applied {
             generation,
             release,
         }
     }
 
-    /// The live grant of the identity `pull` names, if it may apply: operator or owner.
+    /// The live grant of the identity `pull` names, if it may apply: operator or owner. A
+    /// refusal is audited (once while it repeats).
     fn pull_grant(&self, pull: &Pull) -> Result<AdminGrant, Refusal> {
         let grant = self
             .grant_of(&pull.identity)
-            .map_err(|why| Refusal::new(Code::Denied, why))?;
-        writer(grant, "pull")
+            .map_err(|why| Refusal::new(Code::Denied, why))
+            .and_then(|grant| writer(grant, "pull"));
+        if let Err(refused) = &grant {
+            self.record_pull(pull, "pull", Err((refused, "")), None);
+        }
+        grant
     }
 
     /// `document`, held within the node's bound by its sink, through every check of a pushed
@@ -253,7 +254,7 @@ impl Hub {
     }
 }
 
-impl InForce {
+impl Applied {
     /// Whether `document` is what is in force: the bundle of the generation in force, or the
     /// release part of the release accepted last. Nothing it says is acted on: a document taken
     /// for one in force is only not applied again.

@@ -67,6 +67,24 @@ pub(super) enum Window {
     Never,
 }
 
+impl Window {
+    /// The window the sender asked for, if it could ask.
+    fn asked(self) -> Option<u64> {
+        match self {
+            Window::Asked(secs) => secs,
+            Window::Never => None,
+        }
+    }
+
+    /// A held bundle's window at its accept: a pull's stays without one.
+    fn held(pending: &Pending) -> Window {
+        match pending.pull_fleet {
+            Some(_) => Window::Never,
+            None => Window::Asked(Some(pending.confirm_secs)),
+        }
+    }
+}
+
 /// What a verified document asks of the node.
 enum Outcome {
     Apply(Box<Prepared>),
@@ -562,16 +580,10 @@ impl Hub {
                 return Ok(current_fields(&record, signers, verdict));
             }
         };
-        let window = match fleet {
-            Some(_) => Window::Never,
-            None => Window::Asked(Some(pending.confirm_secs)),
-        };
+        let window = Window::held(&pending);
         refuse_unconfirmable(window, &prepared)?;
         let (mut audited, _) = prepared.named();
-        let asked = match window {
-            Window::Asked(secs) => secs,
-            Window::Never => None,
-        };
+        let asked = window.asked();
         let confirm_secs = confirm_secs(asked, prepared.plan.confirm)?;
         let generation = &prepared.generation;
         self.commit_part(generation, confirm_secs, prepared.release.as_ref())?;
@@ -618,10 +630,7 @@ impl Hub {
     ) -> Result<Value, Refusal> {
         let _applying = self.begin()?;
         let local = self.limits().apply == Apply::LocalApproval;
-        let asked = match window {
-            Window::Asked(secs) => secs,
-            Window::Never => None,
-        };
+        let asked = window.asked();
         // Keep `document` for the local operator as the generation `seq` named `hash`.
         let hold = |seq, hash: &str| {
             let pending = Pending {
