@@ -255,3 +255,20 @@ async fn the_clients_identity_key_is_re_read_when_it_reconnects() {
     eventually(|| async { said("Authenticated as identity bob") }).await;
     client.close();
 }
+
+/// A test whose assert prints its captured log panics while holding it, which poisons the lock;
+/// the log must still be readable, so that test's own failure is the one reported rather than a
+/// second panic in the harness (crs-gq3r, seen in crs-gna0 and crs-smj3).
+#[test]
+fn a_log_poisoned_by_a_panicking_test_can_still_be_read() {
+    let (_sink, lines) = capture();
+    lines.lock().unwrap().push("before the panic".into());
+    let held = lines.clone();
+    let panicked = std::thread::spawn(move || {
+        let _log = held.lock().unwrap();
+        panic!("an assert that prints its log");
+    })
+    .join();
+    assert!(panicked.is_err() && lines.is_poisoned());
+    assert!(common::said(&lines, "before the panic"));
+}
