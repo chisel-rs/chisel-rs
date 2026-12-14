@@ -12,4 +12,5 @@ run -p chisel-rs-client --features vpn
 run -p chisel-rs --features ext
 run -p chisel-rs --features vpn --test tun_fd
 run -p chisel-rs-core -p chisel-rs-server -p chisel-rs-client -p chisel-rs-ext-example --features chisel-rs-ext-example/ext
+run -p chisel-rs-app --features ui
 exit "$status"

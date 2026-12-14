@@ -15,13 +15,15 @@ publish = false
 name = "chisel_app"
 
 [features]
-default = ["engine", "ui"]
+default = ["engine"]
 # The profile store, the engine manager and the app endpoint (crs-jnep.30). The control API's
 # types need none of it, so the control plane takes this crate with default-features = false
 # and builds no engine.
 engine = ["dep:chisel-core", "dep:chisel-rs", "dep:tokio"]
 # The node-served UI's guarded loopback transport (decision 0010 §5, crs-9ukk): HTTP and a
 # WebSocket over the app endpoint, behind a per-launch token and Host and Origin checks.
+# Opt-in: only the shell that serves it (chisel ui) turns it on, so an engine embedder takes no
+# HTTP or WebSocket stack. CI builds and tests it with --features ui.
 ui = [
     "engine",
     "dep:futures-util",
