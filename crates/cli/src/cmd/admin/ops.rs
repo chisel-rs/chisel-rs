@@ -87,7 +87,9 @@ pub enum Request {
 
 impl Request {
     /// Whether it changes what nodes run: a push, a rollback or an adopt (which changes the
-    /// drift record). Once started, one of these runs to its end.
+    /// drift record). Once started, one of these runs to its end. Asked only by the control
+    /// socket's server, which is unix-only.
+    #[cfg(unix)]
     pub fn changes_nodes(&self) -> bool {
         matches!(
             self,
@@ -274,7 +276,7 @@ impl Ops {
     }
 
     /// The first and the longest wait between retries of an unreachable node.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub fn retry(mut self, first: Duration, max: Duration) -> Ops {
         self.retry = (first, max);
         self
@@ -286,7 +288,7 @@ impl Ops {
         self
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub fn fleet(&self) -> &Fleet {
         &self.fleet
     }
