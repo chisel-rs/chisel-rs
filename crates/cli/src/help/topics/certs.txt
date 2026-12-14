@@ -10,6 +10,8 @@
   In identities.json, name the certificate by its URI or DNS name, or by its
   fingerprint:
     {"alice": {"certs": [{"uri": "spiffe://example.org/alice"}]}}
+  Names are exact: no wildcard, no spaces. A DNS name is letters, digits,
+  hyphens and dots (write an international name in its xn-- form).
 
   Server (--tls-ca is the authority that signed the client certificates):
     chisel server --extended --identities identities.json \
