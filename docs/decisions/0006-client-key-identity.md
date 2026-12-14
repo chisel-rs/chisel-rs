@@ -382,7 +382,10 @@ The identities file gains one optional field (unknown fields still fail the load
 }
 ```
 
-A cert entry has exactly one of `uri`, `dns`, `fingerprint` or `spki`. `certs` is a list, so a
+A cert entry has exactly one of `uri`, `dns`, `fingerprint` or `spki`. No `uri` or `dns` value may
+carry whitespace or a control, format or separator character, and a `dns` value is an LDH name
+(letters, digits, hyphens; labels of 1 to 63 characters; at most 253 in all), so the name the `Open`
+line shows never reads as another field (crs-p7dt, B-556). `certs` is a list, so a
 renewal can list the old and new fingerprint together.
 
 #### 11.2 What a certificate alone proves (decided: authenticate by it, with the SSH `none` method)

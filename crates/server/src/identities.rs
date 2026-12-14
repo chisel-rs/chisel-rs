@@ -1470,6 +1470,30 @@ pub(crate) mod tests {
         assert_eq!(ids.find_cert(&cert), CertLookup::Unbound);
     }
 
+    /// A reload that would bring in a `dns` or `uri` value with whitespace or a control character
+    /// is refused like any bad file: the old certs stay bound (crs-p7dt).
+    #[test]
+    fn a_reload_with_a_bad_san_value_keeps_the_old_certs() {
+        let cert = peer(&[], &["a.example"]);
+        let good = serde_json::json!({"alice": {"certs": [{"dns": "a.example"}]}});
+        let file = File::new("badsan", &good);
+        let ids = file.load();
+        for bad in [
+            serde_json::json!({"dns": "a.example b.example"}),
+            serde_json::json!({"uri": "spiffe://a/b\u{202e}"}),
+        ] {
+            file.rewrite(
+                &serde_json::json!({"alice": {"certs": [{"dns": "a.example"}, bad]}}).to_string(),
+            );
+            let err = ids.reload().unwrap_err();
+            assert!(err.contains("identity \"alice\": certs "), "{err}");
+            assert!(
+                matches!(ids.find_cert(&cert), CertLookup::Bound(p) if p.name == "alice"),
+                "the old binding went with a refused reload"
+            );
+        }
+    }
+
     /// An identity with only certs has no key, so no key finds it.
     #[test]
     fn a_certs_only_identity_has_no_key() {
