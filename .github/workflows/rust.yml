@@ -466,7 +466,7 @@ jobs:
         run: |
           set -o pipefail
           exe=$(cargo test -p chisel-rs-tun-helper --test real_tun --no-run --message-format=json \
-            | python3 -c 'import json,sys; print([m["executable"] for m in map(json.loads, sys.stdin) if m.get("executable") and m["target"]["name"] == "real_tun"][0])')
+            | scripts/test-executable real_tun)
           ls -l /dev/net/tun
           sudo "$exe" --nocapture 2>&1 | tee real_tun.log
           # The test skips itself, saying why, without root or /dev/net/tun: a skip here is a failure.
@@ -476,7 +476,7 @@ jobs:
           set -o pipefail
           cargo build -p chisel-rs-tun-helper
           exe=$(cargo test -p chisel-rs --features vpn --test real_l3 --no-run --message-format=json \
-            | python3 -c 'import json,sys; print([m["executable"] for m in map(json.loads, sys.stdin) if m.get("executable") and m["target"]["name"] == "real_l3"][0])')
+            | scripts/test-executable real_l3)
           sudo env CHISEL_TUN_HELPER_BIN="$PWD/target/debug/chisel-tun-helper" timeout -k 10 300 "$exe" --nocapture 2>&1 | tee real_l3.log
           # The test skips itself, saying why, without root or the helper: a skip here is a failure.
           if grep -q SKIPPED real_l3.log; then echo "the L3 end-to-end test skipped itself"; exit 1; fi
