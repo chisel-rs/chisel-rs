@@ -192,7 +192,7 @@ impl RawCert {
         match (self.uri, self.dns, self.fingerprint, self.spki) {
             (None, None, None, None) => Err(format!("a certs entry needs {ONE_OF}")),
             (Some(v), None, None, None) => uri_binding(v),
-            (None, Some(v), None, None) => exact("dns", v).map(CertBinding::Dns),
+            (None, Some(v), None, None) => dns_binding(v),
             (None, None, Some(v), None) => digest("fingerprint", v).map(CertBinding::Fingerprint),
             (None, None, None, Some(v)) => digest("spki", v).map(CertBinding::Spki),
             _ => Err(format!("a certs entry needs exactly {ONE_OF}")),
@@ -200,14 +200,47 @@ impl RawCert {
     }
 }
 
-/// `value` unchanged if it is a non-empty literal: no wildcard, which no binding may carry.
+/// `value` unchanged if it is a non-empty literal: no wildcard, which no binding may carry, and
+/// no whitespace, control, format or separator character, which no real SAN carries and which
+/// would blur the `Open` line. `{value:?}` escapes every such character, so none reaches the log
+/// raw.
 fn exact(kind: &str, value: String) -> Result<String, String> {
     if value.is_empty() || value.contains('*') {
         Err(format!(
             "certs {kind} {value:?} must be an exact value (no wildcard)"
         ))
+    } else if value
+        .chars()
+        .any(|c| c.is_whitespace() || crate::control::hides_or_moves_text(c))
+    {
+        Err(format!(
+            "certs {kind} {value:?} contains whitespace or a control character"
+        ))
     } else {
         Ok(value)
+    }
+}
+
+/// A DNS name in LDH form: letters, digits and hyphens in dot-separated labels of 1 to 63
+/// characters, none starting or ending with a hyphen, at most 253 characters in all.
+fn dns_binding(value: String) -> Result<CertBinding, String> {
+    let value = exact("dns", value)?;
+    let ldh = |label: &str| {
+        (1..=63).contains(&label.len())
+            && label
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-')
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+    };
+    if value.len() <= 253 && value.split('.').all(ldh) {
+        Ok(CertBinding::Dns(value))
+    } else {
+        Err(format!(
+            "certs dns {value:?} is not a DNS name: letters, digits and hyphens in \
+             dot-separated labels of 1 to 63 characters, none starting or ending with a hyphen, \
+             at most 253 characters in all"
+        ))
     }
 }
 
