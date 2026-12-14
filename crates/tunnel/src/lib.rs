@@ -10,6 +10,8 @@
 #![deny(unsafe_code)]
 
 #[doc(hidden)]
+pub mod flow_lanes;
+#[doc(hidden)]
 pub mod http_connect;
 #[doc(hidden)]
 pub mod icmp;
