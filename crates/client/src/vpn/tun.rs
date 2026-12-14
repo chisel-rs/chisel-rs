@@ -1103,6 +1103,52 @@ mod tests {
         rt.shutdown_background();
     }
 
+    /// crs-siln review: the release waits for calls in flight, so no call may block in the
+    /// kernel. The device makes its descriptor non-blocking itself, whoever handed it over.
+    #[test]
+    fn a_registered_device_never_blocks_a_call() {
+        let rt = two_workers();
+        let (_kernel, ours) = std::os::unix::net::UnixStream::pair().unwrap();
+        ours.set_nonblocking(false).unwrap();
+        let device = rt
+            .block_on(async { Device::register(OwnedFd::from(ours)) })
+            .unwrap();
+        // SAFETY: a plain fcntl on a descriptor the device keeps open.
+        let flags = unsafe { libc::fcntl(device.fd.as_raw_fd(), libc::F_GETFL) };
+        assert_ne!(flags & libc::O_NONBLOCK, 0, "flags {flags:#x}");
+        rt.shutdown_background();
+    }
+
+    /// crs-siln review: a reader parked waiting for a packet holds no call in flight (it waits
+    /// for readiness, outside the lock), so the drop releases the device at once.
+    #[test]
+    fn a_release_with_the_reader_parked_completes_at_once() {
+        use std::io::Read;
+        let rt = two_workers();
+        let (mut kernel, ours) = std::os::unix::net::UnixStream::pair().unwrap();
+        let tun = Tun::from_fd("tun7", 1400, OwnedFd::from(ours)).unwrap();
+        let (_device, end) = packet_device(8);
+        let tasks = rt.block_on(async { tun.pump(end) }).unwrap();
+        // Long enough for the reader to find nothing and park.
+        std::thread::sleep(Duration::from_millis(100));
+        let released = std::thread::spawn(move || drop(tasks));
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !released.is_finished() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(released.is_finished(), "the drop waited on a parked reader");
+        released.join().unwrap();
+        kernel
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        assert_eq!(
+            kernel.read(&mut [0u8; 1]).unwrap(),
+            0,
+            "the device is released"
+        );
+        rt.shutdown_background();
+    }
+
     /// The real device's name and the right to attach it, or `None` (the test skips) without
     /// `CHISEL_TEST_TUN`.
     async fn real_tun() -> Option<(String, tokio::sync::MutexGuard<'static, ()>)> {
