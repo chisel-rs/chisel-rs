@@ -18,8 +18,9 @@
 //! - **One refusal,** a bare `403`, for a bad Host, Origin or token alike: it says nothing
 //!   about why. Wrong tokens are throttled per listener (`429` once the bucket is empty); the
 //!   right token is compared first and always passes, so no page can lock the user out.
-//! - **Bounds** on the request body, the WebSocket frame and message, the header read time and
-//!   the connections open at once ([`Limits`]).
+//! - **Bounds** on the request body, the WebSocket frame and message, the time a request's head
+//!   and body may take, a WebSocket's silence and the connections open at once ([`Limits`]),
+//!   so no connection holds its place for good.
 //! - **Read-only** ([`Access::ReadOnly`]) serves every view and refuses every command that
 //!   changes anything (`forbidden`).
 //!
@@ -99,6 +100,11 @@ pub struct Limits {
     pub failed_token_refill: Duration,
     /// How long a connection may take to send a request's head.
     pub header_timeout: Duration,
+    /// How long a request's body may take, once its head came; a slower one is `408`.
+    pub body_timeout: Duration,
+    /// How long a WebSocket may go without a word from its client; the listener pings it at half
+    /// that, so a live client's pongs keep it open, and closes it with 1001 after.
+    pub idle_timeout: Duration,
 }
 
 impl Default for Limits {
@@ -113,6 +119,8 @@ impl Default for Limits {
             failed_tokens: 10,
             failed_token_refill: Duration::from_secs(1),
             header_timeout: Duration::from_secs(10),
+            body_timeout: Duration::from_secs(10),
+            idle_timeout: Duration::from_secs(60),
         }
     }
 }

@@ -4,6 +4,7 @@ use std::convert::Infallible;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::sync::Arc;
+use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use http_body_util::{BodyExt, Full, Limited};
@@ -15,6 +16,7 @@ use hyper::service::service_fn;
 use hyper_util::rt::{TokioIo, TokioTimer};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::time::Instant;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::protocol::frame::coding::CloseCode;
 use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Role, WebSocketConfig};
@@ -303,15 +305,21 @@ async fn call(request: Request<Incoming>, shared: &Shared, app: &App) -> Answer 
         return status(StatusCode::UNSUPPORTED_MEDIA_TYPE);
     }
     let limits = &shared.options.limits;
-    let body = match Limited::new(request.into_body(), limits.max_request_bytes)
-        .collect()
-        .await
-    {
-        Ok(body) => body.to_bytes(),
-        Err(e) if e.is::<http_body_util::LengthLimitError>() => {
+    let read = Limited::new(request.into_body(), limits.max_request_bytes).collect();
+    let body = match tokio::time::timeout(limits.body_timeout, read).await {
+        Ok(Ok(body)) => body.to_bytes(),
+        Ok(Err(e)) if e.is::<http_body_util::LengthLimitError>() => {
             return status(StatusCode::PAYLOAD_TOO_LARGE);
         }
-        Err(_) => return status(StatusCode::BAD_REQUEST),
+        Ok(Err(_)) => return status(StatusCode::BAD_REQUEST),
+        // The rest of the body is not read, so the connection cannot carry another request.
+        Err(_) => {
+            let mut answer = status(StatusCode::REQUEST_TIMEOUT);
+            answer
+                .headers_mut()
+                .insert(header::CONNECTION, HeaderValue::from_static("close"));
+            return answer;
+        }
     };
     let response = app.handle_json_as(&body, shared.options.access).await;
     let mut answer = Response::new(Full::new(Bytes::from(
@@ -355,6 +363,7 @@ fn accept_websocket(
         .max_message_size(Some(limits.max_message_bytes))
         .max_frame_size(Some(limits.max_frame_bytes));
     let access = shared.options.access;
+    let idle = limits.idle_timeout;
     tokio::spawn(async move {
         let Ok(upgraded) = hyper::upgrade::on(request).await else {
             return;
@@ -362,7 +371,7 @@ fn accept_websocket(
         let socket =
             WebSocketStream::from_raw_socket(TokioIo::new(upgraded), Role::Server, Some(config))
                 .await;
-        run_socket(socket, app, access).await;
+        run_socket(socket, app, access, idle).await;
         drop(place);
     });
     let mut answer = status(StatusCode::SWITCHING_PROTOCOLS);
@@ -376,16 +385,34 @@ fn accept_websocket(
 }
 
 /// The socket: each text message a request, answered in order; after `watch`, the engine's
-/// events too.
-async fn run_socket<S>(socket: WebSocketStream<S>, app: Arc<App>, access: Access)
+/// events too. Pinged at half of `idle`, and closed once its client is silent for `idle`.
+async fn run_socket<S>(socket: WebSocketStream<S>, app: Arc<App>, access: Access, idle: Duration)
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
     let (mut out, mut incoming) = socket.split();
     let mut events = None;
+    let every = (idle / 2).max(Duration::from_millis(1));
+    let mut ping = tokio::time::interval_at(Instant::now() + every, every);
+    let mut heard = Instant::now();
     loop {
         let message = tokio::select! {
             message = incoming.next() => message,
+            _ = ping.tick() => {
+                if heard.elapsed() >= idle {
+                    let _ = out
+                        .send(Message::Close(Some(CloseFrame {
+                            code: CloseCode::Away,
+                            reason: "idle".into(),
+                        })))
+                        .await;
+                    return;
+                }
+                if out.send(Message::Ping(Bytes::new())).await.is_err() {
+                    return;
+                }
+                continue;
+            }
             Some(event) = next_event(&mut events) => {
                 let Ok(text) = serde_json::to_string(&event) else { continue };
                 if out.send(Message::Text(text.into())).await.is_err() {
@@ -394,6 +421,9 @@ where
                 continue;
             }
         };
+        if matches!(message, Some(Ok(_))) {
+            heard = Instant::now();
+        }
         let close = match message {
             Some(Ok(Message::Text(text))) => {
                 let response = app.handle_json_as(text.as_bytes(), access).await;

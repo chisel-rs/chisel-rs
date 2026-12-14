@@ -119,11 +119,7 @@ impl Guard {
                     .is_some_and(|s| cookies.iter().fold(false, |any, c| any | s.matches(c)))
             }
         };
-        if passed {
-            Verdict::Pass
-        } else {
-            self.wrong()
-        }
+        if passed { Verdict::Pass } else { self.wrong() }
     }
 
     /// A wrong token: `429` while the bucket is empty, else it takes one and is refused.

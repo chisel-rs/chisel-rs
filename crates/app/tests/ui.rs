@@ -873,7 +873,7 @@ async fn a_body_that_stops_coming_is_timed_out() {
         ..Limits::default()
     };
     let ui = serve(Access::Full, limits).await;
-    let mut head = format!("POST /api HTTP/1.1\r\nContent-Length: 100\r\n");
+    let mut head = "POST /api HTTP/1.1\r\nContent-Length: 100\r\n".to_string();
     for (name, value) in json_headers(&ui.own()) {
         head.push_str(&format!("{name}: {value}\r\n"));
     }
