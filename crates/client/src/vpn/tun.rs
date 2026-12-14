@@ -38,6 +38,24 @@ use tokio::task::JoinHandle;
 
 use super::gso::{self, VNET_HDR_LEN, VnetHdr};
 
+/// Waits until the peer of `socket` closes its end, or the socket fails, without reading
+/// anything it sends (`poll` for `POLLRDHUP`): how the TUN helper's connection is watched while
+/// its replies go to the commands ([`super::TunHelper::closed`]). An interrupt is an
+/// [`io::ErrorKind::Interrupted`] error, to wait again.
+pub(super) fn hang_up(socket: &UnixStream) -> io::Result<()> {
+    let mut watched = libc::pollfd {
+        fd: socket.as_raw_fd(),
+        events: libc::POLLRDHUP,
+        revents: 0,
+    };
+    // SAFETY: `watched` is one initialised `pollfd`, valid through the call, for a descriptor
+    // `socket` keeps open; `poll` only writes its `revents`.
+    if unsafe { libc::poll(&mut watched, 1, -1) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 /// Receive up to `buf.len()` bytes from `socket` and the descriptors that came with them
 /// (`SCM_RIGHTS`): how the TUN helper hands a TUN over ([`super::TunHelper`]). Every
 /// descriptor that came is taken into an `OwnedFd`, so none leaks, and the caller decides how

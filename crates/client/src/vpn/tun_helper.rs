@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use chisel_core::prefix::Prefix;
 
-use super::tun::recv_with_fd;
+use super::tun::{hang_up, recv_with_fd};
 
 /// The longest command or reply line, newline included.
 const MAX_LINE: usize = 256;
@@ -84,15 +84,15 @@ impl TunHelper {
 
     /// Resolves once the helper's end of the connection closes or fails: what the helper added
     /// for it (routes, forwarding, masquerades) is then no longer its to guard. Watched by a
-    /// thread of its own on a duplicate of the connection, which reads what arrives: start it
-    /// only once every command has had its reply (the helper sends nothing unasked).
+    /// thread of its own on a duplicate of the connection, which waits for the hang-up and
+    /// reads nothing, so commands still get their replies while it runs.
     pub fn closed(&self) -> io::Result<impl Future<Output = ()> + Send + use<>> {
-        let mut watch = self.stream.try_clone()?;
+        let watch = self.stream.try_clone()?;
         let (gone, heard) = tokio::sync::oneshot::channel::<()>();
         std::thread::Builder::new()
             .name("tun-helper-watch".into())
             .spawn(move || {
-                until_closed(&mut watch);
+                until_closed(&mut HangUp(watch));
                 let _ = gone.send(());
             })?;
         Ok(async move {
@@ -153,6 +153,16 @@ impl TunHelper {
 }
 
 /// Read `stream` until it ends or fails; an interrupted read is read again.
+/// A connection read only for its hang-up: a read waits for the peer to close its end and then
+/// says so (`Ok(0)`), and never takes what the peer sent.
+struct HangUp(UnixStream);
+
+impl Read for HangUp {
+    fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+        hang_up(&self.0).map(|()| 0)
+    }
+}
+
 fn until_closed(stream: &mut impl Read) {
     let mut buf = [0u8; 64];
     loop {
