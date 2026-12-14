@@ -10,8 +10,9 @@ confirm window, rollback, a local freeze and local approval. It also takes a **r
 ([decision 0021](decisions/0021-fleet-config-distribution.md) §4): one signed header over the whole fleet,
 and only this node's view of it (below). On the admin's side, a **fleet file** pins the nodes and a
 **topology** maps them from what each describes, and **`chisel admin`** plans, pushes (in waves, guarded
-by drift), rolls back, adopts and watches, from the CLI or a local control socket (below). The release
-tooling, stores and the GUI follow.
+by drift), rolls back, adopts and watches, from the CLI or a local control socket (below). A new node can
+**auto-join** with a one-time enrolment token the admin signs (below). The release tooling, stores and
+the GUI follow.
 
 ## Turning it on
 
@@ -122,9 +123,11 @@ changes; a change that does not load is logged and the previous limits stay.
 | `max_release_days` | a release living longer, from `issued` to `not_after`, is refused (`limit`) | 7 |
 | `max_bundle_bytes` | the largest release part the node reads, 4096 to 67108864 | 1048576 |
 | `pull` | the node-side pull: `endpoint`, `fingerprint`, `every`, `fleet`, `identity` (see [Pull](#pull)) | none: the node never fetches |
+| `join_role` | the most a join grants here: `reader` or `operator`, never `owner` (see [Auto-join](#auto-join)) | `reader` |
+| `join_max_days` | the longest a joined grant lasts, from the join; at least 1 | 7 |
+| `join_scopes` | the scopes a join grants, within `scopes` | the `scopes` defaults |
 
-Unknown keys fail the load, as in the identities file; the keys of later steps (`join_*`) are refused
-until a node acts on them.
+Unknown keys fail the load, as in the identities file.
 
 ## Plan
 
@@ -302,6 +305,77 @@ on, comes with [decision 0021](decisions/0021-fleet-config-distribution.md) §5'
 (crs-rdqf.14). Until then a node has no way to fetch and refuses `pull`: its start stops, and a reload
 that adds it keeps the previous limits. The check and the trigger are in place, so the store only
 supplies the fetch.
+
+## Auto-join
+
+A new node can join a fleet with a one-time **enrolment token** instead of hand-editing its identities
+file ([decision 0015](decisions/0015-fleet-admin.md) §14). Two settings on the node say it consents, and
+one node of the fleet takes the enrolments. All of it is off by default.
+
+**The accepting node** keeps a token store and takes enrolments only when told to:
+
+```bash
+chisel server --extended --extension-domain fleet.example \
+  --fleet-tokens tokens.json --fleet-accept-auto-join \
+  --fleet-max-nodes 50 --fleet-join-from 10.0.0.0/8 --fleet-join-confirm
+```
+
+| Flag | Meaning |
+|---|---|
+| `--fleet-tokens <file>` | the token store (`chisel admin token` writes it); read at every check, so changes are live |
+| `--fleet-accept-auto-join` | take enrolments; without it every attempt is refused and audited |
+| `--fleet-max-nodes <n>` | the most nodes that may join (`max-nodes` once reached) |
+| `--fleet-join-from <cidr>` | the source ranges an enrolment may come from (repeatable); none: any |
+| `--fleet-join-credentials token\|cert` | the credential types taken; `token` by default (`cert` is crs-rdqf.9.2's) |
+| `--fleet-join-confirm` | hold each joined node as pending until `chisel admin token accept <node>` |
+
+Its audit is `<tokens>.admin-audit.jsonl`: the setting itself at every start (`accept-auto-join`, on or
+off), and every attempt, joined or refused, with the token's id (`sha256:` and 12 hex digits), the
+node's key fingerprint and its address. A source address may try 10 times a minute.
+
+**The token.** The admin makes one on the accepting node, for one node name of the fleet file's fleet,
+signed by the admin's key:
+
+```bash
+chisel admin --extended --extension-domain fleet.example --fleet fleet.json --key ~/.chisel/fleet_ed25519 \
+  token create --node-name edge-1 --tokens tokens.json \
+  --url https://hub.fleet.example --fingerprint SHA256:… --out edge-1.token
+```
+
+A token holds 256 bits from the OS's random source, lives 15 minutes by default and 24 hours at most
+(`--ttl`), is bound to the fleet, the node name and a role (`reader` by default, `operator` at most,
+never `owner`), and is used once. The store keeps only its hash and compares it in constant time; the
+token goes to a private file and is never printed, logged or put on a command line. `token list` shows
+the tokens and joined nodes without hashes, `token revoke <node|id>` revokes a pending token, and
+`token accept <node>` accepts a held node.
+
+**The joining node** names the fleet it consents to join and the only key it trusts, and enrols at start
+from a file or standard input:
+
+```bash
+chisel server --extended --extension-domain fleet.example --identities identities.json \
+  --fleet-join home --fleet-trust fleet_ed25519.pub --fleet-join-token edge-1.token
+```
+
+| Flag | Meaning |
+|---|---|
+| `--fleet-join <fleet>` (`CHISEL_FLEET_JOIN`) | consent to join this fleet; implies `--admin` |
+| `--fleet-trust <file>` (`CHISEL_FLEET_TRUST`) | the fleet admin's public key: a token signed by any other key is refused before anything is sent |
+| `--fleet-join-token <file\|->` | enrol at start with this token |
+
+The node checks the token's signature against `--fleet-trust`, its fleet against `--fleet-join` and its
+expiry, then dials the accepting node the token names, pinning its host key, and signs in as
+`chisel-join` with the token's secret. It writes the grant to `joined.fleet.json` in its admin store and
+loads it as the identity `fleet-<fleet>`: the anchor's key, the role no higher than the token's or
+`join_role`, the scopes `join_scopes` allows, and an end no later than `join_max_days` and
+`--admin-max-grant`. The grant is re-bounded by the current limits at every use, so lowering
+`join_role` lowers it at once; a local identity of the same name wins; and removing `--fleet-join`
+drops the file. A join never widens what the node trusts or allows: only `--fleet-trust` names a key,
+and only the node's own limits bound it. Both sides audit the join (`op: join`, `source: join` on the
+node), never with the secret.
+
+**Not yet:** pinning a joined node into the admin's fleet file, `chisel admin remove`, fleet CA
+certificates (crs-rdqf.9.2), and a client node joining (it does not serve admin yet).
 
 ## The node's last word
 
