@@ -23,15 +23,14 @@ use tokio_tungstenite::tungstenite::protocol::{CloseFrame, Role, WebSocketConfig
 use tokio_tungstenite::tungstenite::{self, Message};
 use zeroize::Zeroizing;
 
-use super::guard::{Guard, LAUNCH_PARAM, Verdict};
+use super::guard::{self, API, Guard, LAUNCH_PARAM, PROTOCOL, Verdict};
 use super::throttle::Throttle;
 use super::token::Token;
 use super::{Access, Options};
 use crate::api::{Outcome, Reply};
 use crate::app::App;
 
-/// The API's paths.
-const API: &str = "/api";
+/// The WebSocket's path, under the API's.
 const SOCKET: &str = "/api/ws";
 
 /// Headers on every answer: nothing may frame, cache or sniff it, and no address leaves in a
@@ -57,12 +56,13 @@ pub struct Launch {
 }
 
 impl Launch {
-    /// The one-time launch URL, `http://127.0.0.1:<port>/?token=…`.
+    /// The launch URL, `http://127.0.0.1:<port>/#token=…`: the token is in the fragment, which
+    /// the browser never sends, and the page keeps it in its own origin's storage.
     pub fn url(&self) -> &str {
         &self.url
     }
 
-    /// The token, for a caller that sends `Authorization: Bearer` rather than a cookie.
+    /// The token, for a caller that sends it as `Authorization: Bearer` itself.
     pub fn bearer(&self) -> &str {
         self.token.expose()
     }
@@ -125,7 +125,7 @@ impl Listener {
             IpAddr::V4(ip) => format!("{ip}:{}", local.port()),
             IpAddr::V6(ip) => format!("[{ip}]:{}", local.port()),
         };
-        let url = Zeroizing::new(format!("http://{host}/?{LAUNCH_PARAM}={}", token.expose()));
+        let url = Zeroizing::new(format!("http://{host}/#{LAUNCH_PARAM}={}", token.expose()));
         let limits = &options.limits;
         let throttle = Throttle::new(limits.failed_tokens, limits.failed_token_refill);
         let guard = Guard::new(local.port(), token.clone(), throttle);
@@ -224,16 +224,6 @@ async fn answer(
         .check(request.method(), request.uri(), request.headers(), upgrade);
     let mut answer = match verdict {
         Verdict::Pass => route(request, upgrade, &shared, app, place).await,
-        Verdict::Swap(cookie) => {
-            let mut answer = status(StatusCode::SEE_OTHER);
-            answer
-                .headers_mut()
-                .insert(header::LOCATION, HeaderValue::from_static("/"));
-            if let Ok(value) = HeaderValue::from_str(&cookie) {
-                answer.headers_mut().insert(header::SET_COOKIE, value);
-            }
-            answer
-        }
         Verdict::Forbidden(why) => {
             shared.log(&format!(
                 "ui: refused {} {} from {peer}: {}",
@@ -358,6 +348,7 @@ fn accept_websocket(
         return status(StatusCode::BAD_REQUEST);
     }
     let accept = tungstenite::handshake::derive_accept_key(key.as_bytes());
+    let offers_protocol = guard::offers_protocol(request.headers());
     let limits = &shared.options.limits;
     let config = WebSocketConfig::default()
         .max_message_size(Some(limits.max_message_bytes))
@@ -380,6 +371,13 @@ fn accept_websocket(
     headers.insert(header::UPGRADE, HeaderValue::from_static("websocket"));
     if let Ok(accept) = HeaderValue::from_str(&accept) {
         headers.insert(header::SEC_WEBSOCKET_ACCEPT, accept);
+    }
+    // The fixed name only: the credential offered beside it is never echoed.
+    if offers_protocol {
+        headers.insert(
+            header::SEC_WEBSOCKET_PROTOCOL,
+            HeaderValue::from_static(PROTOCOL),
+        );
     }
     answer
 }

@@ -1,4 +1,4 @@
-//! A 256-bit secret from the OS RNG: the launch token and the session cookie's value.
+//! A 256-bit secret from the OS RNG: the per-launch token.
 
 use subtle::{Choice, ConstantTimeEq};
 use zeroize::Zeroizing;
