@@ -346,7 +346,12 @@ impl Host {
             SessionFacts::new(who.peer, version).with_post_quantum(who.post_quantum),
         )
         .with_role(who.role)
-        .with_policy(self.policy.handle(name));
+        .with_policy(self.policy.handle(name))
+        .with_log(
+            self.log
+                .fork(format_args!("session#{}", who.id))
+                .fork(format_args!("extension {name}")),
+        );
         let ctx = match self.entry(name) {
             Some(entry) => ctx.with_counters(entry.counters.clone()),
             None => ctx,

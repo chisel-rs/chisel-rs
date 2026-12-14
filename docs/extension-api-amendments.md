@@ -215,3 +215,13 @@ certificate, after it. As built:
 - **On a dialer `close_session` means a reconnect**, paced by the client's backoff, which resets only after a
   session stayed up 5 s. To stay down, the extension declines its next offer, or the embedder calls
   `disable_extension` or closes the client.
+## A12. The session logger: what crs-toa6 settled
+
+- **`ctx.log()` returns an `ExtLog`** (re-exported as `chisel_rs::ext::ExtLog`), with `info`, `warn` and
+  `debug`, each taking anything `Display`. The host forks the session's logger as
+  `session#N: extension <name>`, so the role stamp, the session and the name come from the core.
+- **`warn` is an info line marked `warning: `.** The logger of 0004 has info and debug only, as Go's does;
+  a warn level would change what every `LogSink` sees.
+- **A message has its control and format characters replaced and is cut to 1000 characters**, so a line
+  break cannot start an unprefixed line.
+- **A context with no session** (one a test builds) logs nothing.

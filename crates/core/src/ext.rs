@@ -23,6 +23,7 @@ mod lifecycle;
 pub mod policy;
 mod sections;
 use crate::extensions::is_identifier;
+use crate::log::{Level, Logger};
 use audit::Auditor;
 pub use audit::{AuditEvent, AuditOutcome, AuditSink};
 #[doc(hidden)]
@@ -629,6 +630,53 @@ pub struct SessionCtx {
     auditor: Option<Auditor>,
     counters: Option<Arc<Counters>>,
     cancel: Option<Cancel>,
+    log: ExtLog,
+}
+
+/// The most characters of one line an extension logs.
+const LOG_MESSAGE_MAX: usize = 1000;
+
+/// An extension's logger for one session (0016 §7), from [`SessionCtx::log`]. Every line goes
+/// through the session's logger, so it carries the role (`server:` or `client:`), the session
+/// (`session#N:`) and the extension's name, and reaches `config.log` like any other; debug
+/// lines only when verbose. A line has its control and format characters replaced and is cut
+/// to 1000 characters, so an extension cannot start a line of its own. Without a session
+/// (a context a test made) it writes nothing.
+#[derive(Clone, Default)]
+pub struct ExtLog(Option<Arc<std::panic::AssertUnwindSafe<Logger>>>);
+
+impl fmt::Debug for ExtLog {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ExtLog")
+    }
+}
+
+impl ExtLog {
+    /// One line at info.
+    pub fn info(&self, message: impl fmt::Display) {
+        self.emit(Level::Info, "", message);
+    }
+
+    /// One line at info, marked `warning: `: the logger has no level between info and debug.
+    pub fn warn(&self, message: impl fmt::Display) {
+        self.emit(Level::Info, "warning: ", message);
+    }
+
+    /// One line at debug, written only when the handle is verbose.
+    pub fn debug(&self, message: impl fmt::Display) {
+        self.emit(Level::Debug, "", message);
+    }
+
+    fn emit(&self, level: Level, mark: &str, message: impl fmt::Display) {
+        let Some(log) = &self.0 else {
+            return;
+        };
+        if level == Level::Debug && !log.verbose() {
+            return;
+        }
+        let text = crate::control::safe_text(&message.to_string(), LOG_MESSAGE_MAX);
+        log.emit(level, format_args!("{mark}{text}"));
+    }
 }
 
 impl SessionCtx {
@@ -645,7 +693,22 @@ impl SessionCtx {
             auditor: None,
             counters: None,
             cancel: None,
+            log: ExtLog::default(),
         }
+    }
+
+    /// Log through `log`, already scoped to the session and the extension.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_log(mut self, log: Logger) -> SessionCtx {
+        // A handler's panic is caught over its context; a log line is written or not.
+        self.log = ExtLog(Some(Arc::new(std::panic::AssertUnwindSafe(log))));
+        self
+    }
+
+    /// The session's logger for this extension (0016 §7).
+    pub fn log(&self) -> &ExtLog {
+        &self.log
     }
 
     #[doc(hidden)]
