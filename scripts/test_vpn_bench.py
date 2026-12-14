@@ -630,5 +630,67 @@ class Docs(unittest.TestCase):
         self.assertIn("**`vpn-l3`", results.split(vb.START)[0])
 
 
+
+class LinkTypes(unittest.TestCase):
+    """crs-y8to: every kind of chisel link has a row: reverse remotes, TLS, as well as the
+    forwarded port and SOCKS remote."""
+
+    def commands(self, kind, binary="chisel", **kw):
+        return vb.chisel_commands(binary, kind, "10.99.0.1", "bench.example.org", **kw)
+
+    def test_the_reverse_and_tls_links_have_rows_for_both_chisels(self):
+        names = [c.name for c in vb.contenders()]
+        for want in (
+            "chisel-rs reverse ws", "chisel-rs reverse socks", "chisel-rs wss",
+            "go chisel reverse ws", "go chisel wss",
+        ):
+            self.assertIn(want, names)
+        self.assertEqual(len(names), len(set(names)))
+
+    def test_a_reverse_forward_listens_on_the_server_and_dials_from_the_client(self):
+        server, client = self.commands("reverse-ws")
+        self.assertIn("--reverse", server)
+        self.assertEqual(
+            client[-2:], ["http://10.99.0.1:8080", f"R:127.0.0.1:{vb.REVERSE_PORT}:127.0.0.1:7000"]
+        )
+
+    def test_a_reverse_socks_remote_serves_socks_from_the_client(self):
+        server, client = self.commands("reverse-socks")
+        self.assertIn("--reverse", server)
+        self.assertNotIn("--socks5", server)
+        self.assertEqual(client[-1], f"R:127.0.0.1:{vb.REVERSE_SOCKS_PORT}:socks")
+
+    def test_a_tls_link_serves_https_and_the_client_trusts_only_its_certificate(self):
+        server, client = self.commands("wss", tls=("/x/tls.key", "/x/tls.crt"))
+        self.assertEqual(server[server.index("--tls-key") + 1], "/x/tls.key")
+        self.assertEqual(server[server.index("--tls-cert") + 1], "/x/tls.crt")
+        self.assertEqual(client[client.index("--tls-ca") + 1], "/x/tls.crt")
+        self.assertIn("https://10.99.0.1:8080", client)
+        self.assertEqual(client[-1], "127.0.0.1:7001:10.99.0.1:7000")
+        with self.assertRaises(ValueError):
+            self.commands("wss")
+
+    def test_a_reverse_link_is_measured_from_the_server_side(self):
+        # The reverse listener is on the server, and the peer it reaches beside the client, so
+        # the link is crossed once, as for the forward rows.
+        self.assertEqual(vb.MEASURED_FROM.get("reverse-ws"), vb.NS_SERVER)
+        self.assertEqual(vb.MEASURED_FROM.get("reverse-socks"), vb.NS_SERVER)
+        self.assertNotIn("ws", vb.MEASURED_FROM)
+        tunnel = vb.Tunnel(("direct", None), ("127.0.0.1", 7002), 0.0, ns=vb.NS_SERVER)
+        seen = []
+
+        def fake(*argv, **kw):
+            seen.append(argv)
+            return SimpleNamespace(returncode=0, stdout="{}", stderr="")
+
+        with mock.patch.object(vb, "run", fake):
+            vb.in_ns(tunnel, "measure", [], "failed")
+        self.assertEqual(seen[0][:5], ("ip", "netns", "exec", vb.NS_SERVER, sys.executable))
+
+    def test_each_side_has_a_peer(self):
+        spawned = [ns for ns, _ in vb.peer_spawns()]
+        self.assertEqual(sorted(spawned), sorted([vb.NS_SERVER, vb.NS_CLIENT]))
+
+
 if __name__ == "__main__":
     unittest.main()
