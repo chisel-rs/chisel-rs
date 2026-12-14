@@ -159,7 +159,7 @@ pub struct Config {
     /// freeze file. Needs `admin`.
     pub admin_freeze_file: String,
     /// The node's own admin listener (decision 0015 §2, 0017 §3.7 route 3): `PORT` (on
-    /// loopback) or `HOST:PORT`, serving the admin API and nothing else, for when no server or
+    /// loopback) or `IP:PORT` (an IP literal), serving the admin API and nothing else, for when no server or
     /// direct path reaches the node. Empty: none. Needs `admin`.
     pub admin_listen: String,
     /// The extensions this binary registers (decision 0016 §3). Registered ones are checked;

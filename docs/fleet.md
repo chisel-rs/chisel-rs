@@ -32,7 +32,7 @@ chisel server --extended --extension-domain fleet.example --identities identitie
 | `--admin-limits <file>` | the node's limits (below); without it, the defaults |
 | `--admin-store <dir>` | the generation store of applied bundles (default `<identities>.fleet.d`) |
 | `--admin-freeze-file <file>` | while this file exists, every apply and rollback is refused |
-| `--admin-listen [host:]port` | a listener of the node's own that serves the admin API only (below); implies `--admin` |
+| `--admin-listen [ip:]port` | a listener of the node's own that serves the admin API only (below); implies `--admin` |
 
 **The grant.** An `admin` object on a key identity in the identities file:
 
@@ -625,13 +625,17 @@ chisel server --extended --extension-domain fleet.example --identities identitie
   --admin-listen 9443 --keyfile host.key
 ```
 
-A port alone binds `127.0.0.1` (reach it through SSH or a tunnel of your own); name a host,
-`--admin-listen 10.0.0.5:9443`, to expose it, and the start says which it is. It implies `--admin`
+A port alone binds `127.0.0.1` (reach it through SSH or a tunnel of your own); name an address,
+`--admin-listen 10.0.0.5:9443` (an IP literal, IPv6 in brackets; never a name), to expose it, and the
+start says which it is (`0.0.0.0` or `[::]` works, with a warning). It implies `--admin`
 and takes the same keys, grants, limits, rate limits and audit as the main listener: it is the same
 acceptor, with the same host key, so the fleet file pins the node once and names the listener's url,
 `http://10.0.0.5:9443`. One login throttle covers both listeners, so a second port never doubles what
-one address may try or hold. It serves nothing else: a password login, a tunnel, any channel but
-`admin@D` and any plain HTTP request (even `/health`) are refused.
+one address may try or hold. It serves nothing else: only an identity with a live admin grant signs in (a key with no
+grant, a certificate alone and a password are refused at sign-in), and a tunnel, any channel but
+`admin@D` and any plain HTTP request (even `/health`) are refused. Its sessions are numbered with the
+main listener's, and each audit entry names the `listener` it came in on. If the admin listener
+fails, it stops alone and the main listener goes on.
 
 **A node that is only a client** cannot be administered yet, so `chisel client --admin-listen` is refused (crs-099z makes client nodes admin targets, and their listener reuses this one's acceptor). It will serve the same channel, with the
 same grant and audit, on a session it accepts or dials: [decision 0017](decisions/0017-role-symmetry.md)

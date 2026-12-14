@@ -187,7 +187,7 @@ pub struct ServerArgs {
     /// --admin.
     #[arg(long)]
     pub admin_freeze_file: Option<String>,
-    /// The node's own admin listener, `PORT` (loopback) or `HOST:PORT`, serving only the admin
+    /// The node's own admin listener, `PORT` (loopback) or `IP:PORT`, serving only the admin
     /// API, for when no server or direct path reaches the node; implies --admin.
     #[arg(long)]
     pub admin_listen: Option<String>,
