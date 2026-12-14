@@ -1138,3 +1138,252 @@ async fn a_repush_name_missing_from_the_desired_file_is_an_error_before_any_node
     assert!(text.contains("\"b\"") && text.contains("desired"), "{text}");
     assert!(s.fake.calls().is_empty(), "{:?}", s.fake.calls());
 }
+
+// --- `chisel admin release` (decision 0021 §4 and §8, crs-rdqf.13) -------------------------
+
+/// A model of a hub and edge nodes e0..e3 in its own directory, every group signed for by
+/// `signers`, and an archive directory beside it.
+struct Desk {
+    _dir: TempFile,
+    model: std::path::PathBuf,
+    archive: std::path::PathBuf,
+}
+
+impl Desk {
+    fn new(signers: &[String]) -> Desk {
+        let dir = TempFile::new("fleet.json", &json!({"fleet": "lab"}).to_string());
+        let root = std::path::Path::new(dir.path())
+            .parent()
+            .unwrap()
+            .to_owned();
+        let model = root.join("model");
+        std::fs::create_dir_all(&model).unwrap();
+        let desk = Desk {
+            _dir: dir,
+            archive: root.join("releases"),
+            model,
+        };
+        desk.put("fleet.json", json!({"fleet": "lab"}));
+        desk.put("groups/site.json", json!({"signers": signers}));
+        desk.put(
+            "nodes/hub.json",
+            json!({"fingerprint": fp(10), "url": "https://hub.example", "group": "site"}),
+        );
+        for i in 0..4u8 {
+            desk.put(
+                &format!("nodes/e{i}.json"),
+                json!({"fingerprint": fp(i), "url": format!("https://e{i}.example"),
+                       "group": "site"}),
+            );
+        }
+        desk.put(
+            "relations/edges.json",
+            json!({"kind": "link", "from": ["node:e0", "node:e1", "node:e2", "node:e3"],
+                   "to": ["node:hub"], "remotes": ["^R:0.0.0.0:80$"]}),
+        );
+        desk
+    }
+
+    fn put(&self, path: &str, value: Value) {
+        let path = self.model.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, value.to_string()).unwrap();
+    }
+
+    /// The operations over this desk, signing with `key`.
+    fn ops(&self, key: &chisel_test_keys::PrivateKey) -> Ops {
+        let signer = Arc::new(KeySigner::new(key.clone()));
+        let desk = super::release::Desk::new(&self.model, &self.archive)
+            .signer(signer)
+            .domain(DOMAIN);
+        setup(Fake::new(), false).ops_with_releases(desk)
+    }
+}
+
+impl Setup {
+    fn ops_with_releases(self, desk: super::release::Desk) -> Ops {
+        Arc::into_inner(self.ops)
+            .expect("only this setup holds the operations")
+            .releases(desk)
+    }
+}
+
+fn print(key: &chisel_test_keys::PrivateKey) -> String {
+    chisel_core::identities::fingerprint(key.public_key())
+}
+
+fn error_code(reply: &Reply) -> &str {
+    reply.error.as_ref().map_or("", |e| e.code.as_str())
+}
+
+#[tokio::test]
+async fn release_plan_build_sign_and_cosign_through_the_operations() {
+    let (a, b) = (chisel_test_keys::ed25519(), chisel_test_keys::ed25519());
+    let desk = Desk::new(&[print(&a), print(&b)]);
+    let ops = desk.ops(&a);
+
+    let (reply, _) = run(&ops, json!({"cmd": "release.plan"})).await;
+    assert!(reply.ok, "{reply:?}");
+    let (out, _) = shown(&reply, &[]);
+    assert!(
+        out.contains("release 1") && out.contains("5 changed"),
+        "{out}"
+    );
+    assert!(!desk.archive.exists(), "a plan writes nothing");
+
+    // The build is refused until the width is confirmed.
+    let build = json!({"cmd": "release.build", "max_changed": 4,
+                       "signers": [print(&a), print(&b)]});
+    let (reply, _) = run(&ops, build.clone()).await;
+    assert_eq!(error_code(&reply), "too_wide", "{reply:?}");
+    assert_eq!(reply.exit_code(), 1);
+    let (_, err) = shown(&reply, &[]);
+    assert!(err.contains("--max-changed 5"), "{err}");
+    let mut build = build;
+    build["max_changed"] = json!(5);
+    let (reply, _) = run(&ops, build).await;
+    assert!(reply.ok, "{reply:?}");
+    let (out, _) = shown(&reply, &[]);
+    assert!(
+        out.contains("built release 1") && out.contains("unsigned"),
+        "{out}"
+    );
+
+    let sign = json!({"cmd": "release.sign", "release": 1, "max_changed": 5});
+    let (reply, _) = run(&ops, sign.clone()).await;
+    assert!(reply.ok, "{reply:?}");
+    assert_eq!(reply.result.as_ref().unwrap()["signed"], json!([print(&a)]));
+
+    // A co-signer whose model moved cannot sign; once it has the same model, it can.
+    let cosigner = desk.ops(&b);
+    desk.put(
+        "nodes/e2.json",
+        json!({"fingerprint": fp(2), "url": "https://moved.example", "group": "site"}),
+    );
+    let (reply, _) = run(&cosigner, sign.clone()).await;
+    assert_eq!(error_code(&reply), "model_mismatch", "{reply:?}");
+    desk.put(
+        "nodes/e2.json",
+        json!({"fingerprint": fp(2), "url": "https://e2.example", "group": "site"}),
+    );
+    let (reply, _) = run(&cosigner, sign.clone()).await;
+    assert!(reply.ok, "{reply:?}");
+    assert_eq!(
+        reply.result.as_ref().unwrap()["signed"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    let (reply, _) = run(&cosigner, sign).await;
+    assert_eq!(error_code(&reply), "already_signed", "{reply:?}");
+
+    let (reply, _) = run(&ops, json!({"cmd": "release.list"})).await;
+    assert!(reply.ok, "{reply:?}");
+    let (out, _) = shown(&reply, &[]);
+    assert!(out.contains("release 1: 2 signature(s)"), "{out}");
+}
+
+#[tokio::test]
+async fn release_show_and_prove_answer_what_a_node_was_told() {
+    let a = chisel_test_keys::ed25519();
+    let desk = Desk::new(&[print(&a)]);
+    let ops = desk.ops(&a);
+    for line in [
+        json!({"cmd": "release.build", "max_changed": 5}),
+        json!({"cmd": "release.sign", "release": 1, "max_changed": 5}),
+    ] {
+        let (reply, _) = run(&ops, line).await;
+        assert!(reply.ok, "{reply:?}");
+    }
+
+    let (reply, _) = run(
+        &ops,
+        json!({"cmd": "release.show", "release": 1, "node": "e1"}),
+    )
+    .await;
+    assert!(reply.ok, "{reply:?}");
+    let told = &reply.result.as_ref().unwrap()["node"];
+    assert_eq!(told["id"], fp(1));
+    assert_eq!(told["changed"], true);
+    assert_eq!(told["signers"], json!([print(&a)]));
+
+    let (reply, _) = run(
+        &ops,
+        json!({"cmd": "release.prove", "release": 1, "node": "e1"}),
+    )
+    .await;
+    assert!(reply.ok, "{reply:?}");
+    let bytes = super::release::part_bytes(reply.result.as_ref().unwrap()).unwrap();
+    let part = chisel_core::fleet::release::Part::parse(&bytes, 1 << 20).unwrap();
+    chisel_core::fleet::releases::check_proof(&part, DOMAIN, &[print(&a)]).unwrap();
+    let text = String::from_utf8(bytes).unwrap();
+    for other in [0u8, 2, 3, 10] {
+        assert!(
+            !text.contains(&fp(other)),
+            "node {other} is named in e1's proof"
+        );
+    }
+    let (out, _) = shown(&reply, &[]);
+    assert!(out.contains("e1") && out.contains("proof"), "{out}");
+}
+
+#[tokio::test]
+async fn release_output_is_made_safe_and_carries_no_key() {
+    let a = chisel_test_keys::ed25519();
+    let desk = Desk::new(&[print(&a)]);
+    let ops = desk.ops(&a);
+    // Model-written text in an error: a signer that is not a fingerprint.
+    desk.put("groups/site.json", json!({"signers": [HOSTILE]}));
+    let (reply, _) = run(&ops, json!({"cmd": "release.plan"})).await;
+    assert!(!reply.ok);
+    let (out, err) = shown(&reply, &[]);
+    assert_safe(&out);
+    assert_safe(&err);
+
+    desk.put("groups/site.json", json!({"signers": [print(&a)]}));
+    let openssh = chisel_test_keys::openssh(&a);
+    let secret = openssh.lines().nth(1).unwrap();
+    for line in [
+        json!({"cmd": "release.build", "max_changed": 5}),
+        json!({"cmd": "release.sign", "release": 1, "max_changed": 5}),
+        json!({"cmd": "release.show", "release": 1}),
+        json!({"cmd": "release.list"}),
+    ] {
+        let (reply, _) = run(&ops, line).await;
+        assert!(reply.ok, "{reply:?}");
+        let whole = serde_json::to_string(&reply).unwrap();
+        assert!(!whole.contains(secret) && !whole.contains("PRIVATE KEY"));
+    }
+    for entry in std::fs::read_dir(&desk.archive).unwrap() {
+        let text = std::fs::read_to_string(entry.unwrap().path()).unwrap();
+        assert!(!text.contains(secret) && !text.contains("PRIVATE KEY"));
+    }
+}
+
+#[tokio::test]
+async fn release_operations_need_a_desk_and_the_socket_mirrors_them() {
+    let s = setup(Fake::new(), false);
+    let (reply, _) = run(&s.ops, json!({"cmd": "release.list"})).await;
+    assert!(!reply.ok);
+    assert!(
+        reply.error.as_ref().unwrap().text.contains("--model"),
+        "{reply:?}"
+    );
+
+    let a = chisel_test_keys::ed25519();
+    let desk = Desk::new(&[print(&a)]);
+    let ops = Arc::new(desk.ops(&a));
+    let (mut lines, mut write) = connect(&ops, &bounds());
+    send(&mut write, r#"{"cmd":"release.plan"}"#).await;
+    let reply = next(&mut lines).await.unwrap();
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert_eq!(reply["cmd"], "release.plan", "{reply}");
+    send(
+        &mut write,
+        r#"{"cmd":"release.build","max_changed":5,"wide":true}"#,
+    )
+    .await;
+    let reply = next(&mut lines).await.unwrap();
+    assert_eq!(reply["error"]["code"], "bad-request", "{reply}");
+}
