@@ -1064,3 +1064,51 @@ async fn an_adopt_over_the_socket_records_only_when_confirmed() {
             .is_some()
     );
 }
+
+/// A fresh directory of mode `mode`, removed when dropped.
+struct Dir(std::path::PathBuf);
+
+impl Dir {
+    fn new(tag: &str, mode: u32) -> Dir {
+        use std::os::unix::fs::PermissionsExt;
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path =
+            std::env::temp_dir().join(format!("chisel-admin-{tag}-{}-{nanos}", std::process::id()));
+        std::fs::create_dir(&path).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+        Dir(path)
+    }
+}
+
+impl Drop for Dir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn the_cli_sends_nothing_to_a_socket_in_a_directory_others_can_write() {
+    let dir = Dir::new("open", 0o777);
+    let socket = dir.0.join("admin.sock");
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let request = Request::Describe { node: None };
+    let refused = super::through(socket.to_str().unwrap(), request, true)
+        .expect_err("a socket anyone could have put there");
+    assert!(refused.contains("other users"), "{refused}");
+    assert!(
+        listener.accept().is_err(),
+        "not even connected to: nothing reached it"
+    );
+}
+
+#[test]
+fn the_cli_connects_to_a_socket_this_user_serves_from_a_private_directory() {
+    let dir = Dir::new("private", 0o700);
+    let socket = dir.0.join("admin.sock");
+    let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    assert!(super::super::control::connect_owned(socket.to_str().unwrap()).is_ok());
+}
