@@ -1763,6 +1763,8 @@ impl ChiselHandler {
             self.who()
         );
         reply.accept().await;
+        #[cfg(test)]
+        crate::vpn::gate::pass(dst).await;
         let stream = self
             .live_flows
             .admit(Proto::Udp, dst, channel.into_stream());
@@ -1798,6 +1800,8 @@ impl ChiselHandler {
         );
         reply.accept().await;
         let (conns, traffic) = (self.conns.clone(), self.traffic.clone());
+        #[cfg(test)]
+        crate::vpn::gate::pass(dst).await;
         let mut channel = self
             .live_flows
             .admit_hub(proto, dst, &flow.owner, channel.into_stream());
@@ -1846,6 +1850,8 @@ impl ChiselHandler {
             let report = |l: String| debug!(log, "session#{id}: {what}: {l}");
             match flow {
                 Some((proto, dst)) => {
+                    #[cfg(test)]
+                    crate::vpn::gate::pass(dst).await;
                     let mut channel = live.admit(proto, dst, channel.into_stream());
                     counted_pipe(&conns, &mut channel, &mut conn, Some(&traffic), report).await;
                 }
@@ -7124,6 +7130,182 @@ pub(crate) mod tests {
             assert!(fake.opened.lock().unwrap().is_empty());
             let (mut near, mut far) = hub_flow(&handle, &fake, "10.8.1.5:22").await;
             round_trip_via(&mut near, &mut far, b"inside").await;
+        }
+
+        /// Crs-93d9: open a flow with `open` while its destination `dst` is held at its
+        /// registration, run `reload` while it waits there, and let it register only once the
+        /// reload's sweep has logged `swept` (a witness flow it closed): the reload lands
+        /// between the flow's policy read and its registration.
+        async fn admitted_across_a_reload<S>(
+            lines: &Arc<Mutex<Vec<String>>>,
+            dst: std::net::SocketAddr,
+            swept: &str,
+            open: impl std::future::Future<Output = S>,
+            reload: impl FnOnce(),
+        ) -> S {
+            let mut gate = crate::vpn::gate::hold(dst);
+            let steps = async move {
+                gate.reached().await;
+                reload();
+                assert!(logged(lines, swept).await, "{:#?}", lines.lock().unwrap());
+                gate.release();
+            };
+            tokio::join!(open, steps).0
+        }
+
+        /// Crs-93d9: an egress flow whose policy was read before a reload, but that
+        /// registers after the reload's sweep, is still closed when the new policy refuses
+        /// it, and logged once.
+        #[tokio::test]
+        async fn a_reload_during_an_egress_flows_admission_closes_it() {
+            let (witness, late) = (echo_server().await, echo_server().await);
+            let (file, ids) = alice_may_reach("race-egress", &["127.0.0.1/32"]);
+            let (log, lines) = captured();
+            let (options, _egress) = vpn_server(&ids, log);
+            let (handle, _stop) = set_up(options).await;
+            let mut witness_stream = open_tcp(&handle, witness).await;
+            round_trip(&mut witness_stream, b"before").await;
+            let mut stream = admitted_across_a_reload(
+                &lines,
+                late,
+                &format!("closed tcp flow to {witness} for alice"),
+                open_tcp(&handle, late),
+                || reload_alice(&file, &ids, Some(&["10.0.0.0/8"])),
+            )
+            .await;
+            assert!(ends(&mut stream).await, "the late egress flow stayed open");
+            let want = format!("vpn: closed tcp flow to {late} for alice");
+            assert!(logged(&lines, &want).await, "{:#?}", lines.lock().unwrap());
+            let all = lines.lock().unwrap().clone();
+            assert_eq!(
+                all.iter().filter(|l| l.contains(&want)).count(),
+                1,
+                "{all:#?}"
+            );
+        }
+
+        /// Crs-93d9: the same interleaving for a UDP egress flow.
+        #[tokio::test]
+        async fn a_reload_during_a_udp_flows_admission_closes_it() {
+            let (witness, late) = (udp_echo_server().await, udp_echo_server().await);
+            let (file, ids) = alice_may_reach("race-udp", &["127.0.0.1/32"]);
+            let (log, lines) = captured();
+            let (options, _egress) = vpn_server(&ids, log);
+            let (handle, _stop) = set_up(options).await;
+            let open = |dst: std::net::SocketAddr| {
+                let handle = &handle;
+                async move {
+                    handle
+                        .channel_open_custom(udp_channel(), &flow_bytes(dst))
+                        .await
+                        .unwrap()
+                        .into_stream()
+                }
+            };
+            let mut witness_stream = open(witness).await;
+            witness_stream
+                .write_all(&datagrams(&[b"before"]))
+                .await
+                .unwrap();
+            assert_eq!(next_datagram(&mut witness_stream).await, b"before");
+            let mut stream = admitted_across_a_reload(
+                &lines,
+                late,
+                &format!("closed udp flow to {witness} for alice"),
+                open(late),
+                || reload_alice(&file, &ids, Some(&["10.0.0.0/8"])),
+            )
+            .await;
+            assert!(ends(&mut stream).await, "the late udp flow stayed open");
+            let want = format!("vpn: closed udp flow to {late} for alice");
+            assert!(logged(&lines, &want).await, "{:#?}", lines.lock().unwrap());
+        }
+
+        /// Crs-93d9: an egress flow admitted across a reload that still allows it survives.
+        #[tokio::test]
+        async fn a_reload_during_an_egress_flows_admission_that_allows_it_leaves_it_open() {
+            let (witness, late) = (echo_server().await, echo_server().await);
+            let (file, ids) = alice_may_reach("race-egress-keep", &["127.0.0.1/32"]);
+            let (log, lines) = captured();
+            let (options, _egress) = vpn_server(&ids, log);
+            let (handle, _stop) = set_up(options).await;
+            let mut witness_stream = open_tcp(&handle, witness).await;
+            round_trip(&mut witness_stream, b"before").await;
+            let only_late = format!("127.0.0.1/32:{}/tcp", late.port());
+            let mut stream = admitted_across_a_reload(
+                &lines,
+                late,
+                &format!("closed tcp flow to {witness} for alice"),
+                open_tcp(&handle, late),
+                || reload_alice(&file, &ids, Some(&[&only_late])),
+            )
+            .await;
+            round_trip(&mut stream, b"still allowed").await;
+            let all = lines.lock().unwrap().clone();
+            assert!(
+                !all.iter()
+                    .any(|l| l.contains(&format!("closed tcp flow to {late}"))),
+                "{all:#?}"
+            );
+        }
+
+        /// Crs-93d9: a hub flow whose reach was decided before a reload, but that registers
+        /// after the reload's sweep, is still closed when the new policy refuses it, and
+        /// logged once with its owner.
+        #[tokio::test]
+        async fn a_reload_during_a_hub_flows_admission_closes_it() {
+            let (file, ids, fake, lines, handle, _stop) = alice_in_labs_offer("race-hub").await;
+            let (_witness, _witness_far) = hub_flow(&handle, &fake, "10.8.1.5:9301").await;
+            let late: std::net::SocketAddr = "10.8.2.5:9302".parse().unwrap();
+            let mut near = admitted_across_a_reload(
+                &lines,
+                late,
+                &hub_closed("10.8.1.5:9301"),
+                open_tcp(&handle, late),
+                || reload_alices_vpn(&file, &ids, serde_json::json!({"allow": ["10.0.0.0/8"]})),
+            )
+            .await;
+            assert!(ends(&mut near).await, "the late hub flow stayed open");
+            let want = hub_closed("10.8.2.5:9302");
+            assert!(logged(&lines, &want).await, "{:#?}", lines.lock().unwrap());
+            let all = lines.lock().unwrap().clone();
+            assert_eq!(
+                all.iter().filter(|l| l.contains(&want)).count(),
+                1,
+                "{all:#?}"
+            );
+        }
+
+        /// Crs-93d9: a hub flow admitted across a reload that still reaches it survives.
+        #[tokio::test]
+        async fn a_reload_during_a_hub_flows_admission_that_reaches_it_leaves_it_open() {
+            let (file, ids, fake, lines, handle, _stop) =
+                alice_in_labs_offer("race-hub-keep").await;
+            let (_witness, _witness_far) = hub_flow(&handle, &fake, "10.8.1.5:9303").await;
+            let late: std::net::SocketAddr = "10.8.2.5:9304".parse().unwrap();
+            let mut near = admitted_across_a_reload(
+                &lines,
+                late,
+                &hub_closed("10.8.1.5:9303"),
+                open_tcp(&handle, late),
+                || {
+                    reload_alices_vpn(
+                        &file,
+                        &ids,
+                        serde_json::json!({"allow": ["10.0.0.0/8"],
+                            "reach": [{"from": "lab", "to": "10.8.2.0/24"}]}),
+                    )
+                },
+            )
+            .await;
+            let mut far = owners_end(&fake).await;
+            round_trip_via(&mut near, &mut far, b"still reached").await;
+            let all = lines.lock().unwrap().clone();
+            assert!(
+                !all.iter()
+                    .any(|l| l.contains("closed tcp flow to 10.8.2.5:9304")),
+                "{all:#?}"
+            );
         }
 
         /// Write `text` at `near` and read it at `far`.

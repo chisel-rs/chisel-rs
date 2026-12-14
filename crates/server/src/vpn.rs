@@ -158,6 +158,68 @@ impl LiveFlows {
     }
 }
 
+/// Test seam (crs-93d9): hold a flow to one destination just before it registers in
+/// [`LiveFlows`], so a test can land an identities reload between the flow's policy read and
+/// its registration. Keyed by destination, so tests running side by side do not meet.
+#[cfg(test)]
+pub(crate) mod gate {
+    use std::collections::HashMap;
+    use std::net::SocketAddr;
+    use std::sync::{LazyLock, Mutex};
+    use std::time::Duration;
+
+    use tokio::sync::oneshot;
+
+    struct Waiting {
+        reached: oneshot::Sender<()>,
+        release: oneshot::Receiver<()>,
+    }
+
+    static GATES: LazyLock<Mutex<HashMap<SocketAddr, Waiting>>> = LazyLock::new(Default::default);
+
+    /// A held destination: the next flow to it waits at its registration until released.
+    pub struct Gate {
+        reached: oneshot::Receiver<()>,
+        release: oneshot::Sender<()>,
+    }
+
+    /// Hold the next flow to `dst`.
+    pub fn hold(dst: SocketAddr) -> Gate {
+        let (reached_tx, reached) = oneshot::channel();
+        let (release, release_rx) = oneshot::channel();
+        let waiting = Waiting {
+            reached: reached_tx,
+            release: release_rx,
+        };
+        GATES.lock().unwrap().insert(dst, waiting);
+        Gate { reached, release }
+    }
+
+    impl Gate {
+        /// Wait, at most five seconds, for the held flow to reach its registration.
+        pub async fn reached(&mut self) {
+            tokio::time::timeout(Duration::from_secs(5), &mut self.reached)
+                .await
+                .expect("the held flow reached its registration within 5s")
+                .unwrap();
+        }
+
+        /// Let the held flow register.
+        pub fn release(self) {
+            let _ = self.release.send(());
+        }
+    }
+
+    /// Where a flow to `dst` registers: wait there while a test holds `dst`.
+    pub async fn pass(dst: SocketAddr) {
+        let waiting = GATES.lock().unwrap().remove(&dst);
+        if let Some(waiting) = waiting {
+            let _ = waiting.reached.send(());
+            let _ = waiting.release.await;
+        }
+    }
+}
+
 /// A flow's stream: reads and writes fail with `ConnectionAborted` once [`LiveFlows`] closes it.
 pub struct Killable<S> {
     stream: S,
