@@ -17,7 +17,7 @@ use clap::Args;
 #[cfg(feature = "ext")]
 pub const MAX_SETTINGS_BYTES: usize = 1 << 20;
 
-/// The most bytes one value of an extension's own flag may hold (amendment A11).
+/// The most bytes one value of an extension's own flag may hold (amendment A13).
 pub const MAX_FLAG_VALUE: usize = 4096;
 
 /// The most values one of an extension's own flags may be given.
@@ -58,7 +58,7 @@ impl Registry {
             .collect()
     }
 
-    /// Every registered extension's own flags (amendment A11), with its capability name, in
+    /// Every registered extension's own flags (amendment A13), with its capability name, in
     /// the order registered.
     fn own_flags(&self) -> Vec<OwnFlag> {
         self.extensions
@@ -293,7 +293,7 @@ pub(crate) fn own_values(registry: &Registry, matches: &clap::ArgMatches) -> Vec
     }
 }
 
-/// A registered extension's flag as given (amendment A11): on the command line (`typed`) or
+/// A registered extension's flag as given (amendment A13): on the command line (`typed`) or
 /// from its environment variable. A build without the `ext` feature registers none, so never
 /// reads one into a settings object.
 #[derive(Debug, Clone, Default)]
@@ -378,7 +378,7 @@ pub struct ExtArgs {
     /// requires --extended.
     #[arg(long, value_name = "FILE")]
     pub extension_settings: Option<String>,
-    /// The registered extensions' own flags given (amendment A11), read from the parsed
+    /// The registered extensions' own flags given (amendment A13), read from the parsed
     /// command by `cli::parse`.
     #[arg(skip)]
     pub own: Vec<OwnValue>,
@@ -393,7 +393,7 @@ impl ExtArgs {
         ]
     }
 
-    /// The usage errors of the extensions' own flags given (amendment A11): one without
+    /// The usage errors of the extensions' own flags given (amendment A13): one without
     /// `extended`, one whose extension is not enabled, a value out of bounds. Each names its
     /// flag and shows the value escaped and cut, a secret's not at all.
     pub fn own_flag_errors(&self, extended: bool) -> Result<(), String> {
@@ -657,7 +657,7 @@ mod tests {
         assert_eq!(client.extensions.len(), 1);
     }
 
-    /// An extension's own flags (decision 0016 §8, amendment A11, crs-ljgs): declared with
+    /// An extension's own flags (decision 0016 §8, amendment A13, crs-ljgs): declared with
     /// `Extension::flags`, offered as `--<extension>-<flag>` on `server` and `client`.
     #[cfg(feature = "ext")]
     mod own_flags {

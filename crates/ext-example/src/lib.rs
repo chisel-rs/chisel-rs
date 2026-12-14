@@ -12,7 +12,7 @@
 //! `{"panic_accept": true}` panics in `accept`, `{"keep_session": true}` keeps its sessions
 //! when it is disabled, and `{"close_in_accept": true}` calls `close_session` from `accept`,
 //! before the session agreed it, and keeps the result. Its own flag `--example-decline REASON`
-//! sets `decline` over the settings file (amendment A11).
+//! sets `decline` over the settings file (amendment A13).
 #![forbid(unsafe_code)]
 #![cfg(feature = "ext")]
 

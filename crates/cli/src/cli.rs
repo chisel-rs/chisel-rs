@@ -182,7 +182,7 @@ impl Command {
 }
 
 /// Parse `args` (without `argv[0]`) after Go-style flag normalization, with `registry`'s
-/// extensions' own flags on `server` and `client` (amendment A11).
+/// extensions' own flags on `server` and `client` (amendment A13).
 pub(crate) fn parse(args: &[String], registry: &Extensions) -> Result<Cli, clap::Error> {
     let command = cmd::ext::command_with(registry);
     let argv = std::iter::once("chisel".to_string()).chain(argv::normalize_args(args, &command));

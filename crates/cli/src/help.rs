@@ -73,7 +73,7 @@ impl Screen {
     /// Go's text with the build version substituted, then the chisel-rs block: for the root,
     /// a table of features; for `server` and `client`, the shared lines and then the command's
     /// own extension flags, which close the block with its blank line, and then the flags of
-    /// the extensions the binary registers (amendment A11).
+    /// the extensions the binary registers (amendment A13).
     fn render(self, version: &str, registry: &Registry) -> String {
         let (go, extensions, own) = match self {
             Screen::Root => return ROOT.replace("{version}", version) + ROOT_EXTENSIONS,

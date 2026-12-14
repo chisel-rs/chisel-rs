@@ -476,7 +476,7 @@ const VPN_KEYS: [&str; 8] = [
     "allow", "offer", "reach", "deny", "address4", "address6", "dns", "l3",
 ];
 
-/// One of an extension's own command-line flags (decision 0016 §8, amendment A11): `chisel
+/// One of an extension's own command-line flags (decision 0016 §8, amendment A13): `chisel
 /// server` and `chisel client` offer it as `--<capability>-<name>`, valid with `--extended`
 /// and the extension enabled. Its value reaches [`Extension::init`] as the settings object's
 /// key `name`, over the settings file's: text as a string, a switch as `true`, a list as an
@@ -1013,7 +1013,7 @@ pub trait Extension: Send + Sync + 'static {
     /// (`{}` when none were given). An error refuses the start.
     fn init(&self, settings: &serde_json::Value) -> Result<(), Error>;
 
-    /// Its own command-line flags (amendment A11), each `--<capability>-<name>` on `chisel
+    /// Its own command-line flags (amendment A13), each `--<capability>-<name>` on `chisel
     /// server` and `chisel client`; a value given reaches [`init`](Extension::init) in the
     /// settings object. The default declares none.
     fn flags(&self) -> Vec<Flag> {
