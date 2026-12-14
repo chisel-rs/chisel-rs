@@ -185,3 +185,25 @@ certificate, after it. As built:
 - **Not covered by the lane, still by the Rust tests:** a bad section and a bad reload, and a revoked grant,
   need the example to have a section, which it has not; a hung handler needs the request deadline (30 s, no
   flag) to be shortened from the command line. Both are follow-on beads.
+
+## A11. The global `ext` object and `close_session` (crs-cbd2)
+
+- **`Extension::parse_global(raw)`** reads an extension's entry in the global policy file's `"ext"` object into its
+  own type, as `parse_section` does for an identity; `PolicyView::global_section::<T>()` reads it back. The default
+  refuses (`the extension takes no global section`), so an entry for an extension that takes none fails the load
+  rather than being ignored. Additive, with a default: `API_LEVEL` stays.
+- **The checks are the loader's**, in this order: `ext` is an object; each key is an extension name (shown
+  escaped); a registered extension; an enabled one; at most `MAX_GLOBAL_SECTION_BYTES` (64 KiB) as JSON; then the
+  extension's own parse, whose message is shown with control and format characters replaced. Any failure fails
+  the load and the last good policy stays.
+- **Published with the lists** of the same load, so no reader sees a new global section next to old lists.
+  `validate_all` still sees the lists and global sections live before the load (the identities file is parsed
+  first); `policy_changed` follows the publish, now also for an extension that has a global section in this load
+  or had one in the previous.
+- **Without the `ext` feature** the object is a start error with that reason, not `unknown field`.
+- **Not pushable**: the fleet admin's view of the policy file leaves the `ext` object out (0016 §12, T-API-10).
+- **`ctx.close_session(reason) -> Result<(), Refusal>`** is synchronous, so `policy_changed` can call it directly.
+  It sets a flag on the extension's part in the session; the session's supervisor logs the close and hangs up.
+  The authority is the context itself: it works only while the part it belongs to is agreed and running, so an
+  extension can never close a session that did not agree it, and cannot once disabled. The core audits it as
+  `close-session` with the cleaned reason. A second call succeeds and closes nothing more.

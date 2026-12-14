@@ -34,7 +34,7 @@ pub use host::{Admitted, Dialing, Host, Link, Session, Who};
 use lifecycle::Cancel;
 pub use lifecycle::{Breaker, ExtensionInfo, OnDisable, contain};
 use sections::Sections;
-pub use sections::{ExtPolicy, PolicyHandle, PolicyStore, Staged};
+pub use sections::{ExtPolicy, Globals, PolicyHandle, PolicyStore, Staged};
 
 /// Bumped on every breaking change of the extension API (0016 §2). Independent of the
 /// capability versions an extension negotiates on the wire.
@@ -578,6 +578,7 @@ impl fmt::Debug for Section {
 pub struct PolicyView {
     sections: Arc<Sections>,
     global: Arc<crate::policy::Lists>,
+    globals: Arc<Globals>,
     extension: Arc<str>,
     generation: u64,
 }
@@ -606,6 +607,12 @@ impl PolicyView {
     /// Every identity's section of type `T` of this extension, in identity-name order.
     pub fn sections<T: Send + Sync + 'static>(&self) -> Vec<(String, Arc<T>)> {
         self.sections.all(&self.extension)
+    }
+
+    /// This extension's global section, from the policy file's `"ext"` object, if it has one of
+    /// type `T` (0016 §6). Published with the global lists of the same load.
+    pub fn global_section<T: Send + Sync + 'static>(&self) -> Option<Arc<T>> {
+        self.globals.of(&self.extension)
     }
 }
 
@@ -692,6 +699,26 @@ impl SessionCtx {
             Some(outbound) => outbound.open_channel(local, payload).await,
             None => Err(host::unavailable("no session")),
         }
+    }
+
+    /// Close this session, for `reason` (0016 §6.7): for a grant that changed or vanished for
+    /// a live principal, typically from [`Extension::policy_changed`]. The core logs it, writes
+    /// a `close-session` audit line with the session's identity, and closes the SSH session;
+    /// the extension then sees `cancelled()` and `session_closed` as for any close.
+    ///
+    /// Only an extension the session agreed may close it, and only while its part runs:
+    /// refused (`Unavailable`) before agreement, once the part is over or the extension is
+    /// disabled, and for a context with no session. `reason` is stripped of control
+    /// characters and cut, like an audit detail.
+    pub fn close_session(&self, reason: &str) -> Result<(), Refusal> {
+        let outbound = self
+            .outbound
+            .as_ref()
+            .ok_or_else(|| host::unavailable("no session"))?;
+        let event = AuditEvent::new("close-session", AuditOutcome::Ok).with_detail(reason);
+        outbound.close_session(event.detail().unwrap_or_default())?;
+        self.audit(event);
+        Ok(())
     }
 
     /// Cancel the context when `session` or `disabled` turns true.
@@ -934,6 +961,16 @@ pub trait Extension: Send + Sync + 'static {
         Err(format!("section {section} is not supported"))
     }
 
+    /// Validate this extension's entry in the global policy file's `"ext"` object
+    /// (`"ext": {"<capability>": raw}`, 0016 §6) into its own type, read back with
+    /// [`PolicyView::global_section`]. An `Err` fails the load or reload like `parse_section`.
+    /// By default an extension takes none, so an entry for it fails the load: a grant is never
+    /// silently ignored.
+    fn parse_global(&self, raw: &serde_json::Value) -> Result<Section, String> {
+        let _ = raw;
+        Err("the extension takes no global section".into())
+    }
+
     /// A check across every identity's sections, after each parsed (such as: no two identities
     /// share a static address). An `Err` fails the load or reload like `parse_section`.
     fn validate_all(&self, view: &PolicyView) -> Result<(), String> {
@@ -942,8 +979,9 @@ pub trait Extension: Send + Sync + 'static {
     }
 
     /// Called after a load or reload of the identities has been published, only for an
-    /// extension that declares sections. A section that changed or vanished for a live principal
-    /// is the extension's to act on.
+    /// extension that declares sections or has a global section (now or before the load). A
+    /// section that changed or vanished for a live principal is the extension's to act on,
+    /// with [`SessionCtx::close_session`] where the session must go.
     fn policy_changed(&self, view: &PolicyView) {
         let _ = view;
     }

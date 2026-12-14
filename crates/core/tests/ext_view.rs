@@ -35,7 +35,7 @@ fn a_context_evaluates_a_grant_against_the_live_global_lists() {
 
     let global = chisel_core::policy::parse_lists(r#"{"deny":["10.8.0.0/16"]}"#).unwrap();
     let (_, staged) = policy.parse(r#"{}"#).unwrap();
-    policy.publish(staged.with_global(Arc::new(global)));
+    policy.publish(staged.with_global(Arc::new(global), Default::default()));
 
     let after = ctx.policy();
     assert!(after.generation() > before.generation());

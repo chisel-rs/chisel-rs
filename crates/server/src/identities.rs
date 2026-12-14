@@ -24,7 +24,7 @@ use chisel_core::watch::watch_file;
 /// What the extension API adds to a load (decision 0016 §6); nothing without the `ext`
 /// feature, so `reload` reads the same either way.
 #[cfg(feature = "ext")]
-pub(crate) use chisel_core::ext::ExtPolicy;
+pub(crate) use chisel_core::ext::{ExtPolicy, Globals};
 
 #[cfg(not(feature = "ext"))]
 #[derive(Debug, Clone, Default)]
@@ -33,9 +33,14 @@ pub(crate) struct ExtPolicy;
 #[cfg(not(feature = "ext"))]
 pub(crate) struct Staged;
 
+/// The policy file's extension sections: none without the feature.
+#[cfg(not(feature = "ext"))]
+#[derive(Debug, Default)]
+pub(crate) struct Globals(());
+
 #[cfg(not(feature = "ext"))]
 impl Staged {
-    fn with_global(self, _: Arc<Lists>) -> Staged {
+    fn with_global(self, _: Arc<Lists>, _: Globals) -> Staged {
         self
     }
 }
@@ -50,6 +55,14 @@ impl ExtPolicy {
     }
 
     fn publish(&self, _: Staged) {}
+
+    /// The policy file's `"ext"` object names extensions this build cannot run.
+    fn parse_global(&self, ext: Option<Value>) -> Result<Globals, String> {
+        match ext {
+            None => Ok(Globals::default()),
+            Some(_) => Err("ext needs a chisel built with the ext feature".into()),
+        }
+    }
 }
 
 /// Who a session authenticated as: the identity's name and the key's fingerprint, which is
@@ -315,7 +328,10 @@ impl Identities {
         };
         self.check_grants(&identities)?;
         self.log_admins(&identities, joined.as_ref());
-        let (global, policy) = self.read_policy()?.unzip();
+        let (global, policy, globals) = match self.read_policy()? {
+            Some((lists, written, globals)) => (Some(lists), Some(written), globals),
+            None => (None, None, Globals::default()),
+        };
         let global = match fleet.get("policy").and_then(Value::as_object) {
             Some(pushed) => Some(overlay_policy(policy.as_ref(), pushed)?),
             None => global,
@@ -358,7 +374,7 @@ impl Identities {
             content,
             joined,
         };
-        self.ext.publish(staged.with_global(global));
+        self.ext.publish(staged.with_global(global, globals));
         self.generation.send_modify(|g| *g += 1);
         Ok(())
     }
@@ -646,14 +662,25 @@ impl Identities {
             .collect()
     }
 
-    /// The global policy file now, if there is one: its lists, and the file's JSON.
-    fn read_policy(&self) -> Result<Option<(Lists, Value)>, String> {
+    /// The global policy file now, if there is one: its lists, the file's JSON without its
+    /// `"ext"` object (which is not pushable, 0016 §12), and the extensions' sections from that
+    /// object (0016 §6).
+    fn read_policy(&self) -> Result<Option<(Lists, Value, Globals)>, String> {
         let Some(path) = &self.policy_path else {
             return Ok(None);
         };
         let content = std::fs::read_to_string(path)
             .map_err(|e| format!("Failed to read policy file: {path}, error: {e}"))?;
-        let lists = parse_lists(&content).map_err(|e| format!("Invalid policy file: {e}"))?;
+        let invalid = |e: String| format!("Invalid policy file: {e}");
+        let mut written: Value = serde_json::from_str(&content).unwrap_or_default();
+        let ext = written.as_object_mut().and_then(|o| o.remove("ext"));
+        // Without an `ext` object the text is parsed as it is, so errors keep their position.
+        let lists = match ext {
+            None => parse_lists(&content),
+            Some(_) => serde_json::from_value(written.clone()).map_err(|e| e.to_string()),
+        }
+        .map_err(invalid)?;
+        let globals = self.ext.parse_global(ext).map_err(invalid)?;
         info!(
             self.log,
             "policy: {} allow, {} deny",
@@ -663,8 +690,7 @@ impl Identities {
                 .map_or("no".to_owned(), |a| a.len().to_string()),
             lists.deny.len()
         );
-        let written = serde_json::from_str(&content).unwrap_or_default();
-        Ok(Some((lists, written)))
+        Ok(Some((lists, written, globals)))
     }
 
     /// The global allow and deny lists (empty without a policy file), as of the last reload.
@@ -1950,7 +1976,10 @@ pub(crate) mod tests {
                     r#"{"ext": {"Bad\u001b": {}}}"#.to_owned(),
                     format!("ext {escaped} is not an extension name"),
                 ),
-                (global_with("!x"), "ext \"fleet-x\": no usable pool".to_owned()),
+                (
+                    global_with("!x"),
+                    "ext \"fleet-x\": no usable pool".to_owned(),
+                ),
                 (
                     global_with(&big),
                     "ext \"fleet-x\" is larger than 65536 bytes".to_owned(),

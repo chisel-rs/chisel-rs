@@ -2,7 +2,7 @@
 //! the identities file as opaque sections the core stores and the extension validates, and a
 //! reload publishes them all or not at all.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, PoisonError, RwLock};
@@ -10,8 +10,13 @@ use std::sync::{Arc, PoisonError, RwLock};
 use serde_json::Value;
 
 use super::{AuthMethod, Extension, PolicyView, Principal, Section, SectionSpec};
+use crate::extensions::is_identifier;
 use crate::identities::{IdentitiesError, Identity, parse_extracting, parse_identities};
 use crate::policy::Lists;
+
+/// The most an extension's global section may take, as JSON (0016 §6): the policy file is read
+/// whole at every reload, so one entry cannot grow without bound.
+const MAX_GLOBAL_SECTION_BYTES: usize = 64 * 1024;
 
 /// One identity's section of one extension.
 #[derive(Debug)]
@@ -46,12 +51,24 @@ impl Sections {
     }
 }
 
-/// The sections of one load and the global lists that go with them: one snapshot, so that no
-/// reader sees a new section next to old lists.
+/// Each extension's global section, from the policy file's `"ext"` object, by capability name.
+#[doc(hidden)]
+#[derive(Debug, Default)]
+pub struct Globals(BTreeMap<String, Section>);
+
+impl Globals {
+    pub(super) fn of<T: Send + Sync + 'static>(&self, extension: &str) -> Option<Arc<T>> {
+        self.0.get(extension)?.downcast()
+    }
+}
+
+/// The sections of one load and the global lists and sections that go with them: one
+/// snapshot, so that no reader sees a new section next to old lists.
 #[derive(Debug, Default)]
 struct Current {
     sections: Arc<Sections>,
     global: Arc<Lists>,
+    globals: Arc<Globals>,
     generation: u64,
 }
 
@@ -71,10 +88,10 @@ impl PolicyStore {
         self.generation.load(Ordering::Relaxed)
     }
 
-    /// The global lists live now.
-    fn global(&self) -> Arc<Lists> {
+    /// The global lists and sections live now.
+    fn global(&self) -> (Arc<Lists>, Arc<Globals>) {
         let current = self.current.read().unwrap_or_else(PoisonError::into_inner);
-        current.global.clone()
+        (current.global.clone(), current.globals.clone())
     }
 
     /// A handle for `extension`'s contexts.
@@ -90,6 +107,7 @@ impl PolicyStore {
         PolicyView {
             sections: current.sections.clone(),
             global: current.global.clone(),
+            globals: current.globals.clone(),
             extension: extension.clone(),
             generation: current.generation,
         }
@@ -102,6 +120,7 @@ impl PolicyStore {
         *current = Current {
             sections: staged.sections,
             global: staged.global,
+            globals: staged.globals,
             generation,
         };
         self.generation.store(generation, Ordering::Release);
@@ -139,6 +158,13 @@ impl PolicyHandle {
     }
 }
 
+/// A registered extension, for the policy file's `"ext"` object.
+struct Known {
+    name: String,
+    extension: Arc<dyn Extension>,
+    enabled: bool,
+}
+
 /// One registered extension's place in the loader.
 struct Rule {
     spec: SectionSpec,
@@ -153,6 +179,7 @@ struct Rule {
 #[derive(Clone, Default)]
 pub struct ExtPolicy {
     rules: Arc<Vec<Rule>>,
+    known: Arc<Vec<Known>>,
     store: Arc<PolicyStore>,
 }
 
@@ -170,13 +197,15 @@ impl fmt::Debug for ExtPolicy {
 pub struct Staged {
     sections: Arc<Sections>,
     global: Arc<Lists>,
+    globals: Arc<Globals>,
 }
 
 impl Staged {
-    /// With the global policy file's lists that were loaded with the identities.
+    /// With the global policy file's lists and extension sections, loaded with the identities.
     #[must_use]
-    pub fn with_global(mut self, global: Arc<Lists>) -> Staged {
+    pub fn with_global(mut self, global: Arc<Lists>, globals: Globals) -> Staged {
         self.global = global;
+        self.globals = Arc::new(globals);
         self
     }
 }
@@ -190,9 +219,15 @@ impl ExtPolicy {
             .map(|e| e.capability().name().to_owned())
             .collect();
         let mut rules = Vec::new();
+        let mut known = Vec::new();
         for extension in registered {
             let name = extension.capability().name().to_owned();
             let enabled = running.contains(&name);
+            known.push(Known {
+                name: name.clone(),
+                extension: extension.clone(),
+                enabled,
+            });
             for spec in extension.sections() {
                 rules.push(Rule {
                     spec,
@@ -204,6 +239,7 @@ impl ExtPolicy {
         }
         ExtPolicy {
             rules: Arc::new(rules),
+            known: Arc::new(known),
             store: Arc::default(),
         }
     }
@@ -239,8 +275,49 @@ impl ExtPolicy {
         };
         let sections = self.parse_sections(taken)?;
         self.validate(&sections)?;
-        let global = Arc::default();
-        Ok((identities, Staged { sections, global }))
+        let staged = Staged {
+            sections,
+            global: Arc::default(),
+            globals: Arc::default(),
+        };
+        Ok((identities, staged))
+    }
+
+    /// Parse the global policy file's `"ext"` object, if it has one: each entry by the enabled
+    /// extension it is named after (0016 §6). An entry nobody registered, of one that is not
+    /// enabled, over [`MAX_GLOBAL_SECTION_BYTES`] or that its extension refuses fails the load,
+    /// as a section in an identity does. Names are shown escaped.
+    pub fn parse_global(&self, ext: Option<Value>) -> Result<Globals, String> {
+        let entries = match ext {
+            None => return Ok(Globals::default()),
+            Some(Value::Object(entries)) => entries,
+            Some(_) => return Err("ext must be an object keyed by extension name".into()),
+        };
+        let mut globals = BTreeMap::new();
+        for (name, raw) in entries {
+            if !is_identifier(&name) {
+                return Err(format!("ext {name:?} is not an extension name"));
+            }
+            let Some(known) = self.known.iter().find(|k| k.name == name) else {
+                return Err(format!("ext {name:?} belongs to no registered extension"));
+            };
+            if !known.enabled {
+                return Err(format!(
+                    "ext {name:?} belongs to extension {name:?}, which is not enabled"
+                ));
+            }
+            if raw.to_string().len() > MAX_GLOBAL_SECTION_BYTES {
+                return Err(format!(
+                    "ext {name:?} is larger than {MAX_GLOBAL_SECTION_BYTES} bytes"
+                ));
+            }
+            let section = known
+                .extension
+                .parse_global(&raw)
+                .map_err(|e| format!("ext {name:?}: {}", crate::control::safe_text(&e, 500)))?;
+            globals.insert(name, section);
+        }
+        Ok(Globals(globals))
     }
 
     /// Each section by its extension, in identity-name order: the first refusal fails the load.
@@ -283,12 +360,13 @@ impl ExtPolicy {
     /// Each running extension's `validate_all`, shown the generation the load will have.
     fn validate(&self, sections: &Arc<Sections>) -> Result<(), IdentitiesError> {
         let next = self.store.generation() + 1;
-        // The lists live now: those of this load are published with it.
-        let global = self.store.global();
+        // The lists and global sections live now: those of this load are published with it.
+        let (global, globals) = self.store.global();
         for (name, extension) in self.running() {
             let view = PolicyView {
                 sections: sections.clone(),
                 global: global.clone(),
+                globals: globals.clone(),
                 extension: name.into(),
                 generation: next,
             };
@@ -299,11 +377,21 @@ impl ExtPolicy {
         Ok(())
     }
 
-    /// Make a parsed load the live one: the generation moves, then each running extension is
-    /// told with `policy_changed`.
+    /// Make a parsed load the live one: the generation moves, then each running extension
+    /// that declares sections, or had a global section before or now, is told with
+    /// `policy_changed`.
     pub fn publish(&self, staged: Staged) {
+        let (_, before) = self.store.global();
+        let globals = staged.globals.clone();
         self.store.publish(staged);
-        for (name, extension) in self.running() {
+        let mut told: Vec<(&str, &Arc<dyn Extension>)> = self.running();
+        for known in self.known.iter().filter(|k| k.enabled) {
+            let global = before.0.contains_key(&known.name) || globals.0.contains_key(&known.name);
+            if global && !told.iter().any(|(name, _)| *name == known.name) {
+                told.push((&known.name, &known.extension));
+            }
+        }
+        for (name, extension) in told {
             extension.policy_changed(&self.store.view(&name.into()));
         }
     }
