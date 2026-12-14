@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use serde::Deserialize;
 
+use crate::control::hides_or_moves_text;
 use crate::duration::parse_duration;
 
 /// The shortest interval a node pulls at.
@@ -69,7 +70,7 @@ impl RawPull {
         let text = |name: &str, value: String, extra: fn(char) -> bool| {
             let bad = value.is_empty()
                 || value.len() > MAX_TEXT
-                || value.chars().any(|c| c.is_control() || extra(c));
+                || value.chars().any(|c| hides_or_moves_text(c) || extra(c));
             if bad {
                 return Err(format!(
                     "pull {name} must be 1 to {MAX_TEXT} printable characters"

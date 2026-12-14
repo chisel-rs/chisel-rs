@@ -547,7 +547,10 @@ impl Hub {
             .grant_of(&pending.by)
             .map_err(|why| Refusal::new(Code::Denied, why))?;
         let _applying = self.begin()?;
-        let prepared = match self.prepare(&pending.bundle, &grant, &pending.by, None)? {
+        // A held pull keeps the pull's rules: the release must be for its fleet, and there is
+        // no session to confirm from.
+        let fleet = pending.pull_fleet.as_deref();
+        let prepared = match self.prepare(&pending.bundle, &grant, &pending.by, fleet)? {
             Outcome::Apply(prepared) => *prepared,
             Outcome::Current {
                 verdict,
@@ -559,8 +562,17 @@ impl Hub {
                 return Ok(current_fields(&record, signers, verdict));
             }
         };
+        let window = match fleet {
+            Some(_) => Window::Never,
+            None => Window::Asked(Some(pending.confirm_secs)),
+        };
+        refuse_unconfirmable(window, &prepared)?;
         let (mut audited, _) = prepared.named();
-        let confirm_secs = confirm_secs(Some(pending.confirm_secs), prepared.plan.confirm)?;
+        let asked = match window {
+            Window::Asked(secs) => secs,
+            Window::Never => None,
+        };
+        let confirm_secs = confirm_secs(asked, prepared.plan.confirm)?;
         let generation = &prepared.generation;
         self.commit_part(generation, confirm_secs, prepared.release.as_ref())?;
         self.store().forget_pending().map_err(store_refusal)?;
@@ -618,6 +630,10 @@ impl Hub {
                 by: login.to_owned(),
                 bundle: document.to_owned(),
                 confirm_secs: confirm_secs(asked, false)?,
+                pull_fleet: match window {
+                    Window::Never => fleet.map(str::to_owned),
+                    Window::Asked(_) => None,
+                },
             };
             self.store().hold(&pending).map_err(store_refusal)?;
             self.emit("pending", json!({"seq": seq, "hash": hash}));
@@ -648,12 +664,7 @@ impl Hub {
                 return Ok(json!({"release": record.release, "current": true}));
             }
         };
-        if matches!(window, Window::Never) && prepared.plan.confirm {
-            return Err(Refusal::new(
-                Code::Denied,
-                "the change may cut the admin off and needs a confirm, which a pull cannot give",
-            ));
-        }
+        refuse_unconfirmable(window, &prepared)?;
         let (mut audited, named) = prepared.named();
         let Prepared {
             generation,
@@ -808,6 +819,17 @@ fn applied(plan: &Plan, mut fields: Value) -> Value {
 
 /// The confirm window an apply gets: what the request asks, and at least
 /// [`MIN_CUTTING_CONFIRM_SECS`] when the push may cut the admin off.
+/// A pull has no session to confirm from: an apply that may cut the admin off is refused.
+fn refuse_unconfirmable(window: Window, prepared: &Prepared) -> Result<(), Refusal> {
+    if matches!(window, Window::Never) && prepared.plan.confirm {
+        return Err(Refusal::new(
+            Code::Denied,
+            "the change may cut the admin off and needs a confirm, which a pull cannot give",
+        ));
+    }
+    Ok(())
+}
+
 pub(super) fn confirm_secs(asked: Option<u64>, cutting: bool) -> Result<u64, Refusal> {
     let asked = asked.unwrap_or(0);
     if asked > MAX_CONFIRM_SECS {

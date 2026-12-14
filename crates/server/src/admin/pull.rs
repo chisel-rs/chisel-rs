@@ -82,13 +82,10 @@ impl Hub {
         let limits = self.limits();
         let pull = limits.pull.clone()?;
         let fetch = self.fetch.clone()?;
-        let grant = match self.pull_grant(&pull) {
-            Ok(grant) => grant,
-            Err(refused) => {
-                self.record_pull(&pull, "pull", Err((&refused, "")), None);
-                return Some(Err(refused));
-            }
-        };
+        if let Err(refused) = self.pull_grant(&pull) {
+            self.record_pull(&pull, "pull", Err((&refused, "")), None);
+            return Some(Err(refused));
+        }
         let largest = limits.largest_document();
         let in_force = self.pull_in_force();
         let wanted = Wanted {
@@ -105,11 +102,19 @@ impl Hub {
             Ok(Ok(Answer::Nothing)) => return None,
             Ok(Err(why)) => {
                 let why = safe_text(&why, SHOWN_MAX);
-                info!(self.log, "admin: pull from {}: {why}", pull.endpoint);
+                info!(
+                    self.log,
+                    "admin: pull from {}: {why}",
+                    shown(&pull.endpoint)
+                );
                 return None;
             }
             Err(_) => {
-                info!(self.log, "admin: pull from {}: timed out", pull.endpoint);
+                info!(
+                    self.log,
+                    "admin: pull from {}: timed out",
+                    shown(&pull.endpoint)
+                );
                 return None;
             }
         }
@@ -122,9 +127,21 @@ impl Hub {
             }
         };
         if in_force.holds(&document, limits.max_bundle_bytes) {
-            debug!(self.log, "admin: pull from {}: nothing new", pull.endpoint);
+            debug!(
+                self.log,
+                "admin: pull from {}: nothing new",
+                shown(&pull.endpoint)
+            );
             return None;
         }
+        // The grant again: it may have been revoked while the fetch was in flight.
+        let grant = match self.pull_grant(&pull) {
+            Ok(grant) => grant,
+            Err(refused) => {
+                self.record_pull(&pull, "pull", Err((&refused, "")), None);
+                return Some(Err(refused));
+            }
+        };
         let mut detail = None;
         let result = self.apply_pulled(&document, &grant, &pull, &mut detail);
         let digest = canonical::digest(&document);
@@ -212,14 +229,16 @@ impl Hub {
             Some(r) => info!(
                 self.log,
                 "admin: pulled {op} from {} as {}: {}: {}",
-                pull.endpoint,
-                pull.identity,
+                shown(&pull.endpoint),
+                shown(&pull.identity),
                 r.code.as_str(),
                 safe_text(&r.text, SHOWN_MAX)
             ),
             None => info!(
                 self.log,
-                "admin: pulled {op} from {} as {}: ok", pull.endpoint, pull.identity
+                "admin: pulled {op} from {} as {}: ok",
+                shown(&pull.endpoint),
+                shown(&pull.identity)
             ),
         }
         let who = json!({
@@ -256,4 +275,10 @@ impl InForce {
             None => false,
         }
     }
+}
+
+/// Pull setting text for the log: the setting refuses what would draw or hide a line, and the
+/// log shows it through the same filter as any other untrusted text.
+fn shown(text: &str) -> String {
+    safe_text(text, SHOWN_MAX)
 }

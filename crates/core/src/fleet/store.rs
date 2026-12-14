@@ -94,6 +94,9 @@ pub struct Pending {
     pub by: String,
     pub bundle: String,
     pub confirm_secs: u64,
+    /// The fleet of the pull it came from, if a pull brought it: its accept keeps the pull's
+    /// rules (no confirm window, and the release must be for that fleet). None for a push.
+    pub pull_fleet: Option<String>,
 }
 
 impl Store {
@@ -601,13 +604,17 @@ impl Release {
 
 impl Pending {
     fn to_json(&self) -> Value {
-        json!({
+        let mut held = json!({
             "seq": self.seq,
             "hash": self.hash,
             "by": self.by,
             "bundle": self.bundle,
             "confirm_secs": self.confirm_secs,
-        })
+        });
+        if let Some(fleet) = &self.pull_fleet {
+            held["pull_fleet"] = fleet.as_str().into();
+        }
+        held
     }
 
     fn parse(bytes: &[u8]) -> Result<Pending, String> {
@@ -618,6 +625,11 @@ impl Pending {
             by: text(&object, "by")?,
             bundle: text(&object, "bundle")?,
             confirm_secs: number(&object, "confirm_secs")?,
+            // A file written before pulls were held has no such key: it was a push.
+            pull_fleet: match object.get("pull_fleet") {
+                None => None,
+                Some(_) => Some(text(&object, "pull_fleet")?),
+            },
         })
     }
 }
