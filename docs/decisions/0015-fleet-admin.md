@@ -237,7 +237,9 @@ A **bundle** is one JSON document, signed:
   merged diff. The cost is that each node sees the other nodes' ids and overrides (no secrets: §6
   keeps those out of bundles, but the topology is visible), so the per-node form above stays the
   choice where nodes must not learn of each other. The admin tool can always expand an overrides
-  bundle into per-node ones.
+  bundle into per-node ones. As built (crs-rdqf.9.3): every key is a node id as OpenSSH prints it
+  and every entry a patch object, at most 1024 of them, or the bundle is refused whole; a node takes
+  the entry whose key is byte for byte its own id.
 - **At scale (proposed).** For fleets too large to sign and push node by node, [0021](0021-fleet-config-distribution.md)
   proposes a third form, the **release**: one signature over a Merkle root of per-node views, with stores for the pull of §11.
 - **Signed bytes.** What is signed is the canonical JSON above, whatever encoding a later version
