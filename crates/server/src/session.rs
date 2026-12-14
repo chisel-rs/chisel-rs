@@ -4019,8 +4019,15 @@ pub(crate) mod tests {
 
             /// A client certificate from the CA, with this DNS SAN.
             fn leaf(&self, dns: &str) -> Leaf {
+                self.leaf_until(dns, CertificateParams::default().not_after)
+            }
+
+            /// A client certificate from the CA, with this DNS SAN, valid until `not_after`.
+            fn leaf_until(&self, dns: &str, not_after: time::OffsetDateTime) -> Leaf {
                 let mut p = CertificateParams::new(vec![dns.into()]).unwrap();
                 p.extended_key_usages = vec![ExtendedKeyUsagePurpose::ClientAuth];
+                p.not_before = time::OffsetDateTime::now_utc() - time::Duration::hours(1);
+                p.not_after = not_after;
                 let key = KeyPair::generate().unwrap();
                 let der = p.signed_by(&key, &self.issuer).unwrap().der().clone();
                 Leaf { der, key }
@@ -4053,6 +4060,16 @@ pub(crate) mod tests {
                 options: Options,
                 leaf: &Leaf,
             ) -> (client::Handle<Client>, tokio::sync::oneshot::Sender<()>) {
+                self.try_connect(options, leaf).await.unwrap()
+            }
+
+            /// [`Rig::connect`], or why the TLS, WebSocket or SSH handshake failed.
+            async fn try_connect(
+                &self,
+                options: Options,
+                leaf: &Leaf,
+            ) -> Result<(client::Handle<Client>, tokio::sync::oneshot::Sender<()>), String>
+            {
                 let mut roots = RootCertStore::empty();
                 roots.add(self.server_der.clone()).unwrap();
                 let key = PrivateKeyDer::try_from(leaf.key.serialize_der()).unwrap();
@@ -4083,12 +4100,12 @@ pub(crate) mod tests {
                     0,
                 )
                 .await
-                .unwrap();
+                .map_err(|e| e.to_string())?;
                 let handle =
                     client::connect_stream(Arc::new(client::Config::default()), ws, Client)
                         .await
-                        .unwrap();
-                (handle, stop)
+                        .map_err(|e| e.to_string())?;
+                Ok((handle, stop))
             }
         }
 
@@ -4404,6 +4421,185 @@ pub(crate) mod tests {
                 "{:?}",
                 lines.lock().unwrap()
             );
+        }
+
+        /// Now plus `secs` seconds, as a certificate states it: whole seconds.
+        fn seconds_from_now(secs: i64) -> time::OffsetDateTime {
+            (time::OffsetDateTime::now_utc() + time::Duration::seconds(secs))
+                .replace_nanosecond(0)
+                .unwrap()
+        }
+
+        /// Wait up to `limit` for the server to close the connection.
+        async fn closed_within(handle: &client::Handle<Client>, limit: Duration) {
+            let deadline = tokio::time::Instant::now() + limit;
+            while !handle.is_closed() {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "the session is still open after {limit:?}"
+                );
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+
+        /// A certificate session, signed in by `none` and configured with `identity` v2.
+        async fn certificate_session(
+            rig: &Rig,
+            options: Options,
+            leaf: &Leaf,
+        ) -> (client::Handle<Client>, tokio::sync::oneshot::Sender<()>) {
+            let (mut handle, stop) = rig.connect(options, leaf).await;
+            assert!(handle.authenticate_none("").await.unwrap().success());
+            let reply = handle
+                .global_request("config", &offering(r#"{"identity":[2]}"#))
+                .await
+                .unwrap();
+            answer(reply);
+            (handle, stop)
+        }
+
+        /// §11.3.2: TLS checks validity only at the handshake, so the server closes a
+        /// certificate session at its certificate's `notAfter`, not before, with a log line.
+        #[tokio::test]
+        async fn a_certificate_session_closes_at_not_after() {
+            let rig = Rig::new();
+            let (_f, ids) = ids("expiry", cert_only());
+            let end = seconds_from_now(3);
+            let leaf = rig.leaf_until(DNS, end);
+            let (log, lines) = captured();
+            let options = Options {
+                log,
+                ..rig.options(&ids)
+            };
+            let (handle, _stop) = certificate_session(&rig, options, &leaf).await;
+            closed_within(&handle, Duration::from_secs(10)).await;
+            assert!(
+                time::OffsetDateTime::now_utc() >= end,
+                "closed before notAfter"
+            );
+            let at = jiff::Timestamp::from_second(end.unix_timestamp()).unwrap();
+            let want = format!(
+                "certificate {} for identity alice expired at {at}; closing",
+                leaf.fingerprint()
+            );
+            assert!(
+                lines.lock().unwrap().iter().any(|l| l.contains(&want)),
+                "{:?}",
+                lines.lock().unwrap()
+            );
+        }
+
+        /// The gate each channel open checks (§11.3.2), so no channel is admitted from
+        /// `notAfter` on even before the timer closes the session: a certificate session is
+        /// expired from that second, a key session never.
+        #[test]
+        fn a_certificate_session_expires_at_not_after_and_a_key_session_never() {
+            let rig = Rig::new();
+            let end = seconds_from_now(3600);
+            let leaf = rig.leaf_until(DNS, end);
+            let at = jiff::Timestamp::from_second(end.unix_timestamp()).unwrap();
+            let principal = Principal {
+                name: "alice".into(),
+                fingerprint: String::new(),
+            };
+            let cert = Held {
+                principal: principal.clone(),
+                peer: Some(chisel_core::identities::PeerCert::from_der(&leaf.der).unwrap()),
+            };
+            assert_eq!(cert.expired(at - jiff::SignedDuration::from_secs(1)), None);
+            let want = format!(
+                "certificate {} for identity alice expired at {at}; closing",
+                leaf.fingerprint()
+            );
+            assert_eq!(cert.expired(at), Some(want.clone()));
+            assert_eq!(cert.expired(jiff::Timestamp::MAX), Some(want));
+            let key = Held {
+                principal,
+                peer: None,
+            };
+            assert_eq!(key.expired(jiff::Timestamp::MAX), None);
+        }
+
+        /// A certificate already past `notAfter` fails the TLS handshake, as it always did:
+        /// no session starts to be closed.
+        #[tokio::test]
+        async fn a_certificate_past_not_after_fails_the_handshake() {
+            let rig = Rig::new();
+            let (_f, ids) = ids("expired", cert_only());
+            let leaf = rig.leaf_until(DNS, seconds_from_now(-60));
+            let refused = match rig.try_connect(rig.options(&ids), &leaf).await {
+                Err(_) => true,
+                Ok((mut handle, _stop)) => !handle
+                    .authenticate_none("")
+                    .await
+                    .is_ok_and(|a| a.success()),
+            };
+            assert!(refused, "an expired certificate signed in");
+        }
+
+        /// A session that signed in by key keeps no deadline from the TLS client certificate
+        /// it came through (mTLS as the gate only, as Go's): it outlives its `notAfter`.
+        #[tokio::test]
+        async fn a_key_session_outlives_its_tls_certificate() {
+            let rig = Rig::new();
+            let (_f, ids) = ids(
+                "key-over-tls",
+                serde_json::json!({"alice": {"keys": [alice().line], "remotes": ["*"]}}),
+            );
+            let end = seconds_from_now(2);
+            let leaf = rig.leaf_until("mallory.example.org", end);
+            let (log, lines) = captured();
+            let options = Options {
+                log,
+                ..rig.options(&ids)
+            };
+            let (mut handle, _stop) = rig.connect(options, &leaf).await;
+            assert!(with_key(&mut handle, "", alice()).await.success());
+            let reply = handle
+                .global_request("config", &offering(r#"{"identity":[1]}"#))
+                .await
+                .unwrap();
+            answer(reply);
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            assert!(time::OffsetDateTime::now_utc() > end);
+            assert_eq!(
+                handle.global_request("ping", b"").await.unwrap(),
+                GlobalRequestReply::Success(b"pong".to_vec())
+            );
+            assert!(
+                !lines.lock().unwrap().iter().any(|l| l.contains("expired")),
+                "{:?}",
+                lines.lock().unwrap()
+            );
+        }
+
+        /// A reload that unbinds the certificate before `notAfter` still closes the session at
+        /// once, as revoked (B-402), and the expiry says nothing afterwards.
+        #[tokio::test]
+        async fn unbinding_before_not_after_closes_as_revoked() {
+            let rig = Rig::new();
+            let (file, ids) = ids("unbind-first", cert_only());
+            let end = seconds_from_now(2);
+            let leaf = rig.leaf_until(DNS, end);
+            let (log, lines) = captured();
+            let options = Options {
+                log,
+                ..rig.options(&ids)
+            };
+            let (handle, _stop) = certificate_session(&rig, options, &leaf).await;
+            file.rewrite(
+                &serde_json::json!({"alice": {"certs": [{"dns": "other.example.org"}]}})
+                    .to_string(),
+            );
+            ids.reload().unwrap();
+            closed_within(&handle, Duration::from_secs(1)).await;
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            let lines = lines.lock().unwrap();
+            assert!(
+                lines.iter().any(|l| l.contains("was revoked; closing")),
+                "{lines:?}"
+            );
+            assert!(!lines.iter().any(|l| l.contains("expired")), "{lines:?}");
         }
     }
 
