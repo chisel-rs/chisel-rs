@@ -102,6 +102,33 @@ class ReleaseWorkflow(unittest.TestCase):
             self.assertNotIn(forbidden, lowered)
 
 
+class LinuxFirst(unittest.TestCase):
+    """crs-c0dy (maintainer ruling 2026-12-14): the Linux archives are the release. A macOS or
+    Windows build that fails does not stop it; the platforms missing are named in the draft's
+    notes, so they can follow in a later update."""
+
+    def setUp(self):
+        self.text = workflow("release.yml")
+
+    def test_only_a_build_that_is_not_linux_may_fail(self):
+        self.assertIn("continue-on-error: ${{ !matrix.linux }}", job(self.text, "build"))
+
+    def test_the_checksums_need_every_linux_archive_and_name_the_platforms_missing(self):
+        checksums = job(self.text, "checksums")
+        for label in [l for l in TARGETS.values() if l.startswith("linux_")]:
+            self.assertIn(label, checksums)
+        self.assertNotIn("test \"$(ls | wc -l)\" -eq 9", checksums)
+        self.assertIn("missing=", checksums)
+        self.assertIn('>> "$GITHUB_OUTPUT"', checksums)
+        self.assertIn("GITHUB_STEP_SUMMARY", checksums)
+        self.assertRegex(checksums, r"outputs:\n\s+missing: \$\{\{ steps\.\w+\.outputs\.missing \}\}")
+
+    def test_the_draft_release_names_the_platforms_missing(self):
+        release = job(self.text, "release")
+        self.assertIn("MISSING: ${{ needs.checksums.outputs.missing }}", release)
+        self.assertIn("--notes", release)
+
+
 class SupplyChain(unittest.TestCase):
     """crs-wwxa.14: every release carries an SBOM, build provenance attestations and signed
     checksums, all made inside the release workflow. Nothing here publishes: the maintainer
