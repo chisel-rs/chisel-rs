@@ -6919,7 +6919,7 @@ pub(crate) mod tests {
         #[tokio::test]
         async fn a_reload_that_narrows_the_reach_rule_closes_only_the_flows_outside_it() {
             let (file, ids, fake, lines, handle, _stop) = alice_in_labs_offer("hub-narrow").await;
-            let (mut kept, _kept_far) = hub_flow(&handle, &fake, "10.8.1.5:22").await;
+            let (mut kept, mut kept_far) = hub_flow(&handle, &fake, "10.8.1.5:22").await;
             let (mut dropped, _dropped_far) = hub_flow(&handle, &fake, "10.8.2.5:22").await;
             reload_alices_vpn(
                 &file,
@@ -6937,7 +6937,10 @@ pub(crate) mod tests {
                 lines.lock().unwrap()
             );
             tokio::time::sleep(Duration::from_millis(200)).await;
-            assert!(kept.write_all(b"still").await.is_ok());
+            kept.write_all(b"still").await.unwrap();
+            let mut got = [0u8; 5];
+            kept_far.read_exact(&mut got).await.unwrap();
+            assert_eq!(&got, b"still");
             let all = lines.lock().unwrap().clone();
             assert!(
                 !all.iter()
