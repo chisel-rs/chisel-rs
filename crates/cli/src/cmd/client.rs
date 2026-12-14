@@ -152,7 +152,7 @@ impl ClientArgs {
     pub fn usage_errors(&self) -> Result<(), String> {
         super::require_extended(self.extended, &self.extension_flags())
             .and_then(|()| self.ext.usage_errors())
-            .and_then(|()| self.vpn_flags_need_vpn_socks())
+            .and_then(|()| self.vpn_flags_need_a_vpn())
             .and_then(|()| self.admin_listen_needs_an_admin_target())
     }
 
@@ -209,8 +209,6 @@ impl ClientArgs {
             && self.control.is_none()
     }
 
-    /// `--vpn-route` without a way to carry the VPN (`--vpn-socks`, `--vpn-http` or
-    /// `--vpn-tun-fd`), and `--vpn-tun-fd` beside the proxies: usage errors.
     /// `--admin-listen` on a client (0017 §3.8: a node of either role): refused, with the
     /// reason, while a client has no admin API to serve on it (crs-099z).
     fn admin_listen_needs_an_admin_target(&self) -> Result<(), String> {
@@ -224,7 +222,10 @@ impl ClientArgs {
         }
     }
 
-    fn vpn_flags_need_vpn_socks(&self) -> Result<(), String> {
+    /// The VPN flags that need a VPN to carry (`--vpn-route`, `--vpn-discover`, `--vpn-l3`)
+    /// without one (a proxy, a TUN or an offer), and a TUN beside the proxies or another
+    /// TUN: usage errors.
+    fn vpn_flags_need_a_vpn(&self) -> Result<(), String> {
         let proxies = self.vpn_socks.is_some() || self.vpn_http.is_some();
         if self.vpn_helper.is_some() {
             if self.vpn_tun_fd.is_some() {
@@ -685,7 +686,7 @@ mod tests {
         assert_eq!(offers, ["192.168.1.0/24:22,443/tcp", "10.9.0.0/16"]);
         assert_eq!((vpn.socks, vpn.http), (None, None));
         assert_eq!(args.extension_flags(), ["--vpn-offer"]);
-        assert_eq!(args.vpn_flags_need_vpn_socks(), Ok(()));
+        assert_eq!(args.vpn_flags_need_a_vpn(), Ok(()));
     }
 
     /// Decision 0019 §8: `--vpn-l3 off|auto|strict` is an extension flag that reaches the VPN;
@@ -711,12 +712,12 @@ mod tests {
             .unwrap();
             assert_eq!(args.extension_flags(), ["--vpn-socks", "--vpn-l3"]);
             assert_eq!(vpn_config(&args).unwrap().unwrap().l3, want, "{value}");
-            assert_eq!(args.vpn_flags_need_vpn_socks(), Ok(()));
+            assert_eq!(args.vpn_flags_need_a_vpn(), Ok(()));
         }
         assert!(parse(&["--vpn-l3", "maybe", "http://x"]).is_err());
         let alone = parse(&["--extended", "--vpn-l3", "auto", "http://x", "1"]).unwrap();
         assert_eq!(
-            alone.vpn_flags_need_vpn_socks(),
+            alone.vpn_flags_need_a_vpn(),
             Err(
                 "flag --vpn-l3 requires --vpn-socks, --vpn-http, --vpn-tun-fd or --vpn-offer"
                     .into()
@@ -765,7 +766,7 @@ mod tests {
         let vpn = vpn_config(&args).unwrap().expect("a VPN");
         assert_eq!(vpn.discover, Some("192.168.1.5".parse().unwrap()));
         assert_eq!(args.extension_flags(), ["--vpn-socks", "--vpn-discover"]);
-        assert_eq!(args.vpn_flags_need_vpn_socks(), Ok(()));
+        assert_eq!(args.vpn_flags_need_a_vpn(), Ok(()));
         let args = parse(&[
             "--extended",
             "--vpn-discover",
@@ -775,7 +776,7 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(
-            args.vpn_flags_need_vpn_socks(),
+            args.vpn_flags_need_a_vpn(),
             Err("flag --vpn-discover requires --vpn-socks, --vpn-http or --vpn-tun-fd".into())
         );
         let args = parse(&[
@@ -977,11 +978,11 @@ mod tests {
         );
         let args = parse(&["--extended", "--vpn-route", "10.0.0.0/8", "http://x", "1"]).unwrap();
         assert_eq!(
-            args.vpn_flags_need_vpn_socks(),
+            args.vpn_flags_need_a_vpn(),
             Err("flag --vpn-route requires --vpn-socks or --vpn-http".to_owned())
         );
         let args = parse(&["--extended", "--vpn-socks", "1080", "http://x"]).unwrap();
-        assert_eq!(args.vpn_flags_need_vpn_socks(), Ok(()));
+        assert_eq!(args.vpn_flags_need_a_vpn(), Ok(()));
         let args = parse(&[
             "--extended",
             "--vpn-http",
@@ -991,7 +992,7 @@ mod tests {
             "http://x",
         ])
         .unwrap();
-        assert_eq!(args.vpn_flags_need_vpn_socks(), Ok(()));
+        assert_eq!(args.vpn_flags_need_a_vpn(), Ok(()));
     }
 
     #[test]
