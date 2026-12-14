@@ -355,6 +355,11 @@ impl Accept {
 /// holds whole.
 fn rate_source(peer: &str) -> String {
     match peer.parse::<SocketAddr>().map(|a| a.ip()) {
+        // An IPv4 client of a server on `[::]` is one client, not one /64 of all of them.
+        Ok(IpAddr::V6(ip)) if ip.to_ipv4_mapped().is_some() => ip
+            .to_ipv4_mapped()
+            .map(|v4| v4.to_string())
+            .unwrap_or_default(),
         Ok(IpAddr::V6(ip)) => {
             let s = ip.segments();
             format!("{:x}:{:x}:{:x}:{:x}::/64", s[0], s[1], s[2], s[3])
@@ -507,7 +512,12 @@ impl NodeJoin {
     {
         let anchor = read_anchor(&read_bounded(&self.trust, MAX_ANCHOR_BYTES)?)
             .map_err(|e| format!("--fleet-trust {}: {e}", self.trust))?;
-        if let Some(joined) = self.still_joined(&anchor) {
+        let limits = match &self.limits {
+            // Only the join keys are read here: the hub refuses a `pull` it cannot act on.
+            Some(path) => crate::admin::read_limits(path, true)?,
+            None => Limits::default(),
+        };
+        if let Some(joined) = self.still_joined(&anchor, &limits) {
             return Ok((joined, false));
         }
         if text.len() > MAX_TOKEN_BYTES {
@@ -518,11 +528,6 @@ impl NodeJoin {
         let token = Token::parse(text)?;
         token.verify(&anchor, &self.fleet, now())?;
         self.check_unshadowed()?;
-        let limits = match &self.limits {
-            // Only the join keys are read here: the hub refuses a `pull` it cannot act on.
-            Some(path) => crate::admin::read_limits(path, true)?,
-            None => Limits::default(),
-        };
         let request = JoinRequest {
             fleet: token.fleet.clone(),
             node: token.node.clone(),
@@ -549,15 +554,18 @@ impl NodeJoin {
         Ok((joined, true))
     }
 
-    /// The joined grant already written, if it is for this fleet and `anchor` and not yet
-    /// expired.
-    fn still_joined(&self, anchor: &russh::keys::PublicKey) -> Option<Joined> {
+    /// The joined grant already written, if it is for this fleet and `anchor` and still alive
+    /// under `limits` (its own end, and `join_max_days` from the join as the limits say now).
+    fn still_joined(&self, anchor: &russh::keys::PublicKey, limits: &Limits) -> Option<Joined> {
         let bytes = read_bounded(&self.joined_file(), MAX_JOINED_BYTES).ok()?;
         let joined = Joined::parse(bytes.as_bytes()).ok()?;
-        (joined.fleet == self.fleet
-            && joined.signer() == fingerprint(anchor)
-            && joined.not_after > jiff::Timestamp::now())
-        .then_some(joined)
+        let now = jiff::Timestamp::now();
+        let alive = joined
+            .grant(limits, now)
+            .not_after
+            .is_some_and(|end| end > now);
+        (joined.fleet == self.fleet && joined.signer() == fingerprint(anchor) && alive)
+            .then_some(joined)
     }
 
     /// Refuses the join when a local identity already has the joined grant's name: the local
