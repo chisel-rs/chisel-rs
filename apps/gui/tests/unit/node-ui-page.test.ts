@@ -16,18 +16,28 @@ afterEach(() => {
   vi.resetModules();
 });
 
+/** Stands in for the page's network: `fetch` and `WebSocket`, which nothing here may call. */
+function stubNetwork() {
+  const fetch = vi.fn();
+  const socket = vi.fn();
+  vi.stubGlobal("fetch", fetch);
+  vi.stubGlobal("WebSocket", socket);
+  return {
+    expectUntouched() {
+      expect(fetch).not.toHaveBeenCalled();
+      expect(socket).not.toHaveBeenCalled();
+    },
+  };
+}
+
 describe("the page", () => {
   it("without a credential says to open the launch URL again, and fetches nothing", () => {
-    const fetch = vi.fn();
-    const socket = vi.fn();
-    vi.stubGlobal("fetch", fetch);
-    vi.stubGlobal("WebSocket", socket);
+    const network = stubNetwork();
     const booted: Booted = { shell: "node", api: null };
     render(App, { booted });
     expect(screen.getByRole("heading", { name: "Open the launch URL again" })).toBeInTheDocument();
     expect(screen.queryByRole("navigation")).toBeNull();
-    expect(fetch).not.toHaveBeenCalled();
-    expect(socket).not.toHaveBeenCalled();
+    network.expectUntouched();
   });
 
   it("on the control plane is the shell, as before, with or without being told", () => {
@@ -49,17 +59,13 @@ describe("main", () => {
     page();
     vi.stubEnv("MODE", "node");
     history.replaceState(null, "", `/#token=${TOKEN}`);
-    const fetch = vi.fn();
-    const socket = vi.fn();
-    vi.stubGlobal("fetch", fetch);
-    vi.stubGlobal("WebSocket", socket);
+    const network = stubNetwork();
     await import("../../src/app/main.ts");
     expect(holdsToken(location.href), "the URL still holds the token").toBe(false);
     expect(isToken(sessionStorage.getItem("chisel-ui-credential")), "sessionStorage keeps the token").toBe(true);
     expect(screen.getAllByRole("navigation").length).toBeGreaterThan(0);
     // Booting calls nothing: the API is built, and the views call it when they need it.
-    expect(fetch).not.toHaveBeenCalled();
-    expect(socket).not.toHaveBeenCalled();
+    network.expectUntouched();
   });
 
   it("built for a node and opened without a credential, shows the way back", async () => {
