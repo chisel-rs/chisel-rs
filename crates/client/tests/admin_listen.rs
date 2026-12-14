@@ -10,7 +10,7 @@ use std::time::Duration;
 use chisel_client::fleet::FleetAdmin;
 use chisel_core::fleet::push::{Admin, Call, Failure};
 use chisel_core::fleet::topology::{Describe, FleetFile, Route};
-use chisel_test_keys::{self as test_keys, PrivateKey, TempFile, ed25519};
+use chisel_test_keys::{self as test_keys, PrivateKey, ed25519};
 use serde_json::{Value, json};
 use tokio::time::timeout;
 
@@ -18,67 +18,9 @@ use tokio::time::timeout;
 mod common;
 use common::{LONG, echo, free_port};
 
-const DOMAIN: &str = "jlcodesource.github.io";
-
-/// An embedded node with its own admin listener, and the identities file it reads.
-struct Node {
-    server: chisel_server::Server,
-    ids: TempFile,
-}
-
-impl Node {
-    /// The main listener's url.
-    fn url(&self) -> String {
-        format!(
-            "http://127.0.0.1:{}",
-            self.server.local_addr().unwrap().port()
-        )
-    }
-
-    /// The node's own admin listener's url.
-    fn admin_url(&self) -> String {
-        let own = self.server.admin_local_addr().expect("an admin listener");
-        format!("http://{own}")
-    }
-
-    /// The node's host key as the fleet file pins it.
-    fn pin(&self) -> String {
-        format!("SHA256:{}", self.server.fingerprint().trim_end_matches('='))
-    }
-
-    /// The node's admin audit, one entry per line.
-    fn audit(&self) -> Vec<Value> {
-        std::fs::read_to_string(format!("{}.admin-audit.jsonl", self.ids.path()))
-            .unwrap_or_default()
-            .lines()
-            .map(|l| serde_json::from_str(l).unwrap())
-            .collect()
-    }
-
-    /// The two routes to this node, `served` at its main listener and `own` at its admin
-    /// listener, both pinned to `pin`.
-    fn fleet(&self, pin: &str) -> Routes {
-        let file = |url: String| {
-            let file = json!({"fleet": "lab", "nodes": {"gw": {"url": url, "fingerprint": pin}}});
-            FleetFile::parse(file.to_string().as_bytes()).expect("the fleet file reads")
-        };
-        Routes {
-            served: file(self.url()),
-            own: file(self.admin_url()),
-        }
-    }
-}
-
-/// The two routes to one node, each in a fleet file of its own: a fleet file names a host key
-/// once.
-struct Routes {
-    served: FleetFile,
-    own: FleetFile,
-}
-
-fn public(key: &PrivateKey) -> String {
-    key.public_key().to_openssh().unwrap()
-}
+#[path = "common/admin_node.rs"]
+mod admin_node;
+use admin_node::{DOMAIN, Node, transport};
 
 /// An extended admin node with an admin listener on loopback, whose identities file gives
 /// `key` the identity `ops` with `fields`; `tune` adjusts its config.
@@ -88,23 +30,33 @@ async fn node(
     fields: Value,
     tune: impl FnOnce(&mut chisel_server::Config),
 ) -> Node {
-    let mut ops = json!({"keys": [public(key)]});
-    for (k, v) in fields.as_object().unwrap() {
-        ops[k] = v.clone();
+    admin_node::node(tag, key, fields, |config| {
+        config.admin = true;
+        config.admin_name = tag.into();
+        config.admin_listen = "127.0.0.1:0".into();
+        tune(config);
+    })
+    .await
+}
+
+/// The two routes to `node`, `served` at its main listener and `own` at its admin listener,
+/// both pinned to `pin`.
+fn routes(node: &Node, pin: &str) -> Routes {
+    let file = |url: String| {
+        let file = json!({"fleet": "lab", "nodes": {"gw": {"url": url, "fingerprint": pin}}});
+        FleetFile::parse(file.to_string().as_bytes()).expect("the fleet file reads")
+    };
+    Routes {
+        served: file(node.url()),
+        own: file(node.admin_url()),
     }
-    let ids = TempFile::new("identities.json", &json!({ "ops": ops }).to_string());
-    let mut config = chisel_server::Config::default();
-    config.key_seed = format!("admin-listen-{tag}");
-    config.extended = true;
-    config.extension_domain = DOMAIN.into();
-    config.identities = ids.path().to_owned();
-    config.admin = true;
-    config.admin_name = tag.into();
-    config.admin_listen = "127.0.0.1:0".into();
-    tune(&mut config);
-    let server = chisel_server::Server::new(config).unwrap();
-    server.start("127.0.0.1", "0").await.unwrap();
-    Node { server, ids }
+}
+
+/// The two routes to one node, each in a fleet file of its own: a fleet file names a host key
+/// once.
+struct Routes {
+    served: FleetFile,
+    own: FleetFile,
 }
 
 fn reader() -> Value {
@@ -118,10 +70,6 @@ fn route(routes: &Routes, name: &str) -> Route {
         _ => &routes.own,
     };
     file.route("gw").expect("the node is pinned")
-}
-
-fn transport(key: &PrivateKey) -> FleetAdmin {
-    FleetAdmin::new(key.clone(), DOMAIN).expect("a valid domain")
 }
 
 /// What one admin call came to, with the url it dialled taken out, so the two routes to a
@@ -158,7 +106,7 @@ async fn outcome(node: &Node, admin: &FleetAdmin, file: &Routes, name: &str) -> 
 async fn the_admin_api_answers_on_the_nodes_own_listener_and_is_audited() {
     let key = ed25519();
     let gw = node("answers", &key, reader(), |_| {}).await;
-    let file = gw.fleet(&gw.pin());
+    let file = routes(&gw, &gw.pin());
     let admin = transport(&key);
     let info = admin
         .describe(&route(&file, "own"))
@@ -194,7 +142,7 @@ async fn the_own_listener_refuses_exactly_what_the_served_path_refuses() {
         ("wrong-pin", reader(), Some(wrong_pin)),
     ] {
         let gw = node(case, &key, fields, |_| {}).await;
-        let file = gw.fleet(pin.as_deref().unwrap_or(&gw.pin()));
+        let file = routes(&gw, pin.as_deref().unwrap_or(&gw.pin()));
         let admin = transport(&key);
         let served = outcome(&gw, &admin, &file, "served").await;
         let own = outcome(&gw, &admin, &file, "own").await;
@@ -239,7 +187,7 @@ async fn hold(addr: std::net::SocketAddr) -> tokio::net::TcpStream {
 async fn the_per_source_cap_on_unauthenticated_connections_spans_both_listeners() {
     let key = ed25519();
     let gw = node("cap", &key, reader(), |c| c.max_unauthenticated = 1).await;
-    let file = gw.fleet(&gw.pin());
+    let file = routes(&gw, &gw.pin());
     let admin = transport(&key).timeout(Duration::from_secs(3));
     for (held_on, call_on) in [
         (gw.server.local_addr().unwrap(), "own"),

@@ -4,67 +4,27 @@
 
 use std::time::{Duration, Instant};
 
-use chisel_client::fleet::{FleetAdmin, load_key, read_answer};
+use chisel_client::fleet::{load_key, read_answer};
 use chisel_core::admin::Code;
 use chisel_core::fleet::push::{Admin, Call, Failure};
 use chisel_core::fleet::topology::{Describe, FleetFile, Route};
-use chisel_test_keys::{PrivateKey, TempFile, ed25519};
+use chisel_test_keys::{PrivateKey, ed25519};
 use serde_json::{Value, json};
 
-const DOMAIN: &str = "jlcodesource.github.io";
+#[path = "common/admin_node.rs"]
+mod admin_node;
+use admin_node::{Node, transport};
 
-/// An embedded node and the identities file it reads (its audit and store sit beside it).
-struct Node {
-    server: chisel_server::Server,
-    ids: TempFile,
-}
-
-impl Node {
-    fn url(&self) -> String {
-        format!(
-            "http://127.0.0.1:{}",
-            self.server.local_addr().unwrap().port()
-        )
-    }
-
-    /// The node's host key as the fleet file pins it: `SHA256:` and unpadded base64.
-    fn pin(&self) -> String {
-        format!("SHA256:{}", self.server.fingerprint().trim_end_matches('='))
-    }
-
-    /// The node's admin audit, one entry per line.
-    fn audit(&self) -> Vec<Value> {
-        std::fs::read_to_string(format!("{}.admin-audit.jsonl", self.ids.path()))
-            .unwrap_or_default()
-            .lines()
-            .map(|l| serde_json::from_str(l).unwrap())
-            .collect()
-    }
-}
-
-fn public(key: &PrivateKey) -> String {
-    key.public_key().to_openssh().unwrap()
-}
-
-/// An extended node whose identities file gives `key` the identity `ops` with `fields`.
+/// An extended node whose identities file gives `key` the identity `ops` with `fields`; with
+/// `admin`, it serves the admin API under the label `tag`.
 async fn node(tag: &str, key: &PrivateKey, fields: Value, admin: bool) -> Node {
-    let mut ops = json!({"keys": [public(key)]});
-    for (k, v) in fields.as_object().unwrap() {
-        ops[k] = v.clone();
-    }
-    let ids = TempFile::new("identities.json", &json!({ "ops": ops }).to_string());
-    let mut config = chisel_server::Config::default();
-    config.key_seed = format!("fleet-admin-{tag}");
-    config.extended = true;
-    config.extension_domain = DOMAIN.into();
-    config.identities = ids.path().to_owned();
-    config.admin = admin;
-    if admin {
-        config.admin_name = tag.into();
-    }
-    let server = chisel_server::Server::new(config).unwrap();
-    server.start("127.0.0.1", "0").await.unwrap();
-    Node { server, ids }
+    admin_node::node(tag, key, fields, |config| {
+        config.admin = admin;
+        if admin {
+            config.admin_name = tag.into();
+        }
+    })
+    .await
 }
 
 /// A node serving the admin API, where `key` is a reader.
@@ -80,10 +40,6 @@ fn fleet(nodes: Value) -> FleetFile {
 
 fn route(file: &FleetFile, name: &str) -> Route {
     file.route(name).expect("the node is pinned")
-}
-
-fn transport(key: &PrivateKey) -> FleetAdmin {
-    FleetAdmin::new(key.clone(), DOMAIN).expect("a valid domain")
 }
 
 /// A well-formed pin that is no node's host key.
