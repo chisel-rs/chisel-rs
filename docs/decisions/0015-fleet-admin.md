@@ -687,8 +687,41 @@ change still needs two-person approval and the node's own floor.
   `chisel-join` sign-in by which store knows the secret.
 - **Each source address** may try 10 enrolments a minute.
 
-Not built yet: the CA credential (crs-rdqf.9.2), pinning a joined node into the admin's fleet file,
-`chisel admin remove`, and a client node joining (0017 §3.8).
+Not built yet: pinning a joined node into the admin's fleet file, `chisel admin remove`, and a client
+node joining (0017 §3.8). The CA credential is §14.10.
+
+**14.10 As built (crs-rdqf.9.2, CA certificate credential).** Credential 2 reuses all of §14.9: the
+accepting server, the store, the rate limit, the audit, the joined grant and its re-bounding. Where it
+differs:
+
+- **The certificates are OpenSSH certificates.** A node holds a **host** certificate for its own host
+  key with the principal `<fleet>/<node>`; the accepting server holds a host certificate with the
+  principal `<fleet>`; an admin logs in to a CA-joined node with a **user** certificate for an Ed25519
+  key with the principal `<fleet>`. A certificate is checked for the exact CA, the type, the principal
+  (exactly, one per fleet), no critical option, and its window: at most 31 days long, with 60 s of
+  skew for one not yet valid. Over SSH, russh checks the window itself without skew.
+- **The accepting server** takes certificates under `--fleet-join-credentials cert`, with
+  `--fleet-join-ca` (the CA's public key) and `--fleet-join-host-cert` (its own certificate, sent in the
+  answer as `cert`), and optionally `--fleet-krl`. The node signs in as `chisel-join` by its host
+  certificate, checked at sign-in. The admin side keeps no per-node credential, but it records each
+  certificate node in the token store's node list (no token), so that `max_nodes`, the key pin
+  (T-FLEET-2), `join_confirm` and a rejoin's slot work as they do for a token.
+- **The node** marks its `--fleet-trust` anchor as a CA with a `cert-authority <key>` line and enrols
+  from `--fleet-join-cert` and `--fleet-join-url`; a token and a certificate together are refused. It
+  pins no fingerprint: it trusts the answer only when it carries a host certificate from the CA for
+  `<fleet>` that certifies the host key the handshake reached. This replaces §14.4's signed answer, as
+  the token's pin did.
+- **A CA grant has no bundle signer** (`joined.fleet.json` `ca: true`): §14.6's "a certificate gives a
+  login, never a bundle signature" is enforced by the node. A CA-joined node learns no bundle signer at
+  join, so it cannot apply a bundle until one is configured (follow-on). The raw CA key cannot sign in.
+- **Revocation** is by expiry or a KRL (`ssh-keygen -k`, format version 1, at most 1 MiB). A signed KRL
+  is refused, as is anything malformed; the file is read at every check, and an unreadable one refuses
+  every certificate.
+- **The CA is an Ed25519 key** (or `sk-ssh-ed25519`).
+- **Server-role nodes only**, as in §14.9: client admin hosting is crs-099z.
+
+Not built yet: `chisel admin` logging in by certificate (it signs in by key), the fleet-file keys for
+the CA settings, KRL signatures, and how a CA-joined node learns its bundle signers.
 
 ### 15. Names
 

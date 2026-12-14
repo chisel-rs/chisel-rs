@@ -326,7 +326,7 @@ chisel server --extended --extension-domain fleet.example \
 | `--fleet-accept-auto-join` | take enrolments; without it every attempt is refused and audited |
 | `--fleet-max-nodes <n>` | the most nodes that may join (`max-nodes` once reached) |
 | `--fleet-join-from <cidr>` | the source ranges an enrolment may come from (repeatable); none: any |
-| `--fleet-join-credentials token\|cert` | the credential types taken; `token` by default (`cert` is crs-rdqf.9.2's) |
+| `--fleet-join-credentials token\|cert` | the credential types taken; `token` by default |
 | `--fleet-join-confirm` | hold each joined node as pending until `chisel admin token accept <node>` |
 
 Its audit is `<tokens>.admin-audit.jsonl`: the setting itself at every start (`accept-auto-join`, on or
@@ -379,8 +379,64 @@ drops the file. A join never widens what the node trusts or allows: only `--flee
 and only the node's own limits bound it. Both sides audit the join (`op: join`, `source: join` on the
 node), never with the secret.
 
-**Not yet:** pinning a joined node into the admin's fleet file, `chisel admin remove`, fleet CA
-certificates (crs-rdqf.9.2), and a client node joining (it does not serve admin yet).
+### By fleet CA certificate
+
+Instead of a token, a node can join by an OpenSSH **host certificate** from a fleet CA (decision 0015
+§14.10). The admin side keeps no per-node credential: whoever holds the CA can certify new nodes, and
+revocation is by expiry or a KRL. The CA is an Ed25519 key and is never the bundle-signing key.
+
+```bash
+# The CA, then a certificate for each node's host key, and one for the accepting node:
+ssh-keygen -t ed25519 -f fleet_ca
+ssh-keygen -s fleet_ca -h -I edge-1 -n home/edge-1 -V +7d edge-1_host_key.pub
+ssh-keygen -s fleet_ca -h -I hub -n home -V +30d hub_host_key.pub
+```
+
+A certificate is checked for the exact CA, the type (host), the principal (`<fleet>/<node>` exactly),
+no critical options, and its window: at most 31 days, with 60 seconds of skew for one not yet valid.
+
+**The accepting node** adds the CA, its own host certificate and, optionally, a KRL:
+
+```bash
+chisel server --extended --extension-domain fleet.example \
+  --fleet-tokens tokens.json --fleet-accept-auto-join --fleet-join-credentials cert \
+  --fleet-join-ca fleet_ca.pub --fleet-join-host-cert hub-cert.pub --fleet-krl fleet.krl
+```
+
+| Flag | Meaning |
+|---|---|
+| `--fleet-join-ca <file>` | the fleet CA's public key; node certificates from any other CA are refused |
+| `--fleet-join-host-cert <file>` | this node's host certificate for `<fleet>`, sent to enrolling nodes so they can verify it |
+| `--fleet-krl <file>` | an OpenSSH KRL (`ssh-keygen -k`); read at every check; an unreadable one refuses every certificate |
+
+Certificate joins share the token joins' rate limit, source ranges, `--fleet-max-nodes`,
+`--fleet-join-confirm` and audit (`credential: cert` and the certificate's serial, key id and CA). The
+node is recorded in the token store so these work. A refused node is told only that it was refused.
+
+**The joining node** trusts the CA, marked as one, and enrols by its certificate:
+
+```bash
+echo "cert-authority $(cat fleet_ca.pub)" > fleet_ca_anchor.pub
+chisel server --extended --extension-domain fleet.example --identities identities.json \
+  --fleet-join home --fleet-trust fleet_ca_anchor.pub \
+  --fleet-join-cert edge-1-cert.pub --fleet-join-url https://hub.fleet.example
+```
+
+| Flag | Meaning |
+|---|---|
+| `--fleet-join-cert <file>` (`CHISEL_FLEET_JOIN_CERT`) | enrol at start by this host certificate; not with `--fleet-join-token` |
+| `--fleet-join-url <url>` (`CHISEL_FLEET_JOIN_URL`) | the accepting node to dial |
+
+The node checks its own certificate first, signs in with its host key, and trusts the answer only when
+the accepting node's host certificate is from the same CA and certifies the host key it reached. The
+grant is bounded exactly as a token's, by `join_role`, `join_scopes`, `join_max_days` and
+`--admin-max-grant`, and restarts the same way. It has **no bundle signer**: the admin logs in with a
+user certificate from the CA for the principal `<fleet>` (`ssh-keygen -s fleet_ca -I admin -n home
+admin_ed25519.pub`), but a bundle signed by the CA is refused.
+
+**Not yet:** pinning a joined node into the admin's fleet file, `chisel admin remove`, `chisel admin`
+signing in by certificate, the fleet-file keys for the CA settings, and a client node joining (it does
+not serve admin yet).
 
 ## The node's last word
 
