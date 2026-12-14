@@ -12,9 +12,9 @@ use tokio::time::timeout;
 /// How long a test waits for something that should happen at once.
 pub const LONG: Duration = Duration::from_secs(10);
 
-pub fn free_port() -> u16 {
-    free_port_at("127.0.0.1")
-}
+/// See [`chisel_test_keys::free_port`]; not every test binary uses it.
+#[allow(unused_imports)]
+pub use chisel_test_keys::free_port;
 
 /// A port nothing listens on at `host` (`127.0.0.1`, `[::1]`).
 pub fn free_port_at(host: &str) -> u16 {

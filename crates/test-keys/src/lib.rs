@@ -199,3 +199,65 @@ pub fn cert_pem(der: &[u8]) -> String {
         lines.join("\n")
     )
 }
+
+/// A port that is free on TCP and UDP, that no other call of this test process has been
+/// given, and that lies below the OS's ephemeral range. Windows hands a just-closed ephemeral
+/// port out again at once, so two parallel tests asking for one got the same number; a test
+/// that frees its port and rebinds it later (a reconnect) lost it to another test's `bind(0)`
+/// (crs-k0bj, crs-3m9r); and Windows reserves port ranges per protocol, so a port free on TCP
+/// may be forbidden on UDP (crs-xr0u). Nothing draws from below that range but this function.
+pub fn free_port() -> u16 {
+    const LOWEST: u16 = 10_000;
+    static GIVEN: std::sync::Mutex<Vec<u16>> = std::sync::Mutex::new(Vec::new());
+    let span = ephemeral_start() - LOWEST;
+    loop {
+        // The OS's own random port, folded into the range, spreads the tests of other
+        // processes apart too.
+        let seed = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let port = LOWEST + seed % span;
+        let mut given = GIVEN.lock().unwrap();
+        if !given.contains(&port)
+            && std::net::TcpListener::bind(("127.0.0.1", port)).is_ok()
+            && std::net::UdpSocket::bind(("127.0.0.1", port)).is_ok()
+        {
+            given.push(port);
+            return port;
+        }
+    }
+}
+
+/// The first port the OS may hand to a `bind(0)`: Linux reads its configured range, the
+/// others use the IANA one.
+pub fn ephemeral_start() -> u16 {
+    std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range")
+        .ok()
+        .and_then(|range| range.split_whitespace().next()?.parse().ok())
+        .unwrap_or(49152)
+}
+
+#[cfg(test)]
+mod port_tests {
+    use super::*;
+
+    /// crs-k0bj: a port a test frees and then expects to rebind must not be one an unrelated
+    /// `bind(0)` (an echo server, a relay) can draw in between, so `free_port` stays out of
+    /// the OS's ephemeral range; and it is never handed out twice.
+    #[test]
+    fn a_test_port_is_never_one_the_os_hands_out_nor_given_twice() {
+        let start = ephemeral_start();
+        let mut seen = Vec::new();
+        for _ in 0..50 {
+            let port = free_port();
+            assert!(
+                port < start,
+                "{port} is inside the ephemeral range {start}.."
+            );
+            assert!(!seen.contains(&port), "{port} given twice");
+            seen.push(port);
+        }
+    }
+}

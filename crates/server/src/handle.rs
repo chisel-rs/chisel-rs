@@ -1947,30 +1947,71 @@ async fn bind(host: &str, port: &str) -> std::io::Result<tokio::net::TcpListener
     chisel_tunnel::listen::tcp(&format!("{host}:{port}")).await
 }
 
-/// Listen on `host:port`, then bind the UDP side (QUIC) to the same port number with `udp`, which
-/// answers `Ok(None)` when there is none; the address it listens on comes with it. With port `0` the OS picks the TCP port, and the UDP
-/// port of that number can belong to someone else, so another port is picked (the busy one is
-/// held until the next is bound, so it is never picked twice). A port that was named is tried
-/// once.
-async fn bind_serving<Q>(
+/// What [`bind_serving`]'s UDP side bound: the port it got.
+trait UdpBound {
+    fn udp_port(&self) -> u16;
+}
+
+impl UdpBound for Arc<crate::quic::Quic> {
+    fn udp_port(&self) -> u16 {
+        self.local_addr().port()
+    }
+}
+
+#[cfg(test)]
+impl UdpBound for std::net::UdpSocket {
+    fn udp_port(&self) -> u16 {
+        self.local_addr().map_or(0, |a| a.port())
+    }
+}
+
+/// Listen on `host:port` and bind the UDP side (QUIC) to the same port number with `udp`, which
+/// answers `Ok(None)` when there is none; the address it listens on comes with it. A port that
+/// was named is tried once, TCP first. With port `0` the **UDP side picks** (it is handed port
+/// `0`) and TCP follows: Windows reserves port ranges per protocol, so the UDP twin of a
+/// TCP-chosen port can be forbidden (os error 10013) block after block, while a port the OS gave
+/// UDP is one UDP may use (crs-xr0u). When that port is taken on TCP another is picked, the busy
+/// UDP side held until one binds, so it is never picked twice (crs-ik9j).
+async fn bind_serving<Q: UdpBound>(
     host: &str,
     port: &str,
     mut udp: impl FnMut(SocketAddr) -> Result<Option<Q>, String>,
 ) -> Result<(tokio::net::TcpListener, SocketAddr, Option<Q>), Error> {
     const AUTOMATIC_ATTEMPTS: usize = 16;
-    let attempts = if port == "0" { AUTOMATIC_ATTEMPTS } else { 1 };
+    let listener = bind(host, port).await.map_err(Error::Listen)?;
+    let addr = listener.local_addr().map_err(Error::Listen)?;
+    if port != "0" {
+        let quic = udp(addr).map_err(|e| Error::Listen(std::io::Error::other(e)))?;
+        return Ok((listener, addr, quic));
+    }
+    // The automatic listener stands for the host's address, and serves when there is no UDP side.
     let mut busy = Vec::new();
-    loop {
-        let listener = bind(host, port).await.map_err(Error::Listen)?;
-        let addr = listener.local_addr().map_err(Error::Listen)?;
-        match udp(addr) {
-            Ok(quic) => return Ok((listener, addr, quic)),
-            Err(e) if busy.len() + 1 >= attempts => {
-                return Err(Error::Listen(std::io::Error::other(e)));
+    let mut last = std::io::Error::other("no port");
+    for _ in 0..AUTOMATIC_ATTEMPTS {
+        let side = match udp(SocketAddr::new(addr.ip(), 0)) {
+            Ok(None) => return Ok((listener, addr, None)),
+            Ok(Some(side)) => side,
+            Err(e) => {
+                last = std::io::Error::other(e);
+                continue;
             }
-            Err(_) => busy.push(listener),
+        };
+        let port = side.udp_port();
+        if port == addr.port() {
+            return Ok((listener, addr, Some(side)));
+        }
+        match bind(host, &port.to_string()).await {
+            Ok(follows) => {
+                let addr = follows.local_addr().map_err(Error::Listen)?;
+                return Ok((follows, addr, Some(side)));
+            }
+            Err(e) => {
+                last = e;
+                busy.push(side);
+            }
         }
     }
+    Err(Error::Listen(last))
 }
 
 /// Listen for an offer proxy on `[ADDR:]PORT`, by default on `127.0.0.1`. Anyone who can
@@ -2092,25 +2133,51 @@ fn with_acme(
 mod tests {
     use super::{Config, Server, User, bind_serving, capabilities};
 
-    /// crs-ik9j: with port `0` the OS picks the TCP port, and the UDP port of that number can
-    /// belong to someone else (another test's socket, another process). Starting the server then
-    /// failed, flaking `crates/client/tests/quic.rs`. It must take another port instead.
+    /// crs-ik9j: with port `0` one side picks the port, and the other side's port of that
+    /// number can belong to someone else (another test's socket, another process). Starting the
+    /// server then failed, flaking `crates/client/tests/quic.rs`. It must take another port
+    /// instead. Since crs-xr0u the UDP side picks, so here its first choice is held on TCP.
     #[tokio::test]
-    async fn an_automatic_port_is_picked_again_when_its_udp_twin_is_taken() {
+    async fn an_automatic_port_is_picked_again_when_its_tcp_twin_is_taken() {
+        let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let taken = held.local_addr().unwrap();
         let mut tried = Vec::new();
-        let (listener, _, quic) = bind_serving("127.0.0.1", "0", |udp| {
-            tried.push(udp);
-            if tried.len() == 1 {
-                Err("Address already in use".to_owned())
-            } else {
-                Ok(Some(udp))
-            }
+        let (listener, _, quic) = bind_serving("127.0.0.1", "0", |addr| {
+            tried.push(addr);
+            let at = if tried.len() == 1 { taken } else { addr };
+            std::net::UdpSocket::bind(at)
+                .map(Some)
+                .map_err(|e| e.to_string())
         })
         .await
         .unwrap();
         assert_eq!(tried.len(), 2);
-        assert_ne!(tried[0], tried[1]);
-        assert_eq!(quic, Some(listener.local_addr().unwrap()));
+        let port = listener.local_addr().unwrap().port();
+        assert_ne!(port, taken.port());
+        assert_eq!(quic.unwrap().local_addr().unwrap().port(), port);
+    }
+
+    /// crs-xr0u: Windows reserves UDP port ranges apart from TCP ones, so the UDP twin of every
+    /// port the TCP side picks can be forbidden (os error 10013), block after block, and every
+    /// QUIC test failed to start its server. With QUIC on, an automatic port must be one the
+    /// UDP side chose, with TCP following it.
+    #[tokio::test]
+    async fn an_automatic_port_is_one_the_udp_side_chose() {
+        let mut asked = Vec::new();
+        let (listener, _, quic) = bind_serving("127.0.0.1", "0", |addr| {
+            asked.push(addr);
+            if addr.port() != 0 {
+                return Err("os error 10013: access forbidden".to_owned());
+            }
+            std::net::UdpSocket::bind(addr)
+                .map(Some)
+                .map_err(|e| e.to_string())
+        })
+        .await
+        .expect("no port the UDP side may bind");
+        let udp = quic.unwrap().local_addr().unwrap();
+        assert_eq!(udp.port(), listener.local_addr().unwrap().port());
+        assert_eq!(asked[0].port(), 0, "{asked:?}");
     }
 
     /// A port the operator named is theirs to fix: no other port is served instead.
@@ -2120,7 +2187,7 @@ mod tests {
         let port = named.local_addr().unwrap().port().to_string();
         drop(named);
         let mut tries = 0;
-        let result = bind_serving::<()>("127.0.0.1", &port, |_| {
+        let result = bind_serving::<std::net::UdpSocket>("127.0.0.1", &port, |_| {
             tries += 1;
             Err("Address already in use".to_owned())
         })
