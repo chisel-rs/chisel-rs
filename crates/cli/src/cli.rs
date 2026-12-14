@@ -51,6 +51,8 @@ pub(crate) enum Command {
     Mapping(cmd::control::MappingArgs),
     /// Administers the nodes of a fleet file (decision 0015; needs --extended)
     Admin(Box<cmd::admin::AdminArgs>),
+    /// Serves the web UI on loopback, through the chisel-ui beside this binary
+    Ui(cmd::ui::UiArgs),
 }
 
 /// The stock `chisel`: every command, and no extension registered (decision 0016 §9).
@@ -81,6 +83,11 @@ pub fn run_with(registry: Registry) -> ExitCode {
 
 /// The binary's `main`, with the extensions `registry` holds.
 fn main_with(registry: &Extensions) -> ExitCode {
+    // `chisel ui` hands its command line to chisel-ui as typed, before anything parses it.
+    let raw: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    if raw.first().is_some_and(|command| command == "ui") {
+        return cmd::ui::run(&raw[1..]);
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
     if let Some(text) = help::for_args(&args, BUILD_VERSION) {
         print!("{text}");
@@ -147,7 +154,8 @@ impl Command {
             | Command::Invite(_)
             | Command::Join(_)
             | Command::Key(_)
-            | Command::Control(_) => Ok(()),
+            | Command::Control(_)
+            | Command::Ui(_) => Ok(()),
             #[cfg(any(unix, windows))]
             Command::Mapping(_) => Ok(()),
             Command::Admin(a) => cmd::admin::require_extended(a),
@@ -178,6 +186,7 @@ fn dispatch(cli: Cli, registry: &Extensions) -> Result<(), String> {
         #[cfg(any(unix, windows))]
         Some(Command::Mapping(args)) => cmd::control::run(args),
         Some(Command::Admin(_)) => Err("chisel admin runs on its own".into()),
+        Some(Command::Ui(_)) => Err("chisel ui runs on its own".into()),
         None => Err("a command is required".into()),
     }
 }

@@ -16,6 +16,7 @@
   Change files without a restart          (automatic)           chisel help reload
   Limit password guessing                 --login-throttle      chisel help limits
   Add a capability built into a binary    --extension           chisel help extensions
+  Use chisel from a browser on this box   chisel ui             chisel help ui
   What changed in 0.4                                           chisel help whats-new
 
   Type 'chisel help <topic>' for what it is and an example to copy.

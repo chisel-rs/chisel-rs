@@ -359,6 +359,11 @@ jobs:
       # launch credential, the strict policy and the shell's tasks by pointer and keyboard.
       - run: rustup toolchain install stable --profile minimal --no-self-update && rustup default stable
       - run: npm run test:e2e:node
+      # chisel-ui (crs-jnep.5) with its frontend embedded: the launch URL printed once, the token
+      # in no other output, read-only. Without the build those tests can only see it refuse.
+      - env:
+          CHISEL_UI_DIST: ${{ github.workspace }}/apps/gui/dist-node
+        run: cargo test --locked -p chisel-rs-app --features ui --test chisel_ui
 
   gui-gate:
     name: GUI gate

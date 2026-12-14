@@ -89,3 +89,10 @@ required-features = ["ui"]
 [[test]]
 name = "chisel_ui"
 required-features = ["ui"]
+
+# The node's web UI, which `chisel ui` runs (crs-jnep.5, decision 0010 §5): not published, so
+# it ships only in the release archive, beside chisel.
+[[bin]]
+name = "chisel-ui"
+path = "src/chisel-ui.rs"
+required-features = ["ui"]

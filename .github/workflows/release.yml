@@ -1,5 +1,6 @@
 name: Release
-# chisel-rs's own release pipeline for the Rust `chisel` binary.
+# chisel-rs's own release pipeline for the Rust `chisel` binary, and `chisel-ui` beside it (the
+# web UI that `chisel ui` runs, crs-jnep.5).
 #
 #  * Push of a `v*` tag: build every target, then create a DRAFT GitHub release holding the
 #    archives, a CycloneDX SBOM and SHA256SUMS, and attest build provenance for all of them
@@ -120,6 +121,21 @@ jobs:
       - name: Build the TUN helper
         if: matrix.linux
         run: cargo build --release --locked -p chisel-rs-tun-helper --target ${{ matrix.target }}
+      # crs-jnep.5 (decision 0010 section 5, option A): `chisel ui` runs the chisel-ui beside
+      # chisel, so every archive holds it. Its frontend is the node build, embedded at build time;
+      # it is `publish = false`: this is its only distribution.
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - name: Build the web UI's frontend
+        working-directory: apps/gui
+        run: npm ci && npm run build:node
+      - name: Build chisel-ui
+        env:
+          CHISEL_BUILD_VERSION: ${{ env.VERSION }}
+          CHISEL_UI_DIST: ${{ github.workspace }}/apps/gui/dist-node
+        run: cargo build --release --locked -p chisel-rs-app --features ui --bin chisel-ui --target ${{ matrix.target }}
       - name: Package
         env:
           WINDOWS: ${{ matrix.windows }}
@@ -127,10 +143,13 @@ jobs:
         run: |
           name="chisel-rs_${VERSION}_${{ matrix.label }}"
           bin=chisel
-          if [ "$WINDOWS" = true ]; then bin=chisel.exe; fi
+          ui_bin=chisel-ui
+          if [ "$WINDOWS" = true ]; then bin=chisel.exe; ui_bin=chisel-ui.exe; fi
           echo "BIN=$bin" >> "$GITHUB_ENV"
+          echo "UI_BIN=$ui_bin" >> "$GITHUB_ENV"
           mkdir -p "dist/$name"
-          cp "target/${{ matrix.target }}/release/$bin" LICENSE README.md "dist/$name/"
+          cp "target/${{ matrix.target }}/release/$bin" "target/${{ matrix.target }}/release/$ui_bin" \
+            LICENSE README.md "dist/$name/"
           if [ "$LINUX" = true ]; then
             cp "target/${{ matrix.target }}/release/chisel-tun-helper" \
               crates/tun-helper/systemd/chisel-tun-helper.service "dist/$name/"
@@ -159,6 +178,11 @@ jobs:
           for f in LICENSE README.md; do test -s "unpack/$NAME/$f"; done
           got="$("unpack/$NAME/$BIN" --version | tr -d '\r')"
           echo "chisel --version: $got"
+          test "$got" = "$VERSION"
+          # chisel-ui reports the same version, and `chisel ui` reaches the one beside chisel.
+          got="$("unpack/$NAME/$UI_BIN" --version | tr -d '\r')"
+          test "$got" = "$VERSION"
+          got="$("unpack/$NAME/$BIN" ui --version | tr -d '\r')"
           test "$got" = "$VERSION"
           if [ "$LINUX" = true ]; then
             test -s "unpack/$NAME/chisel-tun-helper.service"
@@ -191,18 +215,31 @@ jobs:
           cargo cyclonedx --format json --spec-version 1.5 --override-filename sbom
           mkdir dist
           mv crates/cli/sbom.json "dist/chisel-rs_${VERSION}_sbom.cdx.json"
-          python3 - "dist/chisel-rs_${VERSION}_sbom.cdx.json" <<'PY'
+          # chisel-ui (crs-jnep.5) links the app core with its `ui` feature (the HTTP and
+          # WebSocket stack), which chisel does not: its own bill, from its own build's features.
+          cargo cyclonedx --manifest-path crates/app/Cargo.toml --features ui \
+            --format json --spec-version 1.5 --override-filename sbom
+          mv crates/app/sbom.json "dist/chisel-rs_${VERSION}_chisel-ui_sbom.cdx.json"
+          python3 - "dist/chisel-rs_${VERSION}_sbom.cdx.json" "chisel-rs" \
+            "dist/chisel-rs_${VERSION}_chisel-ui_sbom.cdx.json" "chisel-rs-app" <<'PY'
           import json, sys
-          bom = json.load(open(sys.argv[1]))
-          assert bom["bomFormat"] == "CycloneDX", bom["bomFormat"]
-          assert bom["metadata"]["component"]["name"] == "chisel-rs"
-          assert len(bom["components"]) > 50, len(bom["components"])
-          print("SBOM:", bom["specVersion"], len(bom["components"]), "components")
+          for path, name in zip(sys.argv[1::2], sys.argv[2::2]):
+              bom = json.load(open(path))
+              assert bom["bomFormat"] == "CycloneDX", bom["bomFormat"]
+              assert bom["metadata"]["component"]["name"] == name, bom["metadata"]["component"]["name"]
+              assert len(bom["components"]) > 50, len(bom["components"])
+              print("SBOM:", name, bom["specVersion"], len(bom["components"]), "components")
           PY
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: chisel-rs_${{ env.VERSION }}_sbom.cdx.json
           path: dist/chisel-rs_${{ env.VERSION }}_sbom.cdx.json
+          if-no-files-found: error
+          retention-days: 14
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: chisel-rs_${{ env.VERSION }}_chisel-ui_sbom.cdx.json
+          path: dist/chisel-rs_${{ env.VERSION }}_chisel-ui_sbom.cdx.json
           if-no-files-found: error
           retention-days: 14
 
@@ -226,8 +263,8 @@ jobs:
         working-directory: archives
         run: |
           ls -l
-          # Seven archives and the SBOM.
-          test "$(ls | wc -l)" -eq 8
+          # Seven archives and the two SBOMs.
+          test "$(ls | wc -l)" -eq 9
           sha256sum chisel-rs_* > SHA256SUMS
           sha256sum -c SHA256SUMS
           cat SHA256SUMS

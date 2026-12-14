@@ -30,6 +30,7 @@ const TOPICS: &[(&str, &str)] = &[
     ("reload", include_str!("help/topics/reload.txt")),
     ("limits", include_str!("help/topics/limits.txt")),
     ("extensions", include_str!("help/topics/extensions.txt")),
+    ("ui", include_str!("help/topics/ui.txt")),
     ("whats-new", include_str!("help/topics/whats-new.txt")),
 ];
 
