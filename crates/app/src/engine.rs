@@ -418,8 +418,8 @@ async fn watch_link(weak: Weak<Inner>, link: Arc<Link>, mut changes: client::Sta
 async fn sample(weak: Weak<Inner>, every: Duration) {
     let mut tick = tokio::time::interval(every);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let mut mapping_totals: HashMap<String, (u64, u64)> = HashMap::new();
-    let mut session_totals: HashMap<u64, (u64, u64)> = HashMap::new();
+    let mut mapping_deltas = Deltas::default();
+    let mut session_deltas = Deltas::default();
     let mut last_shape: Vec<Mapping> = Vec::new();
     loop {
         tick.tick().await;
@@ -433,19 +433,11 @@ async fn sample(weak: Weak<Inner>, every: Duration) {
             last_shape = shape;
         }
         let sessions = inner.sessions();
-        if mappings.is_empty() && sessions.is_empty() {
-            mapping_totals.clear();
-            session_totals.clear();
-            continue;
-        }
-        let mut next_mappings = HashMap::new();
-        let mapping_traffic = mappings
+        let mappings: Vec<MappingTraffic> = mappings
             .into_iter()
             .map(|m| {
                 let key = m.id.clone().unwrap_or_else(|| m.remote.clone());
-                let totals = (m.bytes_sent, m.bytes_received);
-                let (sent, received) = delta(mapping_totals.get(&key), totals);
-                next_mappings.insert(key, totals);
+                let (sent, received) = mapping_deltas.step(key, (m.bytes_sent, m.bytes_received));
                 MappingTraffic {
                     id: m.id,
                     remote: m.remote,
@@ -455,13 +447,10 @@ async fn sample(weak: Weak<Inner>, every: Duration) {
                 }
             })
             .collect();
-        let mut next_sessions = HashMap::new();
-        let session_traffic = sessions
+        let sessions: Vec<SessionTraffic> = sessions
             .into_iter()
             .map(|s| {
-                let totals = (s.bytes_sent, s.bytes_received);
-                let (sent, received) = delta(session_totals.get(&s.id), totals);
-                next_sessions.insert(s.id, totals);
+                let (sent, received) = session_deltas.step(s.id, (s.bytes_sent, s.bytes_received));
                 SessionTraffic {
                     id: s.id,
                     connections: s.connections,
@@ -470,22 +459,48 @@ async fn sample(weak: Weak<Inner>, every: Duration) {
                 }
             })
             .collect();
-        mapping_totals = next_mappings;
-        session_totals = next_sessions;
+        mapping_deltas.end_sample();
+        session_deltas.end_sample();
+        if mappings.is_empty() && sessions.is_empty() {
+            continue;
+        }
         inner.emit(EventKind::Traffic(Traffic {
             interval_ms: u32::try_from(inner.sample_every.as_millis()).unwrap_or(u32::MAX),
-            mappings: mapping_traffic,
-            sessions: session_traffic,
+            mappings,
+            sessions,
         }));
     }
 }
 
-/// The change from `before` to `now`; a counter that went back (a new client in its place)
-/// counts from zero.
-fn delta(before: Option<&(u64, u64)>, now: (u64, u64)) -> (u64, u64) {
-    let (sent, received) = before.copied().unwrap_or_default();
-    let step = |was: u64, is: u64| if is >= was { is - was } else { is };
-    (step(sent, now.0), step(received, now.1))
+/// Each item's (sent, received) totals at the last sample, to turn the next into deltas.
+struct Deltas<K> {
+    last: HashMap<K, (u64, u64)>,
+    now: HashMap<K, (u64, u64)>,
+}
+
+impl<K> Default for Deltas<K> {
+    fn default() -> Self {
+        Deltas {
+            last: HashMap::new(),
+            now: HashMap::new(),
+        }
+    }
+}
+
+impl<K: std::hash::Hash + Eq> Deltas<K> {
+    /// The change in `key`'s totals since the last sample. A counter that went back (a new
+    /// client in its place) counts from zero.
+    fn step(&mut self, key: K, totals: (u64, u64)) -> (u64, u64) {
+        let (sent, received) = self.last.get(&key).copied().unwrap_or_default();
+        let change = |was: u64, is: u64| if is >= was { is - was } else { is };
+        self.now.insert(key, totals);
+        (change(sent, totals.0), change(received, totals.1))
+    }
+
+    /// Ends a sample: the items not seen in it are forgotten.
+    fn end_sample(&mut self) {
+        self.last = std::mem::take(&mut self.now);
+    }
 }
 
 fn without_counters(m: &Mapping) -> Mapping {
