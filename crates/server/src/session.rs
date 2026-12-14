@@ -4703,6 +4703,27 @@ pub(crate) mod tests {
             assert_eq!(key.expired(jiff::Timestamp::MAX), None);
         }
 
+        /// The timer sleeps until `notAfter` when that is near, and otherwise re-reads the
+        /// wall clock every ten seconds: after a forward clock step, what the session already
+        /// has open outlives `notAfter` by at most that.
+        #[test]
+        fn the_expiry_timer_rereads_the_clock_every_ten_seconds() {
+            let peer = hour_long_cert(DNS);
+            let held = Held {
+                principal: Principal {
+                    name: "alice".into(),
+                    fingerprint: String::new(),
+                },
+                peer: Some(peer.clone()),
+            };
+            assert_eq!(
+                held.until_expiry(jiff::Timestamp::now()),
+                Duration::from_secs(10)
+            );
+            let near = peer.not_after - jiff::SignedDuration::from_secs(3);
+            assert_eq!(held.until_expiry(near), Duration::from_secs(3));
+        }
+
         /// A certificate already past `notAfter` fails the TLS handshake, as it always did:
         /// no session starts to be closed.
         #[tokio::test]
