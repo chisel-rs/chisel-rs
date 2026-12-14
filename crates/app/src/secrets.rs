@@ -4,7 +4,8 @@
 
 use zeroize::Zeroizing;
 
-/// A secret value, wiped from memory when dropped, and shown as `Secret(***)` by `Debug`.
+/// A secret value, wiped from memory when dropped, and shown by `Debug` as every other secret
+/// in chisel-rs is (`chisel_core::redact::Secret`): only whether it is set.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Secret(Zeroizing<String>);
 
@@ -21,6 +22,8 @@ impl Secret {
 
 impl std::fmt::Debug for Secret {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Secret(***)")
+        f.debug_tuple("Secret")
+            .field(&chisel_core::redact::Secret(self.expose()))
+            .finish()
     }
 }

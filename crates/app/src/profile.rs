@@ -231,8 +231,10 @@ impl Mapping {
         }
     }
 
-    /// The mapping is one Go would make: its encoding decodes back to it.
+    /// The mapping is one Go would make, its encoding (which holds every field) within bounds
+    /// and with no control or invisible character, decoding back to it.
     fn check(&self) -> Result<(), String> {
+        check_text("remote", &self.encode()).map_err(|e| e.to_string())?;
         match decode_remote(&self.encode()) {
             Ok(back) if Mapping::from(back.clone()) == *self => Ok(()),
             _ => Err(format!(
@@ -442,12 +444,6 @@ impl Profile {
             return Err(invalid(format!("more than {MAX_REMOTES} remotes")));
         }
         for m in &self.remotes {
-            for text in [&m.local_host, &m.local_port, &m.local_proto] {
-                check_text("remote", text)?;
-            }
-            for text in [&m.remote_host, &m.remote_port, &m.remote_proto] {
-                check_text("remote", text)?;
-            }
             m.check().map_err(invalid)?;
         }
         Ok(())
