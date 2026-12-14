@@ -58,32 +58,15 @@ impl Vpn {
     }
 
     fn routes(&self, list: &[String]) -> Result<Vec<Route>, ProfileError> {
-        list.iter()
-            .map(|r| {
-                r.parse()
-                    .map_err(|e| invalid(format!("VPN route {r:?}: {e}")))
-            })
-            .collect()
+        parse_each("VPN route", list)
     }
 
+    /// The offers, each parsed and, together, translating every shared address alike.
     fn offered(&self) -> Result<Vec<Offer>, ProfileError> {
-        let offers: Vec<chisel_core::offers::Offer> = self
-            .offers
-            .iter()
-            .map(|o| {
-                o.parse()
-                    .map_err(|e| invalid(format!("VPN offer {o:?}: {e}")))
-            })
-            .collect::<Result<_, _>>()?;
+        let offers: Vec<chisel_core::offers::Offer> = parse_each("VPN offer", &self.offers)?;
         chisel_core::offers::check_translations(&offers)
             .map_err(|e| invalid(format!("VPN offers: {e}")))?;
-        self.offers
-            .iter()
-            .map(|o| {
-                o.parse()
-                    .map_err(|e| invalid(format!("VPN offer {o:?}: {e}")))
-            })
-            .collect()
+        parse_each("VPN offer", &self.offers)
     }
 
     /// The SOCKS proxy's address: on loopback, so nothing else on the network reaches the VPN
@@ -100,4 +83,18 @@ impl Vpn {
             ))),
         }
     }
+}
+
+/// Each of `list` parsed, or a refusal naming the first that does not parse.
+fn parse_each<T>(what: &str, list: &[String]) -> Result<Vec<T>, ProfileError>
+where
+    T: std::str::FromStr,
+    T::Err: std::fmt::Display,
+{
+    list.iter()
+        .map(|item| {
+            item.parse()
+                .map_err(|e| invalid(format!("{what} {item:?}: {e}")))
+        })
+        .collect()
 }
