@@ -215,8 +215,6 @@ pub fn free_port() -> u16 {
     static GIVEN: std::sync::Mutex<Vec<(u16, Option<std::fs::File>)>> =
         std::sync::Mutex::new(Vec::new());
     let span = ephemeral_start() - LOWEST;
-    let locks = std::env::temp_dir().join("chisel-test-ports");
-    let _ = std::fs::create_dir_all(&locks);
     loop {
         // The OS's own random port, folded into the range, spreads the tests of other
         // processes apart too.
@@ -230,7 +228,7 @@ pub fn free_port() -> u16 {
         if given.iter().any(|(p, _)| *p == port) {
             continue;
         }
-        let lock = match lock_port(&locks, port) {
+        let lock = match lock_port(port) {
             PortLock::Held => continue,
             PortLock::Ours(file) => Some(file),
             PortLock::Unavailable => None,
@@ -255,9 +253,22 @@ enum PortLock {
     Unavailable,
 }
 
-/// Takes `port`'s lock in `dir` without waiting. The OS drops it when the process exits,
-/// however it exits, so a crashed test leaves no port taken.
-fn lock_port(dir: &std::path::Path, port: u16) -> PortLock {
+/// The directory of the ports' lock files, made once per process; `None` if it cannot be.
+fn port_locks() -> Option<&'static std::path::Path> {
+    static DIR: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        let dir = std::env::temp_dir().join("chisel-test-ports");
+        std::fs::create_dir_all(&dir).ok().map(|()| dir)
+    })
+    .as_deref()
+}
+
+/// Takes `port`'s lock without waiting. The OS drops it when the process exits, however it
+/// exits, so a crashed test leaves no port taken.
+fn lock_port(port: u16) -> PortLock {
+    let Some(dir) = port_locks() else {
+        return PortLock::Unavailable;
+    };
     let Ok(file) = std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
