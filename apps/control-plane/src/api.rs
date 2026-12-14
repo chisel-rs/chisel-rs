@@ -478,7 +478,7 @@ pub(crate) async fn challenge(
 ) -> ApiResult {
     check_name("tenant", &r.tenant)?;
     check_name("operator", &r.operator)?;
-    let _counted = inner.charge(tenant_sign_in(&r.tenant, client.group))?;
+    inner.take_all(&tenant_sign_in(&r.tenant, client.group))?;
     let now = inner.now();
     let nonce = hex(&random_bytes::<32>());
     let text = login::challenge_text(&inner.config.origin, &r.tenant, &r.operator, &nonce, now);
@@ -514,7 +514,7 @@ pub(crate) async fn login(
     let now = inner.now();
     // The tenant's limit comes before the challenge is used up or any signature checked.
     if let Some(tenant) = inner.pending().challenge_tenant(&a.id) {
-        let _counted = inner.charge(tenant_sign_in(&tenant, client.group))?;
+        inner.take_all(&tenant_sign_in(&tenant, client.group))?;
     }
     let Some(challenge) = inner.pending().take_challenge(&a.id, now) else {
         return Err(ApiError::sign_in_refused());

@@ -6,8 +6,9 @@
 //! socket's upgrades; the buckets of one tenant limit the same routes for all addresses together,
 //! and every signed-in request. A sign-in naming a tenant first spends its network's share of that
 //! tenant (an IPv4 /24 or an IPv6 /48), so a flood from a few networks leaves the others signing
-//! in, and the tenant-wide bucket is a backstop. A refusal is `429 rate-limited` with `Retry-After`, decided from
-//! memory alone, before any signature check, database query or upgrade.
+//! in, and the tenant-wide bucket is a backstop. A refusal is `429 rate-limited` with
+//! `Retry-After`, decided from memory alone, before any signature check, database query or
+//! upgrade.
 //!
 //! The buckets live in one table of fixed capacity: when it fills, the buckets that have refilled
 //! go first (an absent bucket is a full one), then the fullest, so a spray of fresh addresses can
