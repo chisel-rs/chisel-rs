@@ -495,22 +495,19 @@ async fn settle() {
     }
 }
 
+/// Limits that pull every `every`.
+fn every(every: &str) -> Value {
+    let mut limits = pulling("home", "alice", json!({}));
+    limits["pull"]["every"] = every.into();
+    limits
+}
+
 /// The trigger (0015 §11): the node pulls at once, then every `every`; the limits file is
 /// live, so a reload that drops `pull` stops the fetches and one that sets it again starts them
-/// within the shortest interval, at the interval it now names.
+/// at once, at the interval it now names.
 #[tokio::test(start_paused = true)]
 async fn the_node_pulls_at_once_then_every_interval_and_follows_a_reload() {
     let fake = Arc::new(Fake::default());
-    let every = |secs: &str| {
-        pulling("home", "alice", json!({}))["pull"]
-            .as_object()
-            .map(|p| {
-                let mut p = p.clone();
-                p.insert("every".into(), secs.into());
-                json!({ "pull": p })
-            })
-            .unwrap()
-    };
     let node = puller("pull-every", &fleet(), &every("30s"), &fake);
     let task = tokio::spawn(node.hub.clone().pull_every());
     settle().await;
@@ -533,14 +530,53 @@ async fn the_node_pulls_at_once_then_every_interval_and_follows_a_reload() {
 
     std::fs::write(&limits, every("2m").to_string()).unwrap();
     node.hub.reload_limits().unwrap();
-    tokio::time::advance(Duration::from_secs(30)).await;
     settle().await;
-    assert_eq!(fake.asked().len(), 3, "pulling again");
+    assert_eq!(fake.asked().len(), 3, "pulling again, at once");
     tokio::time::advance(Duration::from_secs(119)).await;
     settle().await;
     assert_eq!(fake.asked().len(), 3, "at the new interval");
     tokio::time::advance(Duration::from_secs(1)).await;
     settle().await;
     assert_eq!(fake.asked().len(), 4);
+    task.abort();
+}
+
+/// A reload re-times the pull (T-FLEET-23): shortening `every` from a day to 30 seconds takes
+/// effect from the last pull, not after the day's wait, and a reload whose interval has already
+/// passed since the last pull pulls at once.
+#[tokio::test(start_paused = true)]
+async fn a_reload_that_shortens_the_interval_re_times_the_pull() {
+    let fake = Arc::new(Fake::default());
+    let node = puller("pull-retime", &fleet(), &every("24h"), &fake);
+    let task = tokio::spawn(node.hub.clone().pull_every());
+    settle().await;
+    assert_eq!(fake.asked().len(), 1, "at once");
+    tokio::time::advance(Duration::from_secs(10)).await;
+    settle().await;
+
+    let limits = node.limits.as_ref().unwrap().path().to_owned();
+    std::fs::write(&limits, every("30s").to_string()).unwrap();
+    node.hub.reload_limits().unwrap();
+    settle().await;
+    assert_eq!(
+        fake.asked().len(),
+        1,
+        "30 s after the last pull, not at the reload"
+    );
+    tokio::time::advance(Duration::from_secs(19)).await;
+    settle().await;
+    assert_eq!(fake.asked().len(), 1);
+    tokio::time::advance(Duration::from_secs(1)).await;
+    settle().await;
+    assert_eq!(fake.asked().len(), 2, "re-timed");
+
+    std::fs::write(&limits, every("1h").to_string()).unwrap();
+    node.hub.reload_limits().unwrap();
+    tokio::time::advance(Duration::from_secs(40)).await;
+    settle().await;
+    std::fs::write(&limits, every("30s").to_string()).unwrap();
+    node.hub.reload_limits().unwrap();
+    settle().await;
+    assert_eq!(fake.asked().len(), 3, "overdue: at once");
     task.abort();
 }
