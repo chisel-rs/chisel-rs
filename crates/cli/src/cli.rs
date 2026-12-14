@@ -256,6 +256,29 @@ mod tests {
         }
     }
 
+    /// crs-1zrj: packets cross in the L3 mode (B-501), both IPv6 and IPv4, so neither role's
+    /// `--vpn-l3` help, nor the flag's own text, says the mode is negotiation only.
+    #[test]
+    fn the_l3_help_says_the_mode_carries_ipv6_and_ipv4() {
+        let root = Cli::command();
+        for name in ["server", "client"] {
+            let sub = root.find_subcommand(name).expect("subcommand");
+            let flag = sub
+                .get_arguments()
+                .find(|a| a.get_long() == Some("vpn-l3"))
+                .expect("--vpn-l3");
+            let text = flag.get_help().map(|h| h.to_string()).unwrap_or_default();
+            assert!(
+                !text.contains("no packet") && !text.contains("Negotiation only"),
+                "{name} --vpn-l3: {text}"
+            );
+            let help = help_text(&[name, "--help"]).expect("help");
+            let at = help.find("  --vpn-l3 ").expect("--vpn-l3 in the help");
+            let entry: String = help[at..].lines().take(5).collect::<Vec<_>>().join(" ");
+            assert!(entry.contains("IPv6 and IPv4"), "{name}: {entry}");
+        }
+    }
+
     /// crs-7s0m: a command's `--help` lists every flag it takes.
     #[test]
     fn every_flag_is_in_its_commands_help() {
