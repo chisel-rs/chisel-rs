@@ -2138,8 +2138,10 @@ impl Held {
 }
 
 /// The longest the expiry timer sleeps before it reads the wall clock again: a `notAfter`
-/// years away arms no timer that long, and a clock step is noticed within it.
-const EXPIRY_RECHECK: Duration = Duration::from_secs(60);
+/// years away arms no timer that long, and a forward clock step is noticed within it. New opens
+/// check the deadline themselves, so this bounds only how long what is already open outlives
+/// `notAfter` after such a step; a wake every 10 s is one clock read per certificate session.
+const EXPIRY_RECHECK: Duration = Duration::from_secs(10);
 
 impl Held {
     /// The log line that closes the session if its certificate's `notAfter` is `now` or past;
