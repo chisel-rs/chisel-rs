@@ -5,7 +5,9 @@
 //! answers what a node was told and proves it against the signed root. Every private key here
 //! is made at run time.
 
+// Only the run-time keys and the scratch directory of the shared helpers are used here.
 #[path = "common/sshsig.rs"]
+#[allow(dead_code)]
 mod sshsig;
 
 use std::collections::BTreeMap;
@@ -83,7 +85,11 @@ fn issued() -> Timestamp {
 }
 
 fn options(max_changed: usize, signers: &[&PrivateKey]) -> Options {
-    Options::new(issued(), max_changed, signers.iter().map(|k| print(k)).collect())
+    Options::new(
+        issued(),
+        max_changed,
+        signers.iter().map(|k| print(k)).collect(),
+    )
 }
 
 /// A signer that counts how often it is asked.
@@ -181,21 +187,34 @@ async fn a_cosigner_whose_recompile_differs_cannot_sign() {
     change(&mut other, 1, 9);
     let other = self::model(&other);
     let refused = sign(&mut record, &other, None, usize::MAX, &*cosigner, DOMAIN).await;
-    assert!(matches!(refused, Err(Error::ModelMismatch { .. })), "{refused:?}");
+    assert!(
+        matches!(refused, Err(Error::ModelMismatch { .. })),
+        "{refused:?}"
+    );
 
     // The same model, but a header whose root the co-signer's compile does not give.
     let mut forged = record.clone();
     forged.header.root = record.prove(&model, &id(2)).unwrap().proof[0].hash;
     let refused = sign(&mut forged, &model, None, usize::MAX, &*cosigner, DOMAIN).await;
-    assert!(matches!(refused, Err(Error::RootMismatch { .. })), "{refused:?}");
+    assert!(
+        matches!(refused, Err(Error::RootMismatch { .. })),
+        "{refused:?}"
+    );
 
     // A salt swapped: the stated leaves no longer hash up to the header's root.
     let mut swapped = record.clone();
     swapped.nodes.get_mut(&id(3)).unwrap().salt[0] ^= 1;
     let refused = sign(&mut swapped, &model, None, usize::MAX, &*cosigner, DOMAIN).await;
-    assert!(matches!(refused, Err(Error::RootMismatch { .. })), "{refused:?}");
+    assert!(
+        matches!(refused, Err(Error::RootMismatch { .. })),
+        "{refused:?}"
+    );
 
-    assert_eq!(cosigner.calls(), 0, "nobody signs a root they did not compute");
+    assert_eq!(
+        cosigner.calls(),
+        0,
+        "nobody signs a root they did not compute"
+    );
     assert!(record.header.signatures.is_empty());
 
     // The same model: the co-signer signs.
@@ -215,21 +234,46 @@ async fn two_signers_each_recompile_and_the_node_counts_both() {
     );
     let model = model(&files);
     let mut record = build(&model, None, 1, &options(usize::MAX, &[&a, &b])).unwrap();
-    let summary = sign(&mut record, &model, None, usize::MAX, &KeySigner::new(a.clone()), DOMAIN)
-        .await
-        .unwrap();
+    let summary = sign(
+        &mut record,
+        &model,
+        None,
+        usize::MAX,
+        &KeySigner::new(a.clone()),
+        DOMAIN,
+    )
+    .await
+    .unwrap();
     assert!(
-        summary.waiting.iter().any(|w| w.node == "n0" && w.need == 2 && w.have == 1),
+        summary
+            .waiting
+            .iter()
+            .any(|w| w.node == "n0" && w.need == 2 && w.have == 1),
         "{:?}",
         summary.waiting
     );
-    let summary = sign(&mut record, &model, None, usize::MAX, &KeySigner::new(b.clone()), DOMAIN)
-        .await
-        .unwrap();
+    let summary = sign(
+        &mut record,
+        &model,
+        None,
+        usize::MAX,
+        &KeySigner::new(b.clone()),
+        DOMAIN,
+    )
+    .await
+    .unwrap();
     assert!(summary.waiting.is_empty(), "{:?}", summary.waiting);
 
     // The same key twice adds nothing.
-    let again = sign(&mut record, &model, None, usize::MAX, &KeySigner::new(b.clone()), DOMAIN).await;
+    let again = sign(
+        &mut record,
+        &model,
+        None,
+        usize::MAX,
+        &KeySigner::new(b.clone()),
+        DOMAIN,
+    )
+    .await;
     assert!(matches!(again, Err(Error::AlreadySigned(_))), "{again:?}");
 
     let trusted = [print(&a), print(&b)];
@@ -244,9 +288,16 @@ async fn a_release_that_changes_a_node_no_present_signer_can_sign_for_is_refused
     let mut both = model(&files);
     let mut base = build(&both, None, 1, &options(usize::MAX, &[&a, &b])).unwrap();
     for k in [&a, &b] {
-        sign(&mut base, &both, None, usize::MAX, &KeySigner::new(k.clone()), DOMAIN)
-            .await
-            .unwrap();
+        sign(
+            &mut base,
+            &both,
+            None,
+            usize::MAX,
+            &KeySigner::new(k.clone()),
+            DOMAIN,
+        )
+        .await
+        .unwrap();
     }
 
     // n1 sits in site/b, which only b signs for.
@@ -270,9 +321,16 @@ async fn a_release_that_changes_a_node_no_present_signer_can_sign_for_is_refused
     )
     .await;
     assert!(matches!(refused, Err(Error::NotPlanned(_))), "{refused:?}");
-    sign(&mut record, &both, Some(&base), usize::MAX, &KeySigner::new(b.clone()), DOMAIN)
-        .await
-        .unwrap();
+    sign(
+        &mut record,
+        &both,
+        Some(&base),
+        usize::MAX,
+        &KeySigner::new(b.clone()),
+        DOMAIN,
+    )
+    .await
+    .unwrap();
 
     // A site that asks for two approvals cannot be changed by one present signer.
     files.insert(
@@ -280,15 +338,28 @@ async fn a_release_that_changes_a_node_no_present_signer_can_sign_for_is_refused
         json!({"signers": [print(&a), print(&b)], "approvals": 2}),
     );
     change(&mut files, 0, 2);
-    let refused = build(&model(&files), Some(&record), 3, &options(usize::MAX, &[&a]));
-    assert!(matches!(refused, Err(Error::Unsignable { .. })), "{refused:?}");
+    let refused = build(
+        &model(&files),
+        Some(&record),
+        3,
+        &options(usize::MAX, &[&a]),
+    );
+    assert!(
+        matches!(refused, Err(Error::Unsignable { .. })),
+        "{refused:?}"
+    );
 
     // A node no group names a signer for cannot be changed at all.
     files.insert(
         "nodes/loner.json".into(),
         json!({"fingerprint": id(5000), "url": "https://loner.example"}),
     );
-    let refused = build(&model(&files), Some(&record), 3, &options(usize::MAX, &[&a, &b]));
+    let refused = build(
+        &model(&files),
+        Some(&record),
+        3,
+        &options(usize::MAX, &[&a, &b]),
+    );
     match refused {
         Err(Error::Unsignable { node, .. }) => assert_eq!(node, "loner"),
         other => panic!("expected Unsignable, got {other:?}"),
@@ -339,9 +410,16 @@ async fn an_unchanged_node_keeps_its_salt_and_leaf() {
     change(&mut files, 0, 1);
     let next = model(&files);
     let mut record = build(&next, Some(&base), 2, &options(1, &[&a])).unwrap();
-    sign(&mut record, &next, Some(&base), 1, &KeySigner::new(a.clone()), DOMAIN)
-        .await
-        .unwrap();
+    sign(
+        &mut record,
+        &next,
+        Some(&base),
+        1,
+        &KeySigner::new(a.clone()),
+        DOMAIN,
+    )
+    .await
+    .unwrap();
     for i in [1, 2, 3, 100_000] {
         let (old, new) = (&base.nodes[&id(i)], &record.nodes[&id(i)]);
         assert_eq!((old.salt, old.leaf), (new.salt, new.leaf), "node {i}");
@@ -395,7 +473,10 @@ async fn the_archive_answers_what_a_node_was_told_and_proves_it_alone() {
         assert!(!bytes.contains(&format!("n{other}.example")));
     }
     let shown = Part::parse(bytes.as_bytes(), 1 << 20).unwrap();
-    assert_eq!(check_proof(&shown, DOMAIN, &[print(&a)]).unwrap(), vec![print(&a)]);
+    assert_eq!(
+        check_proof(&shown, DOMAIN, &[print(&a)]).unwrap(),
+        vec![print(&a)]
+    );
 
     // Another node's view under this proof, or a key nobody trusts, proves nothing.
     let mut wrong = shown.clone();
@@ -407,7 +488,10 @@ async fn the_archive_answers_what_a_node_was_told_and_proves_it_alone() {
     let mut moved = files.clone();
     change(&mut moved, 2, 4);
     let refused = read.prove(&self::model(&moved), &id(2));
-    assert!(matches!(refused, Err(Error::ModelMismatch { .. })), "{refused:?}");
+    assert!(
+        matches!(refused, Err(Error::ModelMismatch { .. })),
+        "{refused:?}"
+    );
 }
 
 #[tokio::test]
@@ -436,14 +520,21 @@ async fn the_archive_is_private_strict_and_fails_closed() {
     // A leaf that no longer hashes up to the root.
     let node = id(1);
     let leaf = value["nodes"][&node]["leaf"].as_str().unwrap().to_owned();
-    let flipped = format!("{}{}", &leaf[..leaf.len() - 1], if leaf.ends_with('0') { '1' } else { '0' });
+    let flipped = format!(
+        "{}{}",
+        &leaf[..leaf.len() - 1],
+        if leaf.ends_with('0') { '1' } else { '0' }
+    );
     value["nodes"][&node]["leaf"] = json!(flipped);
     assert!(corrupt(&value).is_err(), "a leaf off the root");
     value["nodes"][&node]["leaf"] = json!(leaf);
     assert!(corrupt(&value).is_ok(), "restored");
 
     // A signature that does not verify.
-    let sig = value["header"]["signatures"][0]["sig"].as_str().unwrap().to_owned();
+    let sig = value["header"]["signatures"][0]["sig"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     value["header"]["signatures"][0]["sig"] = json!(sig.replacen('A', "B", 1));
     assert!(corrupt(&value).is_err(), "a broken signature");
     value["header"]["signatures"][0]["sig"] = json!(sig);
@@ -455,7 +546,11 @@ async fn the_archive_is_private_strict_and_fails_closed() {
     value["nodes"][&node]["salt"] = json!("00");
     assert!(corrupt(&value).is_err(), "a short salt");
     value = serde_json::from_slice(&good).unwrap();
-    let entry = value["nodes"].as_object_mut().unwrap().remove(&node).unwrap();
+    let entry = value["nodes"]
+        .as_object_mut()
+        .unwrap()
+        .remove(&node)
+        .unwrap();
     value["nodes"]["not-an-id"] = entry;
     assert!(corrupt(&value).is_err(), "a node id of another form");
 
@@ -469,7 +564,10 @@ async fn the_archive_is_private_strict_and_fails_closed() {
     std::fs::write(&path, &good).unwrap();
     let mut other = record.clone();
     other.header.root = other.nodes[&id(0)].leaf;
-    assert!(archive.write(&other).is_err(), "another root under release 1");
+    assert!(
+        archive.write(&other).is_err(),
+        "another root under release 1"
+    );
 }
 
 #[tokio::test]
@@ -481,7 +579,10 @@ async fn signers_in_the_model_are_checked() {
             .map(|(p, v)| (p.clone(), v.to_string().into_bytes()))
             .collect()
     };
-    files.insert("groups/site/a.json".into(), json!({"signers": ["not-a-key"]}));
+    files.insert(
+        "groups/site/a.json".into(),
+        json!({"signers": ["not-a-key"]}),
+    );
     let refused = Model::from_files(&bytes(&files), &Bounds::default()).unwrap_err();
     assert!(refused.contains("groups/site/a.json"), "{refused}");
     files.insert(
