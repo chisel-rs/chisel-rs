@@ -278,11 +278,13 @@ class FeatureBuilds(unittest.TestCase):
 
     def ci_feature_builds(self):
         """Every `cargo clippy|test ... --features` that rust.yml runs. The `tun` job is left
-        out: it needs a real TUN device, and only reruns tests of the client's `vpn` build."""
+        out: it needs a real TUN device, and only reruns tests of the client's `vpn` build. So
+        is `real-tun`: it needs root, and the T3 run's `clippy -p chisel-rs --all-targets
+        --features vpn` already builds its `real_l3` test (crs-javd)."""
         found = {
             line
             for name, text in jobs(workflow("rust.yml")).items()
-            if name != "tun"
+            if name not in ("tun", "real-tun")
             for line in re.findall(r"cargo (?:clippy|test)\b.*--(?:all-)?features.*", text)
         }
         self.assertTrue(found, "no feature builds found in rust.yml")
