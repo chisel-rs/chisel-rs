@@ -1001,35 +1001,10 @@ impl ChiselHandler {
         let Some(host) = self.options.ext.clone() else {
             return;
         };
-        let principal = self.identity.as_ref().map(|p| {
-            let cert = self.cert_login.as_ref().map(|c| c.fingerprint.as_str());
-            match cert {
-                Some(cert) if p.fingerprint.is_empty() => {
-                    chisel_core::ext::Principal::certificate(&p.name, cert)
-                }
-                _ => {
-                    let key = chisel_core::ext::Principal::new(
-                        &p.name,
-                        &p.fingerprint,
-                        "ssh-ed25519",
-                        chisel_core::ext::AuthMethod::Key,
-                    );
-                    match cert {
-                        Some(cert) => key.with_certificate(cert),
-                        None => key,
-                    }
-                }
-            }
-            .with_grants(
-                self.acl().is_some_and(|u| !u.addrs.is_empty()),
-                self.vpn_grant().is_some(),
-                self.mapping_policy().is_some(),
-            )
-        });
         let who = chisel_core::ext::Who {
             role: chisel_core::ext::Role::Acceptor,
             id: self.id,
-            principal,
+            principal: self.ext_principal(),
             peer: self.peer.parse().ok(),
             post_quantum: self.options.require_pq,
         };
@@ -1044,6 +1019,36 @@ impl ChiselHandler {
             )
             .await,
         );
+    }
+
+    /// Decision 0016 §4: who signed in, as an extension sees it: by key, by certificate alone,
+    /// or by a key whose certificate bound the identity too; `None` for password and open
+    /// sessions.
+    #[cfg(feature = "ext")]
+    fn ext_principal(&self) -> Option<chisel_core::ext::Principal> {
+        use chisel_core::ext::{AuthMethod, Principal};
+        let p = self.identity.as_ref()?;
+        let cert = self.cert_login.as_ref().map(|c| c.fingerprint.as_str());
+        let principal = match (p.key(), cert) {
+            (None, Some(cert)) => Principal::certificate(&p.name, cert),
+            (key, cert) => {
+                let key = Principal::new(
+                    &p.name,
+                    key.unwrap_or_default(),
+                    "ssh-ed25519",
+                    AuthMethod::Key,
+                );
+                match cert {
+                    Some(cert) => key.with_certificate(cert),
+                    None => key,
+                }
+            }
+        };
+        Some(principal.with_grants(
+            self.acl().is_some_and(|u| !u.addrs.is_empty()),
+            self.vpn_grant().is_some(),
+            self.mapping_policy().is_some(),
+        ))
     }
 
     /// The version of `identity` this session may agree: 2 once a client certificate bound it
@@ -1323,7 +1328,7 @@ impl ChiselHandler {
     /// Who this session is, for audit lines (decision 0006 §8).
     fn who(&self) -> String {
         match (&self.identity, &self.user) {
-            (Some(p), _) if p.fingerprint.is_empty() => format!("{} (certificate)", p.name),
+            (Some(p), _) if p.key().is_none() => format!("{} (certificate)", p.name),
             (Some(p), _) => format!("{} (key {})", p.name, p.fingerprint),
             (None, Some(u)) => format!("user {}", u.name),
             (None, None) => "anonymous".into(),
@@ -2132,8 +2137,10 @@ struct Held {
 impl Held {
     /// The log line that closes the session if `ids` no longer grants what it signed in with.
     fn revoked(&self, ids: &Identities) -> Option<String> {
-        let Principal { name, fingerprint } = &self.principal;
-        if !fingerprint.is_empty() && ids.owner(fingerprint).as_deref() != Some(name.as_str()) {
+        let name = &self.principal.name;
+        if let Some(fingerprint) = self.principal.key()
+            && ids.owner(fingerprint).as_deref() != Some(name.as_str())
+        {
             return Some(format!(
                 "key {fingerprint} for identity {name} was revoked; closing"
             ));
@@ -2282,10 +2289,7 @@ impl Handler for ChiselHandler {
                 partial_success: true,
             });
         }
-        let principal = Principal {
-            name: bound.name.clone(),
-            fingerprint: String::new(),
-        };
+        let principal = Principal::certificate_only(&bound.name);
         if let Some(refused) = self.admin_listener_refuses(&principal, user) {
             return Ok(refused);
         }
@@ -4624,10 +4628,7 @@ pub(crate) mod tests {
             let end = seconds_from_now(3600);
             let leaf = rig.leaf_until(DNS, end);
             let at = jiff::Timestamp::from_second(end.unix_timestamp()).unwrap();
-            let principal = Principal {
-                name: "alice".into(),
-                fingerprint: String::new(),
-            };
+            let principal = Principal::certificate_only("alice");
             let cert = Held {
                 principal: principal.clone(),
                 peer: Some(chisel_core::identities::PeerCert::from_der(&leaf.der).unwrap()),
