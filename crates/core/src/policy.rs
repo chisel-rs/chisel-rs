@@ -755,7 +755,8 @@ pub fn evaluate_hub_host(
 /// [`evaluate_hub`] for a whole offered network `net`, as a consumer's discovery of it (0013
 /// §16.2): the `from` of each list names whom it does for a flow. A deny refuses it only when
 /// it covers all of `net` with no port or protocol limit, since a host it leaves out may still
-/// be discovered; `reach` and the global allow list each need a rule that covers some of it.
+/// be discovered; `reach` and the global allow list each need a rule with no port or protocol
+/// limit that covers some of it, since discovery is portless (an answer may carry no address).
 pub fn evaluate_hub_net(
     reach: &[Rule],
     deny: &[Rule],
@@ -782,7 +783,7 @@ pub fn evaluate_hub_net(
     let some = |rules: &[Rule], who: &Consumer<'_>| {
         rules
             .iter()
-            .any(|r| r.from.matches(who) && r.to.overlaps_net(net))
+            .any(|r| r.from.matches(who) && r.to.overlaps_net(net) && r.whole_host())
     };
     if !some(reach, &owner) {
         return Err(Denial::NoAllowRule);
