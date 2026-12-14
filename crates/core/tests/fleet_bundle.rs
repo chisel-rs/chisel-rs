@@ -16,7 +16,9 @@ use serde_json::{Value, json};
 use sshsig::{Scratch, key, print, ssh_keygen, ssh_keygen_verify};
 
 const DOMAIN: &str = "chisel.test";
-const NODE: &str = "SHA256:node";
+/// Node ids in the shape OpenSSH prints: `SHA256:` and 43 base64 characters.
+const NODE: &str = "SHA256:nodenodenodenodenodenodenodenodenodenodenod";
+const OTHER: &str = "SHA256:otherotherotherotherotherotherotherotheroth";
 const BASE: &str = "sha256:base";
 
 fn fixture() -> Value {
@@ -237,7 +239,7 @@ fn approvals_count_distinct_signers() {
 fn a_node_accepts_only_its_own_target() {
     let admin = key();
     let signers = [print(&admin)];
-    for target in ["SHA256:another", "*", "fleet", ""] {
+    for target in [OTHER, "*", "fleet", ""] {
         let mut b = body();
         b.target = target.into();
         refused(&signed(b, &[&admin]), &expect(&signers), "Invalid");
@@ -250,7 +252,7 @@ fn a_fleet_target_needs_overrides_and_returns_the_nodes_own() {
     let signers = [print(&admin)];
     let mut b = body();
     b.target = "fleet".into();
-    b.overrides = json!({NODE: {"vpn": {"allow": []}}, "SHA256:another": {}})
+    b.overrides = json!({NODE: {"vpn": {"allow": []}}, OTHER: {}})
         .as_object()
         .cloned();
     let bundle = signed(b, &[&admin]);
