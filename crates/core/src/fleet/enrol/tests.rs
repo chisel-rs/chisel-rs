@@ -162,7 +162,7 @@ fn a_stored_token_is_hashed_and_its_life_bounded() {
         .create("home", "gw-b", JoinRole::Reader, DEFAULT_TTL, 1000)
         .unwrap();
     // 32 bytes in unpadded base64url.
-    assert_eq!(made.secret.len(), 43, "{}", made.secret);
+    assert_eq!(made.secret.len(), 43, "the token is 32 bytes");
     let file = std::fs::read_to_string(tokens.path()).unwrap();
     assert!(!file.contains(&made.secret));
     assert!(file.contains(&made.id), "{file}");
