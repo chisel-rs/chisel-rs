@@ -1931,6 +1931,46 @@ pub(crate) mod tests {
             json!({"deny": [], "ext": {"fleet-x": {"pool": pool}}}).to_string()
         }
 
+        /// crs-cbd2 (0016 §12, T-API-14): the `ext` object is the node's own. The fleet
+        /// admin's pushable view of the policy file leaves it out, and one in a pushed policy
+        /// is not taken: neither the check nor the reload reads it.
+        #[test]
+        fn the_global_ext_object_is_neither_pushable_nor_taken_from_a_push() {
+            let file = fleet_file("ext-gpush", "a");
+            let global = File::policy("ext-gpush-policy", &global_with("g1"));
+            let fleet = Arc::new(Fleet::default());
+            let on: Vec<Arc<dyn Extension>> = vec![fleet.clone()];
+            let policy = ExtPolicy::new(&on, &on);
+            let ids = Identities::load_ext(
+                file.path(),
+                Arc::default(),
+                crate::log::stderr(),
+                None,
+                Some(global.path()),
+                policy.clone(),
+                Some(AdminLoad {
+                    max_days: 30,
+                    joined: None,
+                }),
+            )
+            .unwrap();
+            let pushable = ids.pushable();
+            assert_eq!(
+                pushable.config["policy"],
+                json!({"deny": []}),
+                "no ext in it"
+            );
+            let pushed: Map<String, Value> = serde_json::from_value(json!({
+                "policy": {"deny": [], "ext": {"fleet-x": {"pool": "!refused"}}}
+            }))
+            .unwrap();
+            ids.check_pushed(&pushed)
+                .expect("the pushed ext is not read");
+            ids.set_fleet(pushed).expect("the pushed ext is not read");
+            let ctx = ctx(&policy, AuthMethod::Key);
+            assert_eq!(ctx.policy().global_section::<Pool>().unwrap().0, "g1");
+        }
+
         /// crs-cbd2 (0016 §6): the global policy file's `ext` object holds each extension's
         /// global section, parsed by the extension and published with the lists of the same
         /// load, so a reload moves it and `policy_changed` sees it.
@@ -1963,6 +2003,9 @@ pub(crate) mod tests {
             let (ids, policy) = open_global(&file, &global, &on, &on).unwrap();
             let big = "x".repeat(70_000);
             let escaped = format!("{:?}", "Bad\u{1b}");
+            // A long key is shown cut to 64 characters, so it cannot flood the log.
+            let long = format!("Bad{}", "y".repeat(300));
+            let cut = format!("{:?}", format!("Bad{}…", "y".repeat(60)));
             for (body, want) in [
                 (
                     r#"{"ext": [1]}"#.to_owned(),
@@ -1975,6 +2018,10 @@ pub(crate) mod tests {
                 (
                     r#"{"ext": {"Bad\u001b": {}}}"#.to_owned(),
                     format!("ext {escaped} is not an extension name"),
+                ),
+                (
+                    json!({"ext": {long.clone(): {}}}).to_string(),
+                    format!("ext {cut} is not an extension name"),
                 ),
                 (
                     global_with("!x"),

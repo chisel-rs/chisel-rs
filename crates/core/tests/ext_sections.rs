@@ -529,3 +529,128 @@ fn two_extensions_may_not_claim_the_same_section() {
     let err = registration(&[Demo::new("vpn-l2", &[&["vpn", "x"], &["vpn", "x"]])]).unwrap_err();
     assert!(err.contains("section \"vpn.x\" is declared twice"), "{err}");
 }
+
+// --- the global ext object, and an extension that was disabled (§6, §8) ---------------------
+
+/// An extension with a section in identities (`spy` in it), a global section, or both, that
+/// counts each call the loader makes into it.
+#[derive(Default)]
+struct Spy {
+    identity_section: bool,
+    calls: Mutex<Vec<&'static str>>,
+    changed: Mutex<Vec<u64>>,
+}
+
+impl Spy {
+    fn new(identity_section: bool) -> Arc<Spy> {
+        Arc::new(Spy {
+            identity_section,
+            ..Spy::default()
+        })
+    }
+
+    fn calls(&self) -> Vec<&'static str> {
+        self.calls.lock().unwrap().clone()
+    }
+
+    fn changes(&self) -> Vec<u64> {
+        self.changed.lock().unwrap().clone()
+    }
+}
+
+impl Extension for Spy {
+    fn capability(&self) -> Capability {
+        Capability::new("spy", &[1])
+    }
+
+    fn init(&self, _: &Value) -> Result<(), Error> {
+        Ok(())
+    }
+
+    fn sections(&self) -> Vec<SectionSpec> {
+        if self.identity_section {
+            vec![SectionSpec::new(&["spy"])]
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn parse_section(&self, _: &str, _: &SectionSpec, _: &Value) -> Result<Section, String> {
+        self.calls.lock().unwrap().push("parse_section");
+        Ok(Section::new(()))
+    }
+
+    fn parse_global(&self, raw: &Value) -> Result<Section, String> {
+        self.calls.lock().unwrap().push("parse_global");
+        Ok(Section::new(raw.clone()))
+    }
+
+    fn validate_all(&self, _: &PolicyView) -> Result<(), String> {
+        self.calls.lock().unwrap().push("validate_all");
+        Ok(())
+    }
+
+    fn policy_changed(&self, view: &PolicyView) {
+        self.changed.lock().unwrap().push(view.generation());
+    }
+}
+
+/// Load `identities` and the global `ext` object `ext` (none when `None`) as one reload.
+fn load_with_global(policy: &ExtPolicy, identities: Value, ext: Option<Value>) {
+    let (_, staged) = policy.parse(&identities.to_string()).unwrap();
+    let globals = policy.parse_global(ext).unwrap();
+    policy.publish(staged.with_global(Arc::default(), globals));
+}
+
+/// An extension with no identity section and only a global one is told of the load that
+/// brings it, the one that changes it and the one that removes it, then no more.
+#[test]
+fn an_extension_with_only_a_global_section_is_told_when_it_comes_changes_and_goes() {
+    let spy = Spy::new(false);
+    let on: Vec<Arc<dyn Extension>> = vec![spy.clone()];
+    let policy = ExtPolicy::new(&on, &on);
+    let ctx = SessionCtx::new(1, None, SessionFacts::new(None, 1))
+        .with_policy(policy.store().handle("spy"));
+    let ids = json!({"a": {"keys": [key("a")]}});
+    load_with_global(&policy, ids.clone(), Some(json!({"spy": {"n": 1}})));
+    load_with_global(&policy, ids.clone(), Some(json!({"spy": {"n": 2}})));
+    assert_eq!(
+        *ctx.policy().global_section::<Value>().unwrap(),
+        json!({"n": 2})
+    );
+    load_with_global(&policy, ids.clone(), None);
+    assert!(ctx.policy().global_section::<Value>().is_none());
+    load_with_global(&policy, ids, None);
+    assert_eq!(
+        spy.changes(),
+        [1, 2, 3],
+        "not told of a load it has no part in"
+    );
+}
+
+/// Once the host has disabled an extension (`disable_extension` or the breaker), a reload no
+/// longer calls it: its sections and `ext` entry are left unread, and the reload goes on.
+#[test]
+fn a_reload_after_the_extension_was_disabled_does_not_call_it() {
+    let spy = Spy::new(true);
+    let on: Vec<Arc<dyn Extension>> = vec![spy.clone()];
+    let policy = ExtPolicy::new(&on, &on);
+    let log = chisel_core::log::Logger::new("test", false, None);
+    let host = chisel_core::ext::Host::new(
+        &on,
+        std::time::Duration::from_secs(1),
+        8,
+        std::time::Duration::from_secs(1),
+        log,
+    )
+    .with_policy(policy.store());
+    let ids = json!({"a": {"keys": [key("a")], "spy": {"n": 1}}});
+    load_with_global(&policy, ids.clone(), Some(json!({"spy": {"n": 1}})));
+    assert_eq!(spy.changes(), [1]);
+    assert!(host.disable("spy", "disabled by the test"));
+    let before = spy.calls();
+    load_with_global(&policy, ids, Some(json!({"spy": {"n": 2}})));
+    assert_eq!(spy.calls(), before, "not parsed or validated once disabled");
+    assert_eq!(spy.changes(), [1], "not told once disabled");
+    assert_eq!(policy.store().generation(), 2, "the reload itself went on");
+}

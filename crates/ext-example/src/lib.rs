@@ -9,8 +9,9 @@
 //! Its settings object (`extension_settings["example"]`) switches deliberate misbehaviour on
 //! for tests: `{"decline": "reason"}` declines every session, `{"hang": true}` never answers a
 //! request, `{"panic": true}` panics on a request or channel open whose payload is `panic`,
-//! `{"panic_accept": true}` panics in `accept`, and `{"keep_session": true}` keeps its sessions
-//! when it is disabled.
+//! `{"panic_accept": true}` panics in `accept`, `{"keep_session": true}` keeps its sessions
+//! when it is disabled, and `{"close_in_accept": true}` calls `close_session` from `accept`,
+//! before the session agreed it, and keeps the result.
 #![forbid(unsafe_code)]
 #![cfg(feature = "ext")]
 
@@ -43,6 +44,8 @@ pub struct Example {
     panic: AtomicBool,
     panic_accept: AtomicBool,
     keep_session: AtomicBool,
+    close_in_accept: AtomicBool,
+    closed_in_accept: Mutex<Option<Result<(), RefusalCode>>>,
     closed: AtomicUsize,
     negotiated: Mutex<Vec<Value>>,
     session: Mutex<Option<SessionCtx>>,
@@ -67,6 +70,11 @@ impl Example {
     /// The answer data `on_negotiated` was given, one for each agreed session of a dialer.
     pub fn negotiated(&self) -> Vec<Value> {
         self.negotiated.lock().unwrap().clone()
+    }
+
+    /// What `close_session` gave in `accept`, with `close_in_accept` set.
+    pub fn closed_in_accept(&self) -> Option<Result<(), RefusalCode>> {
+        *self.closed_in_accept.lock().unwrap()
     }
 
     /// The last session it was asked to accept or told it was agreed, to send from.
@@ -94,6 +102,7 @@ impl Extension for Example {
             (&self.panic, "panic"),
             (&self.panic_accept, "panic_accept"),
             (&self.keep_session, "keep_session"),
+            (&self.close_in_accept, "close_in_accept"),
         ] {
             flag.store(settings[name].as_bool().unwrap_or(false), Ordering::Relaxed);
         }
@@ -108,6 +117,10 @@ impl Extension for Example {
             );
             if let Some(reason) = self.decline.lock().unwrap().clone() {
                 return Decision::decline(reason);
+            }
+            if self.close_in_accept.load(Ordering::Relaxed) {
+                let closed = ctx.close_session("closed in accept").map_err(|r| r.code());
+                *self.closed_in_accept.lock().unwrap() = Some(closed);
             }
             *self.session.lock().unwrap() = Some(ctx.clone());
             let who = ctx.principal().map_or("anonymous", |p| p.identity());

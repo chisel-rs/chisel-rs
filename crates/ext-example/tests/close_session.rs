@@ -78,3 +78,66 @@ fn close_session_without_a_session_is_refused() {
     let refusal = ctx.close_session("no session").expect_err("refused");
     assert_eq!(refusal.code(), RefusalCode::Unavailable);
 }
+
+/// While the session has not yet agreed the extension (inside `accept`), the context cannot
+/// close it: the authority comes with the agreement.
+#[tokio::test]
+async fn close_session_is_refused_before_the_session_agreed_the_extension() {
+    let audit = chisel_test_keys::TempFile::new("close-session-pending-audit.jsonl", "");
+    let (server, example) = serve(json!({"close_in_accept": true}), audit.path()).await;
+    let handle = agreed(&server).await;
+    assert_eq!(
+        example.closed_in_accept(),
+        Some(Err(RefusalCode::Unavailable))
+    );
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!handle.is_closed(), "the session goes on");
+    assert!(
+        !audit_lines(audit.path())
+            .iter()
+            .any(|l| l["op"] == "close-session")
+    );
+    server.close();
+}
+
+/// After the session ended on its own, a kept context closes nothing and audits nothing.
+#[tokio::test]
+async fn close_session_is_refused_after_the_session_ended() {
+    let audit = chisel_test_keys::TempFile::new("close-session-ended-audit.jsonl", "");
+    let (server, example) = serve(json!({}), audit.path()).await;
+    let handle = agreed(&server).await;
+    let ctx = example.session().unwrap();
+    drop(handle);
+    eventually("session_closed", || example.closed() == 1).await;
+    let refusal = ctx.close_session("too late").expect_err("refused");
+    assert_eq!(refusal.code(), RefusalCode::Unavailable);
+    assert!(
+        !audit_lines(audit.path())
+            .iter()
+            .any(|l| l["op"] == "close-session")
+    );
+    server.close();
+}
+
+/// A second call before the session is gone succeeds and closes nothing more: the session
+/// closes once, with the first reason.
+#[tokio::test]
+async fn close_session_twice_closes_the_session_once() {
+    let audit = chisel_test_keys::TempFile::new("close-session-twice-audit.jsonl", "");
+    let (server, example) = serve(json!({}), audit.path()).await;
+    let handle = agreed(&server).await;
+    let ctx = example.session().unwrap();
+    ctx.close_session("first").expect("closes");
+    ctx.close_session("second").expect("already closing");
+    eventually("the session closes", || handle.is_closed()).await;
+    eventually("session_closed", || example.closed() == 1).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(example.closed(), 1);
+    let reasons: Vec<Value> = audit_lines(audit.path())
+        .into_iter()
+        .filter(|l| l["op"] == "close-session")
+        .map(|l| l["reason"].clone())
+        .collect();
+    assert_eq!(reasons.first(), Some(&json!("first")), "{reasons:?}");
+    server.close();
+}
