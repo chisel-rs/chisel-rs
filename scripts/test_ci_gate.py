@@ -30,7 +30,8 @@ ORCHESTRATION = ROOT / "docs" / "orchestration.md"
 # (the check a ruleset requires), the real jobs the gate waits for). A file holds several parts
 # once workflows are merged (crs-n0pf), so a part's filter and gate carry a prefix.
 PARTS = [
-    ("rust.yml", "changes", "gate", "Rust gate", {"rust", "doc", "russh", "tun"}),
+    ("rust.yml", "changes", "gate", "Rust gate",
+     {"rust", "test-build", "test", "doctest", "features", "doc", "russh", "tun"}),
     ("rust.yml", "ci-changes", "ci-gate", "CI gate", {"ci-test"}),
     ("rust.yml", "semver-changes", "semver-gate", "Semver gate", {"semver-checks"}),
     ("rust.yml", "crates-changes", "crates-gate", "Crates gate", {"dry-run"}),

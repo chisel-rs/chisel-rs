@@ -48,7 +48,7 @@ class ExtFeature(unittest.TestCase):
 
     def test_ci_builds_lints_and_tests_it_on(self):
         ci = workflow("rust.yml")
-        for name in ("rust", "os"):
+        for name in ("features", "os"):
             for command in (
                 "cargo clippy -p chisel-rs --all-targets --features ext -- -D warnings",
                 "cargo test -p chisel-rs --features ext",
@@ -66,7 +66,7 @@ class ExtFeature(unittest.TestCase):
             f"cargo test {packages} --features chisel-rs-ext-example/ext",
         ):
             with self.subTest(command=command):
-                self.assertIn(command, one_line_runs(job(ci, "rust")))
+                self.assertIn(command, one_line_runs(job(ci, "features")))
 
     def test_semver_checks_it_through_all_features(self):
         semver = job(workflow("rust.yml"), "semver-checks")
