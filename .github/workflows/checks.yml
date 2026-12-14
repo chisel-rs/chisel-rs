@@ -348,6 +348,8 @@ jobs:
       # Includes the token schema and the contrast test over every theme.
       - run: npm test
       - run: npm run build
+      # The node UI's build (chisel ui, B-559): the shell alone, booting with the launch credential.
+      - run: npm run build:node
       - run: npx playwright install --with-deps chromium
       # axe-core on the catalogue in every theme and density, keyboard reach, reduced motion.
       - run: npm run test:e2e
