@@ -1,21 +1,11 @@
 // The node-served UI's page (crs-wcf8, B-559): built for a node, `main` takes the launch
 // credential out of the URL before the page mounts, and without one the page says how to get
 // one and calls nothing. Built for the control plane, it boots as before.
-//
-// No assertion here prints the credential when it fails: each reports a boolean.
 import { render, screen } from "@testing-library/svelte";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import App from "../../src/app/App.svelte";
 import type { Booted } from "../../src/app/boot.ts";
-
-// A well-formed credential (64 lowercase hex digits), built at test time rather than written
-// as a key-shaped literal.
-const TOKEN = Array.from({ length: 64 }, (_, i) => ((i * 7) % 16).toString(16)).join("");
-
-/** Whether `text` holds the credential: a boolean, so a failure never prints it. */
-function holdsToken(text: unknown): boolean {
-  return JSON.stringify(text ?? "").includes(TOKEN);
-}
+import { TOKEN, holdsToken } from "./credential.ts";
 
 afterEach(() => {
   sessionStorage.clear();

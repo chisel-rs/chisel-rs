@@ -2,15 +2,9 @@
 // takes the launch credential out of the URL's fragment before anything else reads the URL,
 // and speaks the node UI's endpoints with it; without one it shows how to get one and calls
 // nothing. The control plane's build boots as before and never looks for a credential.
-//
-// No assertion here prints the credential when it fails: each compares it and reports a
-// boolean, so a failing run's output carries no token.
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { boot, shellOf } from "../../src/app/boot.ts";
-
-// A well-formed credential (64 lowercase hex digits), built at test time rather than written
-// as a key-shaped literal.
-const TOKEN = Array.from({ length: 64 }, (_, i) => ((i * 7) % 16).toString(16)).join("");
+import { TOKEN, holdsToken, isToken } from "./credential.ts";
 
 const HELLO = { v: 1, id: 1, ok: { cmd: "hello", versions: [1], commands: ["hello"] } };
 
@@ -22,11 +16,6 @@ function endpoint() {
     return { send: vi.fn(), close: vi.fn() } as Partial<WebSocket> as WebSocket;
   });
   return { fetch, makeSocket, sockets };
-}
-
-/** Whether `text` holds the credential: a boolean, so a failure never prints it. */
-function holdsToken(text: unknown): boolean {
-  return JSON.stringify(text ?? "").includes(TOKEN);
 }
 
 afterEach(() => {
@@ -53,7 +42,7 @@ describe("the node UI's boot", () => {
     expect(holdsToken(location.href), "the URL still holds the token").toBe(false);
     expect(location.hash).toBe("");
     expect(location.pathname + location.search).toBe("/?theme=dark");
-    expect(sessionStorage.getItem("chisel-ui-credential") === TOKEN, "sessionStorage keeps the token").toBe(true);
+    expect(isToken(sessionStorage.getItem("chisel-ui-credential")), "sessionStorage keeps the token").toBe(true);
     expect(fetch).not.toHaveBeenCalled();
   });
 
@@ -71,7 +60,7 @@ describe("the node UI's boot", () => {
       expect(url).toBe("/api");
       expect(holdsToken(url), "the request's URL holds the token").toBe(false);
       const headers = init.headers as Record<string, string>;
-      expect(headers.authorization === `Bearer ${TOKEN}`, "the request carries the bearer credential").toBe(true);
+      expect(isToken(headers.authorization?.replace(/^Bearer /, "")), "the request carries the bearer credential").toBe(true);
       expect(holdsToken(init.body), "the request's body holds the token").toBe(false);
     }
 
@@ -81,7 +70,7 @@ describe("the node UI's boot", () => {
     expect(socket.url).toBe(`ws://${location.host}/api/ws`);
     expect(Array.isArray(socket.protocols) && socket.protocols[0] === "chisel-ui").toBe(true);
     expect(
-      Array.isArray(socket.protocols) && socket.protocols[1] === `chisel-ui-token.${TOKEN}`,
+      Array.isArray(socket.protocols) && isToken(socket.protocols[1]?.replace(/^chisel-ui-token\./, "")),
       "the socket offers the credential subprotocol",
     ).toBe(true);
     api.close();
