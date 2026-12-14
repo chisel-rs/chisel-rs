@@ -1598,7 +1598,10 @@ fn load_identities(
         vpn_pool,
         non_empty(&config.vpn_policy),
         ext,
-        config.admin.then_some(config.admin_max_grant),
+        config.admin.then_some(crate::identities::AdminLoad {
+            max_days: config.admin_max_grant,
+            joined: None,
+        }),
     )
     .map(|i| Some(Arc::new(i)))
     .map_err(Error::Identities)

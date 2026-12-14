@@ -1,4 +1,493 @@
-//! Auto-join by enrolment token (decision 0015 §14): the accepting side and the node side.
+//! Auto-join by enrolment token (decision 0015 §14), both sides.
+//!
+//! **The accepting side** ([`Accept`], `--fleet-accept-auto-join`): an enrolment is an ordinary
+//! session to this server, signed in as the reserved user `chisel-join` with the token's secret,
+//! as `chisel join` signs in for an invite (§16), that sends one `fleet-join@D` request with the
+//! node's fleet, name and host key. The token store (`--fleet-tokens`) is read at every check,
+//! so `chisel admin token` changes it live. Off by default; a refusal and the setting itself are
+//! audited in this side's own append-only file.
+//!
+//! **The node side** ([`NodeJoin`], `--fleet-join` and `--fleet-trust`): the node checks the
+//! token against its trust anchor before it sends anything, dials the accepting node the token
+//! names (the dial is the caller's, so this crate needs no client), and writes the grant of
+//! §14.4 into `joined.fleet.json` in its admin store. The grant itself is loaded with the
+//! identities ([`crate::identities::JoinedSource`]) and bounded by the hub's limits at every use.
+
+use std::collections::HashMap;
+use std::future::Future;
+use std::io::Read;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use chisel_core::control::safe_text;
+use chisel_core::fleet::enrol::{
+    Claim, JOINED_FILE, JoinAnswer, JoinRequest, Joined, MAX_ANCHOR_BYTES, MAX_JOINED_BYTES,
+    MAX_TOKEN_BYTES, Refused, Rules, Token, Tokens, read_anchor, secret_id,
+};
+use chisel_core::fleet::limits::Limits;
+use chisel_core::identities::fingerprint;
+use chisel_core::join::now;
+use chisel_core::log::Logger;
+use chisel_core::prefix::Prefix;
+use serde_json::{Value, json};
+
+use crate::admin::audit::Log;
+use crate::log::info;
+
+pub(crate) use crate::identities::JoinedSource;
+
+/// How many enrolment attempts one source address may make in a minute.
+pub(crate) const ATTEMPTS_PER_MINUTE: u32 = 10;
+/// The most source addresses the rate limit remembers; a new one past it is refused.
+const MAX_SOURCES: usize = 4096;
+const WINDOW: Duration = Duration::from_secs(60);
+/// The longest refusal reason or peer text logged.
+const MAX_LOGGED: usize = 256;
+
+/// The credential types the accepting side takes (`--fleet-join-credentials`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Credentials {
+    pub token: bool,
+    /// Fleet CA certificates (§14.3, crs-rdqf.9.2): named here so the setting is stable, and
+    /// accepted by nothing yet.
+    pub cert: bool,
+}
+
+impl Default for Credentials {
+    fn default() -> Credentials {
+        Credentials {
+            token: true,
+            cert: false,
+        }
+    }
+}
+
+impl Credentials {
+    /// `token`, `cert` or both; none given is `token`.
+    pub fn parse(list: &[String]) -> Result<Credentials, String> {
+        if list.is_empty() {
+            return Ok(Credentials::default());
+        }
+        let mut credentials = Credentials {
+            token: false,
+            cert: false,
+        };
+        for kind in list.iter().flat_map(|l| l.split(',')).map(str::trim) {
+            match kind {
+                "token" => credentials.token = true,
+                "cert" => credentials.cert = true,
+                other => {
+                    return Err(format!(
+                        "fleet join credentials: {:?} is not \"token\" or \"cert\"",
+                        safe_text(other, 32)
+                    ));
+                }
+            }
+        }
+        Ok(credentials)
+    }
+
+    fn names(&self) -> Vec<&'static str> {
+        [(self.token, "token"), (self.cert, "cert")]
+            .into_iter()
+            .filter_map(|(on, name)| on.then_some(name))
+            .collect()
+    }
+}
+
+/// What `--fleet-accept-auto-join` and its settings give the accepting side.
+pub(crate) struct AcceptSettings {
+    /// `--fleet-accept-auto-join`: without it every attempt is refused (and audited).
+    pub accept: bool,
+    /// `--fleet-tokens`: the token store.
+    pub tokens: String,
+    /// This side's audit file (beside the token store unless set).
+    pub audit: String,
+    /// `--fleet-max-nodes`.
+    pub max_nodes: Option<usize>,
+    /// `--fleet-join-from`: the source ranges allowed; empty allows any.
+    pub join_from: Vec<Prefix>,
+    pub credentials: Credentials,
+    /// `--fleet-join-confirm`.
+    pub confirm: bool,
+    /// The extension domain: the request is `fleet-join@<domain>`.
+    pub domain: String,
+    pub log: Logger,
+}
+
+/// The accepting side of auto-join.
+pub(crate) struct Accept {
+    settings: AcceptSettings,
+    tokens: Tokens,
+    audit: Log,
+    /// Attempts per source in the current window.
+    attempts: Mutex<HashMap<String, (u32, Instant)>>,
+}
+
+impl Accept {
+    pub fn new(settings: AcceptSettings) -> Result<Accept, String> {
+        let audit = Log::open(&settings.audit)?;
+        let accept = Accept {
+            tokens: Tokens::new(&settings.tokens),
+            audit,
+            attempts: Mutex::default(),
+            settings,
+        };
+        let s = &accept.settings;
+        info!(
+            s.log,
+            "Fleet auto-join: {} (tokens {}, audit {})",
+            if s.accept { "accepted" } else { "off" },
+            s.tokens,
+            s.audit
+        );
+        accept.record(json!({
+            "op": "accept-auto-join",
+            "on": s.accept,
+            "max_nodes": s.max_nodes,
+            "join_from": s.join_from.iter().map(ToString::to_string).collect::<Vec<_>>(),
+            "credentials": s.credentials.names(),
+            "confirm": s.confirm,
+        }));
+        Ok(accept)
+    }
+
+    fn record(&self, entry: Value) {
+        if let Err(e) = self.audit.append(entry) {
+            info!(
+                self.settings.log,
+                "Failed to write the fleet join audit: {e}"
+            );
+        }
+    }
+
+    /// The wire name of the one request an enrolment session may send.
+    pub fn request_name(&self) -> String {
+        chisel_core::vpn::wire_name(chisel_core::join::REQUEST, &self.settings.domain)
+    }
+
+    /// Whether the store has the token of `secret`, in any state: such a sign-in is this side's,
+    /// not an invite's.
+    pub fn knows(&self, secret: &str) -> bool {
+        !matches!(
+            self.tokens.check(secret, now()),
+            Err(Refused::Unknown | Refused::Store(_))
+        )
+    }
+
+    /// Audits and logs a refusal of the attempt from `peer`; always `false`.
+    fn refuse(&self, peer: &str, code: &str, reason: &str, token: Option<String>) -> bool {
+        info!(
+            self.settings.log,
+            "fleet join: refused: {} ({})",
+            safe_text(reason, MAX_LOGGED),
+            safe_text(peer, MAX_LOGGED)
+        );
+        let mut entry = json!({"op": "join", "result": "refused", "code": code,
+                               "reason": safe_text(reason, MAX_LOGGED),
+                               "address": address(peer), "credential": "token"});
+        if let Some(token) = token {
+            entry["token"] = token.into();
+        }
+        self.record(entry);
+        false
+    }
+
+    /// The checks that come before the token: the setting, the credential type and the source
+    /// range. `Err` holds the code and the reason.
+    fn admissible(&self, peer: &str) -> Result<(), (&'static str, String)> {
+        let s = &self.settings;
+        if !s.accept {
+            return Err((
+                "auto-join",
+                "auto-join is not accepted here (--fleet-accept-auto-join)".into(),
+            ));
+        }
+        if !s.credentials.token {
+            return Err((
+                "credentials",
+                "token credentials are not accepted here (--fleet-join-credentials)".into(),
+            ));
+        }
+        if !s.join_from.is_empty() {
+            let ip = peer
+                .parse::<SocketAddr>()
+                .map(|a| a.ip())
+                .or_else(|_| peer.parse::<IpAddr>());
+            if !ip.is_ok_and(|ip| s.join_from.iter().any(|p| p.contains(ip))) {
+                return Err((
+                    "join-from",
+                    "the source address is outside --fleet-join-from".into(),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// One more attempt from `peer`'s address: whether it is within the rate.
+    fn within_rate(&self, peer: &str) -> bool {
+        let mut attempts = self.attempts.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        if attempts.len() >= MAX_SOURCES {
+            attempts.retain(|_, (_, start)| now.duration_since(*start) < WINDOW);
+        }
+        let source = address(peer);
+        if attempts.len() >= MAX_SOURCES && !attempts.contains_key(&source) {
+            return false;
+        }
+        let (count, start) = attempts.entry(source).or_insert((0, now));
+        if now.duration_since(*start) >= WINDOW {
+            (*count, *start) = (0, now);
+        }
+        *count += 1;
+        *count <= ATTEMPTS_PER_MINUTE
+    }
+
+    /// The sign-in check: whether `secret` opens a pending token for an enrolment from `peer`.
+    /// The token stays pending until the request arrives.
+    pub fn check(&self, secret: &str, peer: &str) -> bool {
+        if let Err((code, reason)) = self.admissible(peer) {
+            return self.refuse(peer, code, &reason, None);
+        }
+        if !self.within_rate(peer) {
+            let reason = "too many enrolment attempts from this address";
+            return self.refuse(peer, "rate-limited", reason, None);
+        }
+        match self.tokens.check(secret, now()) {
+            Ok(_) => true,
+            Err(e) => {
+                let id = (!matches!(e, Refused::Store(_))).then(|| secret_id(secret));
+                self.refuse(peer, e.code(), &e.to_string(), id)
+            }
+        }
+    }
+
+    /// The enrolment request of a session signed in with `secret`: consumes the token for the
+    /// node it names and pins its key. `Err` is the text the node is refused with.
+    pub fn redeem(&self, secret: &str, payload: &[u8], peer: &str) -> Result<Vec<u8>, String> {
+        if let Err((code, reason)) = self.admissible(peer) {
+            self.refuse(peer, code, &reason, None);
+            return Err(reason);
+        }
+        let id = secret_id(secret);
+        let (request, key) = match JoinRequest::parse(payload) {
+            Ok(parsed) => parsed,
+            Err(e) => {
+                let reason = format!("invalid join request: {e}");
+                self.refuse(peer, "invalid", &reason, Some(id));
+                return Err(reason);
+            }
+        };
+        let claim = Claim {
+            fleet: request.fleet.clone(),
+            node: request.node.clone(),
+            key: fingerprint(&key),
+            address: address(peer),
+        };
+        let rules = Rules {
+            max_nodes: self.settings.max_nodes,
+            confirm: self.settings.confirm,
+        };
+        match self.tokens.consume(secret, now(), &claim, &rules) {
+            Ok(consumed) => {
+                let state = if consumed.pending {
+                    "pending"
+                } else {
+                    "joined"
+                };
+                info!(
+                    self.settings.log,
+                    "fleet join: node {} of fleet {} joined ({state}) with token {}, key {} ({})",
+                    claim.node,
+                    claim.fleet,
+                    consumed.id,
+                    claim.key,
+                    safe_text(peer, MAX_LOGGED)
+                );
+                self.record(json!({
+                    "op": "join", "result": "ok", "credential": "token", "token": consumed.id,
+                    "fleet": claim.fleet, "node": claim.node, "key": claim.key,
+                    "address": claim.address, "role": consumed.role.as_str(), "state": state,
+                }));
+                let answer = JoinAnswer {
+                    fleet: request.fleet,
+                    node: request.node,
+                    state: state.into(),
+                };
+                Ok(serde_json::to_vec(&answer).expect("plain data"))
+            }
+            Err(e) => {
+                self.refuse(peer, e.code(), &e.to_string(), Some(id));
+                Err(e.to_string())
+            }
+        }
+    }
+}
+
+/// The address part of a peer's `ip:port`, as the audit records it.
+fn address(peer: &str) -> String {
+    match peer.parse::<SocketAddr>() {
+        Ok(addr) => addr.ip().to_string(),
+        Err(_) => safe_text(peer, MAX_LOGGED),
+    }
+}
+
+/// What the node dials for a join: the accepting node the token names, its pinned host key, its
+/// domain, the secret to sign in with as `chisel-join`, and the request body. Its `Debug` hides
+/// the secret.
+pub struct Dial {
+    pub url: String,
+    pub fingerprint: String,
+    pub domain: String,
+    secret: String,
+    pub payload: Vec<u8>,
+}
+
+impl Dial {
+    /// The password of the enrolment sign-in.
+    pub fn secret(&self) -> &str {
+        &self.secret
+    }
+}
+
+impl std::fmt::Debug for Dial {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Dial")
+            .field("url", &self.url)
+            .field("fingerprint", &self.fingerprint)
+            .field("domain", &self.domain)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The node side of auto-join: what `--fleet-join` and its settings give it.
+#[derive(Debug, Clone)]
+pub struct NodeJoin {
+    /// `--fleet-join`: the fleet this node consents to join.
+    pub fleet: String,
+    /// `--fleet-trust`: the anchor file.
+    pub trust: String,
+    /// `--admin-store`: the joined grant is written here.
+    pub store: String,
+    /// `--admin-limits`, if set.
+    pub limits: Option<String>,
+    /// `--admin-max-grant`.
+    pub max_grant_days: u32,
+    /// `--admin-audit`.
+    pub audit: String,
+    /// The node's host public key line: what the accepting side pins.
+    pub host_key: String,
+}
+
+impl NodeJoin {
+    /// The joined grant's file.
+    pub fn joined_file(&self) -> String {
+        format!("{}/{JOINED_FILE}", self.store)
+    }
+
+    /// Enrols this node with the token `text` (read from a file or standard input, never argv),
+    /// dialling with `dial`. The token is checked against the trust anchor first, and nothing is
+    /// sent unless it holds; a token this node already joined with is not sent again. The join
+    /// or its refusal is audited, with the token's id and never its secret.
+    pub async fn enrol<F, Fut>(&self, text: &str, dial: F) -> Result<Joined, String>
+    where
+        F: FnOnce(Dial) -> Fut,
+        Fut: Future<Output = Result<Vec<u8>, String>>,
+    {
+        let audit = Log::open(&self.audit)?;
+        let id = Token::parse(text).ok().map(|t| t.id());
+        let outcome = self.try_enrol(text, dial).await;
+        let mut entry = json!({"op": "join", "source": "join", "fleet": self.fleet,
+                               "credential": "token", "token": id});
+        match &outcome {
+            Ok((joined, true)) => {
+                entry["result"] = "ok".into();
+                entry["anchor"] = joined.signer().into();
+                entry["node"] = joined.node.clone().into();
+                entry["role"] = joined.role.as_str().into();
+                entry["scopes"] = json!(joined.scopes);
+                entry["not_after"] = joined.not_after.to_string().into();
+                entry["endpoint"] = safe_text(&joined.endpoint, MAX_LOGGED).into();
+            }
+            Ok((_, false)) => return outcome.map(|(joined, _)| joined),
+            Err(e) => {
+                entry["result"] = "refused".into();
+                entry["reason"] = safe_text(e, MAX_LOGGED).into();
+            }
+        }
+        audit
+            .append(entry)
+            .map_err(|e| format!("Failed to write the admin audit: {e}"))?;
+        outcome.map(|(joined, _)| joined)
+    }
+
+    /// The join, and whether it is new.
+    async fn try_enrol<F, Fut>(&self, text: &str, dial: F) -> Result<(Joined, bool), String>
+    where
+        F: FnOnce(Dial) -> Fut,
+        Fut: Future<Output = Result<Vec<u8>, String>>,
+    {
+        if text.len() > MAX_TOKEN_BYTES {
+            return Err(format!(
+                "an enrolment token is at most {MAX_TOKEN_BYTES} bytes"
+            ));
+        }
+        let anchor = read_anchor(&read_bounded(&self.trust, MAX_ANCHOR_BYTES)?)
+            .map_err(|e| format!("--fleet-trust {}: {e}", self.trust))?;
+        let token = Token::parse(text)?;
+        token.verify(&anchor, &self.fleet, now())?;
+        let limits = match &self.limits {
+            // Only the join keys are read here: the hub refuses a `pull` it cannot act on.
+            Some(path) => crate::admin::read_limits(path, true)?,
+            None => Limits::default(),
+        };
+        if let Ok(bytes) = read_bounded(&self.joined_file(), MAX_JOINED_BYTES)
+            && let Ok(joined) = Joined::parse(bytes.as_bytes())
+            && joined.token == token.id()
+            && joined.fleet == token.fleet
+            && joined.key == token.signer
+        {
+            return Ok((joined, false));
+        }
+        let request = JoinRequest {
+            fleet: token.fleet.clone(),
+            node: token.node.clone(),
+            key: self.host_key.clone(),
+        };
+        let reply = dial(Dial {
+            url: token.url.clone(),
+            fingerprint: token.fingerprint.clone(),
+            domain: token.domain.clone(),
+            secret: token.secret().to_owned(),
+            payload: serde_json::to_vec(&request).expect("plain data"),
+        })
+        .await?;
+        let answer = JoinAnswer::parse(&reply)?;
+        if answer.fleet != token.fleet || answer.node != token.node {
+            return Err("the accepting node answered for another node".into());
+        }
+        let joined = Joined::new(&token, &limits, self.max_grant_days, jiff::Timestamp::now());
+        chisel_core::fsperm::write_private_file(
+            std::path::Path::new(&self.joined_file()),
+            joined.to_json().as_bytes(),
+        )
+        .map_err(|e| format!("cannot write {}: {e}", self.joined_file()))?;
+        Ok((joined, true))
+    }
+}
+
+/// The file at `path`, refused when longer than `max` bytes.
+pub(crate) fn read_bounded(path: &str, max: usize) -> Result<String, String> {
+    let mut text = String::new();
+    std::fs::File::open(path)
+        .and_then(|f| f.take(max as u64 + 1).read_to_string(&mut text))
+        .map_err(|e| format!("{path}: {e}"))?;
+    if text.len() > max {
+        return Err(format!("{path} is longer than {max} bytes"));
+    }
+    Ok(text)
+}
 
 #[cfg(test)]
 mod tests;

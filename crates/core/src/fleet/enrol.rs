@@ -245,7 +245,7 @@ impl Token {
             .sig
             .parse()
             .map_err(|_| "the token's signature is not an SSH signature".to_owned())?;
-        if PublicKey::from(signature.public_key().clone()) != *anchor
+        if signature.public_key() != anchor.key_data()
             || !matches!(
                 anchor.algorithm(),
                 Algorithm::Ed25519 | Algorithm::SkEd25519
@@ -295,6 +295,71 @@ fn token_id(digest: &[u8; 32]) -> String {
 /// Go's `subtle.ConstantTimeCompare`: no early exit on the first differing byte.
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+/// The id of `secret` as the store and the audit name it: its SHA-256's prefix.
+pub fn secret_id(secret: &str) -> String {
+    token_id(&digest(secret))
+}
+
+/// The largest join request or answer read.
+pub const MAX_MESSAGE_BYTES: usize = 8 * 1024;
+
+/// The body of a node's `fleet-join@D` request with a fleet token: its fleet and name, and its
+/// host key line, which the accepting side pins.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JoinRequest {
+    pub fleet: String,
+    pub node: String,
+    pub key: String,
+}
+
+/// The accepting side's answer: the node joined, or waits for a person (`pending`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JoinAnswer {
+    pub fleet: String,
+    pub node: String,
+    pub state: String,
+}
+
+impl JoinRequest {
+    /// Reads a request strictly: names by the rule, the key a public key line free of
+    /// hidden text, all within [`MAX_MESSAGE_BYTES`].
+    pub fn parse(bytes: &[u8]) -> Result<(JoinRequest, PublicKey), String> {
+        if bytes.len() > MAX_MESSAGE_BYTES {
+            return Err(format!(
+                "a join request is at most {MAX_MESSAGE_BYTES} bytes"
+            ));
+        }
+        let request: JoinRequest = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+        for (field, value) in [("fleet", &request.fleet), ("node", &request.node)] {
+            if !is_name(value) {
+                return Err(format!("{field} {value:?} {NAME_RULE}"));
+            }
+        }
+        plain("key", &request.key)?;
+        let key = PublicKey::from_openssh(&request.key).map_err(|_| "key is not a public key")?;
+        Ok((request, key))
+    }
+}
+
+impl JoinAnswer {
+    /// Reads an answer strictly.
+    pub fn parse(bytes: &[u8]) -> Result<JoinAnswer, String> {
+        if bytes.len() > MAX_MESSAGE_BYTES {
+            return Err(format!(
+                "a join answer is at most {MAX_MESSAGE_BYTES} bytes"
+            ));
+        }
+        let answer: JoinAnswer = serde_json::from_slice(bytes)
+            .map_err(|e| format!("invalid answer from the accepting node: {e}"))?;
+        if !["joined", "pending"].contains(&answer.state.as_str()) {
+            return Err("invalid answer from the accepting node: unknown state".into());
+        }
+        Ok(answer)
+    }
 }
 
 /// The node's trust anchor (`--fleet-trust`): one public key line, nothing else.

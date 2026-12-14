@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
 
 use chisel_core::admin::AdminGrant;
+use chisel_core::fleet::enrol::{Joined, MAX_ANCHOR_BYTES, MAX_JOINED_BYTES, read_anchor};
 use chisel_core::fleet::plan::POLICY_FIELDS;
 use chisel_core::identities::{CertBinding, Identity, PeerCert, fingerprint};
 use chisel_core::log::Logger;
@@ -91,6 +92,29 @@ struct Snapshot {
     pushable: Arc<Pushable>,
     /// The identities file as read, which a plan's candidate is built on.
     content: String,
+    /// The joined grant this load took (decision 0015 §14.4), if any.
+    joined: Option<Joined>,
+}
+
+/// What `--admin` adds to a load (decision 0015 §2, §14).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AdminLoad {
+    /// The longest an admin grant may last, in days (`--admin-max-grant`).
+    pub max_days: u32,
+    /// Where a joined grant may be, with `--fleet-join` or after it was removed.
+    pub joined: Option<JoinedSource>,
+}
+
+/// Where a node with `--fleet-join` finds its joined grant (decision 0015 §14.4), and what it
+/// must match to be loaded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct JoinedSource {
+    /// `joined.fleet.json` in the admin store.
+    pub file: String,
+    /// `--fleet-join`; `None`: the node no longer consents, so the file is dropped.
+    pub fleet: Option<String>,
+    /// `--fleet-trust`: the grant's key must be this anchor.
+    pub trust: Option<String>,
 }
 
 /// An identity's live VPN access: its policy and its addresses, read together.
@@ -135,6 +159,8 @@ pub struct Identities {
     /// The pushed config in force (decision 0015 §6, §8), overlaid on the node's files at
     /// every load; empty until a bundle is applied.
     fleet: RwLock<Arc<Map<String, Value>>>,
+    /// With `--admin`, where a joined grant may be (decision 0015 §14).
+    joined: Option<JoinedSource>,
 }
 
 impl Identities {
@@ -172,7 +198,7 @@ impl Identities {
         vpn_pool: Option<Pool>,
         policy: Option<&str>,
         ext: ExtPolicy,
-        admin_max_days: Option<u32>,
+        admin: Option<AdminLoad>,
     ) -> Result<Identities, String> {
         info!(log, "Loading identities file {path}");
         let file = "identities file";
@@ -196,8 +222,9 @@ impl Identities {
             vpn_pool,
             policy_path: policy.map(str::to_owned),
             ext,
-            admin_max_days,
+            admin_max_days: admin.as_ref().map(|a| a.max_days),
             fleet: RwLock::default(),
+            joined: admin.and_then(|a| a.joined),
         };
         identities.reload()?;
         Ok(identities)
@@ -212,7 +239,28 @@ impl Identities {
         max_days: u32,
     ) -> Result<Identities, String> {
         let ext = Default::default();
-        Identities::load_ext(path, users, log, None, None, ext, Some(max_days))
+        let admin = Some(AdminLoad {
+            max_days,
+            joined: None,
+        });
+        Identities::load_ext(path, users, log, None, None, ext, admin)
+    }
+
+    /// [`load_admin`](Identities::load_admin) with the joined grant of `joined`.
+    #[cfg(test)]
+    pub(crate) fn load_joined(
+        path: &str,
+        users: Arc<Users>,
+        log: Logger,
+        max_days: u32,
+        joined: JoinedSource,
+    ) -> Result<Identities, String> {
+        let ext = Default::default();
+        let admin = Some(AdminLoad {
+            max_days,
+            joined: Some(joined),
+        });
+        Identities::load_ext(path, users, log, None, None, ext, admin)
     }
 
     /// Re-read the file. On error the previous index stays (as for the authfile); on success
@@ -222,9 +270,28 @@ impl Identities {
             .map_err(|e| format!("Failed to read identities file: {}, error: {e}", self.path))?;
         let fleet = self.fleet.read().unwrap_or_else(|e| e.into_inner()).clone();
         let merged = overlay(&content, &fleet)?;
-        let (identities, staged) = self.ext.parse(&merged).map_err(|e| e.to_string())?;
+        let joined = self.joined_grant();
+        let with_joined = joined.as_ref().map(|joined| {
+            self.with_joined(&merged, joined)
+                .and_then(|text| self.ext.parse(&text).map_err(|e| e.to_string()))
+        });
+        let (identities, staged, joined) = match (with_joined, joined) {
+            (Some(Ok((identities, staged))), joined) => (identities, staged, joined),
+            (Some(Err(e)), Some(joined)) => {
+                info!(
+                    self.log,
+                    "The joined grant of fleet {} is not loaded: {e}", joined.fleet
+                );
+                let (identities, staged) = self.ext.parse(&merged).map_err(|e| e.to_string())?;
+                (identities, staged, None)
+            }
+            _ => {
+                let (identities, staged) = self.ext.parse(&merged).map_err(|e| e.to_string())?;
+                (identities, staged, None)
+            }
+        };
         self.check_grants(&identities)?;
-        self.log_admins(&identities);
+        self.log_admins(&identities, joined.as_ref());
         let (global, policy) = self.read_policy()?.unzip();
         let global = match fleet.get("policy").and_then(Value::as_object) {
             Some(pushed) => Some(overlay_policy(policy.as_ref(), pushed)?),
@@ -266,6 +333,7 @@ impl Identities {
             global: global.clone(),
             pushable: Arc::new(pushable),
             content,
+            joined,
         };
         self.ext.publish(staged.with_global(global));
         self.generation.send_modify(|g| *g += 1);
@@ -340,7 +408,7 @@ impl Identities {
     }
 
     /// Log each admin identity this load takes (0015 §2).
-    fn log_admins(&self, identities: &[Identity]) {
+    fn log_admins(&self, identities: &[Identity], joined: Option<&Joined>) {
         let now = jiff::Timestamp::now();
         let admins = identities
             .iter()
@@ -359,14 +427,121 @@ impl Identities {
                 Some(end) => format!("expires {end}"),
                 None => "does not expire".to_owned(),
             };
+            let source = match joined {
+                Some(joined) if joined.identity() == identity.name => ", source: join",
+                _ => "",
+            };
             info!(
                 self.log,
-                "admin identity {} ({}): role {role}, scopes [{}], {expiry}",
+                "admin identity {} ({}): role {role}, scopes [{}], {expiry}{source}",
                 identity.name,
                 keys.join(", "),
                 grant.scopes.join(", ")
             );
         }
+    }
+
+    /// The joined grant to load now, if `--fleet-join` consents to it and it names the anchor
+    /// `--fleet-trust` holds (decision 0015 §14.4, §14.5). Without `--fleet-join` the file is
+    /// dropped; a grant for another fleet or anchor, or a file that does not read, is not
+    /// loaded and is said in the log.
+    fn joined_grant(&self) -> Option<Joined> {
+        let source = self.joined.as_ref()?;
+        let Some(fleet) = &source.fleet else {
+            if std::path::Path::new(&source.file).exists() {
+                match std::fs::remove_file(&source.file) {
+                    Ok(()) => info!(
+                        self.log,
+                        "Fleet join is off: dropped the joined grant {}", source.file
+                    ),
+                    Err(e) => info!(
+                        self.log,
+                        "Fleet join is off, and the joined grant {} could not be dropped: {e}",
+                        source.file
+                    ),
+                }
+            }
+            return None;
+        };
+        if !std::path::Path::new(&source.file).exists() {
+            return None;
+        }
+        let not_loaded = |why: String| {
+            info!(
+                self.log,
+                "The joined grant {} is not loaded: {why}", source.file
+            );
+        };
+        let joined = crate::fleet_join::read_bounded(&source.file, MAX_JOINED_BYTES)
+            .and_then(|text| Joined::parse(text.as_bytes()));
+        let joined = match joined {
+            Ok(joined) => joined,
+            Err(e) => {
+                not_loaded(e);
+                return None;
+            }
+        };
+        if &joined.fleet != fleet {
+            let why = format!(
+                "it is for fleet {}, not {fleet} (--fleet-join)",
+                joined.fleet
+            );
+            not_loaded(why);
+            return None;
+        }
+        let anchor = source
+            .trust
+            .as_deref()
+            .ok_or_else(|| "--fleet-trust is not set".to_owned())
+            .and_then(|path| crate::fleet_join::read_bounded(path, MAX_ANCHOR_BYTES))
+            .and_then(|text| read_anchor(&text));
+        match anchor {
+            Ok(anchor) if fingerprint(&anchor) == joined.signer() => Some(joined),
+            Ok(anchor) => {
+                not_loaded(format!(
+                    "its key {} is not the trust anchor {}",
+                    joined.signer(),
+                    fingerprint(&anchor)
+                ));
+                None
+            }
+            Err(e) => {
+                not_loaded(e);
+                None
+            }
+        }
+    }
+
+    /// The identities file `merged` with the identity of `joined` in it: its anchor key, and a
+    /// grant ending no later than `--admin-max-grant` allows. A local identity of its name wins.
+    fn with_joined(&self, merged: &str, joined: &Joined) -> Result<String, String> {
+        let mut file: Map<String, Value> =
+            serde_json::from_str(merged).map_err(|e| format!("invalid identities file: {e}"))?;
+        let name = joined.identity();
+        if file.contains_key(&name) {
+            return Err(format!("a local identity is named {name}"));
+        }
+        let now = jiff::Timestamp::now();
+        let not_after = match self.admin_max_days {
+            Some(days) => joined
+                .not_after
+                .min(now + jiff::SignedDuration::from_hours(i64::from(days) * 24)),
+            None => return Err("admin is not enabled (--admin)".into()),
+        };
+        file.insert(
+            name,
+            serde_json::json!({
+                "keys": [joined.key],
+                "admin": {"role": joined.role.as_str(), "scopes": joined.scopes,
+                          "not_after": not_after.to_string(), "signers": [joined.signer()]},
+            }),
+        );
+        Ok(Value::Object(file).to_string())
+    }
+
+    /// The joined grant the last load took (decision 0015 §14.4).
+    pub(crate) fn joined(&self) -> Option<Joined> {
+        self.read().joined.clone()
     }
 
     /// The pushable config as of the last reload.
@@ -570,15 +745,19 @@ impl Identities {
                 ),
             })
         };
-        let identities = watching(self.path.clone(), "Identities");
-        let policy = self.policy_path.clone().map(|p| watching(p, "Policy"));
+        let mut watched = vec![watching(self.path.clone(), "Identities")];
+        watched.extend(self.policy_path.clone().map(|p| watching(p, "Policy")));
+        // A joined grant and its anchor reload live too (decision 0015 §14).
+        if let Some(source) = &self.joined {
+            watched.push(watching(source.file.clone(), "Joined grant"));
+            watched.extend(source.trust.clone().map(|p| watching(p, "Fleet trust")));
+        }
         async move {
-            tokio::join!(identities, async {
-                match policy {
-                    Some(policy) => policy.await,
-                    None => std::future::pending().await,
-                }
-            });
+            let mut tasks = tokio::task::JoinSet::new();
+            for watcher in watched {
+                tasks.spawn(watcher);
+            }
+            while tasks.join_next().await.is_some() {}
         }
     }
 
