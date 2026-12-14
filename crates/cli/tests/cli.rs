@@ -1,7 +1,7 @@
 mod common;
 
-use std::process::{Command, Output, Stdio};
-use std::time::{Duration, Instant};
+use std::process::{Command, Output};
+use std::time::Duration;
 
 fn chisel(args: &[&str]) -> Output {
     chisel_env(args, &[])
@@ -692,6 +692,7 @@ fn server_key_flag_logs_deprecation() {
 /// a moment: waiting for the path alone raced that gap and read an empty string.
 #[cfg(unix)]
 fn wait_for_pid_file(path: &std::path::Path, pid: u32) -> Option<String> {
+    use std::time::Instant;
     let want = pid.to_string();
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
@@ -708,6 +709,7 @@ fn wait_for_pid_file(path: &std::path::Path, pid: u32) -> Option<String> {
 #[cfg(unix)]
 #[test]
 fn server_pid_writes_chisel_pid_in_cwd_like_go() {
+    use std::process::Stdio;
     let dir = common::TempDir::new("pid");
     // Group-writable umask: Go still creates 0644 (mode &~umask); `exec` keeps the pid.
     let mut child = Command::new("sh")
@@ -748,6 +750,7 @@ fn server_invalid_port_fails_after_fingerprint_like_go() {
 #[cfg(unix)]
 #[test]
 fn client_pid_writes_chisel_pid_in_cwd_like_go() {
+    use std::process::Stdio;
     let dir = common::TempDir::new("client-pid");
     // Group-writable umask: Go still creates 0644 (mode &~umask); `exec` keeps the pid.
     let remote = format!("{}:127.0.0.1:9", common::free_port());
