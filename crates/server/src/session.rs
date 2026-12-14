@@ -6702,11 +6702,7 @@ pub(crate) mod tests {
             let (log, lines) = captured();
             let (options, _egress) = vpn_server(&ids, log);
             let (handle, _stop) = set_up(options).await;
-            let channel = handle
-                .channel_open_custom(udp_channel(), &flow(&target.to_string()))
-                .await
-                .unwrap();
-            let mut stream = channel.into_stream();
+            let mut stream = open_udp(&handle, target).await;
             stream
                 .write_all(&datagrams(&[b"first", b"second"]))
                 .await
@@ -6737,11 +6733,7 @@ pub(crate) mod tests {
             );
             let (options, _egress) = vpn_server(&ids, crate::log::stderr());
             let (handle, _stop) = set_up(options).await;
-            let channel = handle
-                .channel_open_custom(udp_channel(), &flow(&target.to_string()))
-                .await
-                .unwrap();
-            let mut stream = channel.into_stream();
+            let mut stream = open_udp(&handle, target).await;
             stream.write_all(&datagrams(&[b"listed"])).await.unwrap();
             assert_eq!(next_datagram(&mut stream).await, b"listed");
             for dst in [format!("127.0.0.1:{other}"), format!("127.0.0.2:{port}")] {
@@ -6764,6 +6756,18 @@ pub(crate) mod tests {
             };
             file.rewrite(&json.to_string());
             ids.reload().unwrap();
+        }
+
+        /// Alice's `vpn-udp@D` flow to `dst`, open.
+        async fn open_udp(
+            handle: &client::Handle<Client>,
+            dst: std::net::SocketAddr,
+        ) -> russh::ChannelStream<russh::client::Msg> {
+            handle
+                .channel_open_custom(udp_channel(), &flow_bytes(dst))
+                .await
+                .unwrap()
+                .into_stream()
         }
 
         /// Alice's `vpn-tcp@D` flow to `dst`, open.
@@ -6865,16 +6869,7 @@ pub(crate) mod tests {
             let (log, lines) = captured();
             let (options, _egress) = vpn_server(&ids, log);
             let (handle, _stop) = set_up(options).await;
-            let open = |dst: std::net::SocketAddr| {
-                let handle = &handle;
-                async move {
-                    handle
-                        .channel_open_custom(udp_channel(), &flow_bytes(dst))
-                        .await
-                        .unwrap()
-                        .into_stream()
-                }
-            };
+            let open = |dst| open_udp(&handle, dst);
             let mut kept_stream = open(kept).await;
             let mut dropped_stream = open(dropped).await;
             for stream in [&mut kept_stream, &mut dropped_stream] {
@@ -7364,16 +7359,7 @@ pub(crate) mod tests {
             let (log, lines) = captured();
             let (options, _egress) = vpn_server(&ids, log);
             let (handle, _stop) = set_up(options).await;
-            let open = |dst: std::net::SocketAddr| {
-                let handle = &handle;
-                async move {
-                    handle
-                        .channel_open_custom(udp_channel(), &flow_bytes(dst))
-                        .await
-                        .unwrap()
-                        .into_stream()
-                }
-            };
+            let open = |dst| open_udp(&handle, dst);
             let mut witness_stream = open(witness).await;
             witness_stream
                 .write_all(&datagrams(&[b"before"]))
@@ -7521,11 +7507,7 @@ pub(crate) mod tests {
                 ..Limits::default()
             };
             let (handle, _stop) = set_up(with_udp(options, udp)).await;
-            let channel = handle
-                .channel_open_custom(udp_channel(), &flow(&target.to_string()))
-                .await
-                .unwrap();
-            let mut stream = channel.into_stream();
+            let mut stream = open_udp(&handle, target).await;
             stream
                 .write_all(&datagrams(&[b"too long!", b"fits"]))
                 .await
@@ -7546,11 +7528,7 @@ pub(crate) mod tests {
                 ..Limits::default()
             };
             let (handle, _stop) = set_up(with_udp(options, udp)).await;
-            let channel = handle
-                .channel_open_custom(udp_channel(), &flow(&target.to_string()))
-                .await
-                .unwrap();
-            let mut stream = channel.into_stream();
+            let mut stream = open_udp(&handle, target).await;
             stream.write_all(&datagrams(&[b"ping"])).await.unwrap();
             assert_eq!(next_datagram(&mut stream).await, b"ping");
             let mut rest = Vec::new();
