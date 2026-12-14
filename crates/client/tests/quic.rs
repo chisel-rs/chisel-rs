@@ -66,17 +66,22 @@ impl Default for Setup {
 }
 
 async fn connected(setup: Setup) -> Pair {
-    let (pair, ready) = started(setup).await;
-    assert!(
-        ready,
-        "the client stopped: {:?}",
-        pair.client_log.lock().unwrap()
-    );
-    pair
+    match started(setup).await {
+        Ok(pair) => pair,
+        Err(s) => panic!("the client stopped: {}; {:?}", s.why, s.client_log),
+    }
 }
 
-/// A started pair, and whether its client became ready (it stops at its first failure).
-async fn started(setup: Setup) -> (Pair, bool) {
+/// Why a client stopped before it was ready (at its first failure), and both ends' logs.
+struct Stopped {
+    why: String,
+    client_log: Vec<String>,
+    server_log: Vec<String>,
+}
+
+/// A started pair whose client is ready, or why it stopped: a listener it could not bind, as it
+/// was made or after, or a remote the server refused, say.
+async fn started(setup: Setup) -> Result<Pair, Stopped> {
     let (server_sink, server_log) = capture();
     let (client_sink, client_log) = capture();
     let mut sconfig = chisel_server::Config::default();
@@ -112,17 +117,24 @@ async fn started(setup: Setup) -> (Pair, bool) {
         config.auth = "user:pass".into();
     }
     config.fingerprint = server.fingerprint().to_owned();
-    let client = Client::new(config).unwrap();
-    client.start().await.unwrap();
-    let ready = timeout(LONG, client.ready()).await.unwrap();
-    let pair = Pair {
+    let stopped = |why: String| Stopped {
+        why,
+        client_log: client_log.lock().unwrap().clone(),
+        server_log: server_log.lock().unwrap().clone(),
+    };
+    let client = Client::new(config).map_err(|e| stopped(e.to_string()))?;
+    client.start().await.map_err(|e| stopped(e.to_string()))?;
+    if !timeout(LONG, client.ready()).await.unwrap() {
+        let why = client.wait().await.err().map(|e| e.to_string());
+        return Err(stopped(why.unwrap_or_default()));
+    }
+    Ok(Pair {
         _authfile: authfile,
         client,
         client_log,
         server_log,
         server,
-    };
-    (pair, ready)
+    })
 }
 
 #[tokio::test]
@@ -245,12 +257,9 @@ async fn attached(p: &Pair) {
 
 #[tokio::test]
 async fn a_forward_tunnel_goes_over_quic_once_attached() {
-    let (target, local) = (echo().await, free_port());
-    let p = connected(Setup {
-        remotes: vec![format!("127.0.0.1:{local}:127.0.0.1:{target}")],
-        ..Setup::default()
-    })
-    .await;
+    let target = echo().await;
+    let to = format!("127.0.0.1:{target}");
+    let (p, local) = forwarded_on(free_port, &to, Setup::default()).await;
     attached(&p).await;
     assert!(round_trips(local).await);
     assert!(
@@ -266,12 +275,16 @@ async fn a_forward_tunnel_goes_over_quic_once_attached() {
 
 #[tokio::test]
 async fn a_tunnel_goes_over_the_websocket_path_when_quic_is_unavailable() {
-    let (target, local) = (echo().await, free_port());
-    let p = connected(Setup {
-        advertise: "127.0.0.1:9",
-        remotes: vec![format!("127.0.0.1:{local}:127.0.0.1:{target}")],
-        ..Setup::default()
-    })
+    let target = echo().await;
+    let to = format!("127.0.0.1:{target}");
+    let (p, local) = forwarded_on(
+        free_port,
+        &to,
+        Setup {
+            advertise: "127.0.0.1:9",
+            ..Setup::default()
+        },
+    )
     .await;
     assert!(hears(&p.client_log, "QUIC unavailable (").await);
     assert!(round_trips(local).await);
@@ -280,12 +293,16 @@ async fn a_tunnel_goes_over_the_websocket_path_when_quic_is_unavailable() {
 
 #[tokio::test]
 async fn a_tunnel_over_quic_works_with_require_pq() {
-    let (target, local) = (echo().await, free_port());
-    let p = connected(Setup {
-        require_pq: true,
-        remotes: vec![format!("127.0.0.1:{local}:127.0.0.1:{target}")],
-        ..Setup::default()
-    })
+    let target = echo().await;
+    let to = format!("127.0.0.1:{target}");
+    let (p, local) = forwarded_on(
+        free_port,
+        &to,
+        Setup {
+            require_pq: true,
+            ..Setup::default()
+        },
+    )
     .await;
     attached(&p).await;
     assert!(round_trips(local).await);
@@ -294,14 +311,18 @@ async fn a_tunnel_over_quic_works_with_require_pq() {
 
 #[tokio::test]
 async fn the_acl_refuses_a_tunnel_over_quic_as_it_does_over_ssh() {
-    let (target, local) = (echo().await, free_port());
+    let target = echo().await;
     let allowed =
         Box::leak(format!(r#"{{"user:pass": ["^127\\.0\\.0\\.1:{target}$"]}}"#).into_boxed_str());
-    let p = connected(Setup {
-        remotes: vec![format!("127.0.0.1:{local}:127.0.0.1:{target}")],
-        authfile: Some(allowed),
-        ..Setup::default()
-    })
+    let to = format!("127.0.0.1:{target}");
+    let (p, local) = forwarded_on(
+        free_port,
+        &to,
+        Setup {
+            authfile: Some(allowed),
+            ..Setup::default()
+        },
+    )
     .await;
     attached(&p).await;
     assert!(round_trips(local).await, "allowed at first");
@@ -360,12 +381,9 @@ async fn udp_round_trip(port: u16, payload: &[u8]) -> Option<Vec<u8>> {
 
 #[tokio::test]
 async fn a_udp_tunnel_goes_over_quic_datagrams_once_attached() {
-    let (target, local) = (udp_echo().await, free_udp_port());
-    let p = connected(Setup {
-        remotes: vec![format!("127.0.0.1:{local}:127.0.0.1:{target}/udp")],
-        ..Setup::default()
-    })
-    .await;
+    let target = udp_echo().await;
+    let to = format!("127.0.0.1:{target}/udp");
+    let (p, local) = forwarded_on(free_udp_port, &to, Setup::default()).await;
     attached(&p).await;
     assert_eq!(
         udp_round_trip(local, b"datagram").await.as_deref(),
@@ -384,12 +402,16 @@ async fn a_udp_tunnel_goes_over_quic_datagrams_once_attached() {
 
 #[tokio::test]
 async fn a_udp_tunnel_goes_over_the_websocket_path_when_quic_is_unavailable() {
-    let (target, local) = (udp_echo().await, free_udp_port());
-    let p = connected(Setup {
-        advertise: "127.0.0.1:9",
-        remotes: vec![format!("127.0.0.1:{local}:127.0.0.1:{target}/udp")],
-        ..Setup::default()
-    })
+    let target = udp_echo().await;
+    let to = format!("127.0.0.1:{target}/udp");
+    let (p, local) = forwarded_on(
+        free_udp_port,
+        &to,
+        Setup {
+            advertise: "127.0.0.1:9",
+            ..Setup::default()
+        },
+    )
     .await;
     assert!(hears(&p.client_log, "QUIC unavailable (").await);
     assert_eq!(
@@ -422,12 +444,16 @@ async fn a_forward_port_taken_before_the_client_binds_it_is_tried_again() {
 
 #[tokio::test]
 async fn a_udp_tunnel_over_quic_works_with_require_pq() {
-    let (target, local) = (udp_echo().await, free_udp_port());
-    let p = connected(Setup {
-        require_pq: true,
-        remotes: vec![format!("127.0.0.1:{local}:127.0.0.1:{target}/udp")],
-        ..Setup::default()
-    })
+    let target = udp_echo().await;
+    let to = format!("127.0.0.1:{target}/udp");
+    let (p, local) = forwarded_on(
+        free_udp_port,
+        &to,
+        Setup {
+            require_pq: true,
+            ..Setup::default()
+        },
+    )
     .await;
     attached(&p).await;
     assert_eq!(
@@ -449,13 +475,7 @@ fn free_shared_port() -> u16 {
 
 /// A connected pair with one `udpsocks` remote, and its local port.
 async fn udpsocks(setup: Setup) -> (Pair, u16) {
-    let local = free_shared_port();
-    let p = connected(Setup {
-        remotes: vec![format!("127.0.0.1:{local}:udpsocks")],
-        ..setup
-    })
-    .await;
-    (p, local)
+    forwarded_on(free_shared_port, "udpsocks", setup).await
 }
 
 /// A SOCKS5 request for `command` (1 CONNECT, 3 UDP ASSOCIATE) to loopback `port`: the control
@@ -580,24 +600,26 @@ async fn connected_on(
     const TRIES: usize = 5;
     for _ in 0..TRIES {
         let port = pick();
-        let (pair, ready) = started(setup_for(port)).await;
-        if ready {
-            return (pair, port);
-        }
-        // The client finds a forward remote's port taken when it binds its listener (its one
-        // remote, so the error needn't name the port); the server, a reverse remote's when it
-        // checks the config (Go's text) or binds it after.
-        let stopped = pair.client.wait().await.err().map(|e| e.to_string());
-        let stopped = stopped.unwrap_or_default();
-        let log = pair.server_log.lock().unwrap().clone();
-        let taken = stopped.contains("Address already in use")
+        let s = match started(setup_for(port)).await {
+            Ok(pair) => return (pair, port),
+            Err(s) => s,
+        };
+        // The client finds a forward remote's port taken when it checks a TCP one as it is made
+        // (Go's text) or binds its listener after (its one remote, so the error needn't name the
+        // port); the server, a reverse remote's when it checks the config (Go's text again) or
+        // binds it after.
+        let log = &s.server_log;
+        let taken = s
+            .why
+            .contains(&format!("Client cannot listen on 127.0.0.1:{port}=>"))
+            || s.why.contains("Address already in use")
             || [
                 format!("Server cannot listen on R:127.0.0.1:{port}=>"),
                 format!("reverse listen on 127.0.0.1:{port} failed"),
             ]
             .iter()
             .any(|t| log.iter().any(|l| l.contains(t.as_str())));
-        assert!(taken, "the client stopped: {stopped}; server: {log:?}");
+        assert!(taken, "the client stopped: {}; server: {log:?}", s.why);
     }
     panic!("every one of {TRIES} ports was taken");
 }
