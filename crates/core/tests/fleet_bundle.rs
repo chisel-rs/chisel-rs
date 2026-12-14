@@ -365,6 +365,28 @@ fn the_overrides_are_capped_at_1024_entries() {
     assert_eq!(error.code(), "Limit", "{error}");
 }
 
+/// 0015 §5: signing checks `overrides` as a node will, so no library caller signs a bundle
+/// that every node then refuses: the signed bytes, and so every signature, need it.
+#[test]
+fn signing_checks_the_overrides_as_a_node_will() {
+    let admin = key();
+    let many: Value = (0..1025)
+        .map(|i| (format!("SHA256:{i:0>43}"), json!({})))
+        .collect::<Map<_, _>>()
+        .into();
+    for (overrides, code) in [
+        (json!({"SHA256:node": {}}), "Invalid"),
+        (json!({NODE: []}), "Invalid"),
+        (many, "Limit"),
+    ] {
+        let mut bundle = Bundle::new(for_the_fleet(overrides));
+        let error = bundle.sign(&admin, DOMAIN).unwrap_err();
+        assert_eq!(error.code(), code, "{error}");
+        assert_eq!(bundle.signed_bytes().unwrap_err().code(), code);
+        assert!(bundle.signatures.is_empty());
+    }
+}
+
 #[test]
 fn another_fleets_bundle_is_invalid() {
     let admin = key();

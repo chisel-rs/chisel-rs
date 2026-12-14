@@ -758,6 +758,103 @@ async fn an_override_meets_the_ceilings_scopes_and_pushable_keys() {
     assert_eq!(bob_max(&node.ids), None);
 }
 
+/// 0015 §5: the checks run on the merged result, not on the shared config: a shared config over
+/// the node's ceiling is planned and applied when the node's own entry brings it under.
+#[tokio::test]
+async fn an_override_can_bring_the_shared_config_under_a_ceiling() {
+    let limits = json!({"scopes": ["identities.mappings"], "ceiling": {"mappings_max": 5}});
+    let node = limited("plan-override-rescue", &fleet(), Some(&limits));
+    let (handle, _, _stop) = login(options(&node, true), alice()).await;
+    let mut admin = Admin::open(&handle).await.unwrap();
+    let alone = admin
+        .plan(&for_the_fleet(mappings(9), json!({}), &[alice()]))
+        .await;
+    assert_eq!(alone["ok"]["refused"][0]["code"], "limit", "{alone}");
+    let document = for_the_fleet(mappings(9), json!({node_id(): mappings(3)}), &[alice()]);
+    let reply = admin.plan(&document).await;
+    assert_eq!(reply["ok"]["ok"], true, "{reply}");
+    let applied = admin.apply(&document, None).await;
+    assert_eq!(applied["ok"]["generation"], 1, "{applied}");
+    assert_eq!(bob_max(&node.ids), Some(3));
+}
+
+/// A fleet bundle at `seq` on `prev`, signed by `alice`.
+fn fleet_chained(config: Value, overrides: Value, seq: u64, prev: Option<&str>) -> String {
+    let document = for_the_fleet(config, overrides, &[]);
+    let mut bundle = chisel_core::fleet::bundle::Bundle::parse(document.as_bytes()).unwrap();
+    bundle.body.seq = seq;
+    bundle.body.prev = prev.map(str::to_owned);
+    bundle.sign(&alice().private, DOMAIN).unwrap();
+    String::from_utf8(bundle.to_json().unwrap()).unwrap()
+}
+
+/// 0015 §5, §7: an override's `null` removes a key from the merged result, and that removal is a
+/// change like any other: out of the node's scopes, it is refused, though the shared config
+/// alone changes nothing there.
+#[tokio::test]
+async fn an_overrides_null_removal_out_of_scope_is_refused() {
+    let node = limited(
+        "plan-override-null",
+        &fleet(),
+        Some(&json!({"scopes": ["identities", "policy"]})),
+    );
+    let (handle, _, _stop) = login(options(&node, true), alice()).await;
+    let mut admin = Admin::open(&handle).await.unwrap();
+    let pushed = json!({"identities": {"phone": {"remotes": ["^c:1$"]}}});
+    let first = chained(pushed.clone(), 1, None, &[alice()]);
+    let applied = admin.apply(&first, None).await;
+    assert_eq!(applied["ok"]["generation"], 1, "{applied}");
+    node.limits
+        .as_ref()
+        .unwrap()
+        .rewrite(&json!({"scopes": ["identities.mappings"]}).to_string());
+    node.hub.reload_limits().unwrap();
+
+    let prev = hash_of(&first);
+    let unchanged = fleet_chained(pushed.clone(), json!({}), 2, Some(&prev));
+    let reply = admin.plan(&unchanged).await;
+    assert_eq!(reply["ok"]["ok"], true, "{reply}");
+    assert_eq!(reply["ok"]["diff"], json!([]), "{reply}");
+
+    let removal = json!({node_id(): {"identities": {"phone": {"remotes": null}}}});
+    let reply = admin
+        .plan(&fleet_chained(pushed, removal, 2, Some(&prev)))
+        .await;
+    assert_eq!(reply["ok"]["ok"], false, "{reply}");
+    assert_eq!(reply["ok"]["refused"][0]["code"], "not-in-scope", "{reply}");
+}
+
+/// 0015 §7: a held fleet bundle is merged and checked again at accept, against the limits then
+/// in force: one whose merged result a reload put over the ceiling is refused there, audited,
+/// and nothing goes in force.
+#[tokio::test]
+async fn a_held_fleet_bundle_is_refused_at_accept_when_the_merge_no_longer_fits() {
+    let limits = json!({"scopes": ["identities", "policy"], "apply": "local-approval"});
+    let node = limited("approval-overrides-refused", &fleet(), Some(&limits));
+    let watching = tokio::spawn(node.hub.clone().watch_local(crate::log::stderr()));
+    let (handle, _, _stop) = login(options(&node, true), alice()).await;
+    let mut admin = Admin::open(&handle).await.unwrap();
+    let document = for_the_fleet(mappings(2), json!({node_id(): mappings(4)}), &[alice()]);
+    let reply = admin.apply(&document, None).await;
+    assert_eq!(reply["ok"]["pending"], true, "{reply}");
+    node.limits.as_ref().unwrap().rewrite(
+        &json!({"scopes": ["identities", "policy"], "apply": "local-approval",
+                "ceiling": {"mappings_max": 3}})
+        .to_string(),
+    );
+    node.hub.reload_limits().unwrap();
+    let accept = format!("{}/accept", node.store);
+    std::fs::write(&accept, format!("{}\n", hash_of(&document))).unwrap();
+    eventually("the accept is refused", || {
+        audit_entries(&node)
+            .iter()
+            .any(|e| e["op"] == "accept" && e["result"] == "limit")
+    })
+    .await;
+    assert_eq!(bob_max(&node.ids), None);
+    watching.abort();
+}
+
 /// 0015 §5: an entry of `overrides` that is not a patch object is refused, not skipped: the
 /// node never plans the shared config in place of the entry its signers meant.
 #[tokio::test]
