@@ -302,3 +302,22 @@ The frontend's copy is generated: after editing this file, or the Rust types, ru
 `CHISEL_WRITE_GENERATED=1 cargo test -p chisel-rs-app --test typescript`, which rewrites
 `apps/gui/src/lib/api/control.generated.ts` (the types) and `fixtures.generated.ts` (these
 cases, typed, so `npm run check` refuses one that does not fit).
+
+The app's commands (crs-jnep.30, B-550) are in it too: the profile, secret and link commands and their
+replies, the `fingerprint.mismatch` and `fingerprint.unpinned` events, and a `secret-required` refusal with
+`missing`. A `secret.set` request carries its secret's value as a string; no reply ever does.
+
+## profiles.json (`chisel-rs/profiles/v1`)
+
+The app's saved profiles (decision 0010 §12, crs-jnep.30, B-546 to B-548), with no Go counterpart: its
+reference is `crates/app` (`chisel_app::profile`), tested by `crates/app/tests/profiles.rs`.
+
+```json
+{ "schema": "chisel-rs/profiles/v1",
+  "current": <profiles.json at schema 2>, "v1": <the same at schema 1>,
+  "v1_migrated": <what "v1" migrates to>, "node_config": <"current"'s profile exported to a node config> }
+```
+
+`current` must round-trip exactly; `v1` must migrate to `v1_migrated` with every field kept;
+`node_config` is the node config of 0015 §17 that `current`'s profile exports to, and imports back from,
+with no secret in it. None of them holds a secret: a profile names its secrets by id.
