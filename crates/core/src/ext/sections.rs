@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use serde_json::Value;
 use tokio::sync::watch;
 
-use super::lifecycle::caught;
+use super::lifecycle::{caught, refused};
 use super::{AuthMethod, Extension, PolicyView, Principal, Section, SectionSpec};
 use crate::extensions::is_identifier;
 use crate::identities::{IdentitiesError, Identity, parse_extracting, parse_identities};
@@ -353,8 +353,7 @@ impl ExtPolicy {
                     "ext {shown} is larger than {MAX_GLOBAL_SECTION_BYTES} bytes"
                 ));
             }
-            let section = caught("parse_global", || known.extension.parse_global(&raw))
-                .and_then(|parsed| parsed)
+            let section = refused("parse_global", || known.extension.parse_global(&raw))
                 .map_err(|e| format!("ext {shown}: {}", crate::control::safe_text(&e, 500)))?;
             globals.insert(name, section);
         }
@@ -369,10 +368,9 @@ impl ExtPolicy {
         let mut placed = Vec::with_capacity(taken.len());
         for (identity, at, raw) in taken {
             let rule = &self.rules[at];
-            let section = caught("parse_section", || {
+            let section = refused("parse_section", || {
                 rule.extension.parse_section(&identity, &rule.spec, &raw)
             })
-            .and_then(|parsed| parsed)
             .map_err(|e| {
                 IdentitiesError::new(format!(
                     "identity {identity:?}: extension \"{}\": section \"{}\": {e}",
@@ -417,8 +415,7 @@ impl ExtPolicy {
                 extension: name.into(),
                 generation: next,
             };
-            caught("validate_all", || extension.validate_all(&view))
-                .and_then(|checked| checked)
+            refused("validate_all", || extension.validate_all(&view))
                 .map_err(|e| IdentitiesError::new(format!("extension \"{name}\": {e}")))?;
         }
         Ok(())

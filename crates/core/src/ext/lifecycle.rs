@@ -66,6 +66,14 @@ pub(super) fn caught<T>(method: &str, call: impl FnOnce() -> T) -> Result<T, Str
         .map_err(|panic| format!("{method} panicked: {}", message(&*panic)))
 }
 
+/// [`caught`] for a method that may refuse: its refusal and its panic are both an `Err`.
+pub(super) fn refused<T>(
+    method: &str,
+    call: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    caught(method, call).and_then(|result| result)
+}
+
 /// A panic's message, cleaned and cut to a peer message's length, as the log shows it.
 fn message(panic: &(dyn Any + Send)) -> String {
     let text = panic
