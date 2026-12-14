@@ -22,7 +22,7 @@ npm run lint         # ESLint, then the design lint
 npm run check        # svelte-check, warnings fail
 npm test             # unit tests: tokens, contrast, lint, strings, components, shell
 npm run build        # static files in dist/: the control plane's page
-npm run build:node   # the same in dist-node/, built for a node's own UI (chisel ui)
+npm run build:node   # the shell alone in dist-node/, for a node's own UI (chisel ui)
 npm run test:e2e     # Playwright on the build: axe-core, keyboard, motion, text size, reflow
 npm run tokens       # rewrite src/lib/styles/tokens.css after changing src/lib/tokens
 ```
