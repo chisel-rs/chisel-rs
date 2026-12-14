@@ -351,8 +351,8 @@ async fn a_release_that_changes_a_node_no_present_signer_can_sign_for_is_refused
 
     // A node no group names a signer for cannot be changed at all.
     files.insert(
-        "nodes/loner.json".into(),
-        json!({"fingerprint": id(5000), "url": "https://loner.example"}),
+        "nodes/unsigned.json".into(),
+        json!({"fingerprint": id(5000), "url": "https://unsigned.example"}),
     );
     let refused = build(
         &model(&files),
@@ -361,7 +361,7 @@ async fn a_release_that_changes_a_node_no_present_signer_can_sign_for_is_refused
         &options(usize::MAX, &[&a, &b]),
     );
     match refused {
-        Err(Error::Unsignable { node, .. }) => assert_eq!(node, "loner"),
+        Err(Error::Unsignable { node, .. }) => assert_eq!(node, "unsigned"),
         other => panic!("expected Unsignable, got {other:?}"),
     }
 }
