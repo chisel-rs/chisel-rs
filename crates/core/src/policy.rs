@@ -774,33 +774,13 @@ pub fn evaluate_hub_net(
     owner: &str,
     net: &Prefix,
 ) -> Result<(), Denial> {
-    let owner = Consumer::Identity {
-        name: owner,
-        address: None,
-    };
-    let first = |rules: &[Rule], who: &Consumer<'_>, global: bool| {
-        rules
-            .iter()
-            .position(|r| r.from.matches(who) && r.to.covers_net(net) && r.whole_host())
-            .map(|index| Denial::Deny { global, index })
-    };
-    if let Some(denial) =
-        first(&global.deny, &consumer, true).or_else(|| first(deny, &owner, false))
-    {
-        return Err(denial);
-    }
-    let some = |rules: &[Rule], who: &Consumer<'_>| {
-        rules
-            .iter()
-            .any(|r| r.from.matches(who) && r.to.overlaps_net(net))
-    };
-    if !some(reach, &owner) {
-        return Err(Denial::NoAllowRule);
-    }
-    match &global.allow {
-        Some(allow) if !some(allow, &consumer) => Err(Denial::GlobalAllow),
-        _ => Ok(()),
-    }
+    hub_over_net(
+        (reach, deny, global),
+        consumer,
+        owner,
+        |r| r.to.covers_net(net) && r.whole_host(),
+        |r| r.to.overlaps_net(net),
+    )
 }
 
 /// Whether [`evaluate_hub_host`] passes every host of the offered network `net` (crs-u66v):
@@ -816,6 +796,26 @@ pub fn evaluate_hub_all(
     owner: &str,
     net: &Prefix,
 ) -> Result<(), Denial> {
+    hub_over_net(
+        (reach, deny, global),
+        consumer,
+        owner,
+        |r| r.whole_host() && r.to.overlaps_net(net),
+        |r| r.whole_host() && r.to.reaches_net(net),
+    )
+}
+
+/// The hub's order (0013 §10) for a judgement over an offered network: the global deny (whose
+/// `from` names the consumer), the entry's own deny (the owner), then `reach` (the owner) and
+/// the global allow list when there is one (the consumer). `refuses` says which deny rules
+/// refuse, `grants` which allow rules grant.
+fn hub_over_net(
+    (reach, deny, global): (&[Rule], &[Rule], &Lists),
+    consumer: Consumer<'_>,
+    owner: &str,
+    refuses: impl Fn(&Rule) -> bool,
+    grants: impl Fn(&Rule) -> bool,
+) -> Result<(), Denial> {
     let owner = Consumer::Identity {
         name: owner,
         address: None,
@@ -823,7 +823,7 @@ pub fn evaluate_hub_all(
     let first = |rules: &[Rule], who: &Consumer<'_>, global: bool| {
         rules
             .iter()
-            .position(|r| r.from.matches(who) && r.whole_host() && r.to.overlaps_net(net))
+            .position(|r| r.from.matches(who) && refuses(r))
             .map(|index| Denial::Deny { global, index })
     };
     if let Some(denial) =
@@ -831,16 +831,13 @@ pub fn evaluate_hub_all(
     {
         return Err(denial);
     }
-    let all = |rules: &[Rule], who: &Consumer<'_>| {
-        rules
-            .iter()
-            .any(|r| r.from.matches(who) && r.whole_host() && r.to.reaches_net(net))
-    };
-    if !all(reach, &owner) {
+    let any =
+        |rules: &[Rule], who: &Consumer<'_>| rules.iter().any(|r| r.from.matches(who) && grants(r));
+    if !any(reach, &owner) {
         return Err(Denial::NoAllowRule);
     }
     match &global.allow {
-        Some(allow) if !all(allow, &consumer) => Err(Denial::GlobalAllow),
+        Some(allow) if !any(allow, &consumer) => Err(Denial::GlobalAllow),
         _ => Ok(()),
     }
 }
