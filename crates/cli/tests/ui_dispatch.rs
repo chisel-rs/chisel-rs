@@ -180,3 +180,28 @@ fn the_ui_topic_is_in_the_extensions_section_only() {
     assert!(!go.contains("chisel ui"), "Go's part is unchanged:\n{go}");
     assert!(extensions.contains("chisel help ui"), "{extensions}");
 }
+
+/// crs-reyl: tests write executables and run them while other test threads fork. A child forked
+/// while a file is open for writing holds that write until it execs, and running the file in
+/// that window fails with ETXTBSY (Text file busy). Many threads writing and running at once
+/// must all run.
+#[test]
+fn executables_written_and_run_in_parallel_all_run() {
+    let threads: Vec<_> = (0..8)
+        .map(|t| {
+            std::thread::spawn(move || {
+                let dir = Dir::new(&format!("stress-{t}"));
+                for i in 0..40 {
+                    let script = dir.path(&format!("run-{i}"));
+                    let record = dir.path(&format!("args-{i}"));
+                    fake_ui(&script, &record, 3, 0o755);
+                    let output = run(&script, &["x"], None);
+                    assert_eq!(output.status.code(), Some(3), "{}", stderr(&output));
+                }
+            })
+        })
+        .collect();
+    for thread in threads {
+        thread.join().unwrap();
+    }
+}
