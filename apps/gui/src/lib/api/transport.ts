@@ -38,15 +38,19 @@ export interface LaunchPage {
 
 /**
  * A node UI's credential: the launch URL's `#token=`, taken once into this origin's
- * sessionStorage, with the fragment cleared so it leaves no history entry behind; after that,
+ * sessionStorage, with the token taken out of the fragment (the rest stays); after that,
  * what sessionStorage holds. None for a page that was not launched, or a malformed token.
  */
 export function launchCredential(page: LaunchPage = window): string | null {
   const { location, history, sessionStorage } = page;
-  if (location.hash.length > 1) {
-    const token = new URLSearchParams(location.hash.slice(1)).get("token");
-    history.replaceState(history.state, "", location.pathname + location.search);
-    if (token !== null && CREDENTIAL.test(token)) {
+  const fragment = new URLSearchParams(location.hash.slice(1));
+  const token = fragment.get("token");
+  if (token !== null) {
+    // Only the token leaves the fragment: a hash route, or anything else in it, stays.
+    fragment.delete("token");
+    const rest = fragment.toString();
+    history.replaceState(history.state, "", location.pathname + location.search + (rest ? `#${rest}` : ""));
+    if (CREDENTIAL.test(token)) {
       sessionStorage.setItem(CREDENTIAL_KEY, token);
       return token;
     }
