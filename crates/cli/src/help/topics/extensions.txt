@@ -1,0 +1,27 @@
+  Extensions (chisel-rs only, experimental)
+
+  What it is: a capability that a Rust crate adds to chisel, such as layer 2
+  bridging. Nothing is loaded at run time: an extension is compiled into a
+  binary built on chisel_rs::cli::run_with (with the ext feature), which
+  registers it. The stock chisel registers none. --extension turns a
+  registered one on; both ends must run it, and the peer must agree.
+
+  Use it when: you run a chisel binary that ships an extension.
+
+  Server:
+    chisel server --extended --extension-domain example.org --extension example \
+      --extension-settings ext.json
+
+  Client:
+    chisel client --extended --extension example \
+      http://server.example.com:8080 3000
+
+  The settings file is one JSON object keyed by extension name, such as
+  {"example": {"decline": "not today"}}. It is read once at start, at most
+  1 MiB, and warned about if others can read it.
+
+  Security: an extension runs inside chisel with all of its privileges. Turn
+  on only one you would trust as a dependency of the binary.
+
+  Docs:
+  https://github.com/chisel-rs/chisel-rs/blob/main/docs/decisions/0016-extension-api.md

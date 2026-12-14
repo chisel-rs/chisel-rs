@@ -320,7 +320,14 @@ class FeatureBuilds(unittest.TestCase):
     def test_t2_leaves_out_the_features_of_crates_it_does_not_test(self):
         cmds = commands("crates/cli/src/watch.rs")
         self.assertIn(LOCKED + "cargo test -p chisel-rs --features ext", cmds)
-        self.assertFalse([c for c in cmds if "-p chisel-rs-client" in c or "ext-example" in c], cmds)
+        self.assertFalse([c for c in cmds if "-p chisel-rs-client" in c], cmds)
+
+    def test_t2_of_the_cli_tests_the_example_binary_built_on_it(self):
+        """`chisel-ext-example` runs `chisel_rs::cli::run_with` (crs-rzpq): a CLI change tests it."""
+        cmds = commands("crates/cli/src/watch.rs")
+        self.assertIn(
+            LOCKED + "cargo test -p chisel-rs-ext-example --features chisel-rs-ext-example/ext", cmds
+        )
 
 
 class Patterns(unittest.TestCase):

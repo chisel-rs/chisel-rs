@@ -156,3 +156,29 @@ fn an_extension_registers_through_the_facade() {
         .insert("demo".into(), serde_json::json!({}));
     chisel_rs::server::Server::new(config).expect("starts");
 }
+
+/// A binary built on the CLI registers its extensions through `cli::run_with` (0016 §8,
+/// crs-rzpq): a `Registry` of the extensions, which `--extension NAME` then enables.
+#[cfg(feature = "cli")]
+#[test]
+fn a_binary_registers_extensions_through_cli_run_with() {
+    use chisel_rs::cli::{Registry, run_with};
+    use chisel_rs::ext::{Capability, Extension};
+    use std::sync::Arc;
+
+    struct Named(&'static str);
+    impl Extension for Named {
+        fn capability(&self) -> Capability {
+            Capability::new(self.0, &[1])
+        }
+        fn init(&self, _: &serde_json::Value) -> Result<(), Error> {
+            Ok(())
+        }
+    }
+    let registry = Registry::new()
+        .register(Arc::new(Named("demo")))
+        .register(Arc::new(Named("other")));
+    assert_eq!(registry.names(), ["demo", "other"]);
+    assert!(Registry::default().names().is_empty());
+    let _: fn(Registry) -> std::process::ExitCode = run_with;
+}

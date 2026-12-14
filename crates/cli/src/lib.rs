@@ -87,9 +87,11 @@
 //!
 //! # Features
 //!
-//! `server` and `client` gate the [`server`] and [`client`] modules; `cli` builds the `chisel` binary and pulls in
-//! clap. All three are on by default. Two additive features are off by default: `vpn` (the
+//! `server` and `client` gate the [`server`] and [`client`] modules; `cli` builds the `chisel` binary and
+//! [`cli`], its command line as a library, and pulls in clap. All three are on by default. Two additive features are off by default: `vpn` (the
 //! client's packet-device engine, [`client::vpn`]) and `ext` (the experimental extension API, `ext`).
+//! The defaults compile the whole command line into the library too ([`cli`], with clap,
+//! serde and tokio's runtime); an embedder that only needs a handle turns them off.
 //! To embed one side only:
 //!
 //! ```toml
@@ -101,6 +103,20 @@
 //! This crate's API follows semver: within 0.2.x, changes are additive. The `chisel-rs-*`
 //! crates it is built from are internal and have no stable API.
 #![deny(unsafe_code)]
+
+// The command line's modules (feature `cli`) name this crate by its public name, as the
+// binary did before they moved into the library.
+#[cfg(feature = "cli")]
+extern crate self as chisel_rs;
+
+#[cfg(feature = "cli")]
+mod argv;
+#[cfg(feature = "cli")]
+pub mod cli;
+#[cfg(feature = "cli")]
+mod cmd;
+#[cfg(feature = "cli")]
+mod help;
 
 /// The build version, as `chisel --version` prints it.
 pub const VERSION: &str = chisel_core::BUILD_VERSION;

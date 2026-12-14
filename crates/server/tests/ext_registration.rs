@@ -217,6 +217,24 @@ fn settings_for_an_extension_that_is_not_registered_are_refused() {
     assert!(refused(c).contains("ghost"));
 }
 
+/// A name the library does not know, from a settings key or an enabled name, is shown
+/// escaped: a control or format character never reaches the log raw (review of PR 481).
+#[test]
+fn an_unknown_name_is_shown_escaped() {
+    let mut c = config(vec![], &[]);
+    c.extension_settings
+        .insert("gh\nost\u{1b}[31m\u{202e}".into(), json!({}));
+    let e = refused(c);
+    assert!(
+        e.contains(r#"extension "gh\nost\u{1b}[31m\u{202e}""#),
+        "{e}"
+    );
+    assert!(!e.contains(['\n', '\u{1b}', '\u{202e}']), "{e:?}");
+    let e = refused(config(vec![], &["x\u{7}"]));
+    assert!(e.contains(r#"extension "x\u{7}""#), "{e}");
+    assert!(!e.contains('\u{7}'), "{e:?}");
+}
+
 #[test]
 fn an_extension_with_no_versions_is_refused() {
     let mut f = Fake::new("demo");

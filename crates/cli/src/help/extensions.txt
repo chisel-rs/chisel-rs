@@ -7,5 +7,12 @@
                  (<name>@<domain>): one you control, such as example.org. A server sends it
                  to its clients, so only the server needs it; a client that sets it only
                  accepts that domain. Unset: extensions that need it are off.
+  --extension NAME
+                 Run the extension NAME, repeatable. The stock chisel has none: a binary
+                 built on chisel_rs::cli::run_with registers its own. A build without the
+                 ext feature refuses it. See: chisel help extensions
+  --extension-settings FILE
+                 The extensions' settings: one JSON object keyed by extension name, read
+                 once at start, at most 1 MiB.
   --config FILE  Read settings from this config file; flags win. It does not need
                  --extended. See: chisel help setup

@@ -15,6 +15,7 @@
   Find printers on an offered network     --vpn-discover        chisel help discovery
   Change files without a restart          (automatic)           chisel help reload
   Limit password guessing                 --login-throttle      chisel help limits
+  Add a capability built into a binary    --extension           chisel help extensions
   What changed in 0.4                                           chisel help whats-new
 
   Type 'chisel help <topic>' for what it is and an example to copy.

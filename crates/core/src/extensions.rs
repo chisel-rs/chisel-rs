@@ -365,6 +365,17 @@ fn under_key<T: serde::de::DeserializeOwned>(payload: &[u8]) -> Option<T> {
     serde_json::from_value(value.get_mut(KEY)?.take()).ok()
 }
 
+/// A short lowercase identifier (§4): `a-z`, digits and `-`, starting with a letter, at most
+/// 32 bytes. Extension capability and wire names (0016 §3), counters and audit operations are
+/// such names, and the CLI checks `--extension NAME` with it before the extension API sees it.
+#[doc(hidden)]
+pub fn is_identifier(s: &str) -> bool {
+    s.len() <= 32
+        && s.starts_with(|c: char| c.is_ascii_lowercase())
+        && s.chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+}
+
 /// A wire-name domain (§4): dot-separated labels of ASCII letters, digits and `-`, each 1 to
 /// 63 bytes and not starting or ending with `-`, at most 253 bytes in all. So no `@`.
 #[doc(hidden)]

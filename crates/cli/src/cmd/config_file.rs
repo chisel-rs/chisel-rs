@@ -295,7 +295,7 @@ mod tests {
                 .find(|(n, _)| *n == name)
                 .map(|(_, v)| v.to_string())
         };
-        expand(&args(list), &crate::Cli::command(), &env).map(|e| e.args)
+        expand(&args(list), &crate::cli::Cli::command(), &env).map(|e| e.args)
     }
 
     const CLIENT: &str = r#"{"client": {"server": "http://example.com", "remotes": ["3000"],

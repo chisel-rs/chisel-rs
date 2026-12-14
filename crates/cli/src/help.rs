@@ -29,6 +29,7 @@ const TOPICS: &[(&str, &str)] = &[
     ("discovery", include_str!("help/topics/discovery.txt")),
     ("reload", include_str!("help/topics/reload.txt")),
     ("limits", include_str!("help/topics/limits.txt")),
+    ("extensions", include_str!("help/topics/extensions.txt")),
     ("whats-new", include_str!("help/topics/whats-new.txt")),
 ];
 

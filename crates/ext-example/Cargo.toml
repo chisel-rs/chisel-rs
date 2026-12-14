@@ -12,15 +12,23 @@ publish = false
 [lib]
 name = "chisel_ext_example"
 
+# The stock CLI with the example registered (decision 0016 §10), for the CLI's tests.
+[[bin]]
+name = "chisel-ext-example"
+path = "src/main.rs"
+required-features = ["ext"]
+
 [features]
 # Everything here needs the extension API, which is experimental and off by default. Without
 # the feature the crate is empty, so a workspace build does not switch the API on for the rest.
-ext = ["dep:chisel-core", "dep:chisel-server", "dep:chisel-client", "dep:serde_json", "dep:tokio"]
+ext = ["dep:chisel-core", "dep:chisel-server", "dep:chisel-client", "dep:chisel-rs", "dep:serde_json", "dep:tokio"]
 
 [dependencies]
 chisel-core = { workspace = true, features = ["ext"], optional = true }
 chisel-server = { workspace = true, features = ["ext"], optional = true }
 chisel-client = { workspace = true, features = ["ext"], optional = true }
+# The CLI the binary runs. A path without a version: never published, like this crate.
+chisel-rs = { path = "../cli", features = ["ext"], optional = true }
 serde_json = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }
 

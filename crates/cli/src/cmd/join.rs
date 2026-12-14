@@ -212,7 +212,7 @@ mod tests {
             &["chisel", "key", "send", "S3CRET", "--identity", "k"],
             &["chisel", "setup", "--token", "S3CRET"],
         ] {
-            let cli = crate::Cli::try_parse_from(line).unwrap();
+            let cli = crate::cli::Cli::try_parse_from(line).unwrap();
             let printed = format!("{cli:?}").contains("S3CRET");
             assert!(!printed, "{} prints its token", line[1]);
         }

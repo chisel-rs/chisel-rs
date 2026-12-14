@@ -8,7 +8,8 @@ use std::time::Duration;
 use clap::CommandFactory;
 
 use super::config_file;
-use crate::{Cli, Command, argv, parse};
+use crate::argv;
+use crate::cli::{Cli, Command, parse};
 
 /// `args` with the config file's settings added (decision 0015 §17).
 pub fn expand(args: &[String]) -> Result<config_file::Expanded, String> {

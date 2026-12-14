@@ -1,33 +1,26 @@
 mod common;
 
-use std::process::{Command, Output, Stdio};
-use std::time::{Duration, Instant};
+use std::process::{Command, Output};
+use std::time::Duration;
 
 fn chisel(args: &[&str]) -> Output {
     chisel_env(args, &[])
 }
 
-/// Like `chisel`, but kills a client that is still running after 60s (an upper bound for a hang, not an expected wait: a healthy run returns as soon as the process exits), so a missing
-/// fail-fast check shows up as a failed assertion instead of a hang.
+/// Like `chisel`, but kills a client that is still running after 60 s (see
+/// [`common::run_bounded`]).
 fn chisel_bounded(args: &[&str]) -> Output {
     chisel_bounded_env(args, &[])
 }
 
 /// [`chisel_bounded`] with `env` added to the environment.
 fn chisel_bounded_env(args: &[&str], env: &[(&str, &str)]) -> Output {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_chisel"))
-        .args(args)
-        .envs(env.iter().copied())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("run chisel");
-    let deadline = Instant::now() + Duration::from_secs(60);
-    while child.try_wait().expect("poll chisel").is_none() && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    let _ = child.kill();
-    child.wait_with_output().expect("collect chisel output")
+    common::run_bounded(
+        env!("CARGO_BIN_EXE_chisel"),
+        args,
+        env,
+        Duration::from_secs(60),
+    )
 }
 fn out(o: &Output) -> String {
     String::from_utf8_lossy(&o.stdout).into_owned()
@@ -699,6 +692,7 @@ fn server_key_flag_logs_deprecation() {
 /// a moment: waiting for the path alone raced that gap and read an empty string.
 #[cfg(unix)]
 fn wait_for_pid_file(path: &std::path::Path, pid: u32) -> Option<String> {
+    use std::time::Instant;
     let want = pid.to_string();
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
@@ -715,6 +709,7 @@ fn wait_for_pid_file(path: &std::path::Path, pid: u32) -> Option<String> {
 #[cfg(unix)]
 #[test]
 fn server_pid_writes_chisel_pid_in_cwd_like_go() {
+    use std::process::Stdio;
     let dir = common::TempDir::new("pid");
     // Group-writable umask: Go still creates 0644 (mode &~umask); `exec` keeps the pid.
     let mut child = Command::new("sh")
@@ -755,6 +750,7 @@ fn server_invalid_port_fails_after_fingerprint_like_go() {
 #[cfg(unix)]
 #[test]
 fn client_pid_writes_chisel_pid_in_cwd_like_go() {
+    use std::process::Stdio;
     let dir = common::TempDir::new("client-pid");
     // Group-writable umask: Go still creates 0644 (mode &~umask); `exec` keeps the pid.
     let remote = format!("{}:127.0.0.1:9", common::free_port());
