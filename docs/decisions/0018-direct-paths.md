@@ -246,7 +246,7 @@ request.
 
 1. **D1: Datagram lanes** (§7): the two-lane rule for UDP flows and the VPN packet channel over the existing
    client-server data path. Replaces crs-080x and crs-x9y2; closes crs-ueue. Needs nothing else here.
-   *The VPN packet channel's half is built (crs-x9y2, B-562): the stream mode's `vpn-packets@D` channel
+   *The VPN packet channel's half is built (crs-x9y2, B-564): the stream mode's `vpn-packets@D` channel
    opens on SSH as before, and the client registers a lane named `vpn-packets` (0019 §2's registration,
    `u32` flow id) on each QUIC connection the session attaches; the server takes it only for a session
    whose packet channel is served, and a refusal is final. Both ends run one pump: a packet that fits
