@@ -954,6 +954,76 @@ mod tests {
         }
     }
 
+    /// No real URI or DNS SAN carries whitespace, a control, format (bidi, zero-width) or
+    /// separator character, so such a value fails the load, named by identity and field and shown
+    /// escaped, never raw (crs-p7dt; T-MTLS-7).
+    #[test]
+    fn a_san_value_with_whitespace_or_a_control_character_fails_the_load() {
+        for bad in [
+            ' ', '\t', '\n', '\r', '\u{1b}', '\u{7f}', '\u{85}', '\u{a0}', '\u{200b}', '\u{202e}',
+            '\u{2066}', '\u{2028}', '\u{3000}', '\u{feff}',
+        ] {
+            for (kind, value) in [
+                ("uri", format!("spiffe://example.org/{bad}x addr=1.2.3.4:5")),
+                ("dns", format!("alice.example{bad}org")),
+            ] {
+                let err = error(serde_json::json!({"alice": {"certs": [{kind: value}]}}));
+                let prefix = format!("Invalid identities file: identity \"alice\": certs {kind} ");
+                assert!(err.starts_with(&prefix), "{kind} {bad:?}: {err}");
+                assert!(
+                    err.contains("whitespace or a control character"),
+                    "{kind} {bad:?}: {err}"
+                );
+                assert!(
+                    bad == ' ' || !err.contains(bad),
+                    "{kind} {bad:?} echoed raw: {err}"
+                );
+            }
+        }
+    }
+
+    /// A `dns` binding is a host name in LDH form (letters, digits, hyphens; labels of 1 to 63
+    /// characters, no leading or trailing hyphen; at most 253 in all); case is free (crs-p7dt).
+    #[test]
+    fn a_dns_binding_is_an_ldh_name() {
+        let label63 = "a".repeat(63);
+        let name253 = format!("{0}.{0}.{0}.{1}", label63, "b".repeat(61));
+        assert_eq!(name253.len(), 253);
+        for good in [
+            "localhost",
+            "a-b.example",
+            "A1.Example.ORG",
+            "xn--bcher-kva.example",
+            "1.2.3.4",
+            &format!("{label63}.example"),
+            &name253,
+        ] {
+            let ids = parse(serde_json::json!({"alice": {"certs": [{"dns": good}]}}))
+                .unwrap_or_else(|e| panic!("{good}: {e}"));
+            assert_eq!(ids[0].certs, [CertBinding::Dns(good.into())]);
+        }
+        for bad in [
+            "a_b.example",
+            "-a.example",
+            "a-.example",
+            "a..example",
+            ".a.example",
+            "a.example.",
+            "bücher.example",
+            "a/b.example",
+            "a@example.org",
+            &format!("{}a.example", label63),
+            &format!("{name253}c"),
+        ] {
+            let err = error(serde_json::json!({"alice": {"certs": [{"dns": bad}]}}));
+            assert!(
+                err.starts_with("Invalid identities file: identity \"alice\": certs dns "),
+                "{bad}: {err}"
+            );
+            assert!(err.contains("is not a DNS name"), "{bad}: {err}");
+        }
+    }
+
     #[test]
     fn a_uri_san_matches_only_the_exact_uri() {
         let cert = peer(&["spiffe://example.org/ns/prod/sa/alice"], &[]);
