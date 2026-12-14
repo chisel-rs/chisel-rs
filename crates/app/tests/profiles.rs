@@ -322,7 +322,7 @@ fn every_remote_becomes_its_golden_string() {
             let err = profile.to_client_config(&[]).unwrap_err();
             assert!(
                 matches!(err, ProfileError::Invalid(ref why) if why.contains("is not a valid remote")),
-                "{name}: {err:?}"
+                "{name}: expected an invalid-remote refusal"
             );
             continue;
         }
