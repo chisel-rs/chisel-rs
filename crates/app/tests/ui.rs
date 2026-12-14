@@ -646,6 +646,53 @@ async fn a_token_in_a_query_opens_nothing() {
     )
     .await;
     assert_eq!(answer.status, 403, "a token in the query is no credential");
+    // Nor does it rescue a wrong bearer: the query is not read at all.
+    let wrong = with(
+        &ui.own(),
+        "Authorization",
+        &format!("Bearer {}", "0".repeat(token.len())),
+    );
+    let answer = http(
+        ui.addr,
+        "POST",
+        &format!("/api?token={token}"),
+        &json_headers(&wrong),
+        br#"{"v":1,"id":1,"cmd":"hello"}"#,
+    )
+    .await;
+    assert_eq!(answer.status, 403, "a right query beside a wrong bearer");
+}
+
+#[tokio::test]
+async fn no_spelling_of_the_api_path_changes_state_without_the_token() {
+    let ui = full().await;
+    let before = profiles(&ui.app).await;
+    let headers = json_headers(&ui.page());
+    let save = json!({"v": 1, "id": 1, "cmd": "profile.save", "profile": profile(&nowhere())});
+    for target in [
+        "/API",
+        "//api",
+        "/api/",
+        "/%2Fapi",
+        "/Api/ws",
+        "/api/../api",
+    ] {
+        let answer = http(
+            ui.addr,
+            "POST",
+            target,
+            &headers,
+            save.to_string().as_bytes(),
+        )
+        .await;
+        assert!(
+            matches!(answer.status, 403..=405),
+            "{target}: {}",
+            answer.all()
+        );
+        assert!(answer.body.is_empty(), "{target}: no answer from the app");
+    }
+    assert_eq!(profiles(&ui.app).await, before, "nothing was saved");
 }
 
 // --- Host and Origin ---
