@@ -203,12 +203,20 @@ where
 }
 
 #[cfg(unix)]
-fn connect(path: &str) -> Result<std::os::unix::net::UnixStream, String> {
+pub(crate) fn connect(path: &str) -> Result<std::os::unix::net::UnixStream, String> {
     std::os::unix::net::UnixStream::connect(path).map_err(|e| e.to_string())
 }
 
 #[cfg(windows)]
-use windows::connect;
+pub(crate) use windows::connect;
+
+#[cfg(unix)]
+pub(crate) use unix::connect_owned;
+
+/// On Windows the pipe is reached by name, not by a path another user could plant a pipe at;
+/// a check of who serves it is a follow-on.
+#[cfg(windows)]
+pub(crate) use windows::connect as connect_owned;
 
 #[cfg(not(any(unix, windows)))]
 fn connect(_: &str) -> Result<std::fs::File, String> {

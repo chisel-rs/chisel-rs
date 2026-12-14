@@ -59,6 +59,8 @@ pub enum Call {
     },
     /// `confirm`: keep the generation the last apply put in force.
     Confirm,
+    /// `rollback`: re-apply the previous generation as a new one (0015 §8).
+    Rollback,
 }
 
 /// Why a call did not answer `ok`.
@@ -479,6 +481,24 @@ impl Fleet {
 }
 
 impl Fleet {
+    /// Asks node `name` to roll back to its previous generation, once: a rollback is never
+    /// retried, so an unreachable node is the admin's to try again. A name the fleet file does
+    /// not pin is refused before any node is asked. The answer is the node's (`generation`,
+    /// `to`, …); the drift record is left as it was, so the node shows drifted until the admin
+    /// adopts it or re-pushes it (0015 §11).
+    pub async fn rollback(
+        &self,
+        admin: Arc<dyn Admin>,
+        name: &str,
+        call_timeout: Duration,
+    ) -> Result<Value, Failure> {
+        let route = self
+            .file()
+            .route(name)
+            .ok_or_else(|| Failure::Refused(Refusal::new(Code::Invalid, stranger(name))))?;
+        ask(&*admin, &route, Call::Rollback, call_timeout).await
+    }
+
     /// Records in the drift file, while drift is tracked, what an applied push put in force;
     /// why it could not, if it could not.
     fn record(&self, name: &str, outcome: &Outcome, pushed: Option<Pushed>) -> Option<String> {

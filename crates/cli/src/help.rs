@@ -23,6 +23,7 @@ const TOPICS: &[(&str, &str)] = &[
     ("certs", include_str!("help/topics/certs.txt")),
     ("mappings", include_str!("help/topics/mappings.txt")),
     ("chain", include_str!("help/topics/chain.txt")),
+    ("admin", include_str!("help/topics/admin.txt")),
     ("quic", include_str!("help/topics/quic.txt")),
     ("pq", include_str!("help/topics/pq.txt")),
     ("discovery", include_str!("help/topics/discovery.txt")),

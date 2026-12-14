@@ -4,7 +4,7 @@
 
 use std::time::{Duration, Instant};
 
-use chisel_client::fleet::{FleetAdmin, read_answer};
+use chisel_client::fleet::{FleetAdmin, load_key, read_answer};
 use chisel_core::admin::Code;
 use chisel_core::fleet::push::{Admin, Call, Failure};
 use chisel_core::fleet::topology::{Describe, FleetFile, Route};
@@ -142,6 +142,23 @@ async fn config_get_and_a_refused_plan_come_back_through_the_admin_seam() {
         Err(Failure::Refused(refusal)) => assert_eq!(refusal.code, Code::Denied, "{refusal:?}"),
         other => panic!("a reader may not plan: {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn rollback_reaches_the_node_as_its_own_op() {
+    let key = ed25519();
+    let gw = admin_node("rollback", &key).await;
+    let file = fleet(json!({"gw": {"url": gw.url(), "fingerprint": gw.pin()}}));
+    match transport(&key)
+        .call(&route(&file, "gw"), Call::Rollback)
+        .await
+    {
+        // An op the node did not know would be `invalid` ("unknown operation").
+        Err(Failure::Refused(refusal)) => assert_eq!(refusal.code, Code::Denied, "{refusal:?}"),
+        other => panic!("a reader may not roll back: {other:?}"),
+    }
+    let ops: Vec<Value> = gw.audit().iter().map(|e| e["op"].clone()).collect();
+    assert!(ops.contains(&json!("rollback")), "{ops:?}");
 }
 
 #[tokio::test]
@@ -298,4 +315,17 @@ fn an_answer_must_echo_the_id_and_say_ok_or_error() {
         }
         other => panic!("{other:?}"),
     }
+}
+
+/// The admin key signs every node's config: given inline it would sit in the process list and
+/// the shell's history, so only a file (private to its owner) is taken.
+#[test]
+fn the_admin_key_is_read_from_a_file_and_never_taken_inline() {
+    let inline = chisel_test_keys::openssh(&ed25519());
+    let refused = load_key(&inline).expect_err("an inline key");
+    assert!(refused.contains("file"), "{refused}");
+    assert!(
+        !refused.contains("PRIVATE KEY"),
+        "the key is not echoed: {refused}"
+    );
 }

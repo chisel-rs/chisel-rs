@@ -243,6 +243,7 @@ impl Admin for FleetAdmin {
                 ..request("apply")
             },
             Call::Confirm => request("confirm"),
+            Call::Rollback => request("rollback"),
             other => {
                 let error = Failure::Error(format!("{other:?} is not a call this client sends"));
                 return Box::pin(async move { Err(error) });
@@ -250,6 +251,17 @@ impl Admin for FleetAdmin {
         };
         Box::pin(self.clone().ask(route.clone(), request))
     }
+}
+
+/// The admin's key from the file at `path`: an unencrypted OpenSSH ed25519 key, private to
+/// its owner, as a client's `--identity` (decision 0006 §3). It signs in to the nodes and signs
+/// their bundles, so unlike `--identity` it is never taken inline, where the process list and
+/// the shell's history would show it.
+pub fn load_key(path: &str) -> Result<PrivateKey, String> {
+    if path.trim_start().starts_with("-----BEGIN") {
+        return Err("the admin key is read from a file, never given inline".into());
+    }
+    crate::identity::load(path).map(|key| (*key).clone())
 }
 
 /// What the admin offers: `identity` to a hop, so its key identity's remotes allow the jump;

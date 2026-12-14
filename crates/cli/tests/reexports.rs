@@ -95,7 +95,7 @@ pins!(
 
 pin_fns!(
     #[cfg(feature = "client")]
-    chisel_rs_client_fleet_keeps_its_functions: chisel_rs::client::fleet => read_answer
+    chisel_rs_client_fleet_keeps_its_functions: chisel_rs::client::fleet => load_key, read_answer
 );
 
 pin_fns!(

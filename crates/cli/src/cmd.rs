@@ -3,6 +3,7 @@
 
 use tokio::sync::Notify;
 
+pub mod admin;
 mod chain;
 pub mod client;
 pub mod config_file;
