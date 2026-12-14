@@ -450,6 +450,19 @@ pub(crate) async fn setup(State(inner): Shared, client: Client, Body(s): Body<Se
     Ok(Json(json!({"tenant": tenant, "operator": operator})))
 }
 
+/// The buckets of a challenge or sign-in naming `tenant` from `group`: the share of its network,
+/// then the tenant's, so a flood from a few networks reaches the tenant's bucket only as far as
+/// their own shares allow.
+fn tenant_sign_in(tenant: &str, group: Group) -> Vec<(Kind, Subject)> {
+    vec![
+        (
+            Kind::TenantNetwork,
+            Subject::TenantNetwork(tenant.to_string(), group.network()),
+        ),
+        (Kind::TenantSignIn, Subject::TenantName(tenant.to_string())),
+    ]
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ChallengeRequest {
@@ -465,7 +478,7 @@ pub(crate) async fn challenge(
 ) -> ApiResult {
     check_name("tenant", &r.tenant)?;
     check_name("operator", &r.operator)?;
-    inner.take(Kind::TenantSignIn, Subject::TenantName(r.tenant.clone()))?;
+    inner.take_all(&tenant_sign_in(&r.tenant, client.group))?;
     let now = inner.now();
     let nonce = hex(&random_bytes::<32>());
     let text = login::challenge_text(&inner.config.origin, &r.tenant, &r.operator, &nonce, now);
@@ -501,7 +514,7 @@ pub(crate) async fn login(
     let now = inner.now();
     // The tenant's limit comes before the challenge is used up or any signature checked.
     if let Some(tenant) = inner.pending().challenge_tenant(&a.id) {
-        inner.take(Kind::TenantSignIn, Subject::TenantName(tenant))?;
+        inner.take_all(&tenant_sign_in(&tenant, client.group))?;
     }
     let Some(challenge) = inner.pending().take_challenge(&a.id, now) else {
         return Err(ApiError::sign_in_refused());

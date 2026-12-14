@@ -28,7 +28,7 @@ const USAGE: &str = "usage: chisel-control-plane --origin URL --domain DOMAIN --
 [--listen ADDR] [--frontend DIR] [--new-tenant] [--limit NAME=BURST/PER_MINUTE]... \
 [--trusted-proxy ADDR[/PREFIX]]... [--max-body BYTES] [--pending N] [--pending-per-address N] \
 [--limit-buckets N]
-limits: sign-in, tenant-sign-in, codes, tenant-codes, events, tenant-events, tenant-api";
+limits: sign-in, tenant-sign-in, tenant-network, codes, tenant-codes, events, tenant-events, tenant-api";
 
 struct Args {
     config: Config,
@@ -188,6 +188,8 @@ mod tests {
             "sign-in=5/2",
             "--limit",
             "tenant-api=100/50",
+            "--limit",
+            "tenant-network=7/3",
             "--trusted-proxy",
             "10.0.0.0/8",
             "--trusted-proxy",
@@ -206,6 +208,7 @@ mod tests {
         .limits;
         assert_eq!(limits.rate(Kind::SignIn), Rate::new(5, 2));
         assert_eq!(limits.rate(Kind::TenantApi), Rate::new(100, 50));
+        assert_eq!(limits.rate(Kind::TenantNetwork), Rate::new(7, 3));
         assert_eq!(limits.rate(Kind::Codes), Limits::default().codes);
         assert_eq!(
             limits.trusted_proxies,
@@ -225,6 +228,13 @@ mod tests {
     #[test]
     fn a_tenants_request_rate_leaves_room_for_several_dashboards() {
         assert_eq!(Limits::default().tenant_api, Rate::new(1200, 1800));
+    }
+
+    #[test]
+    fn a_tenants_sign_in_backstop_far_outlasts_one_networks_share() {
+        let limits = Limits::default();
+        assert_eq!(limits.tenant_network, Rate::new(30, 20));
+        assert_eq!(limits.tenant_sign_in, Rate::new(3000, 1800));
     }
 
     #[test]

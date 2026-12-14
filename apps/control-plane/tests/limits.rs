@@ -34,6 +34,7 @@ fn loose() -> Limits {
     Limits {
         sign_in: rate,
         tenant_sign_in: rate,
+        tenant_network: rate,
         codes: rate,
         tenant_codes: rate,
         events: rate,
@@ -159,6 +160,88 @@ async fn sign_ins_naming_one_tenant_are_limited_from_every_address() {
         StatusCode::OK,
         "another tenant's sign-ins are not held back"
     );
+}
+
+/// Signs `ann` of `tenant` in from `peer` with `key(seed)`: the challenge's reply if it was
+/// refused, else the sign-in's.
+async fn sign_in_from(h: &Harness, peer: IpAddr, tenant: &str, seed: u8) -> Reply {
+    let reply = challenge_from(h, peer, tenant).await;
+    if reply.status != StatusCode::OK {
+        return reply;
+    }
+    let text = reply.body["challenge"].as_str().unwrap();
+    let signature = chisel_control_plane::login::sign(&key(seed), DOMAIN, text).unwrap();
+    let answer = json!({"id": reply.body["id"], "signature": signature});
+    h.post_from(Some(peer), "/api/v1/login", As::Nobody, answer)
+        .await
+}
+
+/// Each of a tenant's networks (an IPv4 /24, an IPv6 /48) gets three sign-ins at once, refilled
+/// at six a minute, in front of a tenant-wide `backstop`.
+fn per_network(backstop: Rate) -> Limits {
+    Limits {
+        tenant_network: Rate::new(3, 6),
+        tenant_sign_in: backstop,
+        ..loose()
+    }
+}
+
+#[tokio::test]
+async fn a_flood_from_one_network_naming_a_tenant_is_held_back_without_starving_others() {
+    let h = Harness::with_limits(per_network(Rate::new(1_000_000, 1_000_000)));
+    h.setup("alpha", "ann", &key(1)).await;
+    // Different addresses of one IPv4 /24, and different /64s of one IPv6 /48, share one share.
+    for n in 1..=3 {
+        for peer in [format!("192.0.2.{n}"), format!("2001:db8:7:{n}::1")] {
+            let r = challenge_from(&h, ip(&peer), "alpha").await;
+            assert_eq!(r.status, StatusCode::OK, "{peer}: {}", r.body);
+        }
+    }
+    assert_limited(&challenge_from(&h, ip("192.0.2.200"), "alpha").await, "10");
+    assert_limited(
+        &challenge_from(&h, ip("2001:db8:7:ff::1"), "alpha").await,
+        "10",
+    );
+    // Another network signs in to the same tenant, and the held-back network may still name
+    // another tenant.
+    for peer in ["198.51.100.7", "2001:db8:8::1"] {
+        let r = sign_in_from(&h, ip(peer), "alpha", 1).await;
+        assert_eq!(r.status, StatusCode::OK, "{peer}: {}", r.body);
+    }
+    assert_eq!(
+        challenge_from(&h, ip("192.0.2.200"), "beta").await.status,
+        StatusCode::OK
+    );
+    h.clock.advance(10);
+    assert_eq!(
+        challenge_from(&h, ip("192.0.2.200"), "alpha").await.status,
+        StatusCode::OK
+    );
+}
+
+#[tokio::test]
+async fn a_distributed_flood_naming_a_tenant_leaves_its_operators_on_another_network_signing_in() {
+    // Thirty networks, each trying five times, spend their shares of three: 90 of the 150 reach
+    // a tenant-wide backstop of 100, which would otherwise be empty.
+    let h = Harness::with_limits(per_network(Rate::new(100, 60)));
+    h.setup("alpha", "ann", &key(1)).await;
+    let mut refused = 0;
+    for n in 0..15 {
+        for host in 1..=5 {
+            for peer in [
+                format!("198.18.{n}.{host}"),
+                format!("2001:db8:{n:x}:{host}::1"),
+            ] {
+                let r = challenge_from(&h, ip(&peer), "alpha").await;
+                if r.status == StatusCode::TOO_MANY_REQUESTS {
+                    refused += 1;
+                }
+            }
+        }
+    }
+    assert_eq!(refused, 60, "each network is held to its share");
+    let r = sign_in_from(&h, ip("203.0.113.7"), "alpha", 1).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
 }
 
 #[tokio::test]

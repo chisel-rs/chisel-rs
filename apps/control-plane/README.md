@@ -47,10 +47,16 @@ Open the URL, or post its token to `POST /api/v1/setup`, then delete the file.
 ### Limits, and the client address behind a proxy
 
 Every limit has a default and a flag (behaviour B-522, threat model T-CP-10 and T-CP-20):
-`--limit NAME=BURST/PER_MINUTE` for the buckets `sign-in`, `tenant-sign-in`, `codes`,
-`tenant-codes`, `events`, `tenant-events`, `tenant-api` and `credentials`; `--max-body BYTES`
-(64 KiB); `--pending N` and `--pending-per-address N` (the waiting room, 10 000 and 32);
+`--limit NAME=BURST/PER_MINUTE` for the buckets `sign-in`, `tenant-sign-in`, `tenant-network`,
+`codes`, `tenant-codes`, `events`, `tenant-events`, `tenant-api` and `credentials`;
+`--max-body BYTES` (64 KiB); `--pending N` and `--pending-per-address N` (the waiting room, 10 000 and 32);
 `--limit-buckets N` (65 536). A refusal is `429 rate-limited` with `Retry-After`.
+
+The sign-ins naming a tenant count twice: against that tenant's share for the client's network
+(`tenant-network`, an IPv4 /24 or an IPv6 /48, 30 at once then 20 a minute) and then against the
+tenant as a whole (`tenant-sign-in`, 3000 then 1800 a minute). A flood naming your tenant from a
+few networks spends only their shares, so operators elsewhere keep signing in; only a flood from
+about 90 networks at once empties the tenant-wide backstop (threat model T-CP-20).
 
 Limits count by client address: the TCP peer, IPv4 as itself and IPv6 by its /64. Behind a
 TLS-terminating proxy every request comes from the proxy, so name it with `--trusted-proxy

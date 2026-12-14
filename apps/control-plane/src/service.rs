@@ -122,9 +122,9 @@ impl Inner {
             .map_err(|Limited { retry_after }| ApiError::rate_limited(retry_after))
     }
 
-    /// Takes one request from each bucket, before a lookup whose misses alone should count:
-    /// all of them or, at the first refusal, none. [`Charge::refund`] gives them back on a hit.
-    pub fn charge(&self, buckets: Vec<(Kind, Subject)>) -> Result<Charge<'_>, ApiError> {
+    /// Takes one request from each bucket, in order: all of them or, at the first refusal, none,
+    /// so a bucket later in the list is spent only by requests the earlier ones let through.
+    pub fn take_all(&self, buckets: &[(Kind, Subject)]) -> Result<(), ApiError> {
         let mut limiter = locked(&self.limiter);
         let now = self.now();
         for (taken, (kind, subject)) in buckets.iter().enumerate() {
@@ -135,6 +135,13 @@ impl Inner {
                 return Err(ApiError::rate_limited(retry_after));
             }
         }
+        Ok(())
+    }
+
+    /// [`Inner::take_all`], before a lookup whose misses alone should count:
+    /// [`Charge::refund`] gives the requests back on a hit.
+    pub fn charge(&self, buckets: Vec<(Kind, Subject)>) -> Result<Charge<'_>, ApiError> {
+        self.take_all(&buckets)?;
         Ok(Charge {
             inner: self,
             buckets,
