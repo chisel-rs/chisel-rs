@@ -597,13 +597,9 @@ impl Identities {
         if cert.public_key().algorithm() != russh::keys::Algorithm::Ed25519 {
             return Err("the certificate does not certify an ed25519 key".into());
         }
-        // Read at every login, so a change is live; one that cannot be read refuses.
         if let Some(path) = self.joined.as_ref().and_then(|j| j.krl.as_deref()) {
-            let krl = chisel_core::fleet::krl::Krl::load(std::path::Path::new(path))
-                .map_err(|e| format!("the fleet KRL cannot be read: {e}"))?;
-            if krl.revokes(cert) {
-                return Err("the certificate is revoked by the fleet KRL".into());
-            }
+            chisel_core::fleet::krl::Krl::check_file(std::path::Path::new(path), cert)
+                .map_err(|e| e.to_string())?;
         }
         let principal = Principal {
             name: joined.identity(),

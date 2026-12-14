@@ -108,6 +108,24 @@ impl<'a> Reader<'a> {
     }
 }
 
+/// Why [`Krl::check_file`] refuses a certificate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Revoked {
+    /// The file cannot be read, or is not a KRL this reads: every certificate is refused.
+    Unreadable(String),
+    /// The list revokes the certificate.
+    Listed,
+}
+
+impl std::fmt::Display for Revoked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Revoked::Unreadable(e) => write!(f, "the KRL cannot be read: {e}"),
+            Revoked::Listed => f.write_str("the certificate is revoked by the KRL"),
+        }
+    }
+}
+
 impl Krl {
     /// Reads a KRL strictly: the magic and format version, each section by its type, every
     /// length within the data and nothing left over.
@@ -156,6 +174,16 @@ impl Krl {
             .and_then(|f| f.take(MAX_KRL_BYTES as u64 + 1).read_to_end(&mut bytes))
             .map_err(|e| format!("KRL {shown}: {e}"))?;
         Krl::parse(&bytes).map_err(|e| format!("KRL {shown}: {e}"))
+    }
+
+    /// Whether `cert` may be used under the KRL file at `path`, read now, so that a change is
+    /// live and a file that cannot be read refuses every certificate (fail closed).
+    pub fn check_file(path: &Path, cert: &Certificate) -> Result<(), Revoked> {
+        match Krl::load(path) {
+            Err(e) => Err(Revoked::Unreadable(e)),
+            Ok(krl) if krl.revokes(cert) => Err(Revoked::Listed),
+            Ok(_) => Ok(()),
+        }
     }
 
     /// Whether the list revokes `cert`: by serial or key id under its CA, or by its key or its

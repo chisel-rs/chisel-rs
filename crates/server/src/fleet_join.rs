@@ -31,7 +31,7 @@ use chisel_core::fleet::enrol::{
     Certified, Claim, JOINED_FILE, JoinAnswer, JoinRequest, Joined, MAX_ANCHOR_BYTES,
     MAX_JOINED_BYTES, MAX_TOKEN_BYTES, Refused, Rules, Token, Tokens, secret_id,
 };
-use chisel_core::fleet::krl::Krl;
+use chisel_core::fleet::krl::{Krl, Revoked};
 use chisel_core::fleet::limits::Limits;
 use chisel_core::identities::fingerprint;
 use chisel_core::join::now;
@@ -478,10 +478,10 @@ impl Accept {
         )
         .map_err(|e| ("certificate", e))?;
         if !s.krl.is_empty() {
-            let krl = Krl::load(std::path::Path::new(&s.krl)).map_err(|e| ("krl", e))?;
-            if krl.revokes(cert) {
-                return Err(("revoked", "the certificate is revoked by the KRL".into()));
-            }
+            Krl::check_file(std::path::Path::new(&s.krl), cert).map_err(|e| match e {
+                Revoked::Unreadable(_) => ("krl", e.to_string()),
+                Revoked::Listed => ("revoked", e.to_string()),
+            })?;
         }
         let key = russh::keys::PublicKey::from(cert.public_key().clone());
         Ok(CertJoin {
