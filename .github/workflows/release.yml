@@ -72,19 +72,23 @@ jobs:
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-24.04
             label: linux_x86_64
+            features: vpn
             linux: true
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-24.04-arm
             label: linux_aarch64
+            features: vpn
             linux: true
           - target: x86_64-unknown-linux-musl
             os: ubuntu-24.04
             label: linux_x86_64_musl
+            features: vpn
             musl: true
             linux: true
           - target: aarch64-unknown-linux-musl
             os: ubuntu-24.04-arm
             label: linux_aarch64_musl
+            features: vpn
             musl: true
             linux: true
           - target: x86_64-apple-darwin
@@ -115,9 +119,13 @@ jobs:
       - name: Build
         # chisel_core::BUILD_VERSION reads this at compile time, so `chisel --version` and the
         # protocol config carry the tag's version, like Go's -ldflags -X BuildVersion.
+        # crs-y7yp: the Linux binaries carry the `vpn` feature, so `--vpn-tun-fd`, `--vpn-helper`
+        # and the L3 mode are in the release; the TUN and the helper are Linux-only, so the other
+        # targets build without it (FEATURES is empty there).
         env:
           CHISEL_BUILD_VERSION: ${{ env.VERSION }}
-        run: cargo build --release --locked -p chisel-rs --target ${{ matrix.target }}
+          FEATURES: ${{ matrix.features }}
+        run: cargo build --release --locked -p chisel-rs --features "$FEATURES" --target ${{ matrix.target }}
       # Linux only (crs-lpu4): the privileged TUN helper (docs/vpn-helper.md) travels in the
       # same archive as the binary, so SHA256SUMS and the attestations, which name the
       # archives, cover it. It is `publish = false`: this is its only distribution.
@@ -191,6 +199,12 @@ jobs:
           if [ "$LINUX" = true ]; then
             test -s "unpack/$NAME/chisel-tun-helper.service"
             "unpack/$NAME/chisel-tun-helper" --help | grep -q '^usage: chisel-tun-helper'
+            # crs-y7yp: the binary has the vpn feature: it reaches for the helper's socket.
+            NO_HELPER="$PWD/unpack/no-helper.sock"
+            out="$("unpack/$NAME/$BIN" client --extended --vpn-helper "$NO_HELPER" http://127.0.0.1:1 2>&1 || true)"
+            echo "$out"
+            if grep -q "built with the vpn feature" <<< "$out"; then echo "the Linux binary lacks the vpn feature"; exit 1; fi
+            grep -q "no-helper.sock" <<< "$out"
           fi
           rm -rf unpack
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -216,7 +230,10 @@ jobs:
       - name: CycloneDX SBOM
         run: |
           cargo install cargo-cyclonedx --version 0.5.10 --locked
-          cargo cyclonedx --format json --spec-version 1.5 --override-filename sbom
+          # crs-y7yp: with the Linux archives' `vpn` feature, so smoltcp and its crates are
+          # listed; one SBOM serves every archive, a superset of the macOS and Windows binaries.
+          cargo cyclonedx --manifest-path crates/cli/Cargo.toml --features vpn \
+            --format json --spec-version 1.5 --override-filename sbom
           mkdir dist
           mv crates/cli/sbom.json "dist/chisel-rs_${VERSION}_sbom.cdx.json"
           # chisel-ui (crs-jnep.5) links the app core with its `ui` feature (the HTTP and

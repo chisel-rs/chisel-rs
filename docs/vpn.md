@@ -396,8 +396,9 @@ session.
 - **TCP, UDP and ICMPv6** (the allowed types), with `allow` judged per packet.
 - **One session per identity** (per address); a second one gets the stream mode, and so does a client
   that reconnects before the server has dropped its old session.
-- **Linux**, with a binary built with the `vpn` feature (`cargo build --release -p chisel-rs
-  --features vpn`; the release archives are built without it).
+- **Linux**, with a binary built with the `vpn` feature: the Linux release archives are (from
+  v0.5), the macOS and Windows ones are not; from source, `cargo build --release -p chisel-rs
+  --features vpn`.
 
 ### Turning it on
 
