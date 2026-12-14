@@ -118,6 +118,8 @@ impl Desk {
         valid_for: Option<&str>,
     ) -> Result<Value, Error> {
         let model = self.model()?;
+        // The base and the next number are read under the lock, so two builds cannot take one.
+        let _lock = self.archive.lock()?;
         let record = self.draft(&model, max_changed, signers, valid_for)?;
         self.archive.write(&record)?;
         Ok(described(&record, &record.summary(&model)))
@@ -130,6 +132,9 @@ impl Desk {
             ));
         };
         let model = self.model()?;
+        // Read, signed and kept under the lock: a signature another signer adds meanwhile
+        // waits, and is never lost.
+        let _lock = self.archive.lock()?;
         let mut record = self.archive.read(release)?;
         let base = self.archive.base_of(&record)?;
         let summary = releases::sign(
@@ -269,6 +274,7 @@ fn described(record: &Record, summary: &Summary) -> Value {
     shown["changed"] = json!(summary.changed);
     shown["removed"] = json!(summary.removed);
     shown["unchanged"] = json!(summary.unchanged);
+    shown["authority"] = json!(summary.authority);
     shown["waiting"] = json!(waiting);
     shown
 }

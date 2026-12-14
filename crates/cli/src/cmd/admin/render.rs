@@ -234,9 +234,17 @@ fn changes(shown: &mut Shown, r: &Value) {
     if !changed.is_empty() {
         shown.out(format!("  changed: {}", some(&changed)));
     }
+    let authority = strings(&r["authority"]);
+    if !authority.is_empty() {
+        shown.out(format!(
+            "  WHO SIGNS CHANGES for {} node(s), which need the signers they had too: {}",
+            authority.len(),
+            some(&authority)
+        ));
+    }
     let waiting = list(&r["waiting"]);
     if waiting.is_empty() {
-        shown.out("  every changed node has the signatures it needs");
+        shown.out("  every node it moves has the signatures it needs");
     } else {
         let names: Vec<String> = waiting
             .iter()
