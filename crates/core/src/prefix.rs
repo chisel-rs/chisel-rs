@@ -85,6 +85,20 @@ impl Prefix {
             && (ip.to_canonical() == ip || V4_MAPPED.covers(self))
     }
 
+    /// Whether an allowlist entry of this prefix reaches every address of `net`, as
+    /// [`reaches`](Self::reaches) judges each: it covers `net`, and `net` holds no internal or
+    /// IPv4-mapped address this prefix does not reach.
+    pub fn reaches_all(&self, net: &Prefix) -> bool {
+        self.covers(net)
+            && (!net.touches_internal() || self.within_internal())
+            && (!V4_MAPPED.overlaps(net) || V4_MAPPED.covers(self))
+    }
+
+    /// Whether this prefix shares any address with a loopback, link-local or unspecified block.
+    pub fn touches_internal(&self) -> bool {
+        INTERNAL.iter().any(|b| b.overlaps(self))
+    }
+
     /// Whether this prefix lies wholly within a loopback, link-local or unspecified block.
     pub fn within_internal(&self) -> bool {
         INTERNAL.iter().any(|b| b.covers(self))

@@ -134,6 +134,16 @@ impl Dest {
         }
     }
 
+    /// Whether an allow of this address reaches every address of `net`: as
+    /// [`reaches`](Self::reaches) for each, so `*` reaches no network with an internal address.
+    fn reaches_net(&self, net: &Prefix) -> bool {
+        match self {
+            Dest::Any => !net.touches_internal(),
+            Dest::Net(rule) => rule.reaches_all(net),
+            Dest::Host(_) => false,
+        }
+    }
+
     /// Whether this address covers some address of `net`.
     fn overlaps_net(&self, net: &Prefix) -> bool {
         match self {
@@ -764,6 +774,48 @@ pub fn evaluate_hub_net(
     owner: &str,
     net: &Prefix,
 ) -> Result<(), Denial> {
+    hub_over_net(
+        (reach, deny, global),
+        consumer,
+        owner,
+        |r| r.to.covers_net(net) && r.whole_host(),
+        |r| r.to.overlaps_net(net),
+    )
+}
+
+/// Whether [`evaluate_hub_host`] passes every host of the offered network `net` (crs-u66v):
+/// for discovery that names no host, which only a consumer who may see all of the offer gets.
+/// No deny that hides a host may touch `net`, and one rule of `reach`, and of the global allow
+/// list when there is one, must reach all of it; rules that only reach it together do not
+/// count, so this fails closed.
+pub fn evaluate_hub_all(
+    reach: &[Rule],
+    deny: &[Rule],
+    global: &Lists,
+    consumer: Consumer<'_>,
+    owner: &str,
+    net: &Prefix,
+) -> Result<(), Denial> {
+    hub_over_net(
+        (reach, deny, global),
+        consumer,
+        owner,
+        |r| r.whole_host() && r.to.overlaps_net(net),
+        |r| r.whole_host() && r.to.reaches_net(net),
+    )
+}
+
+/// The hub's order (0013 §10) for a judgement over an offered network: the global deny (whose
+/// `from` names the consumer), the entry's own deny (the owner), then `reach` (the owner) and
+/// the global allow list when there is one (the consumer). `refuses` says which deny rules
+/// refuse, `grants` which allow rules grant.
+fn hub_over_net(
+    (reach, deny, global): (&[Rule], &[Rule], &Lists),
+    consumer: Consumer<'_>,
+    owner: &str,
+    refuses: impl Fn(&Rule) -> bool,
+    grants: impl Fn(&Rule) -> bool,
+) -> Result<(), Denial> {
     let owner = Consumer::Identity {
         name: owner,
         address: None,
@@ -771,7 +823,7 @@ pub fn evaluate_hub_net(
     let first = |rules: &[Rule], who: &Consumer<'_>, global: bool| {
         rules
             .iter()
-            .position(|r| r.from.matches(who) && r.to.covers_net(net) && r.whole_host())
+            .position(|r| r.from.matches(who) && refuses(r))
             .map(|index| Denial::Deny { global, index })
     };
     if let Some(denial) =
@@ -779,16 +831,13 @@ pub fn evaluate_hub_net(
     {
         return Err(denial);
     }
-    let some = |rules: &[Rule], who: &Consumer<'_>| {
-        rules
-            .iter()
-            .any(|r| r.from.matches(who) && r.to.overlaps_net(net))
-    };
-    if !some(reach, &owner) {
+    let any =
+        |rules: &[Rule], who: &Consumer<'_>| rules.iter().any(|r| r.from.matches(who) && grants(r));
+    if !any(reach, &owner) {
         return Err(Denial::NoAllowRule);
     }
     match &global.allow {
-        Some(allow) if !some(allow, &consumer) => Err(Denial::GlobalAllow),
+        Some(allow) if !any(allow, &consumer) => Err(Denial::GlobalAllow),
         _ => Ok(()),
     }
 }
@@ -1495,5 +1544,80 @@ mod tests {
             &flow(alice(), "10.1.0.1:443", Proto::Tcp)
         ));
         let _ = net("10.0.0.0/8");
+    }
+
+    /// `bob` may see every host of `lab`'s offer `offer` (crs-u66v).
+    fn hub_all(reach: &[&str], deny: &[&str], global: &Lists, offer: &str) -> Result<(), Denial> {
+        let bob = Consumer::Identity {
+            name: "bob",
+            address: None,
+        };
+        evaluate_hub_all(&rules(reach), &rules(deny), global, bob, "lab", &net(offer))
+    }
+
+    /// Crs-u66v: seeing every host of an offer takes one reach rule, and one global allow rule
+    /// when there is a list, that each reach all of it, and no deny that touches it. Rules that
+    /// only cover it together, `*` over internal addresses, and an IPv4 rule over IPv4-mapped
+    /// ones do not count: what is not sure to be seen is not.
+    #[test]
+    fn seeing_all_of_an_offer_takes_one_rule_that_reaches_all_of_it() {
+        let none = Lists::default();
+        let lan = "192.168.1.0/24";
+        assert_eq!(hub_all(&["lab -> 192.168.0.0/16"], &[], &none, lan), Ok(()));
+        assert_eq!(hub_all(&["lab -> *"], &[], &none, lan), Ok(()));
+        assert_eq!(
+            hub_all(&["lab -> 192.168.1.16/28"], &[], &none, lan),
+            Err(Denial::NoAllowRule)
+        );
+        assert_eq!(
+            hub_all(
+                &["lab -> 192.168.1.0/25", "lab -> 192.168.1.128/25"],
+                &[],
+                &none,
+                lan
+            ),
+            Err(Denial::NoAllowRule),
+            "two halves together"
+        );
+        assert_eq!(
+            hub_all(&["lab -> *"], &["lab -> 192.168.1.66"], &none, lan),
+            Err(Denial::Deny {
+                global: false,
+                index: 0
+            })
+        );
+        let global = Lists {
+            deny: rules(&["bob -> 192.168.1.66"]),
+            ..Lists::default()
+        };
+        assert_eq!(
+            hub_all(&["lab -> *"], &[], &global, lan),
+            Err(Denial::Deny {
+                global: true,
+                index: 0
+            })
+        );
+        let slice = Lists {
+            allow: Some(rules(&["bob -> 192.168.1.16/28"])),
+            ..Lists::default()
+        };
+        assert_eq!(
+            hub_all(&["lab -> *"], &[], &slice, lan),
+            Err(Denial::GlobalAllow)
+        );
+        assert_eq!(
+            hub_all(&["lab -> *"], &[], &none, "169.254.0.0/16"),
+            Err(Denial::NoAllowRule),
+            "* reaches no internal address"
+        );
+        assert_eq!(
+            hub_all(&["lab -> 169.254.0.0/16"], &[], &none, "169.254.0.0/16"),
+            Ok(())
+        );
+        assert_eq!(
+            hub_all(&["lab -> ::/0"], &[], &none, "::ffff:192.168.1.0/120"),
+            Err(Denial::NoAllowRule),
+            "::/0 reaches no IPv4-mapped address"
+        );
     }
 }

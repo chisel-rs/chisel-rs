@@ -490,6 +490,27 @@ impl VpnPolicy {
         .is_ok()
     }
 
+    /// Whether this identity, `consumer`, may see every host of the network `net` that
+    /// `offerer` relays discovery of, as [`sees`](Self::sees) judges each (crs-u66v): what an
+    /// answer that names no host needs.
+    pub fn sees_all(
+        &self,
+        consumer: &Consumer<'_>,
+        global: &Lists,
+        offerer: &str,
+        net: &Prefix,
+    ) -> bool {
+        policy::evaluate_hub_all(
+            &self.discovery_reach(),
+            &self.deny,
+            global,
+            *consumer,
+            offerer,
+            net,
+        )
+        .is_ok()
+    }
+
     /// The `reach` rules that opt in to discovery.
     fn discovery_reach(&self) -> Vec<Rule> {
         self.reach.iter().filter(|r| r.discover).cloned().collect()

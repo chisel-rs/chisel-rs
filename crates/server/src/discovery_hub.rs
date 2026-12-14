@@ -133,9 +133,16 @@ impl Hub {
                     grant
                         .policy
                         .discovers(&consumer, global, identity, &offer.net)
-                        && hosts
-                            .iter()
-                            .all(|ip| grant.policy.sees(&consumer, global, identity, *ip))
+                        && if hosts.is_empty() {
+                            // An answer that names no host shows what all of the offer holds.
+                            grant
+                                .policy
+                                .sees_all(&consumer, global, identity, &offer.net)
+                        } else {
+                            hosts
+                                .iter()
+                                .all(|ip| grant.policy.sees(&consumer, global, identity, *ip))
+                        }
                 })
             })
             .filter(|(_, frames, _)| frames.try_send(body.to_vec()).is_ok())
@@ -275,6 +282,21 @@ mod tests {
                 policy: policy.clone(),
                 addresses: None,
                 global: Arc::new(global.lock().unwrap().clone()),
+            })
+        })
+    }
+
+    /// A policy that opts in to `lab`'s discovery through a `reach` rule to `to` only.
+    fn viewing_only(to: &str) -> PolicyView {
+        let policy: VpnPolicy = serde_json::from_value(serde_json::json!({
+            "reach": [{"from": "lab", "to": to, "discovery": true}],
+        }))
+        .unwrap();
+        Arc::new(move || {
+            Some(VpnGrant {
+                policy: policy.clone(),
+                addresses: None,
+                global: Arc::default(),
             })
         })
     }
@@ -546,5 +568,39 @@ mod tests {
                 assert_eq!(sent.dropped, Some(Dropped::NotAllowed), "{global}");
             }
         }
+    }
+
+    /// Crs-u66v: an answer with no A or AAAA record names no host, so the per-host check
+    /// passes it vacuously. It reaches only a consumer that may see every host of the offer:
+    /// not one whose `reach` rule, deny or global allow list leaves part of the offer out. An
+    /// answer with an address in the part it sees still reaches it.
+    #[test]
+    fn an_answer_with_no_address_reaches_only_the_consumers_who_see_all_the_offer() {
+        let slice = lists(r#"{"allow": [{"from": "dave", "to": "192.168.1.16/28"}]}"#);
+        let mut w = wire_of(vec![
+            ("alice", viewing(true, &[])),
+            ("erin", viewing_only("192.168.1.16/28")),
+            ("carol", viewing(true, &["192.168.1.66/32"])),
+            ("dave", viewing_under(true, &[], slice)),
+        ]);
+        let bare = encode_frame(Kind::Mdns, &samples::mdns_answer("_ipp._tcp.local", &[]));
+        let sent = w.hub.relay_answer("lab", &lab_offers(), &bare);
+        assert_eq!(
+            sent,
+            Delivered {
+                to: 1,
+                dropped: None
+            }
+        );
+        assert_eq!(
+            got(&mut w, "alice"),
+            Some(bare),
+            "alice sees all of the offer"
+        );
+        for who in ["erin", "carol", "dave"] {
+            assert_eq!(got(&mut w, who), None, "{who} sees only part of the offer");
+        }
+        let addressed = answer("_ipp._tcp.local", "192.168.1.20");
+        assert_eq!(w.hub.relay_answer("lab", &lab_offers(), &addressed).to, 4);
     }
 }
