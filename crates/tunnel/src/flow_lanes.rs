@@ -6,6 +6,350 @@
 //! channel's frames and the lane's datagrams, each a whole frame, so the flow's own reader sees
 //! the stream it always did. A lane datagram is only ever handed out between two of the
 //! channel's frames, and one that is not whole frames is dropped and counted.
+//!
+//! Nothing is buffered beyond one frame header: the channel's bytes pass through as they come,
+//! so each flow's own reader keeps its size limits.
+
+use std::io;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::task::{Context, Poll, ready};
+
+use bytes::{Buf, Bytes};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::sync::mpsc;
+
+use crate::quic_flows::{Lane, Sent};
+
+/// The prefix of a flow lane's name; the rest is the opener's number for the flow's channel.
+const LANE_PREFIX: &str = "flow/";
+
+/// The name of the lane of the flow whose opener numbered its SSH channel `channel`.
+pub fn lane_name(channel: u32) -> String {
+    format!("{LANE_PREFIX}{channel}")
+}
+
+/// The opener's channel number a flow lane's name gives; `None` for any other name.
+pub fn channel_of(lane: &str) -> Option<u32> {
+    let digits = lane.strip_prefix(LANE_PREFIX)?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
+}
+
+/// The largest gob message Go's decoder takes (`tooBig`, 1 GiB), as [`crate::udp`] reads.
+const MAX_GOB: u64 = 1 << 30;
+
+/// How a flow's byte stream is framed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Framing {
+    /// A UDP remote's `encoding/gob` messages: a gob uint length, then the message.
+    Gob,
+    /// A SOCKS UDP association's frames: a `u32` big-endian length (not 0), then the bytes.
+    U32,
+    /// A `vpn-udp@D` flow's datagrams: a `u16` big-endian length, then the bytes.
+    U16,
+}
+
+/// What the start of a frame says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Header {
+    /// The whole frame's length, header included.
+    Frame(usize),
+    /// Not enough bytes yet to say.
+    Incomplete,
+    /// Not a frame of this framing.
+    Bad,
+}
+
+impl Framing {
+    /// The frame that `buf` begins with.
+    fn header(self, buf: &[u8]) -> Header {
+        // The length field's place in the header, and the header's size.
+        let (from, head) = match self {
+            Framing::U16 => (0, 2),
+            Framing::U32 => (0, 4),
+            Framing::Gob => match buf.first() {
+                None => return Header::Incomplete,
+                Some(&b) if b < 0x80 => return Header::Frame(1 + usize::from(b)),
+                Some(&b) => match usize::from(b.wrapping_neg()) {
+                    n @ 1..=8 => (1, 1 + n),
+                    _ => return Header::Bad,
+                },
+            },
+        };
+        let Some(field) = buf.get(from..head) else {
+            return Header::Incomplete;
+        };
+        let len = field.iter().fold(0u64, |v, &b| v << 8 | u64::from(b));
+        let bad = match self {
+            Framing::U16 => false,
+            Framing::U32 => len == 0,
+            Framing::Gob => len > MAX_GOB,
+        };
+        if bad {
+            return Header::Bad;
+        }
+        usize::try_from(len)
+            .ok()
+            .and_then(|len| len.checked_add(head))
+            .map_or(Header::Bad, Header::Frame)
+    }
+
+    /// Whether `buf` is one or more whole frames and nothing else.
+    fn whole_frames(self, mut buf: &[u8]) -> bool {
+        if buf.is_empty() {
+            return false;
+        }
+        while !buf.is_empty() {
+            match self.header(buf) {
+                Header::Frame(len) if len <= buf.len() => buf = &buf[len..],
+                _ => return false,
+            }
+        }
+        true
+    }
+}
+
+/// What a flow's lanes carried.
+#[derive(Debug, Default)]
+pub struct Counts {
+    datagrams: AtomicU64,
+    dropped: AtomicU64,
+}
+
+impl Counts {
+    /// Datagrams either way that crossed a lane and were taken.
+    pub fn datagrams(&self) -> u64 {
+        self.datagrams.load(Ordering::Relaxed)
+    }
+
+    /// Lane datagrams dropped because they were not whole frames.
+    pub fn dropped(&self) -> u64 {
+        self.dropped.load(Ordering::Relaxed)
+    }
+
+    fn count(n: &AtomicU64) {
+        n.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Where one direction of a flow's channel stands in its framing.
+#[derive(Debug, Default)]
+struct Position {
+    /// Bytes of a preamble still to pass: never a frame.
+    preamble: usize,
+    /// Bytes of the frame under way still to pass.
+    left: usize,
+    /// The framing broke: everything passes on the channel, unframed, as it always did.
+    raw: bool,
+}
+
+impl Position {
+    /// Between frames, where a lane's frame may go.
+    fn at_boundary(&self) -> bool {
+        self.preamble == 0 && self.left == 0 && !self.raw
+    }
+
+    /// How much of `available` bytes may pass now, at most; `None` when the next frame's
+    /// header must be read first (at a boundary).
+    fn passable(&self, available: usize) -> Option<usize> {
+        if self.raw {
+            Some(available)
+        } else if self.preamble > 0 {
+            Some(available.min(self.preamble))
+        } else if self.left > 0 {
+            Some(available.min(self.left))
+        } else {
+            None
+        }
+    }
+
+    /// `n` bytes passed.
+    fn passed(&mut self, n: usize) {
+        if self.raw {
+            return;
+        }
+        let from_preamble = n.min(self.preamble);
+        self.preamble -= from_preamble;
+        self.left -= (n - from_preamble).min(self.left);
+    }
+
+    /// A frame begins with `header`: sets what is left of it, or breaks the framing.
+    fn begin(&mut self, header: Header) {
+        match header {
+            Header::Frame(len) => self.left = len,
+            Header::Bad => self.raw = true,
+            Header::Incomplete => {}
+        }
+    }
+}
+
+/// A framed datagram flow on its SSH channel `S`, with the lanes from `lanes` (each replacing
+/// the one before): see the module's documentation.
+pub struct Laned<S> {
+    stream: S,
+    framing: Framing,
+    lanes: mpsc::Receiver<Lane>,
+    lane: Option<Lane>,
+    counts: Arc<Counts>,
+    /// The channel's bytes read and not yet handed out.
+    from_channel: Vec<u8>,
+    /// A lane frame being handed out.
+    from_lane: Bytes,
+    read: Position,
+    write: Position,
+}
+
+impl<S> Laned<S> {
+    /// `stream`, the flow's channel, framed by `framing`, taking its lanes from `lanes`.
+    pub fn new(stream: S, framing: Framing, lanes: mpsc::Receiver<Lane>) -> Laned<S> {
+        Laned {
+            stream,
+            framing,
+            lanes,
+            lane: None,
+            counts: Arc::default(),
+            from_channel: Vec::new(),
+            from_lane: Bytes::new(),
+            read: Position::default(),
+            write: Position::default(),
+        }
+    }
+
+    /// Bytes that begin the channel before any frame, which stay on the channel: `read` from
+    /// the peer, `write` to it.
+    pub fn with_preambles(mut self, read: usize, write: usize) -> Laned<S> {
+        self.read.preamble = read;
+        self.write.preamble = write;
+        self
+    }
+
+    /// What the flow's lanes carried, kept up to date.
+    pub fn counts(&self) -> Arc<Counts> {
+        self.counts.clone()
+    }
+
+    /// Takes the newest lane handed over.
+    fn take_lanes(&mut self, cx: &mut Context<'_>) {
+        while let Poll::Ready(Some(lane)) = self.lanes.poll_recv(cx) {
+            self.lane = Some(lane);
+        }
+    }
+
+    /// The next whole-frames datagram from the lane, dropping and counting others.
+    fn poll_lane(&mut self, cx: &mut Context<'_>) -> Poll<Bytes> {
+        loop {
+            let Some(lane) = self.lane.as_mut() else {
+                return Poll::Pending;
+            };
+            match ready!(lane.poll_recv(cx)) {
+                None => self.lane = None,
+                Some(datagram) if self.framing.whole_frames(&datagram) => {
+                    Counts::count(&self.counts.datagrams);
+                    return Poll::Ready(datagram);
+                }
+                Some(_) => Counts::count(&self.counts.dropped),
+            }
+        }
+    }
+}
+
+impl<S: AsyncRead + Unpin> AsyncRead for Laned<S> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = &mut *self;
+        this.take_lanes(cx);
+        loop {
+            if !this.from_lane.is_empty() {
+                let n = this.from_lane.len().min(buf.remaining());
+                buf.put_slice(&this.from_lane[..n]);
+                this.from_lane.advance(n);
+                return Poll::Ready(Ok(()));
+            }
+            if !this.from_channel.is_empty() {
+                match this.read.passable(this.from_channel.len()) {
+                    Some(n) => {
+                        let n = n.min(buf.remaining());
+                        buf.put_slice(&this.from_channel[..n]);
+                        this.from_channel.drain(..n);
+                        this.read.passed(n);
+                        return Poll::Ready(Ok(()));
+                    }
+                    None => {
+                        let header = this.framing.header(&this.from_channel);
+                        if header != Header::Incomplete {
+                            this.read.begin(header);
+                            continue;
+                        }
+                    }
+                }
+            }
+            // More of the channel, or (between frames) a lane's frame.
+            let mut chunk = [0u8; 16 * 1024];
+            let mut chunk = ReadBuf::new(&mut chunk);
+            match Pin::new(&mut this.stream).poll_read(cx, &mut chunk) {
+                Poll::Ready(Ok(())) if chunk.filled().is_empty() => {
+                    // The channel ended: so does the flow, with any half frame.
+                    return Poll::Ready(Ok(()));
+                }
+                Poll::Ready(Ok(())) => this.from_channel.extend_from_slice(chunk.filled()),
+                Poll::Ready(Err(e)) => return Poll::Ready(Err(e)),
+                Poll::Pending => {
+                    if !(this.from_channel.is_empty() && this.read.at_boundary()) {
+                        return Poll::Pending;
+                    }
+                    this.from_lane = ready!(this.poll_lane(cx));
+                }
+            }
+        }
+    }
+}
+
+impl<S: AsyncWrite + Unpin> AsyncWrite for Laned<S> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        let this = &mut *self;
+        this.take_lanes(cx);
+        if this.write.at_boundary() && this.framing.whole_frames(buf) {
+            match this.lane.as_ref().map(|lane| lane.send_if_it_fits(buf)) {
+                Some(Sent::Sent) => {
+                    Counts::count(&this.counts.datagrams);
+                    return Poll::Ready(Ok(buf.len()));
+                }
+                Some(Sent::Closed) => this.lane = None,
+                Some(Sent::TooBig) | None => {}
+            }
+        }
+        if this.write.passable(buf.len()).is_none() {
+            this.write.begin(this.framing.header(buf));
+            if this.write.at_boundary() {
+                // Not even a whole header: the framing is unknown from here on.
+                this.write.raw = true;
+            }
+        }
+        let n = this.write.passable(buf.len()).unwrap_or(buf.len());
+        let n = ready!(Pin::new(&mut this.stream).poll_write(cx, &buf[..n]))?;
+        this.write.passed(n);
+        Poll::Ready(Ok(n))
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.stream).poll_shutdown(cx)
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -152,7 +496,10 @@ mod tests {
         assert_eq!(soon(peer.recv()).await.unwrap(), first);
         let second = enc.encode("127.0.0.1:1", b"again");
         assert_eq!(peer.send(&second), Sent::Sent);
-        let read = soon(crate::udp::read_packet(&mut flow)).await.unwrap().unwrap();
+        let read = soon(crate::udp::read_packet(&mut flow))
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(read.payload, b"again");
         assert_eq!(flow.counts().dropped(), 0);
     }
@@ -165,8 +512,8 @@ mod tests {
         let (ours, mut channel) = tokio::io::duplex(64 * 1024);
         let (lanes, from_lanes) = mpsc::channel(1);
         let ready = crate::socks_udp::READY;
-        let mut flow = Laned::new(ours, Framing::U32, from_lanes)
-            .with_preambles(ready.len(), ready.len());
+        let mut flow =
+            Laned::new(ours, Framing::U32, from_lanes).with_preambles(ready.len(), ready.len());
         lanes.send(lane).await.unwrap();
         soon(flow.write_all(ready)).await.unwrap();
         assert_eq!(read_n(&mut channel, ready.len()).await, ready);
