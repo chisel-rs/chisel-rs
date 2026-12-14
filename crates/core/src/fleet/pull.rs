@@ -107,8 +107,6 @@ pub struct Wanted<'a> {
     pub endpoint: &'a str,
     /// The endpoint's pinned host key: a fetch that cannot authenticate it fetches nothing.
     pub fingerprint: &'a str,
-    /// The most bytes the node reads: a fetch stops there, and the node refuses more anyway.
-    pub max_bytes: usize,
     /// What the node has, so the endpoint can answer "nothing new" (0021 §5).
     pub have: Have<'a>,
 }
@@ -122,15 +120,89 @@ pub struct Have<'a> {
     pub release: Option<(u64, &'a str)>,
 }
 
-/// A fetch in flight: `Some` document, `None` when the endpoint has nothing for the node, or
-/// why it could not be asked.
-pub type Fetched<'a> = Pin<Box<dyn Future<Output = Result<Option<Vec<u8>>, String>> + Send + 'a>>;
+/// What a fetch found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Answer {
+    /// A document, written into the sink.
+    Document,
+    /// The endpoint has nothing newer for the node.
+    Nothing,
+}
+
+/// A fetch in flight: what it found, or why the endpoint could not be asked.
+pub type Fetched<'a> = Pin<Box<dyn Future<Output = Result<Answer, String>> + Send + 'a>>;
 
 /// How a node fetches its document (decision 0021 §5: stores, mirrors and `fleet-fetch@D`). The
-/// result is untrusted: the node checks it as it would a pushed one, so a fetch decides only
-/// what is offered, never what is applied.
+/// fetch writes what it receives into `into`, which the node sizes to the most it reads: the
+/// bound is kept there, whatever the fetch does, so a fetch should stop at the first refused
+/// write. The result is untrusted: the node checks it as it would a pushed one, so a fetch
+/// decides only what is offered, never what is applied.
 pub trait Fetch: Send + Sync {
-    fn fetch<'a>(&'a self, wanted: Wanted<'a>) -> Fetched<'a>;
+    fn fetch<'a>(&'a self, wanted: Wanted<'a>, into: &'a mut Sink) -> Fetched<'a>;
+}
+
+/// A write that would take a [`Sink`] past its limit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TooLarge {
+    pub max: usize,
+}
+
+impl std::fmt::Display for TooLarge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "a document over {} bytes", self.max)
+    }
+}
+
+/// The buffer a fetch writes a document into, never holding more than its limit. A write that
+/// would pass it is refused whole, and every write after it too, so a document cut short is
+/// never taken for a whole one.
+#[derive(Debug)]
+pub struct Sink {
+    bytes: Vec<u8>,
+    max: usize,
+    over: bool,
+}
+
+impl Sink {
+    pub fn new(max: usize) -> Sink {
+        Sink {
+            bytes: Vec::new(),
+            max,
+            over: false,
+        }
+    }
+
+    /// The most it holds.
+    pub fn max(&self) -> usize {
+        self.max
+    }
+
+    /// What it holds now.
+    pub fn len(&self) -> usize {
+        self.bytes.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.bytes.is_empty()
+    }
+
+    /// Append `chunk`, unless that would pass the limit or a write already did.
+    pub fn write(&mut self, chunk: &[u8]) -> Result<(), TooLarge> {
+        if self.over || chunk.len() > self.max - self.bytes.len() {
+            self.over = true;
+            return Err(TooLarge { max: self.max });
+        }
+        self.bytes.extend_from_slice(chunk);
+        Ok(())
+    }
+
+    /// The document, if no write was refused.
+    pub fn into_document(self) -> Result<Vec<u8>, TooLarge> {
+        if self.over {
+            return Err(TooLarge { max: self.max });
+        }
+        Ok(self.bytes)
+    }
 }
 
 #[cfg(test)]

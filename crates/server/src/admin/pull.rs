@@ -11,7 +11,7 @@ use chisel_core::admin::{AdminGrant, Code, Refusal};
 use chisel_core::control::safe_text;
 use chisel_core::fleet::bundle::Bundle;
 use chisel_core::fleet::canonical;
-use chisel_core::fleet::pull::{Have, MIN_EVERY, Pull, Wanted};
+use chisel_core::fleet::pull::{Answer, Have, MIN_EVERY, Pull, Sink, Wanted};
 use chisel_core::fleet::release::{self, Form, Part};
 use chisel_core::fleet::store;
 use serde_json::{Value, json};
@@ -78,12 +78,13 @@ impl Hub {
             fleet: &pull.fleet,
             endpoint: &pull.endpoint,
             fingerprint: &pull.fingerprint,
-            max_bytes: largest,
             have: in_force.have(),
         };
-        let document = match tokio::time::timeout(FETCH_TIMEOUT, fetch.fetch(wanted)).await {
-            Ok(Ok(Some(document))) => document,
-            Ok(Ok(None)) => return None,
+        let mut sink = Sink::new(largest);
+        let fetched = tokio::time::timeout(FETCH_TIMEOUT, fetch.fetch(wanted, &mut sink)).await;
+        match fetched {
+            Ok(Ok(Answer::Document)) => {}
+            Ok(Ok(Answer::Nothing)) => return None,
             Ok(Err(why)) => {
                 let why = safe_text(&why, SHOWN_MAX);
                 info!(self.log, "admin: pull from {}: {why}", pull.endpoint);
@@ -93,13 +94,21 @@ impl Hub {
                 info!(self.log, "admin: pull from {}: timed out", pull.endpoint);
                 return None;
             }
+        }
+        let document = match sink.into_document() {
+            Ok(document) => document,
+            Err(too_large) => {
+                let refused = Refusal::new(Code::Limit, too_large.to_string());
+                self.record_pull(&pull, "apply", Err((&refused, "")), None);
+                return Some(Err(refused));
+            }
         };
-        if document.len() <= largest && in_force.holds(&document, limits.max_bundle_bytes) {
+        if in_force.holds(&document, limits.max_bundle_bytes) {
             debug!(self.log, "admin: pull from {}: nothing new", pull.endpoint);
             return None;
         }
         let mut detail = None;
-        let result = self.apply_pulled(&document, largest, &grant, &pull, &mut detail);
+        let result = self.apply_pulled(&document, &grant, &pull, &mut detail);
         let digest = canonical::digest(&document);
         let outcome = result
             .as_ref()
@@ -133,20 +142,15 @@ impl Hub {
         writer(grant, "pull")
     }
 
-    /// `document` through every check of a pushed one, refused over `largest` bytes before it
-    /// is read.
+    /// `document`, held within the node's bound by its sink, through every check of a pushed
+    /// one.
     fn apply_pulled(
         self: &Arc<Self>,
         document: &[u8],
-        largest: usize,
         grant: &AdminGrant,
         pull: &Pull,
         detail: &mut Option<Value>,
     ) -> Result<Value, Refusal> {
-        if document.len() > largest {
-            let why = format!("a document over {largest} bytes");
-            return Err(Refusal::new(Code::Limit, why));
-        }
         let document = std::str::from_utf8(document)
             .map_err(|_| Refusal::new(Code::Invalid, "the document is not UTF-8"))?;
         let fleet = Some(pull.fleet.as_str());
