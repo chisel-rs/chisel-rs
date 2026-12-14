@@ -11,11 +11,13 @@ use chisel_core::discovery::{
     ssdp_query,
 };
 use chisel_core::offers::Offer;
-use chisel_core::vpn::VpnPolicy;
 use tokio::sync::mpsc;
 
-/// A live view of a consumer's policy: the identities file as of now.
-pub(crate) type PolicyView = Arc<dyn Fn() -> Option<VpnPolicy> + Send + Sync>;
+use crate::identities::VpnGrant;
+
+/// A live view of a consumer's grant, its policy and the global lists: the identities file as
+/// of now, so a reload applies from the next frame.
+pub(crate) type PolicyView = Arc<dyn Fn() -> Option<VpnGrant> + Send + Sync>;
 
 /// What a frame did, for the log and the tests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -114,24 +116,29 @@ impl Hub {
             Err(why) => return Delivered::dropped(why),
         };
         let hosts = addresses(kind, payload);
-        let consumers: Vec<(mpsc::Sender<Vec<u8>>, PolicyView)> = self
+        let consumers: Vec<(String, mpsc::Sender<Vec<u8>>, PolicyView)> = self
             .state
             .lock()
             .unwrap()
             .consumers
             .iter()
             .filter(|c| c.identity != identity)
-            .map(|c| (c.frames.clone(), c.extra.clone()))
+            .map(|c| (c.identity.clone(), c.frames.clone(), c.extra.clone()))
             .collect();
         let to = consumers
             .iter()
-            .filter(|(_, view)| {
-                view().is_some_and(|policy| {
-                    policy.discovers(identity, &offer.net)
-                        && hosts.iter().all(|ip| policy.sees(identity, *ip))
+            .filter(|(name, _, view)| {
+                view().is_some_and(|grant| {
+                    let (consumer, global) = (grant.consumer(name), &*grant.global);
+                    grant
+                        .policy
+                        .discovers(&consumer, global, identity, &offer.net)
+                        && hosts
+                            .iter()
+                            .all(|ip| grant.policy.sees(&consumer, global, identity, *ip))
                 })
             })
-            .filter(|(frames, _)| frames.try_send(body.to_vec()).is_ok())
+            .filter(|(_, frames, _)| frames.try_send(body.to_vec()).is_ok())
             .count();
         Delivered { to, dropped: None }
     }
@@ -160,15 +167,17 @@ impl Hub {
                 .collect();
             (me.extra.clone(), owners)
         };
-        let Some(policy) = view() else {
+        let Some(grant) = view() else {
             return Delivered::default();
         };
+        let consumer = grant.consumer(identity);
         let mut sent = Delivered::default();
         for (owner, queries) in owners {
             let held = offers(&owner);
             let verdict = query_within(kind, payload, &held).and_then(|offer| {
-                policy
-                    .discovers(&owner, &offer.net)
+                grant
+                    .policy
+                    .discovers(&consumer, &grant.global, &owner, &offer.net)
                     .then_some(())
                     .ok_or(Dropped::NotAllowed)
             });
@@ -239,7 +248,7 @@ mod tests {
     use super::*;
     use chisel_core::discovery::{encode_frame, samples};
     use chisel_core::policy::Lists;
-    use crate::identities::VpnGrant;
+    use chisel_core::vpn::VpnPolicy;
 
     fn ip(s: &str) -> std::net::IpAddr {
         s.parse().unwrap()
@@ -524,9 +533,15 @@ mod tests {
     fn the_global_lists_bound_the_owners_a_consumers_query_reaches() {
         let q = encode_frame(Kind::Mdns, &samples::mdns_query("_ipp._tcp.local"));
         for (global, to) in [
-            (r#"{"deny": [{"from": "alice", "to": "192.168.0.0/16"}]}"#, 0),
+            (
+                r#"{"deny": [{"from": "alice", "to": "192.168.0.0/16"}]}"#,
+                0,
+            ),
             (r#"{"allow": [{"from": "alice", "to": "10.0.0.0/8"}]}"#, 0),
-            (r#"{"deny": [{"from": "alice", "to": "192.168.1.66/32"}]}"#, 1),
+            (
+                r#"{"deny": [{"from": "alice", "to": "192.168.1.66/32"}]}"#,
+                1,
+            ),
             (r#"{"deny": [{"from": "lab", "to": "*"}]}"#, 1),
         ] {
             let mut w = two_under(&lists(global));

@@ -1555,11 +1555,9 @@ impl ChiselHandler {
             offers.hub.attach_owner(&name, frames)
         } else {
             let (ids, who) = (ids.clone(), name.clone());
-            offers.hub.attach_consumer(
-                &name,
-                Arc::new(move || ids.vpn_grant(&who).map(|g| g.policy)),
-                frames,
-            )
+            offers
+                .hub
+                .attach_consumer(&name, Arc::new(move || ids.vpn_grant(&who)), frames)
         };
         reply.accept().await;
         let (log, id) = (self.options.log.clone(), self.id);

@@ -451,34 +451,48 @@ impl VpnPolicy {
         all
     }
 
-    /// Whether this identity, as a consumer, may see discovery of `ip` that `offerer` relays
-    /// (0013 §16.2): a `reach` rule that opts in with `discovery: true` names the offerer and
-    /// covers the host, and no `deny` does. A host rule only: ports and protocol play no part.
-    pub fn sees(&self, offerer: &str, ip: IpAddr) -> bool {
-        let opted: Vec<Rule> = self.reach.iter().filter(|r| r.discover).cloned().collect();
-        let consumer = Consumer::Identity {
-            name: offerer,
-            address: None,
-        };
-        policy::evaluate_host(&opted, &self.deny, &Lists::default(), consumer, ip).is_ok()
+    /// Whether this identity, `consumer`, may see discovery of `ip` that `offerer` relays
+    /// (0013 §16.2): a hub flow to the host with no port would pass
+    /// [`decide_reach`](Self::decide_reach) through a `reach` rule that opts in with
+    /// `discovery: true`. So the global lists judge the consumer, and its own `deny` and the
+    /// rule's `from` the offerer; ports and protocol play no part.
+    pub fn sees(&self, consumer: &Consumer<'_>, global: &Lists, offerer: &str, ip: IpAddr) -> bool {
+        policy::evaluate_hub_host(
+            &self.discovery_reach(),
+            &self.deny,
+            global,
+            *consumer,
+            offerer,
+            ip,
+        )
+        .is_ok()
     }
 
-    /// Whether this identity, as a consumer, opted in to the discovery `offerer` relays for the
-    /// offered network `net`: a `reach` rule with `discovery: true` names the offerer and covers
-    /// some of the network (0013 §16.2).
-    pub fn discovers(&self, offerer: &str, net: &Prefix) -> bool {
-        let consumer = Consumer::Identity {
-            name: offerer,
-            address: None,
-        };
-        self.reach
-            .iter()
-            .filter(|r| r.discover && r.from.matches(&consumer))
-            .any(|r| match &r.to {
-                Dest::Net(n) => n.overlaps(net),
-                Dest::Any => true,
-                Dest::Host(_) => false,
-            })
+    /// Whether this identity, `consumer`, opted in to the discovery `offerer` relays for the
+    /// offered network `net` (0013 §16.2): a `reach` rule with `discovery: true` names the
+    /// offerer and covers some of the network, no deny covers all of it, and the global allow
+    /// list, when there is one, covers some of it for the consumer.
+    pub fn discovers(
+        &self,
+        consumer: &Consumer<'_>,
+        global: &Lists,
+        offerer: &str,
+        net: &Prefix,
+    ) -> bool {
+        policy::evaluate_hub_net(
+            &self.discovery_reach(),
+            &self.deny,
+            global,
+            *consumer,
+            offerer,
+            net,
+        )
+        .is_ok()
+    }
+
+    /// The `reach` rules that opt in to discovery.
+    fn discovery_reach(&self) -> Vec<Rule> {
+        self.reach.iter().filter(|r| r.discover).cloned().collect()
     }
 
     /// Whether the identity has a VPN at all: it reaches through the server's egress, or it
@@ -1055,9 +1069,18 @@ mod tests {
             serde_json::json!([{"to": "192.168.1.66/32"}]),
         );
         assert!(opted.sees(&alice(), &Lists::default(), "lab-1", ip("192.168.1.9")));
-        assert!(!opted.sees(&alice(), &Lists::default(), "home", ip("192.168.1.9")), "another offerer");
-        assert!(!opted.sees(&alice(), &Lists::default(), "lab-1", ip("192.168.2.9")), "outside the rule");
-        assert!(!opted.sees(&alice(), &Lists::default(), "lab-1", ip("192.168.1.66")), "denied");
+        assert!(
+            !opted.sees(&alice(), &Lists::default(), "home", ip("192.168.1.9")),
+            "another offerer"
+        );
+        assert!(
+            !opted.sees(&alice(), &Lists::default(), "lab-1", ip("192.168.2.9")),
+            "outside the rule"
+        );
+        assert!(
+            !opted.sees(&alice(), &Lists::default(), "lab-1", ip("192.168.1.66")),
+            "denied"
+        );
         let plain = reach_policy(
             serde_json::json!({"to": "192.168.1.0/24"}),
             serde_json::json!([]),
@@ -1113,11 +1136,20 @@ mod tests {
         let host = ip("192.168.1.66");
         let denied = lists(r#"{"deny": [{"from": "alice", "to": "192.168.1.66/32"}]}"#);
         assert!(!p.sees(&alice(), &denied, "lab", host), "global deny");
-        assert!(p.sees(&alice(), &denied, "lab", ip("192.168.1.9")), "another host");
+        assert!(
+            p.sees(&alice(), &denied, "lab", ip("192.168.1.9")),
+            "another host"
+        );
         let owner = lists(r#"{"deny": [{"from": "lab", "to": "192.168.1.0/24"}]}"#);
-        assert!(p.sees(&alice(), &owner, "lab", host), "names only the offerer");
+        assert!(
+            p.sees(&alice(), &owner, "lab", host),
+            "names only the offerer"
+        );
         let ported = lists(r#"{"deny": [{"to": "192.168.1.66/32", "ports": "22"}]}"#);
-        assert!(p.sees(&alice(), &ported, "lab", host), "a ported deny hides no host");
+        assert!(
+            p.sees(&alice(), &ported, "lab", host),
+            "a ported deny hides no host"
+        );
     }
 
     /// Crs-evv1: a global allow list, when there is one, must cover the host for the consumer.
@@ -1127,9 +1159,15 @@ mod tests {
         let p = discovering();
         let allow = lists(r#"{"allow": [{"from": "alice", "to": "192.168.1.0/25"}]}"#);
         assert!(p.sees(&alice(), &allow, "lab", ip("192.168.1.9")));
-        assert!(!p.sees(&alice(), &allow, "lab", ip("192.168.1.200")), "outside");
+        assert!(
+            !p.sees(&alice(), &allow, "lab", ip("192.168.1.200")),
+            "outside"
+        );
         let others = lists(r#"{"allow": [{"from": "bob", "to": "192.168.1.0/24"}]}"#);
-        assert!(!p.sees(&alice(), &others, "lab", ip("192.168.1.9")), "not alice's");
+        assert!(
+            !p.sees(&alice(), &others, "lab", ip("192.168.1.9")),
+            "not alice's"
+        );
     }
 
     /// Crs-evv1 (the `discovers` half): the global lists bound which offers a consumer is
@@ -1145,15 +1183,30 @@ mod tests {
         let any = lists(r#"{"deny": [{"from": "alice", "to": "*"}]}"#);
         assert!(!p.discovers(&alice(), &any, "lab", &offer), "denied by *");
         let part = lists(r#"{"deny": [{"from": "alice", "to": "192.168.1.66/32"}]}"#);
-        assert!(p.discovers(&alice(), &part, "lab", &offer), "denied in part");
+        assert!(
+            p.discovers(&alice(), &part, "lab", &offer),
+            "denied in part"
+        );
         let owner = lists(r#"{"deny": [{"from": "lab", "to": "*"}]}"#);
-        assert!(p.discovers(&alice(), &owner, "lab", &offer), "names only the offerer");
+        assert!(
+            p.discovers(&alice(), &owner, "lab", &offer),
+            "names only the offerer"
+        );
         let ported = lists(r#"{"deny": [{"from": "alice", "to": "*", "ports": "22"}]}"#);
-        assert!(p.discovers(&alice(), &ported, "lab", &offer), "a ported deny");
+        assert!(
+            p.discovers(&alice(), &ported, "lab", &offer),
+            "a ported deny"
+        );
         let elsewhere = lists(r#"{"allow": [{"from": "alice", "to": "10.0.0.0/8"}]}"#);
-        assert!(!p.discovers(&alice(), &elsewhere, "lab", &offer), "allow misses it");
+        assert!(
+            !p.discovers(&alice(), &elsewhere, "lab", &offer),
+            "allow misses it"
+        );
         let inside = lists(r#"{"allow": [{"from": "alice", "to": "192.168.1.0/28"}]}"#);
-        assert!(p.discovers(&alice(), &inside, "lab", &offer), "allow covers some");
+        assert!(
+            p.discovers(&alice(), &inside, "lab", &offer),
+            "allow covers some"
+        );
     }
 
     /// 0007 §2: `vpn`, version 1, with wire names of its own.

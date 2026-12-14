@@ -125,6 +125,24 @@ impl Dest {
         }
     }
 
+    /// Whether a deny with this address covers every address of `net`.
+    fn covers_net(&self, net: &Prefix) -> bool {
+        match self {
+            Dest::Any => true,
+            Dest::Net(rule) => rule.covers(net),
+            Dest::Host(_) => false,
+        }
+    }
+
+    /// Whether this address covers some address of `net`.
+    fn overlaps_net(&self, net: &Prefix) -> bool {
+        match self {
+            Dest::Any => true,
+            Dest::Net(rule) => rule.overlaps(net),
+            Dest::Host(_) => false,
+        }
+    }
+
     /// A host-name rule: only mappings carry names.
     pub fn is_host(&self) -> bool {
         matches!(self, Dest::Host(_))
@@ -701,27 +719,105 @@ pub fn evaluate_hub(
     dst: SocketAddr,
     proto: Proto,
 ) -> Result<(), Denial> {
-    let as_consumer = Flow {
+    let flow = Flow {
         consumer,
         dst,
         proto,
         host: None,
     };
+    hub(reach, deny, global, &flow, owner, false)
+}
+
+/// [`evaluate_hub`] for a host with no port, as discovery of it (0013 §16.2): only a rule
+/// that limits neither ports nor protocol covers it, as for [`evaluate_host`].
+pub fn evaluate_hub_host(
+    reach: &[Rule],
+    deny: &[Rule],
+    global: &Lists,
+    consumer: Consumer<'_>,
+    owner: &str,
+    ip: IpAddr,
+) -> Result<(), Denial> {
+    let flow = Flow {
+        consumer,
+        dst: SocketAddr::new(ip, 0),
+        proto: Proto::Tcp,
+        host: None,
+    };
+    hub(reach, deny, global, &flow, owner, true)
+}
+
+/// [`evaluate_hub`] for a whole offered network `net`, as a consumer's discovery of it (0013
+/// §16.2): the `from` of each list names whom it does for a flow. A deny refuses it only when
+/// it covers all of `net` with no port or protocol limit, since a host it leaves out may still
+/// be discovered; `reach` and the global allow list each need a rule that covers some of it.
+pub fn evaluate_hub_net(
+    reach: &[Rule],
+    deny: &[Rule],
+    global: &Lists,
+    consumer: Consumer<'_>,
+    owner: &str,
+    net: &Prefix,
+) -> Result<(), Denial> {
+    let owner = Consumer::Identity {
+        name: owner,
+        address: None,
+    };
+    let first = |rules: &[Rule], who: &Consumer<'_>, global: bool| {
+        rules
+            .iter()
+            .position(|r| {
+                r.from.matches(who)
+                    && r.to.covers_net(net)
+                    && r.ports.is_none()
+                    && r.proto.is_none()
+            })
+            .map(|index| Denial::Deny { global, index })
+    };
+    if let Some(denial) =
+        first(&global.deny, &consumer, true).or_else(|| first(deny, &owner, false))
+    {
+        return Err(denial);
+    }
+    let some = |rules: &[Rule], who: &Consumer<'_>| {
+        rules
+            .iter()
+            .any(|r| r.from.matches(who) && r.to.overlaps_net(net))
+    };
+    if !some(reach, &owner) {
+        return Err(Denial::NoAllowRule);
+    }
+    match &global.allow {
+        Some(allow) if !some(allow, &consumer) => Err(Denial::GlobalAllow),
+        _ => Ok(()),
+    }
+}
+
+/// The hub's order (0013 §10) for `flow`, whose consumer the global lists name, in an offer
+/// that `owner` owns, whom `reach` and `deny` name.
+fn hub(
+    reach: &[Rule],
+    deny: &[Rule],
+    global: &Lists,
+    flow: &Flow<'_>,
+    owner: &str,
+    portless: bool,
+) -> Result<(), Denial> {
     let to_owner = Flow {
         consumer: Consumer::Identity {
             name: owner,
             address: None,
         },
-        ..as_consumer
+        ..*flow
     };
-    internal_named(reach, global, dst.ip())?;
-    if let Some(denial) = first_deny(&global.deny, true, &as_consumer, false)
-        .or_else(|| first_deny(deny, false, &to_owner, false))
+    internal_named(reach, global, flow.dst.ip())?;
+    if let Some(denial) = first_deny(&global.deny, true, flow, portless)
+        .or_else(|| first_deny(deny, false, &to_owner, portless))
     {
         return Err(denial);
     }
-    permits(reach, &to_owner, false)?;
-    global_permits(global, &as_consumer, false)
+    permits(reach, &to_owner, portless)?;
+    global_permits(global, flow, portless)
 }
 
 /// Some rule of `rules` covers the flow; why not if none does.
