@@ -68,6 +68,8 @@ OS_COMMANDS = {
     "cargo test -p chisel-rs --features vpn --test tun_fd": "features",
     "cargo clippy -p chisel-rs --all-targets --features ext -- -D warnings": "features",
     "cargo test -p chisel-rs --features ext": "features",
+    "cargo clippy -p chisel-rs-app --all-targets --features ui -- -D warnings": "features",
+    "cargo test -p chisel-rs-app --features ui": "features",
     "cargo build --release": "features",
 }
 

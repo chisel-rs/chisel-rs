@@ -307,6 +307,16 @@ class FeatureBuilds(unittest.TestCase):
             with self.subTest(build=build):
                 self.assertIn(LOCKED + build, cmds)
 
+    def test_t2_of_the_app_builds_and_tests_its_opt_in_ui_feature(self):
+        """`ui` is off by default (crs-9ukk), so the plain workspace run skips its transport."""
+        cmds = commands("crates/app/src/ui/guard.rs")
+        for build in (
+            "cargo clippy -p chisel-rs-app --all-targets --features ui -- -D warnings",
+            "cargo test -p chisel-rs-app --features ui",
+        ):
+            with self.subTest(build=build):
+                self.assertIn(LOCKED + build, cmds)
+
     def test_t2_leaves_out_the_features_of_crates_it_does_not_test(self):
         cmds = commands("crates/cli/src/watch.rs")
         self.assertIn(LOCKED + "cargo test -p chisel-rs --features ext", cmds)
