@@ -169,12 +169,18 @@ fn a_stored_token_is_hashed_and_its_life_bounded() {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(tokens.path()).unwrap().permissions().mode();
+        let mode = std::fs::metadata(tokens.path())
+            .unwrap()
+            .permissions()
+            .mode();
         assert_eq!(mode & 0o777, 0o600);
     }
     assert_eq!(DEFAULT_TTL, 15 * MINUTE);
     let offer = tokens.check(&made.secret, 1000 + 15 * 60 - 1).unwrap();
-    assert_eq!((offer.fleet.as_str(), offer.node.as_str()), ("home", "gw-b"));
+    assert_eq!(
+        (offer.fleet.as_str(), offer.node.as_str()),
+        ("home", "gw-b")
+    );
     assert_eq!(
         tokens.check(&made.secret, 1000 + 15 * 60).unwrap_err(),
         Refused::Expired
@@ -289,7 +295,9 @@ fn max_nodes_and_confirm_bound_the_joins() {
         max_nodes: Some(1),
         confirm: true,
     };
-    let first = tokens.consume(&a.secret, 0, &claim("gw-a"), &rules).unwrap();
+    let first = tokens
+        .consume(&a.secret, 0, &claim("gw-a"), &rules)
+        .unwrap();
     assert!(first.pending);
     assert_eq!(
         tokens
@@ -311,7 +319,11 @@ fn max_nodes_and_confirm_bound_the_joins() {
 fn a_damaged_store_is_an_error() {
     let tokens = store("damaged");
     std::fs::write(tokens.path(), r#"{"tokens":[],"nodes":[],"extra":1}"#).unwrap();
-    assert!(tokens.check("x", 0).is_err_and(|e| matches!(e, Refused::Store(_))));
+    assert!(
+        tokens
+            .check("x", 0)
+            .is_err_and(|e| matches!(e, Refused::Store(_)))
+    );
     std::fs::write(tokens.path(), "not json").unwrap();
     assert!(
         tokens
@@ -339,7 +351,11 @@ fn a_join_grants_no_more_than_the_node_allows() {
     assert_eq!(joined.fleet, "home");
     assert_eq!(joined.token, token.id());
     assert_eq!(joined.key, token.signer);
-    assert_eq!(joined.role, JoinRole::Reader, "join_role defaults to reader");
+    assert_eq!(
+        joined.role,
+        JoinRole::Reader,
+        "join_role defaults to reader"
+    );
     assert_eq!(
         joined.scopes,
         ["identities.mappings", "identities.vpn", "policy"]
