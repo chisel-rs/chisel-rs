@@ -8,7 +8,12 @@ It is published on crates.io as `chisel-rs-russh` (its lib is still `russh`), se
 empty `[workspace]` table so cargo never looks for a workspace above it (crs-4vzw).
 `chisel-rs-russh` 0.65.4 carried patches 1 to 12; 0.65.5 (chisel-rs 0.2.0) adds 13 to 16.
 0.65.6 (chisel-rs 0.4.0) adds 17.
+0.65.7 (chisel-rs 0.5.0) adds 18.
 The fork's version is no longer russh's: its patch number goes up with each republish.
+The base and the patches it carries are named in its `description`, kept up to date as patches
+are added.
+From the rebase onto russh 0.66.0, the fork is versioned `<upstream>-chisel.<n>` (for example
+`0.66.0-chisel.1`), pinned exactly; see crs-uwd8.
 
 Every chisel change is listed below with the test that drives it, so each can be
 upstreamed on its own. Patched sites are marked `CHISEL PATCH` in the source.
@@ -175,6 +180,15 @@ exchange, the initial one and every rekey, with the agreed `Names`; the shared s
 as no server code needs it. chisel logs the agreed exchange at connect (`--require-pq`, crs-nuc5).
 Released in 0.65.6. Test:
 `tests/test_server_kex_done.rs`.
+
+### 18. A peer-opened channel knows the peer's number for it (`Channel::peer_id`)
+(`src/channels/mod.rs`, `src/server/encrypted.rs`, `src/client/encrypted.rs`)
+Each end numbers a channel on its own, and the numbers drift apart when both ends open
+channels at once. chisel names a datagram flow's QUIC lane by the number its opener gave the
+SSH channel (decision 0018 §7), so the other end needs that number; russh kept it internally.
+`Channel::peer_id()` is the opener's number for a channel the peer opened (the server's hook
+for client channels, the client's hook for server channels), and `None` for one this end opened.
+Test: `tests/test_peer_channel_id.rs`.
 
 ## Running the suite
 

@@ -767,6 +767,7 @@ impl<H: Handler> Handle<H> {
                             window_size: window_size_ref,
                         },
                         read_half: ChannelReadHalf { receiver },
+                        peer_id: None,
                     });
                 }
                 Some(ChannelMsg::OpenFailure(reason)) => {

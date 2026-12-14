@@ -109,7 +109,7 @@ where
             Step::Outgoing(None) => outgoing_open = false,
             Step::Outgoing(Some(p)) if !fits(p.len()) => counts.dropped += 1,
             Step::Outgoing(Some(p)) => {
-                match lane.as_ref().map(|l| send_if_it_fits(l, &p)) {
+                match lane.as_ref().map(|l| l.send_if_it_fits(&p)) {
                     Some(Sent::Sent) => {
                         counts.to_peer += 1;
                         counts.datagrams += 1;
@@ -148,16 +148,6 @@ async fn next_datagram(lane: &mut Option<Lane>) -> Option<Bytes> {
     match lane {
         Some(lane) => lane.recv().await,
         None => std::future::pending().await,
-    }
-}
-
-/// Sends `packet` on `lane` when the lane's budget takes it; [`Sent::TooBig`] (not counted as
-/// a drop, since the channel carries it instead) when not.
-fn send_if_it_fits(lane: &Lane, packet: &[u8]) -> Sent {
-    match lane.max_packet() {
-        None => Sent::Closed,
-        Some(max) if packet.len() > max => Sent::TooBig,
-        Some(_) => lane.send(packet),
     }
 }
 

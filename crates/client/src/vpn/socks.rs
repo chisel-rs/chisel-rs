@@ -157,7 +157,7 @@ async fn associate(stream: DuplexStream, vpn: &Vpn, limits: Limits) -> io::Resul
     }
 }
 
-type FlowStream = russh::ChannelStream<russh::client::Msg>;
+type FlowStream = super::UdpFlow;
 
 /// The SOCKS5 reply that names why a flow did not open.
 fn reply_code(e: &io::Error) -> u8 {

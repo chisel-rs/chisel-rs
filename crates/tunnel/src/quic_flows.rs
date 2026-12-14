@@ -161,9 +161,25 @@ impl Lane {
         self.0.send_datagram(packet)
     }
 
+    /// The lane rule of decision 0018 §7: sends `packet` when the lane's budget takes it, and
+    /// says [`Sent::TooBig`] (not counted as a drop, since the SSH channel carries it instead)
+    /// when not.
+    pub fn send_if_it_fits(&self, packet: &[u8]) -> Sent {
+        match self.max_packet() {
+            None => Sent::Closed,
+            Some(max) if packet.len() > max => Sent::TooBig,
+            Some(_) => self.send(packet),
+        }
+    }
+
     /// The next packet from the peer; `None` once the lane has ended.
     pub async fn recv(&mut self) -> Option<Bytes> {
         self.0.rx.recv().await
+    }
+
+    /// [`Lane::recv`], polled.
+    pub fn poll_recv(&mut self, cx: &mut Context<'_>) -> Poll<Option<Bytes>> {
+        self.0.rx.poll_recv(cx)
     }
 }
 

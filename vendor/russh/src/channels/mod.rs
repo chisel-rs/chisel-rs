@@ -450,6 +450,8 @@ impl<S: From<(ChannelId, ChannelMsg)> + Send + Sync + 'static> ChannelWriteHalf<
 pub struct Channel<Send: From<(ChannelId, ChannelMsg)>> {
     pub(crate) read_half: ChannelReadHalf,
     pub(crate) write_half: ChannelWriteHalf<Send>,
+    /// CHISEL PATCH 18: the peer's number for a channel the peer opened.
+    pub(crate) peer_id: Option<u32>,
 }
 
 impl<T: From<(ChannelId, ChannelMsg)>> std::fmt::Debug for Channel<T> {
@@ -482,6 +484,7 @@ impl<S: From<(ChannelId, ChannelMsg)> + Send + Sync + 'static> Channel<S> {
             Self {
                 write_half,
                 read_half,
+                peer_id: None,
             },
             ChannelRef {
                 sender: tx,
@@ -498,6 +501,19 @@ impl<S: From<(ChannelId, ChannelMsg)> + Send + Sync + 'static> Channel<S> {
 
     pub fn id(&self) -> ChannelId {
         self.write_half.id()
+    }
+
+    /// CHISEL PATCH 18: the number the peer gave this channel, when the peer opened it (the
+    /// one the peer's own [`Channel::id`] gives), so that both ends can name it; `None` for a
+    /// channel this end opened.
+    pub fn peer_id(&self) -> Option<u32> {
+        self.peer_id
+    }
+
+    /// Marks a channel as opened by the peer, under the peer's number `id`.
+    pub(crate) fn opened_by_peer(mut self, id: u32) -> Self {
+        self.peer_id = Some(id);
+        self
     }
 
     /// Split this [`Channel`] into a [`ChannelReadHalf`] and a [`ChannelWriteHalf`], which can be

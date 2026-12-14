@@ -7,7 +7,7 @@
 edition = "2024"
 rust-version = "1.89"
 name = "chisel-rs-russh"
-version = "0.65.6"
+version = "0.65.7"
 authors = ["Pierre-Étienne Meunier <pe@pijul.org>"]
 build = false
 autolib = false
@@ -16,7 +16,7 @@ autoexamples = false
 autotests = false
 autobenches = false
 publish = true
-description = "Patched fork of russh 0.65.4 (an SSH client and server library) carrying the chisel protocol patches used by chisel-rs."
+description = "russh 0.65.4 (an SSH client and server library) with chisel-rs patches 1–18 (see CHISEL_PATCHES.md)."
 homepage = "https://github.com/chisel-rs/chisel-rs/tree/main/vendor/russh"
 documentation = "https://docs.rs/chisel-rs-russh"
 readme = "README.md"
@@ -113,6 +113,10 @@ path = "tests/test_max_channel_packet_size.rs"
 [[test]]
 name = "test_mlkem_kex"
 path = "tests/test_mlkem_kex.rs"
+
+[[test]]
+name = "test_peer_channel_id"
+path = "tests/test_peer_channel_id.rs"
 
 [[test]]
 name = "test_rekey_strict_kex"

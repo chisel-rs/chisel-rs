@@ -20,6 +20,7 @@ mod icmp;
 mod identities;
 mod join;
 mod l3;
+mod lanes;
 mod live_tls;
 mod log;
 mod mappings;

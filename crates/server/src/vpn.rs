@@ -744,27 +744,6 @@ impl Drop for ClosingCounts {
     }
 }
 
-/// Where a session's packet channel takes its datagram lanes (decision 0018 §7): open while
-/// the channel is served, so a lane asked for without one is refused.
-#[derive(Clone, Default)]
-pub struct LaneSlot(Arc<std::sync::Mutex<Option<mpsc::Sender<Lane>>>>);
-
-impl LaneSlot {
-    /// Opens the slot for a packet channel: the lanes it takes, one at a time, each replacing
-    /// the one before.
-    pub fn open(&self) -> mpsc::Receiver<Lane> {
-        let (tx, rx) = mpsc::channel(1);
-        *self.0.lock().unwrap() = Some(tx);
-        rx
-    }
-
-    /// Where a lane goes, while a packet channel is served.
-    pub fn sender(&self) -> Option<mpsc::Sender<Lane>> {
-        let tx = self.0.lock().unwrap().clone();
-        tx.filter(|tx| !tx.is_closed())
-    }
-}
-
 /// Serve one `vpn-packets@D` channel until either side ends it or a frame is malformed. The
 /// packets of the lanes from `lanes` (0018 §7) are judged by the same policy.
 pub async fn serve_packets<S>(

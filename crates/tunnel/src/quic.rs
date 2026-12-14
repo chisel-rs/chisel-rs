@@ -110,6 +110,10 @@ const TUNNEL_REFUSED: u8 = 1;
 /// begins with it.
 const LANE_PREFIX: &str = "lane/";
 
+/// How long a lane's setup may wait for the exit side's answer: as long as the QUIC attach
+/// itself may take (0008 §6).
+pub const LANE_DEADLINE: Duration = Duration::from_secs(3);
+
 /// The longest refusal text sent back.
 const MAX_REASON: usize = 1024;
 
@@ -218,10 +222,15 @@ impl Path {
         open_flow(&self.conn, &self.mux, dest).await
     }
 
-    /// Opens the packet lane `name` and waits for the exit side's answer.
+    /// Opens the packet lane `name` and waits for the exit side's answer, for at most
+    /// [`LANE_DEADLINE`]: an exit side that never answers is a transport error, so the caller
+    /// moves on, where a refusal would be final.
     pub async fn open_lane(&self, name: &str) -> Result<Lane, OpenError> {
         let dest = format!("{LANE_PREFIX}{name}");
-        let (send, recv, id) = open_datagram_setup(&self.conn, &dest).await?;
+        let setup = open_datagram_setup(&self.conn, &dest);
+        let (send, recv, id) = tokio::time::timeout(LANE_DEADLINE, setup)
+            .await
+            .map_err(|_| OpenError::Transport("timed out".into()))??;
         let mut lane = self.mux.register_lane(id);
         lane.bind_setup(send, recv);
         Ok(lane)
@@ -1154,10 +1163,15 @@ pub(crate) mod tests {
         assert_eq!(err, OpenError::Refused("not a flow".into()));
     }
 
-    /// An exit side that accepts every lane and echoes its packets.
+    /// An exit side that accepts the lane `echo` and echoes its packets, never answers the
+    /// lane `silent`, and refuses any other.
     fn lane_handler() -> TunnelHandler {
         Arc::new(|_, incoming: Incoming| {
             tokio::spawn(async move {
+                if incoming.lane_name() == Some("silent") {
+                    let _held = incoming;
+                    return std::future::pending().await;
+                }
                 if incoming.lane_name() != Some("echo") {
                     return incoming.refuse("no such lane").await;
                 }
@@ -1256,6 +1270,16 @@ pub(crate) mod tests {
         assert_eq!(lane.send(&vec![1u8; budget + 1]), Sent::TooBig);
         assert_eq!(lane.send(&vec![1u8; budget]), Sent::Sent);
         assert_eq!(lane.recv().await.unwrap().len(), budget);
+    }
+
+    /// A lane the exit side never answers fails by itself, as a transport error, so that its
+    /// caller moves on (a refusal would be final).
+    #[tokio::test]
+    async fn an_unanswered_lane_gives_up_in_time() {
+        let (_listener, path) = lane_path().await;
+        let opened = tokio::time::timeout(Duration::from_secs(10), path.open_lane("silent")).await;
+        let opened = opened.expect("the open gives up by itself");
+        assert_eq!(opened.err(), Some(OpenError::Transport("timed out".into())));
     }
 
     #[tokio::test]

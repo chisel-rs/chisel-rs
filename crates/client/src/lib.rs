@@ -11,6 +11,7 @@ mod ext;
 pub mod fleet;
 mod handle;
 mod identity;
+mod lanes;
 mod log;
 mod mappings;
 mod negotiated;
