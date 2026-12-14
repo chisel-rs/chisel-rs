@@ -186,8 +186,8 @@ pub mod client {
     pub mod vpn {
         pub use chisel_client::vpn::{
             DeviceEnd, L3Mode, L3Preference, Offer, OfferError, OfferStatus, PacketDevice,
-            RefusedOffer, Route, RouteError, VpnConfig, VpnError, VpnSetup, VpnStream, VpnUpdates,
-            packet_device,
+            RefusedOffer, Route, RouteError, TunPlan, TunPlanError, VpnConfig, VpnError, VpnSetup,
+            VpnStream, VpnUpdates, packet_device, tun_plan,
         };
         /// A user-owned TUN as the packet device (Linux, crs-10g.4; needs the `vpn` feature).
         #[cfg(all(feature = "vpn", target_os = "linux"))]

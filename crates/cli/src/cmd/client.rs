@@ -22,7 +22,7 @@ pub struct ClientArgs {
     #[arg(value_name = "server")]
     pub server: String,
     /// Remotes tunneled through the server, e.g. 3000, 3000:google.com:80, R:2222:localhost:22.
-    #[arg(value_name = "remote", required_unless_present_any = ["vpn_socks", "vpn_http", "vpn_tun_fd", "vpn_offer", "control"])]
+    #[arg(value_name = "remote", required_unless_present_any = ["vpn_socks", "vpn_http", "vpn_tun_fd", "vpn_helper", "vpn_offer", "control"])]
     pub remotes: Vec<String>,
     /// Fingerprint of the server's public key for host-key validation.
     #[arg(long)]
@@ -102,6 +102,12 @@ pub struct ClientArgs {
     /// feature. Needs `--extended`.
     #[arg(long)]
     pub vpn_tun_fd: Option<i32>,
+    /// VPN over a TUN the TUN helper opens (decision 0019 §4): the helper's socket. The TUN
+    /// (`chisel-vpn`) takes the addresses and routes the server grants, less the client's own
+    /// path to the server, which never enters it. Linux, built with the `vpn` feature. Needs
+    /// `--extended`; not with `--vpn-tun-fd`, `--vpn-socks` or `--vpn-http`.
+    #[arg(long, value_name = "SOCKET")]
+    pub vpn_helper: Option<String>,
     /// A network to offer to the server, as `NET[:PORTS][/PROTO][@RESOLVER+DOMAIN][~KIND[=TYPE]]`
     /// (repeatable): the server's proxies and other VPN clients may then reach it through this
     /// client (decision 0013). `~mdns,ssdp` asks for the discovery relay, off unless the server's
@@ -161,6 +167,7 @@ impl ClientArgs {
             (self.vpn_http.is_some(), "--vpn-http"),
             (!self.vpn_route.is_empty(), "--vpn-route"),
             (self.vpn_tun_fd.is_some(), "--vpn-tun-fd"),
+            (self.vpn_helper.is_some(), "--vpn-helper"),
             (!self.vpn_offer.is_empty(), "--vpn-offer"),
             (self.vpn_discover.is_some(), "--vpn-discover"),
             (self.vpn_l3.is_some(), "--vpn-l3"),
@@ -182,15 +189,21 @@ impl ClientArgs {
             && self.remotes.is_empty()
             && self.vpn_socks.is_none()
             && self.vpn_http.is_none()
-            && self.vpn_tun_fd.is_none()
+            && !self.tun()
             && self.control.is_none()
+    }
+
+    /// Whether the VPN runs over a TUN: one a launcher opened (`--vpn-tun-fd`) or one the
+    /// helper opens (`--vpn-helper`).
+    fn tun(&self) -> bool {
+        self.vpn_tun_fd.is_some() || self.vpn_helper.is_some()
     }
 
     /// Whether the VPN is all this client was asked to do: a proxy or a TUN descriptor, and no
     /// remote, control socket or offer. Then a VPN that cannot be set up leaves it nothing to
     /// do (decision 0007 §10, answer 4).
     fn vpn_only(&self) -> bool {
-        (self.vpn_socks.is_some() || self.vpn_http.is_some() || self.vpn_tun_fd.is_some())
+        (self.vpn_socks.is_some() || self.vpn_http.is_some() || self.tun())
             && self.remotes.is_empty()
             && self.vpn_offer.is_empty()
             && self.control.is_none()
@@ -213,22 +226,28 @@ impl ClientArgs {
 
     fn vpn_flags_need_vpn_socks(&self) -> Result<(), String> {
         let proxies = self.vpn_socks.is_some() || self.vpn_http.is_some();
+        if self.vpn_helper.is_some() {
+            if self.vpn_tun_fd.is_some() {
+                return Err("flags --vpn-helper and --vpn-tun-fd cannot be used together".into());
+            }
+            if proxies {
+                return Err(
+                    "flag --vpn-helper cannot be used with --vpn-socks or --vpn-http".into(),
+                );
+            }
+        }
         if self.vpn_tun_fd.is_some() && proxies {
             return Err("flag --vpn-tun-fd cannot be used with --vpn-socks or --vpn-http".into());
         }
-        if self.vpn_discover.is_some() && !proxies && self.vpn_tun_fd.is_none() {
+        if self.vpn_discover.is_some() && !proxies && !self.tun() {
             return Err(
                 "flag --vpn-discover requires --vpn-socks, --vpn-http or --vpn-tun-fd".into(),
             );
         }
-        if !self.vpn_route.is_empty() && !proxies && self.vpn_tun_fd.is_none() {
+        if !self.vpn_route.is_empty() && !proxies && !self.tun() {
             return Err("flag --vpn-route requires --vpn-socks or --vpn-http".into());
         }
-        if self.vpn_l3.is_some()
-            && !proxies
-            && self.vpn_tun_fd.is_none()
-            && self.vpn_offer.is_empty()
-        {
+        if self.vpn_l3.is_some() && !proxies && !self.tun() && self.vpn_offer.is_empty() {
             return Err(
                 "flag --vpn-l3 requires --vpn-socks, --vpn-http, --vpn-tun-fd or --vpn-offer"
                     .into(),
@@ -316,8 +335,8 @@ pub fn run(args: ClientArgs, registry: &super::ext::Registry) -> Result<(), Stri
         .build()
         .map_err(|e| e.to_string())?;
     let _entered = runtime.enter();
-    let (vpn, _tun) = match tun_vpn(&args)? {
-        Some((vpn, tasks)) => (Some(vpn), Some(tasks)),
+    let (vpn, tun) = match tun_vpn(&args)? {
+        Some((vpn, held)) => (Some(vpn), Some(held)),
         None => (vpn_config(&args)?, None),
     };
     let ends_when = EndsWhen {
@@ -365,43 +384,91 @@ pub fn run(args: ClientArgs, registry: &super::ext::Registry) -> Result<(), Stri
     if args.pid {
         chisel_core::pid::write_pid_file()?;
     }
-    // Held to here: the packet tasks of `--vpn-tun-fd` stop when it ends.
+    // Held to here: the packet tasks of `--vpn-tun-fd` stop when it ends, and so does the
+    // TUN of `--vpn-helper`, whose routes the helper removes when its connection closes.
+    let follow = follow_grants(std::sync::Arc::clone(&client), tun);
     runtime
-        .block_on(serve(client, args.control, ends_when))
+        .block_on(serve(client, args.control, ends_when, follow))
         .map_err(|e| e.to_string())
 }
 
-/// The VPN of `--vpn-tun-fd`, with the tasks that carry the descriptor's packets, or `None`
-/// without the flag. Its `--vpn-route`s are the networks asked for.
+/// What a VPN over a TUN holds while the client runs: the tasks that carry the TUN's packets,
+/// and with `--vpn-helper`, the helper's connection that holds the TUN's routes.
 #[cfg(all(feature = "vpn", target_os = "linux"))]
-fn tun_vpn(
-    args: &ClientArgs,
-) -> Result<Option<(VpnConfig, chisel_rs::client::vpn::TunTasks)>, String> {
-    use chisel_rs::client::vpn::Tun;
-    let Some(fd) = args.vpn_tun_fd else {
+enum TunHeld {
+    Fd {
+        _tasks: chisel_rs::client::vpn::TunTasks,
+    },
+    Helper(super::client_tun::ClientTun),
+}
+
+/// The VPN of `--vpn-tun-fd` or `--vpn-helper`, with what carries its TUN's packets, or
+/// `None` without either. Its `--vpn-route`s are the networks asked for.
+#[cfg(all(feature = "vpn", target_os = "linux"))]
+fn tun_vpn(args: &ClientArgs) -> Result<Option<(VpnConfig, TunHeld)>, String> {
+    use chisel_rs::client::vpn::{Tun, TunHelper};
+    let (device, held) = if let Some(fd) = args.vpn_tun_fd {
+        let tun = Tun::from_inherited_fd(fd).map_err(|e| e.to_string())?;
+        let (device, tasks) = tun
+            .into_device(256)
+            .map_err(|e| format!("TUN fd {fd}: {e}"))?;
+        (device, TunHeld::Fd { _tasks: tasks })
+    } else if let Some(socket) = &args.vpn_helper {
+        let helper =
+            TunHelper::connect(socket).map_err(|e| format!("--vpn-helper {socket:?}: {e}"))?;
+        let (tun, device) = super::client_tun::ClientTun::open(helper)?;
+        (device, TunHeld::Helper(tun))
+    } else {
         return Ok(None);
     };
-    let tun = Tun::from_inherited_fd(fd).map_err(|e| e.to_string())?;
-    let (device, tasks) = tun
-        .into_device(256)
-        .map_err(|e| format!("TUN fd {fd}: {e}"))?;
     let mut vpn = VpnConfig::new(device);
+    if matches!(held, TunHeld::Helper(_)) {
+        vpn.mtu = super::client_tun::CLIENT_TUN_MTU;
+    }
     vpn.routes = routes(args)?;
     vpn.discover = discover(args)?;
     vpn.offers = offers(args)?;
     vpn.l3 = args.vpn_l3.unwrap_or_default();
-    Ok(Some((vpn, tasks)))
+    Ok(Some((vpn, held)))
 }
 
-/// `--vpn-tun-fd` needs Linux and a build with the `vpn` feature.
+/// `--vpn-tun-fd` and `--vpn-helper` need Linux and a build with the `vpn` feature.
 #[cfg(not(all(feature = "vpn", target_os = "linux")))]
 fn tun_vpn(args: &ClientArgs) -> Result<Option<(VpnConfig, ())>, String> {
-    match args.vpn_tun_fd {
-        Some(_) => {
-            Err("flag --vpn-tun-fd needs Linux and a chisel built with the vpn feature".into())
-        }
-        None => Ok(None),
-    }
+    let flag = match (&args.vpn_tun_fd, &args.vpn_helper) {
+        (Some(_), _) => "--vpn-tun-fd",
+        (None, Some(_)) => "--vpn-helper",
+        (None, None) => return Ok(None),
+    };
+    Err(format!(
+        "flag {flag} needs Linux and a chisel built with the vpn feature"
+    ))
+}
+
+/// With `--vpn-helper`, give its TUN each grant's addresses and routes, less the client's
+/// own path to the server, again whenever that path changes; resolves, with the reason, once
+/// the TUN cannot follow (the helper refused or went). Otherwise never resolves.
+#[cfg(all(feature = "vpn", target_os = "linux"))]
+fn follow_grants(
+    client: std::sync::Arc<Client>,
+    held: Option<TunHeld>,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = String> + Send>> {
+    let Some(TunHeld::Helper(tun)) = held else {
+        // The packet tasks of `--vpn-tun-fd` live as long as this future.
+        return Box::pin(async move {
+            let _held = held;
+            std::future::pending().await
+        });
+    };
+    Box::pin(super::client_tun::follow(client, tun))
+}
+
+#[cfg(not(all(feature = "vpn", target_os = "linux")))]
+fn follow_grants(
+    _client: std::sync::Arc<Client>,
+    _held: Option<()>,
+) -> std::future::Pending<String> {
+    std::future::pending()
 }
 
 /// What a client was asked to do beyond keeping its connection, which decides when failing at
@@ -420,6 +487,7 @@ async fn serve(
     client: std::sync::Arc<Client>,
     control_path: Option<String>,
     ends_when: EndsWhen,
+    tun: impl std::future::Future<Output = String>,
 ) -> Result<(), Error> {
     let interrupt = chisel_core::signal::install();
     // Bound before connecting, so a bad path fails at start-up; removed at exit.
@@ -430,6 +498,8 @@ async fn serve(
     client.start().await?;
     let run =
         async { Ok(wait_or_interrupt(interrupt, || client.wait(), || client.close()).await?) };
+    // A TUN that cannot follow the grant ends the command, whatever else it does.
+    let run = end_with(&client, run, tun, Error::Vpn);
     if ends_when.offers_only {
         end_with(&client, run, no_offer_stands(&client), Error::Offers).await
     } else if ends_when.vpn_only {

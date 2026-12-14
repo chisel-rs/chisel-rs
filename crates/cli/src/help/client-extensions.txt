@@ -26,11 +26,13 @@
                  Add @RESOLVER+DOMAIN to offer its names, ~mdns,ssdp to relay discovery.
                  REAL=NET offers your LAN REAL under another range, NET.
   --vpn-discover Show the devices announced on offered networks on this local IPv4
-                 address (mDNS and SSDP). Needs --vpn-socks, --vpn-http or --vpn-tun-fd.
+                 address (mDNS and SSDP). Needs --vpn-socks, --vpn-http, --vpn-tun-fd or
+                 --vpn-helper.
   --vpn-l3       Ask for the L3 packet mode: off (the default), auto (use it when QUIC is
                  attached, else keep the stream mode and say so) or strict (fail instead).
                  Needs a VPN, --quic, and a server with --vpn-l3 whose identity has
-                 "l3": true. The mode carries IPv6 and IPv4, and needs --vpn-tun-fd.
+                 "l3": true. The mode carries IPv6 and IPv4, and needs --vpn-tun-fd or
+                 --vpn-helper.
   --control      Serve mapping changes on this Unix socket (mode 0600, owner only), for
                  `chisel mapping --control <path> add|remove|list` or other tools, which
                  add and remove port mappings while the client runs (needs an --identity
@@ -43,6 +45,12 @@
                  no remote is needed; not with --vpn-socks or --vpn-http. A TUN opened with
                  IFF_VNET_HDR is read and written in large TCP frames (offload), which is
                  faster on fast links.
+  --vpn-helper   VPN over a TUN the TUN helper (chisel-tun-helper) opens, at this socket
+                 (Linux, a build with the vpn feature): the TUN, chisel-vpn, takes the
+                 addresses and routes the server grants, less the client's own path to
+                 the server, which never enters it. The helper does the privileged part;
+                 the client needs no privileges. With it, no remote is needed; not with
+                 --vpn-tun-fd, --vpn-socks or --vpn-http.
   --require-pq   Offer only hybrid post-quantum key exchange: in SSH
                  mlkem768x25519-sha256, in TLS X25519MLKEM768 or secp256r1MLKEM768, on
                  every hop. A server that cannot do it fails the handshake ("--require-pq:
