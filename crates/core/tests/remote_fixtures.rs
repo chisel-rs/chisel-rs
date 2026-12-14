@@ -164,16 +164,28 @@ fn every_fixture_case_is_in_a_group() {
 }
 
 /// `decode(encode(r)) == r` for every successfully parsed fixture: `Encode` is the
-/// canonical form the client sends to the server, which parses it again.
+/// canonical form the client sends to the server, which parses it again. The one exception
+/// is a remote Go cannot round-trip either: when the fixtures record Go reading its encode
+/// form as a different remote (`local-host-ending-in-a-protocol-wire-form`), the re-parse
+/// must read it as Go does.
 #[test]
 fn encode_round_trips() {
-    for case in remote_cases().iter().filter(|c| c.get("parsed").is_some()) {
+    let all = remote_cases();
+    for case in all.iter().filter(|c| c.get("parsed").is_some()) {
         let name = str_field(case, "name");
         let first = decode_remote(str_field(case, "input")).unwrap();
-        let again = decode_remote(&first.encode())
-            .unwrap_or_else(|e| panic!("{name}: encoded {:?} fails to parse: {e}", first.encode()));
+        let wire = first.encode();
+        let go_reads_otherwise = all
+            .iter()
+            .find(|w| str_field(w, "input") == wire && w.get("parsed") != case.get("parsed"));
+        if let Some(go) = go_reads_otherwise {
+            check_case(go);
+            continue;
+        }
+        let again = decode_remote(&wire)
+            .unwrap_or_else(|e| panic!("{name}: encoded {wire:?} fails to parse: {e}"));
         assert_eq!(again, first, "{name}");
-        assert_eq!(again.encode(), first.encode(), "{name}");
+        assert_eq!(again.encode(), wire, "{name}");
     }
 }
 
