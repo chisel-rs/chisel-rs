@@ -4896,9 +4896,10 @@ pub(crate) mod tests {
             use super::*;
             use chisel_core::ext::{AuthMethod, BoxFuture, Decision, Error, Extension, SessionCtx};
 
-            /// An extension that agrees and records the principal each session gave it.
+            /// An extension that records the principal each session gave it, and agrees
+            /// unless told to decline.
             #[derive(Default)]
-            struct Spy(Mutex<Vec<Option<chisel_core::ext::Principal>>>);
+            struct Spy(Mutex<Vec<Option<chisel_core::ext::Principal>>>, bool);
 
             impl Extension for Spy {
                 fn capability(&self) -> chisel_core::ext::Capability {
@@ -4913,13 +4914,23 @@ pub(crate) mod tests {
                     _: &'a [u32],
                 ) -> BoxFuture<'a, Decision> {
                     self.0.lock().unwrap().push(ctx.principal().cloned());
-                    Box::pin(async { Decision::accept(1) })
+                    let decision = if self.1 {
+                        Decision::decline("not today")
+                    } else {
+                        Decision::accept(1)
+                    };
+                    Box::pin(async { decision })
                 }
             }
 
             /// `options` with the spy enabled and offered beside `identity`.
             fn spied(options: Options) -> (Options, Arc<Spy>) {
-                let spy = Arc::new(Spy::default());
+                spied_with(options, Spy::default())
+            }
+
+            /// [`spied`] with this spy.
+            fn spied_with(options: Options, spy: Spy) -> (Options, Arc<Spy>) {
+                let spy = Arc::new(spy);
                 let enabled: Vec<Arc<dyn Extension>> = vec![spy.clone()];
                 let host = chisel_core::ext::Host::new(
                     &enabled,
@@ -5022,6 +5033,34 @@ pub(crate) mod tests {
                     p.certificate_fingerprint(),
                     Some(leaf.fingerprint().as_str())
                 );
+            }
+
+            /// The line that logs a declined extension names the certificate as a certificate,
+            /// not as a key.
+            #[tokio::test]
+            async fn a_declined_extension_logs_a_certificate_session_by_its_certificate() {
+                let rig = Rig::new();
+                let (_f, ids) = ids("ext-declined", cert_only());
+                let leaf = rig.leaf(DNS);
+                let (log, lines) = captured();
+                let options = Options {
+                    log,
+                    ..rig.options(&ids)
+                };
+                let (options, _spy) = spied_with(options, Spy(Mutex::default(), true));
+                let (mut handle, _stop) = rig.connect(options, &leaf).await;
+                assert!(handle.authenticate_none("").await.unwrap().success());
+                let reply = handle
+                    .global_request("config", &offering(r#"{"identity":[2],"spy-x":[1]}"#))
+                    .await
+                    .unwrap();
+                assert_eq!(answer(reply)["Accept"].get("spy-x"), None);
+                let want = format!(
+                    "extension spy-x not agreed for alice (certificate {}): not today",
+                    leaf.fingerprint()
+                );
+                let lines = lines.lock().unwrap();
+                assert!(lines.iter().any(|l| l.contains(&want)), "{lines:?}");
             }
 
             /// A key alone is reported as it always was.
