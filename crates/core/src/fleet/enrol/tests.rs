@@ -422,6 +422,54 @@ fn a_joined_grant_follows_the_limits_as_they_are_now() {
     assert_eq!(grant.approvals, 2);
 }
 
+fn certified() -> Certified {
+    Certified {
+        fleet: "home".into(),
+        node: "gw-b".into(),
+        ca: public(1).to_openssh().unwrap(),
+        credential: "cert serial 7".into(),
+        endpoint: "https://admin.example.com".into(),
+    }
+}
+
+/// §14.4 and §14.6 with a fleet CA anchor: the grant names the CA (its admin principal logs
+/// in), takes `join_role` and the node's other limits as a token join does, never owner, and
+/// has **no signers**: a certificate gives a login, never a bundle signature, so not even the
+/// CA's own key can sign for it.
+#[test]
+fn a_certificate_join_gives_a_login_and_no_signer() {
+    let joined = Joined::certified(&certified(), &limits("{}"), 30, now());
+    assert!(joined.ca);
+    assert_eq!(joined.key, public(1).to_openssh().unwrap());
+    assert_eq!(joined.token, "cert serial 7");
+    assert_eq!(joined.role, JoinRole::Reader);
+    assert_eq!(
+        joined.not_after,
+        "2026-12-21T00:00:00Z".parse::<jiff::Timestamp>().unwrap()
+    );
+    let grant = joined.grant(&limits("{}"), now());
+    assert_eq!(grant.role.as_deref(), Some("reader"));
+    assert!(grant.signers.is_empty(), "{:?}", grant.signers);
+
+    let wide = limits(r#"{"join_role": "operator", "join_max_days": 2, "scopes": ["policy"]}"#);
+    let joined = Joined::certified(&certified(), &wide, 30, now());
+    let grant = joined.grant(&wide, now());
+    assert_eq!(grant.role.as_deref(), Some("operator"));
+    assert_eq!(grant.scopes, ["policy"]);
+    assert_eq!(
+        grant.not_after,
+        Some("2026-12-16T00:00:00Z".parse().unwrap())
+    );
+    assert!(grant.signers.is_empty());
+
+    // The file says which anchor it is for, and round-trips; a file from before has none.
+    let text = joined.to_json();
+    assert_eq!(Joined::parse(text.as_bytes()).unwrap(), joined);
+    let by_token = Joined::new(&token(2000), &limits("{}"), 30, now());
+    assert!(!by_token.ca);
+    assert!(!by_token.to_json().contains("\"ca\""));
+}
+
 /// The joined file is parsed strictly and within bounds, and round-trips.
 #[test]
 fn the_joined_file_is_strict() {

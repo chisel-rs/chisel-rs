@@ -8,7 +8,8 @@ top-level `schema` string. Consumers should reject an unknown `schema`.
 Adding a case means editing the JSON and running `go test ./share/settings`
 (it must pass against Go first), then adding the Rust-side test. `keys.json`
 is the exception: it is generated (see below). `control_api.json` is the other: it has no Go
-counterpart, and its reference is the Rust crate that defines the API (see below).
+counterpart, and its reference is the Rust crate that defines the API (see below). So is
+`fleet_krl.json`, whose reference is OpenSSH itself (see below).
 
 ## remotes.json (`chisel-rs/remotes/v1`)
 
@@ -323,3 +324,21 @@ reference is `crates/app` (`chisel_app::profile`), tested by `crates/app/tests/p
 `current` must round-trip exactly; `v1` must migrate to `v1_migrated` with every field kept;
 `node_config` is the node config of 0015 §17 that `current`'s profile exports to, and imports back from,
 with no secret in it. None of them holds a secret: a profile names its secrets by id.
+
+## fleet_krl.json (`chisel-rs/fleet-krl/v1`)
+
+Source of truth: OpenSSH's `ssh-keygen` (no Go counterpart: Go chisel has no fleet). Decision
+0015 §14.3, credential 2. Test: `krls_from_ssh_keygen_revoke_what_openssh_revokes` and
+`certificates_from_ssh_keygen_are_checked` in `chisel-rs-core` (`fleet::krl`, `fleet::cert`).
+**Do not edit by hand**: run `scripts/fleet-krl-fixtures`, which makes a fleet CA and a second
+CA, signs node host certificates (`ssh-keygen -s -h`) and an admin user certificate, writes KRLs
+with `ssh-keygen -k` (by serial, serial range, key id, explicit key and SHA-256 fingerprint) and
+records `ssh-keygen -Q`'s verdict for each pair. Only public material is written.
+
+```json
+{ "schema": "chisel-rs/fleet-krl/v1", "note": "...",
+  "ca": "<CA public key line>", "other_ca": "...",
+  "krls": {"by_ca": "<base64>", "by_key": "<base64>"},
+  "certificates": {"gw-a": "<certificate line>", ...},
+  "cases": [ {"krl": "by_ca", "certificate": "gw-b", "revoked": true}, ... ] }
+```
