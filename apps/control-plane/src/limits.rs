@@ -378,6 +378,10 @@ pub enum Subject {
     Tenant(TenantId),
 }
 
+/// The longest export timeout, in seconds: an export holds one of the service's few export
+/// places while it runs.
+pub const MAX_EXPORT_TIMEOUT: u64 = 3600;
+
 /// The limits, with their defaults.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Limits {
@@ -404,7 +408,7 @@ pub struct Limits {
     pub trusted_proxies: Vec<Cidr>,
     /// The largest tenant export, in bytes; a larger one is refused.
     pub max_export: usize,
-    /// The seconds an export may take before it is given up.
+    /// The seconds an export may take before it is given up, at most [`MAX_EXPORT_TIMEOUT`].
     pub export_timeout: u64,
     /// The most exports running at once, across every tenant.
     pub exports: usize,
@@ -493,6 +497,12 @@ impl Limits {
         }
         if self.max_export == 0 || self.export_timeout == 0 || self.exports == 0 {
             return Err("the export's size, timeout and number at once must be set".into());
+        }
+        if self.export_timeout > MAX_EXPORT_TIMEOUT {
+            return Err(format!(
+                "export timeout {} s: at most {MAX_EXPORT_TIMEOUT}",
+                self.export_timeout
+            ));
         }
         Ok(())
     }
