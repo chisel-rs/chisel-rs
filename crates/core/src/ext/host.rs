@@ -293,9 +293,13 @@ impl Host {
         }
     }
 
-    /// Hand every session's context the live sections in `policy`.
+    /// Hand every session's context the live sections in `policy`, and tell its loader when
+    /// an extension is disabled, so a reload no longer calls it.
     #[must_use]
     pub fn with_policy(mut self, policy: Arc<PolicyStore>) -> Host {
+        for entry in &self.entries {
+            policy.track_off(entry.cap.name(), entry.off.subscribe());
+        }
         self.policy = policy;
         self
     }

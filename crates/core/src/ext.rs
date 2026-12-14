@@ -709,7 +709,11 @@ impl SessionCtx {
     /// Only an extension the session agreed may close it, and only while its part runs:
     /// refused (`Unavailable`) before agreement, once the part is over or the extension is
     /// disabled, and for a context with no session. `reason` is stripped of control
-    /// characters and cut, like an audit detail.
+    /// characters and cut, like an audit detail. A second call succeeds and closes nothing more.
+    ///
+    /// On a dialer this is a close like any other, so the client reconnects after its backoff
+    /// (which resets only once a session has stayed up). To stay down, decline the next offer,
+    /// or the embedder calls `disable_extension` or closes the client.
     pub fn close_session(&self, reason: &str) -> Result<(), Refusal> {
         let outbound = self
             .outbound

@@ -201,9 +201,17 @@ certificate, after it. As built:
   first); `policy_changed` follows the publish, now also for an extension that has a global section in this load
   or had one in the previous.
 - **Without the `ext` feature** the object is a start error with that reason, not `unknown field`.
-- **Not pushable**: the fleet admin's view of the policy file leaves the `ext` object out (0016 §12, T-API-10).
+- **Not pushable**: the fleet admin's view of the policy file leaves the `ext` object out (0016 §12, T-API-10), and one in a pushed
+  policy is not read.
+- **A disabled extension is not called by a reload.** The host shares each extension's off switch with the
+  loader, so after `disable_extension` or the breaker its `ext` entry and identity sections are left unread,
+  `validate_all` and `policy_changed` are not called, and the reload goes on rather than failing on them.
+- **An `ext` key is shown escaped and cut to 64 characters** in an error.
 - **`ctx.close_session(reason) -> Result<(), Refusal>`** is synchronous, so `policy_changed` can call it directly.
   It sets a flag on the extension's part in the session; the session's supervisor logs the close and hangs up.
   The authority is the context itself: it works only while the part it belongs to is agreed and running, so an
   extension can never close a session that did not agree it, and cannot once disabled. The core audits it as
   `close-session` with the cleaned reason. A second call succeeds and closes nothing more.
+- **On a dialer `close_session` means a reconnect**, paced by the client's backoff, which resets only after a
+  session stayed up 5 s. To stay down, the extension declines its next offer, or the embedder calls
+  `disable_extension` or closes the client.

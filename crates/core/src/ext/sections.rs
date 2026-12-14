@@ -5,9 +5,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use serde_json::Value;
+use tokio::sync::watch;
 
 use super::{AuthMethod, Extension, PolicyView, Principal, Section, SectionSpec};
 use crate::extensions::is_identifier;
@@ -17,6 +18,19 @@ use crate::policy::Lists;
 /// The most an extension's global section may take, as JSON (0016 §6): the policy file is read
 /// whole at every reload, so one entry cannot grow without bound.
 const MAX_GLOBAL_SECTION_BYTES: usize = 64 * 1024;
+
+/// The most characters of an `ext` key an error shows.
+const MAX_NAME_SHOWN: usize = 64;
+
+/// `name` cut to `max` characters, the last of them `…` when it was longer.
+fn cut(name: &str, max: usize) -> String {
+    if name.chars().count() <= max {
+        return name.to_owned();
+    }
+    let mut shown: String = name.chars().take(max - 1).collect();
+    shown.push('…');
+    shown
+}
 
 /// One identity's section of one extension.
 #[derive(Debug)]
@@ -80,9 +94,29 @@ pub struct PolicyStore {
     current: RwLock<Current>,
     /// The same generation, for a read per frame without the lock.
     generation: AtomicU64,
+    /// Whether each enabled extension has been disabled since, as the host sees it.
+    off: Mutex<BTreeMap<String, watch::Receiver<bool>>>,
 }
 
 impl PolicyStore {
+    /// Follow the host's `off` switch of the extension `name`: once it is on, the loader no
+    /// longer calls that extension.
+    pub(super) fn track_off(&self, name: &str, off: watch::Receiver<bool>) {
+        self.off
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(name.to_owned(), off);
+    }
+
+    /// Whether the host has disabled the extension `name` (`disable_extension` or the breaker).
+    fn is_off(&self, name: &str) -> bool {
+        self.off
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(name)
+            .is_some_and(|off| *off.borrow())
+    }
+
     /// How many loads have been published; 0 before the first.
     pub fn generation(&self) -> u64 {
         self.generation.load(Ordering::Relaxed)
@@ -268,7 +302,9 @@ impl ExtPolicy {
                             rule.spec, rule.name
                         ));
                     }
-                    taken.push((identity.to_owned(), at, raw));
+                    if !self.store.is_off(&rule.name) {
+                        taken.push((identity.to_owned(), at, raw));
+                    }
                 }
                 Ok(())
             })?
@@ -295,26 +331,31 @@ impl ExtPolicy {
         };
         let mut globals = BTreeMap::new();
         for (name, raw) in entries {
+            let shown = format!("{:?}", cut(&name, MAX_NAME_SHOWN));
             if !is_identifier(&name) {
-                return Err(format!("ext {name:?} is not an extension name"));
+                return Err(format!("ext {shown} is not an extension name"));
             }
             let Some(known) = self.known.iter().find(|k| k.name == name) else {
-                return Err(format!("ext {name:?} belongs to no registered extension"));
+                return Err(format!("ext {shown} belongs to no registered extension"));
             };
             if !known.enabled {
                 return Err(format!(
-                    "ext {name:?} belongs to extension {name:?}, which is not enabled"
+                    "ext {shown} belongs to extension {shown}, which is not enabled"
                 ));
+            }
+            if self.store.is_off(&name) {
+                // Disabled since the start: its entry is left unread, as its sections are.
+                continue;
             }
             if raw.to_string().len() > MAX_GLOBAL_SECTION_BYTES {
                 return Err(format!(
-                    "ext {name:?} is larger than {MAX_GLOBAL_SECTION_BYTES} bytes"
+                    "ext {shown} is larger than {MAX_GLOBAL_SECTION_BYTES} bytes"
                 ));
             }
             let section = known
                 .extension
                 .parse_global(&raw)
-                .map_err(|e| format!("ext {name:?}: {}", crate::control::safe_text(&e, 500)))?;
+                .map_err(|e| format!("ext {shown}: {}", crate::control::safe_text(&e, 500)))?;
             globals.insert(name, section);
         }
         Ok(Globals(globals))
@@ -346,10 +387,15 @@ impl ExtPolicy {
         Ok(Arc::new(Sections(placed)))
     }
 
+    /// Whether the extension `name` runs: enabled at the start and not disabled since.
+    fn runs(&self, name: &str, enabled: bool) -> bool {
+        enabled && !self.store.is_off(name)
+    }
+
     /// The extensions that run and have sections, once each.
     fn running(&self) -> Vec<(&str, &Arc<dyn Extension>)> {
         let mut running: Vec<(&str, &Arc<dyn Extension>)> = Vec::new();
-        for rule in self.rules.iter().filter(|r| r.enabled) {
+        for rule in self.rules.iter().filter(|r| self.runs(&r.name, r.enabled)) {
             if !running.iter().any(|(name, _)| *name == rule.name) {
                 running.push((&rule.name, &rule.extension));
             }
@@ -385,7 +431,7 @@ impl ExtPolicy {
         let globals = staged.globals.clone();
         self.store.publish(staged);
         let mut told: Vec<(&str, &Arc<dyn Extension>)> = self.running();
-        for known in self.known.iter().filter(|k| k.enabled) {
+        for known in self.known.iter().filter(|k| self.runs(&k.name, k.enabled)) {
             let global = before.0.contains_key(&known.name) || globals.0.contains_key(&known.name);
             if global && !told.iter().any(|(name, _)| *name == known.name) {
                 told.push((&known.name, &known.extension));
