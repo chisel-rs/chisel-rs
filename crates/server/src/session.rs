@@ -2038,6 +2038,29 @@ impl ChiselHandler {
 }
 
 impl ChiselHandler {
+    /// Close a certificate session at its certificate's `notAfter` (decision 0006 §11.3.2): the
+    /// TLS handshake checked validity only once. The deadline is the certificate's own, so a
+    /// trust reload does not move it; a reload that unbinds it first closes it as revoked.
+    fn watch_expiry(&mut self, session: &Session) {
+        let Some(held) = self.held().filter(|h| h.peer.is_some()) else {
+            return;
+        };
+        let (handle, log, id) = (session.handle(), self.options.log.clone(), self.id);
+        self.spawn(async move {
+            loop {
+                let now = jiff::Timestamp::now();
+                if let Some(line) = held.expired(now) {
+                    info!(log, "session#{id}: {line}");
+                    hang_up(&handle).await;
+                    return;
+                }
+                tokio::time::sleep(held.until_expiry(now)).await;
+            }
+        });
+    }
+}
+
+impl ChiselHandler {
     /// On every identities reload, close the VPN flows the identity's new policy no longer
     /// allows (crs-wwxa.21); a removed identity has none, and is hung up by `watch_revocation`.
     fn watch_flows(&mut self) {
@@ -2094,6 +2117,33 @@ impl Held {
     }
 }
 
+/// The longest the expiry timer sleeps before it reads the wall clock again: a `notAfter`
+/// years away arms no timer that long, and a clock step is noticed within it.
+const EXPIRY_RECHECK: Duration = Duration::from_secs(60);
+
+impl Held {
+    /// The log line that closes the session if its certificate's `notAfter` is `now` or past;
+    /// `None` for a session that did not sign in by certificate (decision 0006 §11.3.2).
+    fn expired(&self, now: jiff::Timestamp) -> Option<String> {
+        let peer = self.peer.as_ref().filter(|p| now >= p.not_after)?;
+        Some(format!(
+            "certificate {} for identity {} expired at {}; closing",
+            peer.fingerprint, self.principal.name, peer.not_after
+        ))
+    }
+
+    /// How long to wait from `now` before checking [`Held::expired`] again: until `notAfter`,
+    /// rounded up to the millisecond, and at most [`EXPIRY_RECHECK`].
+    fn until_expiry(&self, now: jiff::Timestamp) -> Duration {
+        let left = self.peer.as_ref().map_or(jiff::SignedDuration::MAX, |p| {
+            p.not_after.duration_since(now)
+        });
+        Duration::try_from(left)
+            .map_or(Duration::ZERO, |d| d.min(EXPIRY_RECHECK))
+            .max(Duration::from_millis(1))
+    }
+}
+
 impl ChiselHandler {
     /// What this session signed in with, if it has an identity.
     fn held(&self) -> Option<Held> {
@@ -2135,6 +2185,7 @@ impl Handler for ChiselHandler {
         // Logged in: the slot among the address's unauthenticated connections is free.
         self.pending = None;
         self.watch_revocation(session);
+        self.watch_expiry(session);
         self.watch_flows();
         if !self.close_if_user_removed(session)? {
             debug!(
@@ -2377,6 +2428,20 @@ impl Handler for ChiselHandler {
             debug!(
                 self.options.log,
                 "session#{}: Denied channel before config", self.id
+            );
+            reply
+                .reject(ChannelOpenFailure::AdministrativelyProhibited)
+                .await;
+            return Ok(());
+        }
+        // No channel from the certificate's `notAfter` on, even before the timer closes the
+        // session (decision 0006 §11.3.2).
+        if let Some(held) = self.held()
+            && held.expired(jiff::Timestamp::now()).is_some()
+        {
+            debug!(
+                self.options.log,
+                "session#{}: Denied {typ:?} channel: the client certificate has expired", self.id
             );
             reply
                 .reject(ChannelOpenFailure::AdministrativelyProhibited)

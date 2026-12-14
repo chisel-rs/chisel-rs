@@ -116,6 +116,9 @@ pub struct PeerCert {
     pub uris: Vec<String>,
     /// The DNS SANs.
     pub dns: Vec<String>,
+    /// The end of its validity, to the second (decision 0006 §11.3.2: a session it signed in
+    /// closes then). A `notAfter` outside jiff's range is clamped to its nearer end.
+    pub not_after: jiff::Timestamp,
 }
 
 impl PeerCert {
@@ -138,11 +141,18 @@ impl PeerCert {
                 _ => {}
             }
         }
+        let end = cert.validity().not_after.timestamp();
+        let not_after = jiff::Timestamp::from_second(end).unwrap_or(if end < 0 {
+            jiff::Timestamp::MIN
+        } else {
+            jiff::Timestamp::MAX
+        });
         Ok(Self {
             fingerprint: sha256_label(der),
             spki: sha256_label(cert.public_key().raw),
             uris,
             dns,
+            not_after,
         })
     }
 }
