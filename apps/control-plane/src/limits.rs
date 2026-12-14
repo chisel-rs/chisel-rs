@@ -751,6 +751,47 @@ mod tests {
     }
 
     #[test]
+    fn a_tenants_network_is_an_ipv4_slash_24_or_an_ipv6_slash_48() {
+        let group = |a: &str| Group::of(Some(a.parse().unwrap()));
+        assert_eq!(
+            group("192.0.2.1").network(),
+            group("192.0.2.254").network()
+        );
+        assert_ne!(group("192.0.2.1").network(), group("192.0.3.1").network());
+        assert_eq!(
+            group("2001:db8:1:2::1").network(),
+            group("2001:db8:1:ff::1").network()
+        );
+        assert_ne!(
+            group("2001:db8:1::1").network(),
+            group("2001:db8:2::1").network()
+        );
+        let named = Address::group(Some(&Address::Unparsed("unknown".into())));
+        assert_eq!(named.network(), named, "an unparsed entry is a network of its own");
+    }
+
+    #[test]
+    fn a_spray_of_tenant_networks_stays_within_the_bound_and_keeps_the_held_back() {
+        let mut l = Limiter::new(Limits {
+            tenant_network: Rate::new(3, 6),
+            buckets: 64,
+            ..Limits::default()
+        });
+        let network = |n: u32| Subject::TenantNetwork("alpha".into(), Group::V4(n << 8));
+        for _ in 0..3 {
+            l.take(Kind::TenantNetwork, network(0), 0).unwrap();
+        }
+        for n in 1..10_000 {
+            let _ = l.take(Kind::TenantNetwork, network(n), 0);
+            assert!(l.len() <= 64, "{} buckets", l.len());
+        }
+        assert!(
+            l.take(Kind::TenantNetwork, network(0), 0).is_err(),
+            "a spray of networks cleared a held-back network's bucket"
+        );
+    }
+
+    #[test]
     fn the_waiting_room_counts_ipv6_by_its_slash_48() {
         let group = |a: &str| Group::of(Some(a.parse().unwrap()));
         let (a, b) = (group("2001:db8:1:2::1"), group("2001:db8:1:ff::1"));
