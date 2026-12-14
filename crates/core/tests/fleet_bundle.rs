@@ -309,6 +309,62 @@ fn only_the_nodes_exact_id_selects_its_override() {
     );
 }
 
+/// 0015 §5: every key of `overrides` is a node id in the shape OpenSSH prints, and every entry
+/// a patch object. Anything else is refused whole, not skipped, so no node silently applies the
+/// shared config instead of the entry its signers meant; the refusal echoes no key.
+#[test]
+fn overrides_are_keyed_by_node_ids_and_hold_patch_objects() {
+    let admin = key();
+    let good = signed(for_the_fleet(json!({NODE: {}})), &[&admin]);
+    let good: Value = serde_json::from_slice(&good.to_json().unwrap()).unwrap();
+    Bundle::parse(good.to_string().as_bytes()).unwrap();
+    let tail = &NODE["SHA256:".len()..];
+    for (key, entry) in [
+        (NODE.to_owned(), json!([])),
+        (NODE.to_owned(), json!("x")),
+        (NODE.to_owned(), json!(null)),
+        (NODE.to_owned(), json!(1)),
+        (format!("sha256:{tail}"), json!({})),
+        (format!("{NODE}\u{200b}"), json!({})),
+        (format!("SHA256:\u{ff4e}{}", &tail[1..]), json!({})),
+        (format!("SHA256:{}=", &tail[1..]), json!({})),
+        (format!("{NODE}A"), json!({})),
+        ("SHA256:node".to_owned(), json!({})),
+        ("fleet".to_owned(), json!({})),
+        ("*".to_owned(), json!({})),
+        (String::new(), json!({})),
+    ] {
+        let mut bad = good.clone();
+        bad["overrides"] = json!({ key.clone(): entry.clone() });
+        let error = Bundle::parse(bad.to_string().as_bytes()).expect_err(&key);
+        assert_eq!(error.code(), "Invalid", "{key:?} = {entry}: {error}");
+        let text = error.to_string();
+        assert!(
+            text.chars().all(|c| c == ' ' || c.is_ascii_graphic()),
+            "{text:?}"
+        );
+        assert!(!text.contains(tail), "the key is not echoed: {text}");
+    }
+}
+
+/// 0015 §4: the overrides of one bundle are bounded in number as the document is in size: at
+/// most 1024 entries, more is `Limit`.
+#[test]
+fn the_overrides_are_capped_at_1024_entries() {
+    let entries = |n: usize| -> Value {
+        (0..n)
+            .map(|i| (format!("SHA256:{i:0>43}"), json!({})))
+            .collect::<Map<_, _>>()
+            .into()
+    };
+    let admin = key();
+    let at = signed(for_the_fleet(entries(1024)), &[&admin]);
+    Bundle::parse(&at.to_json().unwrap()).unwrap();
+    let over = signed(for_the_fleet(entries(1025)), &[&admin]);
+    let error = Bundle::parse(&over.to_json().unwrap()).unwrap_err();
+    assert_eq!(error.code(), "Limit", "{error}");
+}
+
 #[test]
 fn another_fleets_bundle_is_invalid() {
     let admin = key();

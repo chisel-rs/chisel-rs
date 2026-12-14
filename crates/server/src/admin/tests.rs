@@ -758,6 +758,23 @@ async fn an_override_meets_the_ceilings_scopes_and_pushable_keys() {
     assert_eq!(bob_max(&node.ids), None);
 }
 
+/// 0015 §5: an entry of `overrides` that is not a patch object is refused, not skipped: the
+/// node never plans the shared config in place of the entry its signers meant.
+#[tokio::test]
+async fn an_override_that_is_not_an_object_is_refused() {
+    let node = node("plan-override-shape", &fleet());
+    let (handle, _, _stop) = login(options(&node, true), alice()).await;
+    let mut admin = Admin::open(&handle).await.unwrap();
+    for entry in [json!([]), json!("max 9"), Value::Null] {
+        let document = for_the_fleet(mappings(2), json!({node_id(): entry}), &[alice()]);
+        let reply = admin.plan(&document).await;
+        assert_eq!(reply["error"]["Code"], "invalid", "{entry}: {reply}");
+        let reply = admin.apply(&document, None).await;
+        assert_eq!(reply["error"]["Code"], "invalid", "{entry}: {reply}");
+    }
+    assert_eq!(bob_max(&node.ids), None);
+}
+
 /// 0015 §7: a fleet bundle held for the local operator is merged and checked again when it is
 /// accepted, and the node's own entry is what goes in force.
 #[tokio::test]
