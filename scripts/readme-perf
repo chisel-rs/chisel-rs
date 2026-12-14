@@ -37,14 +37,34 @@ VPN_END = "<!-- VPN:END -->"
 VPN_DOC = "docs/bench/vpn-compare.md"
 VPN_PROFILES = ("lan", "wan")
 # vpn_bench.py's contender id -> the README's name for it, in the README's row order.
+# Every chisel-rs link type, beside WireGuard and Go chisel.
 VPN_CONTENDERS = {
     "chisel-rs vpn-tun": "chisel-rs `vpn-tun`",
     "chisel-rs vpn-l3": "chisel-rs `vpn-l3`",
     "chisel-rs vpn-socks": "chisel-rs `vpn-socks`",
+    "chisel-rs vpn-offer": "chisel-rs `vpn-offer` (reverse VPN)",
+    "chisel-rs ws": "chisel-rs `ws`",
+    "chisel-rs socks": "chisel-rs `socks`",
+    "chisel-rs quic ws": "chisel-rs `quic ws`",
+    "chisel-rs quic socks": "chisel-rs `quic socks`",
+    "chisel-rs reverse ws": "chisel-rs `reverse ws`",
+    "chisel-rs reverse socks": "chisel-rs `reverse socks`",
+    "chisel-rs wss": "chisel-rs `wss`",
     "wireguard (kernel)": "WireGuard (kernel)",
+    "go chisel ws": "Go chisel (`ws`)",
     "go chisel socks": "Go chisel (`socks`)",
 }
 VPN_COLUMNS = ("download Mbit/s", "upload Mbit/s", "latency median ms")
+# The UDP table: chisel's /udp remotes and the carriers that take UDP natively.
+VPN_UDP_CONTENDERS = {
+    "chisel-rs udp": "chisel-rs `udp`",
+    "chisel-rs quic udp": "chisel-rs `quic udp`",
+    "chisel-rs vpn-tun udp": "chisel-rs `vpn-tun`",
+    "chisel-rs vpn-l3 udp": "chisel-rs `vpn-l3`",
+    "wireguard (kernel) udp": "WireGuard (kernel)",
+    "go chisel udp": "Go chisel (`udp`)",
+}
+VPN_UDP_COLUMNS = ("download Mbit/s", "download loss %", "upload Mbit/s", "upload loss %")
 # The sentence bench-record writes above the results, naming the run.
 VPN_RUN = re.compile(
     r"Run \[(?P<id>\d+)\]\((?P<url>[^)]+)\) of the .+?, (?P<date>\d{4}-\d\d-\d\d), "
@@ -177,16 +197,16 @@ def cells(line):
     return [c.strip() for c in line.strip().strip("|").split("|")]
 
 
-def vpn_tables(results):
+def vpn_tables(results, first="Contender"):
     """{profile: (the heading's detail, {contender: {column: cell}})} from vpn_bench.py's markdown:
-    a `### <profile>` section each, holding a table whose first column is Contender."""
+    a `### <profile>` section each, holding a table whose first column is `first`."""
     tables = {}
     for section in re.split(r"(?m)^### ", results)[1:]:
         heading, *lines = section.splitlines()
         profile, _, detail = heading.partition(" ")
         rows, columns = {}, None
         for line in lines:
-            if line.startswith("| Contender |"):
+            if line.startswith(f"| {first} |"):
                 columns = cells(line)
             elif columns and line.startswith("|"):
                 row = cells(line)
@@ -198,6 +218,17 @@ def vpn_tables(results):
     return tables
 
 
+def summary_table(first, contenders, columns, tables):
+    """The README's rows for `contenders` on each VPN profile, a `-` for what was not measured."""
+    rows = [f"| Profile | {first} | {' | '.join(columns)} |", "| --- | --- |" + " ---: |" * len(columns)]
+    for profile in VPN_PROFILES:
+        measured_rows = tables.get(profile, ("", {}))[1]
+        for contender, name in contenders.items():
+            measured = measured_rows.get(contender, {})
+            rows.append(f"| {profile} | {name} | {' | '.join(measured.get(c, '-') for c in columns)} |")
+    return rows
+
+
 def vpn_block(doc):
     """The README's VPN table, from the text of docs/bench/vpn-compare.md."""
     results = doc.partition("<!-- VPNBENCH:START -->")[2].partition("<!-- VPNBENCH:END -->")[0]
@@ -206,11 +237,9 @@ def vpn_block(doc):
     if not run or missing:
         what = f"a {' and '.join(missing)} table" if missing else "the line naming its run"
         raise Missing(f"the VPNBENCH block of {VPN_DOC} lacks {what}")
-    rows = [f"| Profile | Contender | {' | '.join(VPN_COLUMNS)} |", "| --- | --- |" + " ---: |" * len(VPN_COLUMNS)]
-    for profile in VPN_PROFILES:
-        for contender, name in VPN_CONTENDERS.items():
-            measured = tables[profile][1].get(contender, {})
-            rows.append(f"| {profile} | {name} | {' | '.join(measured.get(c, '-') for c in VPN_COLUMNS)} |")
+    udp = vpn_tables(results, "UDP contender")
+    rows = summary_table("Contender", VPN_CONTENDERS, VPN_COLUMNS, tables)
+    udp_rows = summary_table("UDP contender", VPN_UDP_CONTENDERS, VPN_UDP_COLUMNS, udp)
     shaped = "".join(f" `{p}` is {tables[p][0]}." for p in VPN_PROFILES if tables[p][0])
     return (
         "`vpn-tun` is the VPN, a TUN device; `vpn-l3` is its L3 packet mode (off by default: a TUN at each "
@@ -219,6 +248,9 @@ def vpn_block(doc):
         f"{shaped} For download and upload higher is better; for latency, lower. "
         "A `-` is a row that run did not measure.\n\n"
         + "\n".join(rows)
+        + "\n\nUDP, at a fixed offered load (the link's rate, or 2 Gbit/s on `lan`): what arrived, "
+        "and the share lost.\n\n"
+        + "\n".join(udp_rows)
         + f"\n\nFrom [run {run['id']}]({run['url']}) ({run['date']}, commit `{run['sha'][:7]}`); the full table is in "
         f"[{VPN_DOC}]({VPN_DOC}). A shared hosted runner is noisy: read the ratios, not the digits."
         "\n\n_Generated by `scripts/readme-perf --write` from that page's results; CI runs `--check`._"
