@@ -354,13 +354,12 @@ mod tests {
     }
 
     /// The file is strict, as the identities file is: a mistake fails the load, never a
-    /// silent default. Keys designed for later slices (`join_*`) are refused too until a node
-    /// acts on them.
+    /// silent default. The keys of later slices (`pull`, `join_*`) are read now; their own
+    /// tests say what a bad one does.
     #[test]
     fn a_bad_file_fails_the_load() {
         let cases = [
             (json!({"scope": []}), "unknown field `scope`"),
-            (json!({"join_role": "reader"}), "unknown field `join_role`"),
             (json!({"scopes": ["keys"]}), "unknown scope \"keys\""),
             (json!({"approvals": 0}), "approvals must be at least 1"),
             (json!({"apply": "always"}), "apply is \"always\""),
