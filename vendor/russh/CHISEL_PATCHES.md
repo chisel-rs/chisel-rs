@@ -10,6 +10,10 @@ empty `[workspace]` table so cargo never looks for a workspace above it (crs-4vz
 0.65.6 (chisel-rs 0.4.0) adds 17.
 0.65.7 (chisel-rs 0.5.0) adds 18.
 The fork's version is no longer russh's: its patch number goes up with each republish.
+The base and the patches it carries are named in its `description`, kept up to date as patches
+are added.
+From the rebase onto russh 0.66.0, the fork is versioned `<upstream>-chisel.<n>` (for example
+`0.66.0-chisel.1`), pinned exactly; see crs-uwd8.
 
 Every chisel change is listed below with the test that drives it, so each can be
 upstreamed on its own. Patched sites are marked `CHISEL PATCH` in the source.

@@ -188,8 +188,10 @@ and cut a patch release if chisel-rs is affected.
   patches on the same base needs a new version: bump the **patch number** (0.65.4 had
   patches 1 to 12, 0.65.5 adds 13 to 16), and record which patches each version carries in
   `vendor/russh/CHISEL_PATCHES.md`. The base russh version is named there and in the fork's
-  README, not in its version number. A rebase onto a newer russh takes that russh's version
-  (for example 0.66.0) and starts its own patch count from there.
+  README and its `description` (for example "russh 0.65.4 … with chisel-rs patches 1–18"),
+  not in its version number. From the rebase onto russh 0.66.0 the fork is versioned
+  `<upstream>-chisel.<n>` (for example `0.66.0-chisel.1`), pinned exactly (`=`) since a
+  pre-release sorts below its base; see crs-uwd8.
 - Between releases `dev` may carry a prerelease of the next version, for example `0.5.0-dev`,
   with its changes under `## [Unreleased]` in the changelog; README and SECURITY keep naming
   the released minor. On `main`, in a pull request into it and for a tag the version must be a
