@@ -724,6 +724,68 @@ mod tests {
         );
     }
 
+    /// crs-javd: `--vpn-helper SOCKET` is a VPN over a TUN the helper opens, as
+    /// `--vpn-tun-fd` is over one a launcher opened: an extension flag that needs no remote,
+    /// carries routes, discovery and the L3 mode, and stands alone or beside neither the
+    /// proxies nor `--vpn-tun-fd`.
+    #[test]
+    fn vpn_helper_is_a_vpn_over_a_tun_the_helper_opens() {
+        const SOCKET: &str = "/run/chisel-tun-helper/helper.sock";
+        let args = parse(&["--extended", "--vpn-helper", SOCKET, "http://x"]).unwrap();
+        assert_eq!(args.vpn_helper.as_deref(), Some(SOCKET));
+        assert_eq!(args.extension_flags(), ["--vpn-helper"]);
+        assert_eq!(args.usage_errors(), Ok(()));
+        assert!(args.vpn_only());
+        assert!(
+            vpn_config(&args).unwrap().is_none(),
+            "the helper's VPN is made at run time"
+        );
+        let args = parse(&[
+            "--extended",
+            "--vpn-helper",
+            SOCKET,
+            "--vpn-route",
+            "10.0.0.0/8",
+            "--vpn-discover",
+            "192.168.1.5",
+            "--vpn-l3",
+            "auto",
+            "http://x",
+        ])
+        .unwrap();
+        assert_eq!(args.usage_errors(), Ok(()));
+        for (other, value, error) in [
+            (
+                "--vpn-tun-fd",
+                "3",
+                "flags --vpn-helper and --vpn-tun-fd cannot be used together",
+            ),
+            (
+                "--vpn-socks",
+                "1080",
+                "flag --vpn-helper cannot be used with --vpn-socks or --vpn-http",
+            ),
+            (
+                "--vpn-http",
+                "8118",
+                "flag --vpn-helper cannot be used with --vpn-socks or --vpn-http",
+            ),
+        ] {
+            let args = parse(&[
+                "--extended",
+                "--vpn-helper",
+                SOCKET,
+                other,
+                value,
+                "http://x",
+            ])
+            .unwrap();
+            assert_eq!(args.usage_errors(), Err(error.into()), "{other}");
+        }
+        let args = parse(&["--vpn-helper", SOCKET, "http://x"]).unwrap();
+        assert!(args.usage_errors().unwrap_err().contains("--vpn-helper"));
+    }
+
     /// A VPN needs no remotes; without one, a remote is still required (Go).
     #[test]
     fn vpn_socks_needs_no_remote() {
