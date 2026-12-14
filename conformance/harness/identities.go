@@ -49,12 +49,26 @@ func NewClientKey(t testing.TB) ClientKey {
 
 // Identity is one entry of a server's identities file (decision 0006 §2).
 type Identity struct {
-	Keys    []string   `json:"keys"`
+	Keys []string `json:"keys,omitempty"`
+	// Certs are the client certificates that authenticate as the identity (decision 0006
+	// §11.1), each with exactly one matcher.
+	Certs []CertMatch `json:"certs,omitempty"`
+	// Require is "any" to accept a key or a certificate when both are listed (§11.2); empty
+	// needs both.
+	Require string     `json:"require,omitempty"`
 	Remotes []string   `json:"remotes,omitempty"`
 	VPN     *VPNPolicy `json:"vpn,omitempty"`
 	// Mappings is the identity's dynamic-mappings policy (decision 0011 §3), as JSON: a
 	// map or a struct with max, forward and reverse. Nil: no permission.
 	Mappings any `json:"mappings,omitempty"`
+}
+
+// CertMatch is one `certs` entry: exactly one of its fields is set.
+type CertMatch struct {
+	URI         string `json:"uri,omitempty"`
+	DNS         string `json:"dns,omitempty"`
+	Fingerprint string `json:"fingerprint,omitempty"`
+	SPKI        string `json:"spki,omitempty"`
 }
 
 // VPNPolicy is an identity's `vpn` entry (decision 0007 §7): the prefixes its VPN flows and

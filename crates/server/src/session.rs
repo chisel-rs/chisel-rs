@@ -2875,22 +2875,64 @@ pub(crate) mod tests {
         );
     }
 
+    /// A certificate session's principal, bound by `binding` (as `CertBinding` prints it).
+    fn bound_by(binding: &str) -> CertPrincipal {
+        CertPrincipal {
+            name: "alice".into(),
+            binding: binding.into(),
+            fingerprint: "SHA256:c".into(),
+        }
+    }
+
     /// Decision 0006 §11.5: a certificate session adds `cert=SHA256:…` after `key=`.
     #[test]
     fn open_line_names_the_key_and_the_certificate() {
+        let pinned = bound_by("fingerprint SHA256:c");
         let line = |key, cert| open_line(None, key, cert, "a:1", &[]);
         assert_eq!(
             line(Some("SHA256:k"), None),
             "Open (user=- key=SHA256:k addr=a:1 remotes=)"
         );
         assert_eq!(
-            line(None, Some("SHA256:c")),
+            line(None, Some(&pinned)),
             "Open (user=- cert=SHA256:c addr=a:1 remotes=)"
         );
         assert_eq!(
-            line(Some("SHA256:k"), Some("SHA256:c")),
+            line(Some("SHA256:k"), Some(&pinned)),
             "Open (user=- key=SHA256:k cert=SHA256:c addr=a:1 remotes=)"
         );
+    }
+
+    /// T-MTLS-7 (decision 0006 §11.5): a certificate bound by a SAN adds the matched `uri=` or
+    /// `dns=` after `cert=`; a pin (fingerprint or SPKI) adds nothing past `cert=`.
+    #[test]
+    fn open_line_names_the_matched_uri_or_dns_name() {
+        let line = |binding| open_line(None, None, Some(&bound_by(binding)), "a:1", &[]);
+        assert_eq!(
+            line("uri spiffe://example.org/sa/alice"),
+            "Open (user=- cert=SHA256:c uri=spiffe://example.org/sa/alice addr=a:1 remotes=)"
+        );
+        assert_eq!(
+            line("dns alice.example.org"),
+            "Open (user=- cert=SHA256:c dns=alice.example.org addr=a:1 remotes=)"
+        );
+        assert_eq!(
+            line("spki SHA256:s"),
+            "Open (user=- cert=SHA256:c addr=a:1 remotes=)"
+        );
+    }
+
+    /// The SAN is certificate text: what would drive the terminal or hide text (an escape, a
+    /// bidi override, a line separator) is shown as `?`, and a long one is cut.
+    #[test]
+    fn open_line_makes_the_san_safe() {
+        let line = |binding| open_line(None, None, Some(&bound_by(binding)), "a:1", &[]);
+        assert_eq!(
+            line("uri spiffe://e/a\u{1b}[2J\u{202e}b\u{2028}"),
+            "Open (user=- cert=SHA256:c uri=spiffe://e/a?[2J?b? addr=a:1 remotes=)"
+        );
+        let long = format!("dns {}", "a".repeat(500));
+        assert!(line(&long).contains(&format!(" dns={}… addr=", "a".repeat(199))));
     }
 
     #[test]
