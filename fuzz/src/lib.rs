@@ -104,18 +104,17 @@ fn go_cannot_round_trip(r: &chisel_core::remote::Remote) -> bool {
     // host `stdio` reads back as stdio (`::2]stdio:0:socks` → `stdio:2:socks`).
     let keyword_local_host =
         (r.local_host == "R" && !r.reverse) || (r.local_host == "stdio" && !r.stdio);
-    // A remote host that ends in a protocol suffix (`/tcp`, `/udp`): the wire form writes the
-    // host as a bare token, which `DecodeRemote` reads as host and protocol, so the suffix is
-    // dropped (`tcp/3/tcp/tcp::53` → host `tcp/3`) or the remote is refused as cross-protocol
-    // (`h/udp/tcp:1`).
-    let protocol_remote_host = !chisel_core::remote::l4_proto(&r.remote_host).1.is_empty();
-    // A local host that ends in a protocol suffix, the same on the other side: the wire form
-    // starts with it as a bare token, which `DecodeRemote` reads as a port and protocol
-    // (`8080/tcp/tcp::<0/tcp::80/tcp`, local host `8080/tcp` port 80, → `8080/tcp:80:<0:80`,
-    // local `0.0.0.0:8080`). A stdio remote's wire form has no local side, so it is not one.
-    let protocol_local_host =
-        !r.stdio && !chisel_core::remote::l4_proto(&r.local_host).1.is_empty();
-    no_remote_port || keyword_local_host || protocol_remote_host || protocol_local_host
+    // A host that ends in a protocol suffix (`/tcp`, `/udp`), on either side: the wire form
+    // writes it as a bare token, which `DecodeRemote` reads as a host or port and a protocol.
+    // A remote host loses its suffix (`tcp/3/tcp/tcp::53` → host `tcp/3`) or is refused as
+    // cross-protocol (`h/udp/tcp:1`); a local host becomes the local port
+    // (`8080/tcp/tcp::<0/tcp::80/tcp`, local `8080/tcp:80` → `8080/tcp:80:<0:80`, local
+    // `0.0.0.0:8080`). A stdio remote's wire form has no local side, so only its remote host
+    // counts.
+    let ends_in_a_protocol = |host: &str| !chisel_core::remote::l4_proto(host).1.is_empty();
+    let protocol_host =
+        ends_in_a_protocol(&r.remote_host) || (!r.stdio && ends_in_a_protocol(&r.local_host));
+    no_remote_port || keyword_local_host || protocol_host
 }
 
 /// `r` without its local host and port, which a stdio remote's wire form does not carry.
