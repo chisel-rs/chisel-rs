@@ -582,16 +582,23 @@ fn decide(
     flow: &Flow<'_>,
     portless: bool,
 ) -> Result<(), Denial> {
-    let ip = flow.dst.ip();
-    if crate::prefix::internal(ip) {
-        let names = |rules: &[Rule]| rules.iter().any(|r| r.to.reaches(ip));
-        if !names(grant) || global.allow.as_deref().is_some_and(|a| !names(a)) {
-            return Err(Denial::InternalAddress);
-        }
-    }
+    internal_named(grant, global, flow.dst.ip())?;
     denied(deny, global, flow, portless)?;
     permits(grant, flow, portless)?;
     global_permits(global, flow, portless)
+}
+
+/// The internal-address rule (crs-t6dx, 0013 §10 step 2): a loopback, link-local or
+/// unspecified `ip` is refused unless `grant` names its block, and the global allow list too
+/// when there is one, so a wildcard cannot reopen it. Checked before any list.
+fn internal_named(grant: &[Rule], global: &Lists, ip: IpAddr) -> Result<(), Denial> {
+    let names = |rules: &[Rule]| rules.iter().any(|r| r.to.reaches(ip));
+    if crate::prefix::internal(ip)
+        && (!names(grant) || global.allow.as_deref().is_some_and(|a| !names(a)))
+    {
+        return Err(Denial::InternalAddress);
+    }
+    Ok(())
 }
 
 /// A flow to a name that an offer's owner resolves (0013 §15.3): the server never learns the
@@ -707,13 +714,7 @@ pub fn evaluate_hub(
         },
         ..as_consumer
     };
-    let ip = dst.ip();
-    if crate::prefix::internal(ip) {
-        let names = |rules: &[Rule]| rules.iter().any(|r| r.to.reaches(ip));
-        if !names(reach) || global.allow.as_deref().is_some_and(|a| !names(a)) {
-            return Err(Denial::InternalAddress);
-        }
-    }
+    internal_named(reach, global, dst.ip())?;
     if let Some(denial) = first_deny(&global.deny, true, &as_consumer, false)
         .or_else(|| first_deny(deny, false, &to_owner, false))
     {
