@@ -446,7 +446,9 @@ jobs:
         env:
           EVENT: ${{ github.event_name }}
           BEFORE: ${{ github.event.before }}
-          PATHS: '["crates/tun-helper/**", "Cargo.toml", "Cargo.lock", ".github/workflows/rust.yml"]'
+          # real_l3 drives both ends of an L3 session: the CLI, the client's and server's VPN,
+          # the tunnel's lanes and the core's prefixes, as well as the helper.
+          PATHS: '["crates/tun-helper/**", "crates/cli/**", "crates/client/**", "crates/server/**", "crates/tunnel/**", "crates/core/**", "Cargo.toml", "Cargo.lock", ".github/workflows/rust.yml"]'
         run: python3 scripts/ci-gate changes >> "$GITHUB_OUTPUT"
 
   real-tun:
@@ -469,6 +471,15 @@ jobs:
           sudo "$exe" --nocapture 2>&1 | tee real_tun.log
           # The test skips itself, saying why, without root or /dev/net/tun: a skip here is a failure.
           if grep -q SKIPPED real_tun.log; then echo "the real-TUN test skipped itself"; exit 1; fi
+      - name: L3 end to end through the helper, chisel unprivileged (crs-javd)
+        run: |
+          set -o pipefail
+          cargo build -p chisel-rs-tun-helper
+          exe=$(cargo test -p chisel-rs --features vpn --test real_l3 --no-run --message-format=json \
+            | python3 -c 'import json,sys; print([m["executable"] for m in map(json.loads, sys.stdin) if m.get("executable") and m["target"]["name"] == "real_l3"][0])')
+          sudo env CHISEL_TUN_HELPER_BIN="$PWD/target/debug/chisel-tun-helper" timeout -k 10 300 "$exe" --nocapture 2>&1 | tee real_l3.log
+          # The test skips itself, saying why, without root or the helper: a skip here is a failure.
+          if grep -q SKIPPED real_l3.log; then echo "the L3 end-to-end test skipped itself"; exit 1; fi
 
   tun-gate:
     name: TUN helper gate
