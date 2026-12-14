@@ -1002,12 +1002,24 @@ impl ChiselHandler {
             return;
         };
         let principal = self.identity.as_ref().map(|p| {
-            chisel_core::ext::Principal::new(
-                &p.name,
-                &p.fingerprint,
-                "ssh-ed25519",
-                chisel_core::ext::AuthMethod::Key,
-            )
+            let cert = self.cert_login.as_ref().map(|c| c.fingerprint.as_str());
+            match cert {
+                Some(cert) if p.fingerprint.is_empty() => {
+                    chisel_core::ext::Principal::certificate(&p.name, cert)
+                }
+                _ => {
+                    let key = chisel_core::ext::Principal::new(
+                        &p.name,
+                        &p.fingerprint,
+                        "ssh-ed25519",
+                        chisel_core::ext::AuthMethod::Key,
+                    );
+                    match cert {
+                        Some(cert) => key.with_certificate(cert),
+                        None => key,
+                    }
+                }
+            }
             .with_grants(
                 self.acl().is_some_and(|u| !u.addrs.is_empty()),
                 self.vpn_grant().is_some(),
