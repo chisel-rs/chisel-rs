@@ -1476,6 +1476,123 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Decision 0015 §14.3, credential 2: the certificate flags are extension flags passed to
+    /// the config; `$CHISEL_FLEET_JOIN_CERT` and `$CHISEL_FLEET_JOIN_URL` are read.
+    #[test]
+    fn fleet_certificate_flags_are_extension_flags_passed_to_the_config() {
+        let args = ServerArgs {
+            fleet_join: Some("home".into()),
+            fleet_trust: Some("ca.pub".into()),
+            fleet_join_cert: Some("node-cert.pub".into()),
+            fleet_join_url: Some("https://hub.example.org".into()),
+            fleet_tokens: Some("tokens.json".into()),
+            fleet_join_ca: Some("fleet-ca.pub".into()),
+            fleet_join_host_cert: Some("host-cert.pub".into()),
+            fleet_krl: Some("fleet.krl".into()),
+            ..ServerArgs::default()
+        };
+        let flags = args.extension_flags();
+        for flag in [
+            "--fleet-join-cert",
+            "--fleet-join-url",
+            "--fleet-join-ca",
+            "--fleet-join-host-cert",
+            "--fleet-krl",
+        ] {
+            assert!(flags.contains(&flag), "{flag}: {flags:?}");
+        }
+        let config = config_of(&args);
+        assert_eq!(config.fleet_join_cert, "node-cert.pub");
+        assert_eq!(config.fleet_join_url, "https://hub.example.org");
+        assert_eq!(config.fleet_join_ca, "fleet-ca.pub");
+        assert_eq!(config.fleet_join_host_cert, "host-cert.pub");
+        assert_eq!(config.fleet_krl, "fleet.krl");
+        let env = super::config(
+            &ServerArgs::default(),
+            std::time::Duration::ZERO,
+            &|k| match k {
+                "CHISEL_FLEET_JOIN_CERT" => Some("node-cert.pub".to_owned()),
+                "CHISEL_FLEET_JOIN_URL" => Some("https://hub.example.org".to_owned()),
+                _ => None,
+            },
+        );
+        assert_eq!(env.fleet_join_cert, "node-cert.pub");
+        assert_eq!(env.fleet_join_url, "https://hub.example.org");
+    }
+
+    /// A node enrols by one credential: a token and a certificate together are refused, as is
+    /// neither when one is needed.
+    #[test]
+    fn a_node_enrols_by_one_credential() {
+        let both = ServerArgs {
+            fleet_join_token: Some("token.txt".into()),
+            fleet_join_cert: Some("node-cert.pub".into()),
+            ..ServerArgs::default()
+        };
+        let err = super::join_credential(&both, &config_of(&both)).unwrap_err();
+        assert!(err.contains("one"), "{err}");
+        let cert = ServerArgs {
+            fleet_join_cert: Some("node-cert.pub".into()),
+            ..ServerArgs::default()
+        };
+        assert_eq!(
+            super::join_credential(&cert, &config_of(&cert)),
+            Ok(Some(super::JoinCredential::Certificate))
+        );
+        let token = ServerArgs {
+            fleet_join_token: Some("token.txt".into()),
+            ..ServerArgs::default()
+        };
+        assert_eq!(
+            super::join_credential(&token, &config_of(&token)),
+            Ok(Some(super::JoinCredential::Token("token.txt".into())))
+        );
+        let none = ServerArgs::default();
+        assert_eq!(super::join_credential(&none, &config_of(&none)), Ok(None));
+    }
+
+    /// Decision 0015 §14.3, credential 2: a refused certificate enrolment (a certificate from
+    /// another CA than the anchor) is logged and audited, and the node starts without the
+    /// grant rather than not at all.
+    #[tokio::test]
+    async fn a_refused_certificate_enrolment_does_not_stop_the_start() {
+        let dir =
+            std::env::temp_dir().join(format!("chisel-enrol-cert-start-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let at = |name: &str| dir.join(name).to_str().unwrap().to_owned();
+        let (ca, stranger) = (chisel_test_keys::ed25519(), chisel_test_keys::ed25519());
+        let ca_line = ca.public_key().to_openssh().unwrap();
+        std::fs::write(at("anchor.pub"), format!("cert-authority {ca_line}")).unwrap();
+        std::fs::write(at("identities.json"), "{}").unwrap();
+        let host = chisel_core::keys::PrivateKey::from_seed(b"enrol-cert-start").host_key();
+        let cert = chisel_test_keys::host_certificate(
+            &stranger,
+            host.ssh_key().public_key(),
+            "home/edge-1",
+        );
+        std::fs::write(at("edge-1-cert.pub"), cert).unwrap();
+        let mut config = Config::default();
+        config.key_seed = "enrol-cert-start".into();
+        config.extended = true;
+        config.extension_domain = "example.org".into();
+        config.identities = at("identities.json");
+        config.admin = true;
+        config.admin_store = at("fleet.d");
+        config.fleet_join = "home".into();
+        config.fleet_trust = at("anchor.pub");
+        config.fleet_join_cert = at("edge-1-cert.pub");
+        config.fleet_join_url = "http://127.0.0.1:9".into();
+        super::enrol_by_certificate(&config)
+            .await
+            .expect("the start goes on");
+        let audit = std::fs::read_to_string(at("identities.json.admin-audit.jsonl")).unwrap();
+        assert!(audit.contains("\"refused\""), "{audit}");
+        assert!(audit.contains("\"cert\""), "{audit}");
+        assert!(!std::path::Path::new(&at("fleet.d/joined.fleet.json")).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Decision 0015 §14.3: the token is read from a file or standard input, never argv, and
     /// within bounds.
     #[test]
