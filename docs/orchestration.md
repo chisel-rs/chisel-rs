@@ -83,6 +83,8 @@ A release is a merge of `dev` into `main`, then a tag on that merge commit.
 4. **Tag `main`:** `git fetch origin && git tag -a vX.Y.Z -m 'chisel-rs vX.Y.Z' origin/main && git push origin vX.Y.Z`. `release.yml` drafts the GitHub release; publishing it starts `Publish crates`, whose publish job **waits** for the maintainer to approve the `crates-io` environment (the user approves it; `docs/publishing.md`).
 5. **Nothing flows back.** `dev` is an ancestor of `main` after the merge, so the next release merge is conflict-free and `dev` needs no back-merge. That is why `main`'s ruleset does not require "branch up to date": `dev` never contains the previous release's merge commit, and `main` only ever takes `dev`. (The binary's version comes from `Cargo.toml`, not from `git describe`, so `dev` not seeing the tag changes nothing.)
 
+**Platforms (crs-c0dy, maintainer ruling 2026-12-14).** Linux is the release; macOS and Windows are nice to have. Their CI jobs (`os` and `ci-test-os` in `rust.yml`, and the conformance platform lanes) run on every change and report, but no gate needs them, so they never block a merge. In `release.yml` the four Linux archives and the two SBOMs are required. A macOS or Windows build that fails is left out of the release: the checksums job names it in the run summary, and the draft release's notes open with "Not in this release: …". It follows as a later update (v0.5.x). Read that line on the draft before publishing it.
+
 The user approves each release; the orchestrator prepares the release PR and hands it over (merges need the user, see AGENTS.md).
 
 ### Release-merge dry run

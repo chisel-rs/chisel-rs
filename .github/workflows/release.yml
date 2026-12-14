@@ -62,6 +62,9 @@ jobs:
     runs-on: ${{ matrix.os }}
     env:
       VERSION: ${{ needs.version.outputs.version }}
+    # The Linux archives are the release; a macOS or Windows build that fails is named in the
+    # draft and follows as an update (crs-c0dy, docs/orchestration.md "Releases").
+    continue-on-error: ${{ !matrix.linux }}
     strategy:
       fail-fast: false
       matrix:
@@ -254,6 +257,8 @@ jobs:
       contents: read
       id-token: write
       attestations: write
+    outputs:
+      missing: ${{ steps.sums.outputs.missing }}
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -261,11 +266,27 @@ jobs:
           path: archives
           merge-multiple: true
       - name: SHA256SUMS
+        id: sums
         working-directory: archives
         run: |
           ls -l
-          # Seven archives and the two SBOMs.
-          test "$(ls | wc -l)" -eq 9
+          # The four Linux archives and the two SBOMs must be here (crs-c0dy); a macOS or
+          # Windows archive is checksummed when it built and named as missing when not.
+          for label in linux_x86_64 linux_aarch64 linux_x86_64_musl linux_aarch64_musl; do
+            compgen -G "chisel-rs_*_${label}.tar.gz" >/dev/null || { echo "::error::no ${label} archive"; exit 1; }
+          done
+          test "$(ls chisel-rs_*sbom.cdx.json | wc -l)" -eq 2
+          missing=""
+          for label in darwin_x86_64 darwin_aarch64 windows_x86_64; do
+            compgen -G "chisel-rs_*_${label}.*" >/dev/null || missing="${missing:+$missing }${label}"
+          done
+          # Seven archives and the two SBOMs, less the platforms missing; never anything else.
+          test "$(ls | wc -l)" -eq $(( 9 - $(wc -w <<< "$missing") ))
+          echo "missing=${missing}" >> "$GITHUB_OUTPUT"
+          if [ -n "$missing" ]; then
+            echo "::warning::not built, left out of this release: ${missing}"
+            echo "Platforms missing from this release: ${missing}" >> "$GITHUB_STEP_SUMMARY"
+          fi
           sha256sum chisel-rs_* > SHA256SUMS
           sha256sum -c SHA256SUMS
           cat SHA256SUMS
@@ -299,8 +320,14 @@ jobs:
       - name: Create the draft release
         env:
           GH_TOKEN: ${{ github.token }}
+          # The platforms whose build failed (crs-c0dy), named above the generated notes.
+          MISSING: ${{ needs.checksums.outputs.missing }}
         run: |
           (cd assets && sha256sum -c SHA256SUMS)
+          notes=()
+          if [ -n "$MISSING" ]; then
+            notes=(--notes "Not in this release: ${MISSING}. These builds failed; they follow as an update.")
+          fi
           gh release create "$GITHUB_REF_NAME" assets/* \
-            --repo "$GITHUB_REPOSITORY" --verify-tag --draft --generate-notes \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --draft --generate-notes "${notes[@]}" \
             --title "chisel-rs ${GITHUB_REF_NAME#v}"

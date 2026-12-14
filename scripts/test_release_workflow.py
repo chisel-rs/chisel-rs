@@ -8,7 +8,7 @@ images, upstream credentials) and must only ever create a DRAFT release.
 import re
 import unittest
 
-from workflow_jobs import FORK_GUARD, ROOT, all_workflows, job, needs, workflow
+from workflow_jobs import FORK_GUARD, ROOT, all_workflows, job, needs, runs_off_linux, workflow
 from workflow_steps import steps
 
 
@@ -72,9 +72,10 @@ class ReleaseWorkflow(unittest.TestCase):
         self.assertIn("chisel-ui.exe", self.text)
 
     def test_the_tun_helper_is_not_a_separate_asset_and_stays_off_crates_io(self):
-        # Two SBOMs since crs-jnep.5: chisel's and chisel-ui's.
+        # Two SBOMs since crs-jnep.5: chisel's and chisel-ui's. Since crs-c0dy a macOS or
+        # Windows archive may be missing, so the count is nine less those, never more.
         self.assertIn("Seven archives and the two SBOMs", self.text)
-        self.assertIn('-eq 9', self.text)
+        self.assertIn('-eq $(( 9 - $(wc -w <<< "$missing") ))', self.text)
         manifest = (ROOT / "crates" / "tun-helper" / "Cargo.toml").read_text()
         self.assertIn("publish = false", manifest)
 
@@ -100,6 +101,33 @@ class ReleaseWorkflow(unittest.TestCase):
         lowered = self.text.lower()
         for forbidden in ("docker", "goreleaser", "jpillora", "ghcr.io"):
             self.assertNotIn(forbidden, lowered)
+
+
+class LinuxFirst(unittest.TestCase):
+    """crs-c0dy (maintainer ruling 2026-12-14): the Linux archives are the release. A macOS or
+    Windows build that fails does not stop it; the platforms missing are named in the draft's
+    notes, so they can follow in a later update."""
+
+    def setUp(self):
+        self.text = workflow("release.yml")
+
+    def test_only_a_build_that_is_not_linux_may_fail(self):
+        self.assertIn("continue-on-error: ${{ !matrix.linux }}", job(self.text, "build"))
+
+    def test_the_checksums_need_every_linux_archive_and_name_the_platforms_missing(self):
+        checksums = job(self.text, "checksums")
+        for label in [l for l in TARGETS.values() if l.startswith("linux_")]:
+            self.assertIn(label, checksums)
+        self.assertNotIn("test \"$(ls | wc -l)\" -eq 9", checksums)
+        self.assertIn("missing=", checksums)
+        self.assertIn('>> "$GITHUB_OUTPUT"', checksums)
+        self.assertIn("GITHUB_STEP_SUMMARY", checksums)
+        self.assertRegex(checksums, r"outputs:\n\s+missing: \$\{\{ steps\.\w+\.outputs\.missing \}\}")
+
+    def test_the_draft_release_names_the_platforms_missing(self):
+        release = job(self.text, "release")
+        self.assertIn("MISSING: ${{ needs.checksums.outputs.missing }}", release)
+        self.assertIn("--notes", release)
 
 
 class SupplyChain(unittest.TestCase):
@@ -140,9 +168,10 @@ class SupplyChain(unittest.TestCase):
 
     def test_the_sbom_is_checksummed_and_attached_to_the_draft_release(self):
         self.assertIn("sbom", needs(self.checksums))
-        # `chisel-rs_*` takes both SBOMs' artifacts in with the seven archives: nine files.
+        # `chisel-rs_*` takes both SBOMs' artifacts in with the seven archives: nine files, less
+        # a macOS or Windows archive whose build failed (crs-c0dy).
         self.assertIn("sha256sum chisel-rs_* > SHA256SUMS", self.checksums)
-        self.assertIn("-eq 9", self.checksums)
+        self.assertIn('-eq $(( 9 - $(wc -w <<< "$missing") ))', self.checksums)
         # The release job downloads every artifact and uploads them all.
         self.assertIn("assets/*", self.release)
 
@@ -182,9 +211,14 @@ class NoUpstreamPublishing(unittest.TestCase):
 
 class RustCiPerOs(unittest.TestCase):
     def test_builds_and_tests_on_windows_and_macos(self):
+        """The `os` job (Rust) and `ci-test-os` (upstream Go) run on both, and report: they
+        are not gated (crs-c0dy, test_ci_gate)."""
         text = workflow("rust.yml")
-        self.assertIn("windows-latest", text)
-        self.assertIn("macos-latest", text)
+        for name in ("os", "ci-test-os"):
+            body = job(text, name)
+            self.assertTrue(runs_off_linux(body), name)
+            self.assertIn("windows-latest", body)
+            self.assertIn("macos-latest", body)
 
 
 class RusshSuite(unittest.TestCase):

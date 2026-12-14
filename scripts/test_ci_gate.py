@@ -21,7 +21,7 @@ from contextlib import redirect_stdout
 
 from script_module import load_script
 from workflow_jobs import (ROOT, STATUS_FUNCTIONS, condition, filter_env, gate_problems, jobs,
-                           needs, top, workflow)
+                           needs, runs_off_linux, top, workflow)
 
 SCRIPT = ROOT / "scripts" / "ci-gate"
 ORCHESTRATION = ROOT / "docs" / "orchestration.md"
@@ -30,7 +30,7 @@ ORCHESTRATION = ROOT / "docs" / "orchestration.md"
 # (the check a ruleset requires), the real jobs the gate waits for). A file holds several parts
 # once workflows are merged (crs-n0pf), so a part's filter and gate carry a prefix.
 PARTS = [
-    ("rust.yml", "changes", "gate", "Rust gate", {"rust", "doc", "russh", "os", "tun"}),
+    ("rust.yml", "changes", "gate", "Rust gate", {"rust", "doc", "russh", "tun"}),
     ("rust.yml", "ci-changes", "ci-gate", "CI gate", {"ci-test"}),
     ("rust.yml", "semver-changes", "semver-gate", "Semver gate", {"semver-checks"}),
     ("rust.yml", "crates-changes", "crates-gate", "Crates gate", {"dry-run"}),
@@ -113,6 +113,7 @@ class Workflows(unittest.TestCase):
             "rust.yml": {"tun-changes", "real-tun", "tun-gate", "semver-changes", "semver-gate",
                          "ci-changes", "ci-gate", "crates-changes", "crates-gate", "fuzz-changes",
                          "fuzz-gate", "coverage-changes", "coverage-gate", "changes", "gate",
+                         "os", "ci-test-os",
                          "required", "control-plane-changes",
                          "control-plane", "control-plane-gate"},
             "conformance.yml": {"changes", "gate", "coverage", "platforms-changes", "platform", "e2e-changes", "topology",
@@ -125,6 +126,15 @@ class Workflows(unittest.TestCase):
         for name, listed in apart.items():
             parts = set().union(*(real for f, _, _, _, real in PARTS if f == name))
             self.assertEqual(set(jobs(workflow(name))) - parts - listed, set(), name)
+
+    def test_no_gate_waits_for_a_macos_or_windows_job(self):
+        """crs-c0dy (maintainer ruling 2026-12-14): macOS and Windows jobs run and report, but a
+        merge never waits for them. Only Linux jobs feed a gate."""
+        for name, c, g, check, real, text in self.each():
+            with self.subTest(part=check):
+                for job_id in real:
+                    self.assertFalse(runs_off_linux(jobs(text)[job_id]),
+                                     f"{check} waits for {job_id}")
 
     def test_the_rulesets_require_every_gate(self):
         docs = ORCHESTRATION.read_text()
