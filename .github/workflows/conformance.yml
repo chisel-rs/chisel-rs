@@ -92,6 +92,10 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: mkdir -p bins && (cd upstream/chisel && go build -o ../../bins/chisel-go .)
       - run: cargo build --release && cp target/release/chisel bins/chisel-rust
+      # The extension suite's example binary (decision 0016 §10): matrix.ExampleBuildArgs.
+      - run: |
+          cargo build --release -p chisel-rs-ext-example --features chisel-rs-ext-example/ext --bin chisel-ext-example
+          cp target/release/chisel-ext-example bins/chisel-rust-example
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: chisel-bins
@@ -157,6 +161,7 @@ jobs:
     env:
       CHISEL_GO_BIN: ${{ github.workspace }}/bins/chisel-go
       CHISEL_RUST_BIN: ${{ github.workspace }}/bins/chisel-rust
+      CHISEL_RUST_EXAMPLE_BIN: ${{ github.workspace }}/bins/chisel-rust-example
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

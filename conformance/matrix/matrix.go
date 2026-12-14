@@ -62,8 +62,9 @@ func portRange(i int) string {
 }
 
 // Bins holds the path to each implementation's binary. Rust may be empty or
-// point at a file that does not exist yet.
-type Bins struct{ Go, Rust string }
+// point at a file that does not exist yet. Example is chisel-ext-example (decision 0016
+// §10), the Rust binary with the example extension registered, for the extension lane only.
+type Bins struct{ Go, Rust, Example string }
 
 // ErrTestsFailed is what a Runner returns when the suite ran but some tests failed.
 var ErrTestsFailed = errors.New("tests failed")
@@ -86,6 +87,10 @@ type Config struct {
 // ImplEnvs name the variables carrying each side's implementation ("go" or "rust") in the
 // extension lane (decision 0005 §6), for the client and the server.
 var ImplEnvs = [2]string{"CHISEL_CLIENT_IMPL", "CHISEL_SERVER_IMPL"}
+
+// ExampleEnv names the variable carrying Bins.Example to the extension lane's tests
+// (harness.ExampleBinEnv).
+const ExampleEnv = "CHISEL_EXAMPLE_BIN"
 
 // Result is the outcome of one combo.
 type Result struct {
@@ -126,7 +131,8 @@ func (cfg Config) runCombo(i int, c Combo) (Result, error) {
 		PortRangeEnv+"="+portRange(i),
 	)
 	if cfg.ExportImpls {
-		env = append(env, ImplEnvs[0]+"="+c.Client, ImplEnvs[1]+"="+c.Server)
+		env = append(env, ImplEnvs[0]+"="+c.Client, ImplEnvs[1]+"="+c.Server,
+			ExampleEnv+"="+cfg.present(cfg.Bins.Example, "missing-example-binary"))
 	}
 	out, err := cfg.Runner(env)
 	passed := err == nil
@@ -143,7 +149,7 @@ func (cfg Config) runCombo(i int, c Combo) (Result, error) {
 // cleanEnv drops any ambient CHISEL_CLIENT_BIN/CHISEL_SERVER_BIN, port range and
 // implementation variables, so only the matrix's own values reach the child.
 func cleanEnv(env []string) []string {
-	owned := []string{"CHISEL_CLIENT_BIN", "CHISEL_SERVER_BIN", PortRangeEnv, ImplEnvs[0], ImplEnvs[1]}
+	owned := []string{"CHISEL_CLIENT_BIN", "CHISEL_SERVER_BIN", PortRangeEnv, ImplEnvs[0], ImplEnvs[1], ExampleEnv}
 	var out []string
 	for _, kv := range env {
 		name, _, _ := strings.Cut(kv, "=")
@@ -159,12 +165,17 @@ func cleanEnv(env []string) []string {
 // maps to a path that does not exist, so the harness fails every test rather
 // than silently falling back to Go.
 func (c Config) binFor(impl string) string {
-	p := c.Bins.Go
 	if impl == "rust" {
-		p = c.Bins.Rust
-		if _, err := os.Stat(p); p == "" || err != nil {
-			return filepath.Join(c.OutDir, "missing-rust-binary")
-		}
+		return c.present(c.Bins.Rust, "missing-rust-binary")
+	}
+	return c.Bins.Go
+}
+
+// present is the built binary p, or, if it is unset or absent, a path under OutDir named
+// missing that does not exist.
+func (c Config) present(p, missing string) string {
+	if _, err := os.Stat(p); p == "" || err != nil {
+		return filepath.Join(c.OutDir, missing)
 	}
 	return p
 }
@@ -191,23 +202,31 @@ func TargetDir(root string) string {
 }
 
 // RustBinary returns the release binary built from the Cargo workspace at root, if present.
-func RustBinary(root string) (string, bool) {
-	p := filepath.Join(TargetDir(root), "release", "chisel")
+func RustBinary(root string) (string, bool) { return releaseBinary(root, "chisel") }
+
+// ExampleBinary returns chisel-ext-example built from the Cargo workspace at root, if present.
+func ExampleBinary(root string) (string, bool) { return releaseBinary(root, "chisel-ext-example") }
+
+// ExampleBuildArgs is the cargo command line that builds ExampleBinary.
+var ExampleBuildArgs = []string{"build", "--release", "-p", "chisel-rs-ext-example", "--features", "chisel-rs-ext-example/ext", "--bin", "chisel-ext-example"}
+
+func releaseBinary(root, name string) (string, bool) {
+	p := filepath.Join(TargetDir(root), "release", name)
 	if st, err := os.Stat(p); err == nil && !st.IsDir() {
 		return p, true
 	}
 	return "", false
 }
 
-// PrebuiltBins reads binaries built by an earlier CI job from CHISEL_GO_BIN
-// and CHISEL_RUST_BIN (via getenv). ok is false unless CHISEL_GO_BIN is set,
-// meaning the caller should build both itself.
+// PrebuiltBins reads binaries built by an earlier CI job from CHISEL_GO_BIN,
+// CHISEL_RUST_BIN and CHISEL_RUST_EXAMPLE_BIN (via getenv). ok is false unless
+// CHISEL_GO_BIN is set, meaning the caller should build them itself.
 func PrebuiltBins(getenv func(string) string) (Bins, bool) {
 	goBin := getenv("CHISEL_GO_BIN")
 	if goBin == "" {
 		return Bins{}, false
 	}
-	return Bins{Go: goBin, Rust: getenv("CHISEL_RUST_BIN")}, true
+	return Bins{Go: goBin, Rust: getenv("CHISEL_RUST_BIN"), Example: getenv("CHISEL_RUST_EXAMPLE_BIN")}, true
 }
 
 // Lane is the set of tests a matrix/ratchet run covers: the fast default, or
