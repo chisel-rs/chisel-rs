@@ -34,7 +34,7 @@ use tokio::time::Instant;
 use super::MAX_TEXT;
 use super::bundle::{Body, Bundle};
 use super::drift::{Drift, DriftFile, Observed, Pushed, applied_hash, judge, refusal};
-use super::release::Digest;
+use super::release::{Digest, Header};
 use super::topology::{Fleet, FleetFile, NodeEntry, Route};
 use crate::admin::{Code, Refusal};
 use crate::control::safe_text;
@@ -113,11 +113,26 @@ pub trait Admin: Send + Sync {
 /// What a [`Signer`] answers: the bundle with one more signature.
 pub type SignFuture = Pin<Box<dyn Future<Output = Result<Bundle, String>> + Send>>;
 
-/// Adds the admin's signature to a bundle, in the namespace of `domain`: a key in memory, an SSH
-/// agent or a hardware token (0015 §12).
+/// What a [`Signer`] answers for a release: the header with one more signature.
+pub type SignReleaseFuture = Pin<Box<dyn Future<Output = Result<Header, String>> + Send>>;
+
+/// Adds the admin's signature to a bundle or a release header, in the namespace of `domain`: a
+/// key in memory, an SSH agent or a hardware token (0015 §12). It never gives out the key.
 pub trait Signer: Send + Sync {
     /// Sign `bundle` and give it back.
     fn sign(&self, bundle: Bundle, domain: &str) -> SignFuture;
+
+    /// Sign a release `header` (0021 §4) and give it back. A signer that cannot says so.
+    fn sign_release(&self, header: Header, domain: &str) -> SignReleaseFuture {
+        let _ = (header, domain);
+        Box::pin(async { Err("this signer does not sign releases".to_owned()) })
+    }
+
+    /// The `SHA256:` fingerprint of the key it signs with, when it knows it without signing:
+    /// lets the caller refuse a key it would not accept before a hardware key is touched.
+    fn fingerprint(&self) -> Option<String> {
+        None
+    }
 }
 
 /// A [`Signer`] holding the private key itself.
@@ -138,6 +153,18 @@ impl Signer for KeySigner {
             .map(|()| bundle)
             .map_err(|e| e.to_string());
         Box::pin(async move { signed })
+    }
+
+    fn sign_release(&self, mut header: Header, domain: &str) -> SignReleaseFuture {
+        let signed = header
+            .sign(&self.key, domain)
+            .map(|()| header)
+            .map_err(|e| e.to_string());
+        Box::pin(async move { signed })
+    }
+
+    fn fingerprint(&self) -> Option<String> {
+        Some(crate::identities::fingerprint(self.key.public_key()))
     }
 }
 

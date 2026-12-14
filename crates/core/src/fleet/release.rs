@@ -61,7 +61,7 @@ impl Digest {
     }
 
     /// Equal, in time independent of where the two differ.
-    fn same(&self, other: &Digest) -> bool {
+    pub(crate) fn same(&self, other: &Digest) -> bool {
         let diff = self
             .0
             .iter()
@@ -85,7 +85,7 @@ impl std::fmt::Debug for Digest {
 }
 
 /// 64 lowercase hex digits.
-fn hex32(text: &str) -> Option<[u8; 32]> {
+pub(crate) fn hex32(text: &str) -> Option<[u8; 32]> {
     let digits = text.as_bytes();
     if digits.len() != 64 {
         return None;
@@ -104,7 +104,7 @@ fn hex32(text: &str) -> Option<[u8; 32]> {
     bytes.try_into().ok()
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
@@ -153,11 +153,11 @@ pub struct Rollout {
 }
 
 impl Rollout {
-    fn to_value(&self) -> Value {
+    pub(crate) fn to_value(&self) -> Value {
         json!({"wave": self.wave, "not_before": self.not_before.to_string()})
     }
 
-    fn from_value(value: Value) -> Result<Rollout, Error> {
+    pub(crate) fn from_value(value: Value) -> Result<Rollout, Error> {
         let mut fields = Fields::of("rollout", value)?;
         let rollout = Rollout {
             wave: fields
@@ -290,7 +290,7 @@ impl Header {
         canonical::encode(&self.body_fields().into()).map_err(Error::Invalid)
     }
 
-    fn to_value(&self) -> Value {
+    pub(crate) fn to_value(&self) -> Value {
         let mut fields = self.body_fields();
         let signatures = self.signatures.iter();
         let signatures = signatures.map(|s| json!({"key": s.key, "sig": s.sig}));
@@ -604,30 +604,30 @@ impl Part {
 }
 
 /// An object's fields, taken one by one; what is left over is refused.
-struct Fields(Map<String, Value>, &'static str);
+pub(crate) struct Fields(pub(crate) Map<String, Value>, &'static str);
 
 impl Fields {
-    fn of(what: &'static str, value: Value) -> Result<Fields, Error> {
+    pub(crate) fn of(what: &'static str, value: Value) -> Result<Fields, Error> {
         match value {
             Value::Object(map) => Ok(Fields(map, what)),
             _ => Err(invalid(&format!("{what} is not an object"))),
         }
     }
 
-    fn take(&mut self, name: &str) -> Result<Value, Error> {
+    pub(crate) fn take(&mut self, name: &str) -> Result<Value, Error> {
         self.0
             .remove(name)
             .ok_or_else(|| invalid(&format!("{} has no \"{name}\"", self.1)))
     }
 
-    fn format(&mut self) -> Result<(), Error> {
+    pub(crate) fn format(&mut self) -> Result<(), Error> {
         if self.take("format")?.as_u64() != Some(FORMAT) {
             return Err(invalid(&format!("{} is not of format 2", self.1)));
         }
         Ok(())
     }
 
-    fn done(self) -> Result<(), Error> {
+    pub(crate) fn done(self) -> Result<(), Error> {
         match self.0.keys().next() {
             Some(name) => Err(invalid(&format!(
                 "{} has an unknown field {name:?}",
@@ -638,7 +638,7 @@ impl Fields {
     }
 }
 
-fn digest(name: &str, value: Value) -> Result<Digest, Error> {
+pub(crate) fn digest(name: &str, value: Value) -> Result<Digest, Error> {
     value
         .as_str()
         .and_then(Digest::parse)
