@@ -36,8 +36,7 @@ function directives(policy: string): Map<string, string[]> {
     policy
       .split(";")
       .map((d) => d.trim().split(/\s+/))
-      .filter((d) => d[0])
-      .map(([name, ...sources]) => [name, sources]),
+      .flatMap(([name, ...sources]): [string, string[]][] => (name ? [[name, sources]] : [])),
   );
 }
 
@@ -70,8 +69,8 @@ describe("the page a build writes", () => {
   it("states the node UI's policy first in a node's page", () => {
     const tags = headTags("node").filter((t) => t.tag === "meta" && t.attrs?.["http-equiv"] === "Content-Security-Policy");
     expect(tags).toHaveLength(1);
-    expect(tags[0].attrs?.content).toBe(NODE_CSP);
-    expect(tags[0].injectTo).toBe("head-prepend");
+    expect(tags[0]?.attrs?.content).toBe(NODE_CSP);
+    expect(tags[0]?.injectTo).toBe("head-prepend");
   });
 
   it("states none in the control plane's page", () => {
