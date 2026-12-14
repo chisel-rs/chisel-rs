@@ -347,13 +347,7 @@ impl Tun {
     /// opened with `IFF_VNET_HDR`; if so, the device carries offloaded frames, so they are
     /// never read as plain packets. A test double is a datagram socket (plain packets).
     pub fn from_fd(name: &str, mtu: usize, fd: OwnedFd) -> io::Result<Tun> {
-        // SAFETY: plain fcntl calls on a descriptor we own.
-        let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) };
-        if flags < 0
-            || unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0
-        {
-            return Err(io::Error::last_os_error());
-        }
+        non_blocking(&fd)?;
         // A descriptor that is no TUN at all (a test double's socket) carries plain packets.
         let vnet = match tun_flags(&fd) {
             None => false,
@@ -532,8 +526,11 @@ struct Device {
 }
 
 impl Device {
-    /// The TUN `fd`, registered with the runtime for reading and writing.
+    /// The TUN `fd`, registered with the runtime for reading and writing. It is made
+    /// non-blocking here, whoever opened it: a call in flight then never waits in the kernel,
+    /// so [`release`](Self::release), which waits for those calls, never waits long.
     fn register(fd: OwnedFd) -> io::Result<Device> {
+        non_blocking(&fd)?;
         // SAFETY: the descriptor is owned by `OwnedFd`, which `AsyncFd` keeps open and
         // unchanged until it is dropped.
         let fd =
@@ -630,6 +627,18 @@ async fn write_frames(fd: &Device, mut from_tunnel: tokio::sync::mpsc::Receiver<
 /// `frame` leads with a header that asks for segmentation.
 fn is_gso(frame: &[u8]) -> bool {
     VnetHdr::parse(frame).is_some_and(|h| h.gso_type != gso::GSO_NONE)
+}
+
+/// Set `O_NONBLOCK` on `fd`.
+fn non_blocking(fd: &OwnedFd) -> io::Result<()> {
+    // SAFETY: plain fcntl calls on a descriptor the caller owns.
+    let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) };
+    if flags < 0
+        || unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 fn read(fd: RawFd, buf: &mut [u8]) -> io::Result<usize> {
