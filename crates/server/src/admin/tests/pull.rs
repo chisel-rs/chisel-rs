@@ -33,6 +33,15 @@ struct Asked {
     endpoint: String,
     fingerprint: String,
     max_bytes: usize,
+    /// The generation in force and its hash, and the release accepted last and the leaf.
+    have: Owned,
+}
+
+type Owned = (Option<(u64, String)>, Option<(u64, String)>);
+
+fn owned(have: chisel_core::fleet::pull::Have<'_>) -> Owned {
+    let own = |pair: Option<(u64, &str)>| pair.map(|(n, s)| (n, s.to_owned()));
+    (own(have.generation), own(have.release))
 }
 
 /// A fetch that answers what it was given, and records what it was asked.
@@ -70,6 +79,7 @@ impl Fetch for Fake {
             endpoint: wanted.endpoint.into(),
             fingerprint: wanted.fingerprint.into(),
             max_bytes: wanted.max_bytes,
+            have: owned(wanted.have),
         });
         let answer = self.answer.lock().unwrap().clone().unwrap_or(Ok(None));
         Box::pin(async move { answer })
@@ -126,6 +136,7 @@ async fn a_pulled_bundle_applies_like_a_pushed_one_and_is_audited_via_pull() {
             endpoint: ENDPOINT.into(),
             fingerprint: pin(),
             max_bytes: 1 << 20,
+            have: (None, None),
         }]
     );
     let entries = pulled(&node);
@@ -148,6 +159,13 @@ async fn a_pulled_bundle_applies_like_a_pushed_one_and_is_audited_via_pull() {
             "generation": 1,
         })
     );
+
+    // 0021 §5: the node says what it has, and the same document again is nothing new: no
+    // second apply, no audit entry, every interval it is served.
+    assert!(node.hub.pull_once().await.is_none());
+    assert_eq!(fake.asked()[1].have, (Some((1, hash_of(&document))), None));
+    assert_eq!(pulled(&node).len(), 1, "{:?}", pulled(&node));
+
     let (ids, _hub) = restart(&node);
     assert_eq!(bob_max(&ids), Some(2));
 }
@@ -171,13 +189,19 @@ async fn a_pulled_release_part_applies_like_a_pushed_one() {
     assert_eq!(entry["bundle"]["form"], "release", "{entry}");
     assert_eq!(entry["bundle"]["verdict"], "applied", "{entry}");
 
-    // The endpoint can serve the same part again, or an older one: never a step back.
-    let again = node.hub.pull_once().await.unwrap().unwrap();
-    assert_eq!(again, json!({"release": 128, "current": true}));
+    // The endpoint can serve the same part again, which is nothing new (and not audited
+    // again), or an older one: never a step back.
+    let parsed = chisel_core::fleet::release::Part::parse(part.as_bytes(), 1 << 20).unwrap();
+    let own = parsed.own.unwrap();
+    let leaf = chisel_core::fleet::release::leaf(&own.salt, &own.view, &own.rollout).unwrap();
+    assert!(node.hub.pull_once().await.is_none());
+    assert_eq!(fake.asked()[1].have.1, Some((128, leaf.to_string())));
+    assert_eq!(pulled(&node).len(), 1);
     fake.serve(&release_parts(127, &mappings(3), &[alice()]).0);
     let older = node.hub.pull_once().await.unwrap().unwrap_err();
     assert_eq!(older.code, Code::Stale, "{older:?}");
     assert_eq!(bob_max(&node.ids), Some(2));
+    assert_eq!(pulled(&node).len(), 2);
 }
 
 /// 0015 §11: "the channel proves nothing about the content". Whatever the endpoint serves
@@ -251,9 +275,9 @@ async fn pulled_content_is_untrusted_until_verified() {
     assert!(refused.text.contains("fleet"), "{refused:?}");
     assert_eq!(bob_max(&node.ids), None);
 
-    // A replay of what is in force is stale, as a pushed one is.
-    let document = bundle(mappings(2), &node_id(), &[alice()]);
-    let fake = Fake::serving(&document);
+    // A replay of an older bundle is stale, as a pushed one is.
+    let first = bundle(mappings(2), &node_id(), &[alice()]);
+    let fake = Fake::serving(&first);
     let node = puller(
         "pull-replay",
         &fleet(),
@@ -261,8 +285,54 @@ async fn pulled_content_is_untrusted_until_verified() {
         &fake,
     );
     node.hub.pull_once().await.unwrap().unwrap();
+    fake.serve(&chained(mappings(3), 2, Some(&hash_of(&first)), &[alice()]));
+    node.hub.pull_once().await.unwrap().unwrap();
+    fake.serve(&first);
     let replayed = node.hub.pull_once().await.unwrap().unwrap_err();
     assert_eq!(replayed.code, Code::Stale, "{replayed:?}");
+}
+
+/// The audit is not flooded: a refusal the node meets again every interval (a grant that is
+/// missing, the same bad document) is audited once, until it changes or a pull succeeds; the
+/// caller still gets the refusal each time.
+#[tokio::test]
+async fn a_repeated_refusal_is_audited_once_until_it_changes() {
+    let fake = Fake::serving(&bundle(mappings(2), &node_id(), &[alice()]));
+    let node = puller(
+        "pull-repeat-grant",
+        &fleet(),
+        &pulling("home", "nobody", json!({})),
+        &fake,
+    );
+    for _ in 0..3 {
+        let refused = node.hub.pull_once().await.unwrap().unwrap_err();
+        assert_eq!(refused.code, Code::Denied, "{refused:?}");
+    }
+    assert_eq!(pulled(&node).len(), 1, "{:?}", pulled(&node));
+
+    // Another body than the one applied below: a bundle's hash leaves out its signatures, so
+    // the same body under another key is the bundle in force, not a refusal.
+    let stranger = bundle(mappings(3), &node_id(), &[phone()]);
+    let fake = Fake::serving(&stranger);
+    let node = puller(
+        "pull-repeat-document",
+        &fleet(),
+        &pulling("home", "alice", json!({})),
+        &fake,
+    );
+    for _ in 0..3 {
+        node.hub.pull_once().await.unwrap().unwrap_err();
+    }
+    assert_eq!(pulled(&node).len(), 1, "one bad document, one entry");
+    fake.serve(&bundle(mappings(2), &node_id(), &[]));
+    node.hub.pull_once().await.unwrap().unwrap_err();
+    node.hub.pull_once().await.unwrap().unwrap_err();
+    assert_eq!(pulled(&node).len(), 2, "another one, another entry");
+    fake.serve(&bundle(mappings(2), &node_id(), &[alice()]));
+    node.hub.pull_once().await.unwrap().unwrap();
+    fake.serve(&stranger);
+    node.hub.pull_once().await.unwrap().unwrap_err();
+    assert_eq!(pulled(&node).len(), 4, "after a success, audited again");
 }
 
 /// A document larger than the node reads is refused before it is parsed.
