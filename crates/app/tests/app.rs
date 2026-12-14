@@ -2,7 +2,6 @@
 //! secret and link commands over the profile store, the secret store and the engine, driven as
 //! the frontend drives it, by JSON. The frontend can write a secret and never read one back.
 
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -14,45 +13,11 @@ use chisel_rs::server;
 use serde_json::{Value, json};
 use tokio::time::timeout;
 
+#[allow(dead_code)]
+mod common;
+use common::TempDir;
+
 const LONG: Duration = Duration::from_secs(20);
-
-/// A directory of its own, removed when dropped.
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(tag: &str) -> TempDir {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        static N: AtomicUsize = AtomicUsize::new(0);
-        let n = N.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "chisel-app-endpoint-{tag}-{}-{n}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        TempDir(dir)
-    }
-
-    fn file(&self) -> PathBuf {
-        self.0.join("profiles.json")
-    }
-
-    /// Every file's bytes under the directory, as text.
-    fn all_text(&self) -> String {
-        let mut text = String::new();
-        for entry in std::fs::read_dir(&self.0).unwrap() {
-            let path = entry.unwrap().path();
-            text.push_str(&String::from_utf8_lossy(&std::fs::read(path).unwrap()));
-        }
-        text
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
 
 fn engine() -> Engine {
     Engine::new(EngineOptions {

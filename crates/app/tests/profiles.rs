@@ -3,7 +3,6 @@
 //! holding a secret; a profile turns into `client::Config`, and is exported to and imported from
 //! the node config file of decision 0015 §17.
 
-use std::path::PathBuf;
 use std::sync::LazyLock;
 
 use chisel_app::profile::{
@@ -14,6 +13,10 @@ use chisel_app::secrets::Secret;
 use serde_json::{Value, json};
 
 /// The golden profile files (fixtures/profiles.json).
+#[allow(dead_code)]
+mod common;
+use common::TempDir;
+
 static GOLDEN: LazyLock<Value> = LazyLock::new(|| {
     serde_json::from_str(include_str!("../../../fixtures/profiles.json"))
         .expect("fixtures/profiles.json parses")
@@ -24,34 +27,6 @@ static REMOTES: LazyLock<Value> = LazyLock::new(|| {
     serde_json::from_str(include_str!("../../../fixtures/remotes.json"))
         .expect("fixtures/remotes.json parses")
 });
-
-/// A directory of its own under the system's temporary directory, removed when dropped.
-struct TempDir(PathBuf);
-
-impl TempDir {
-    fn new(tag: &str) -> TempDir {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        static N: AtomicUsize = AtomicUsize::new(0);
-        let n = N.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "chisel-app-profiles-{tag}-{}-{n}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        TempDir(dir)
-    }
-
-    fn file(&self) -> PathBuf {
-        self.0.join("profiles.json")
-    }
-}
-
-impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
-}
 
 /// The current version's golden file, as text.
 fn current() -> String {
@@ -107,7 +82,7 @@ fn the_profile_file_is_private_to_its_owner() {
 #[test]
 fn saving_replaces_a_planted_link_and_never_follows_it() {
     let dir = TempDir::new("link");
-    let target = dir.0.join("elsewhere");
+    let target = dir.path().join("elsewhere");
     std::fs::write(&target, "keep").unwrap();
     std::os::unix::fs::symlink(&target, dir.file()).unwrap();
     Profiles::default().save(&dir.file()).unwrap();
