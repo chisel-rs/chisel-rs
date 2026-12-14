@@ -446,6 +446,8 @@ pub(crate) struct Peer {
     pub session: u32,
     pub principal: Principal,
     pub address: String,
+    /// The end of the certificate the session signed in by, past which it administers nothing.
+    pub until: Option<jiff::Timestamp>,
     /// The key exchange was post-quantum hybrid.
     pub pq: bool,
     /// The names of the extensions this node offers.
@@ -554,7 +556,7 @@ impl Session {
     /// A place for one more channel, if the grant is live and the session is under its cap.
     pub(crate) fn admit(&self) -> Result<Channel, &'static str> {
         let context = &self.0;
-        context.hub.grant(Some(&context.peer.principal))?;
+        context.grant()?;
         if context.channels.fetch_add(1, Ordering::AcqRel) >= MAX_CHANNELS {
             context.channels.fetch_sub(1, Ordering::AcqRel);
             return Err("too many admin channels");
@@ -632,7 +634,7 @@ impl Channel {
         });
         let mut reloads = context.hub.ids.subscribe();
         let mut watching: Option<Watching> = None;
-        while let Ok(grant) = context.hub.grant(Some(&context.peer.principal)) {
+        while let Ok(grant) = context.grant() {
             let reply = tokio::select! {
                 frame = frames.recv() => match frame {
                     Some(Ok(Some(body))) => context.answer(&body, &mut watching).await,
@@ -688,6 +690,19 @@ async fn expiry(grant: &AdminGrant) {
 }
 
 impl Context {
+    /// The session's live grant: the principal's, ending no later than the certificate the
+    /// session signed in by (decision 0015 §14.4), so it does not outlive it.
+    fn grant(&self) -> Result<AdminGrant, &'static str> {
+        let mut grant = self.hub.grant(Some(&self.peer.principal))?;
+        if let Some(until) = self.peer.until {
+            if jiff::Timestamp::now() >= until {
+                return Err("the session's certificate has expired");
+            }
+            grant.not_after = Some(grant.not_after.map_or(until, |end| end.min(until)));
+        }
+        Ok(grant)
+    }
+
     /// The reply to one request frame, audited.
     async fn answer(self: &Arc<Self>, body: &[u8], watching: &mut Option<Watching>) -> Value {
         let value: Value = serde_json::from_slice(body).unwrap_or_default();

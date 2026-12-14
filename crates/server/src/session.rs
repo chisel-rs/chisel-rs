@@ -556,6 +556,7 @@ where
             user: None,
             joining: None,
             identity: None,
+            identity_until: None,
             conn_cert: peer_cert,
             cert_login: None,
             proxy_noted: false,
@@ -731,6 +732,9 @@ struct ChiselHandler {
     joining: Option<Joining>,
     /// The key identity, for a session authenticated by key (decision 0006 §4).
     identity: Option<Principal>,
+    /// The end of the OpenSSH certificate the identity signed in by (decision 0015 §14.4): its
+    /// admin grant ends there too.
+    identity_until: Option<jiff::Timestamp>,
     /// The client certificate the TLS layer verified on this connection (decision 0006 §11.2).
     conn_cert: Option<PeerCert>,
     /// What the certificate bound this session to, once it signed in by it.
@@ -1176,6 +1180,7 @@ impl ChiselHandler {
             session: self.id,
             principal,
             address: self.peer.clone(),
+            until: self.identity_until,
             pq: self.post_quantum_kex,
             extensions: offered
                 .map(|e| e.capabilities.iter().map(|c| c.name).collect())
@@ -2552,6 +2557,9 @@ impl Handler for ChiselHandler {
             principal.name
         );
         self.identity = Some(principal);
+        self.identity_until = i64::try_from(certificate.valid_before())
+            .ok()
+            .and_then(|end| jiff::Timestamp::from_second(end).ok());
         Ok(self.login_accepted(user))
     }
 
