@@ -1054,16 +1054,16 @@ mod tests {
             serde_json::json!({"from": "lab-*", "to": "192.168.1.0/24", "discovery": true}),
             serde_json::json!([{"to": "192.168.1.66/32"}]),
         );
-        assert!(opted.sees("lab-1", ip("192.168.1.9")));
-        assert!(!opted.sees("home", ip("192.168.1.9")), "another offerer");
-        assert!(!opted.sees("lab-1", ip("192.168.2.9")), "outside the rule");
-        assert!(!opted.sees("lab-1", ip("192.168.1.66")), "denied");
+        assert!(opted.sees(&alice(), &Lists::default(), "lab-1", ip("192.168.1.9")));
+        assert!(!opted.sees(&alice(), &Lists::default(), "home", ip("192.168.1.9")), "another offerer");
+        assert!(!opted.sees(&alice(), &Lists::default(), "lab-1", ip("192.168.2.9")), "outside the rule");
+        assert!(!opted.sees(&alice(), &Lists::default(), "lab-1", ip("192.168.1.66")), "denied");
         let plain = reach_policy(
             serde_json::json!({"to": "192.168.1.0/24"}),
             serde_json::json!([]),
         );
         assert!(
-            !plain.sees("lab-1", ip("192.168.1.9")),
+            !plain.sees(&alice(), &Lists::default(), "lab-1", ip("192.168.1.9")),
             "no opt-in, no discovery"
         );
         let ported = reach_policy(
@@ -1071,7 +1071,7 @@ mod tests {
             serde_json::json!([]),
         );
         assert!(
-            !ported.sees("lab-1", ip("192.168.1.9")),
+            !ported.sees(&alice(), &Lists::default(), "lab-1", ip("192.168.1.9")),
             "a rule with ports covers no host"
         );
     }
@@ -1084,16 +1084,76 @@ mod tests {
             serde_json::json!([]),
         );
         assert!(
-            p.discovers("lab", &net("192.168.1.0/24")),
+            p.discovers(&alice(), &Lists::default(), "lab", &net("192.168.1.0/24")),
             "the rule covers part of it"
         );
-        assert!(!p.discovers("lab", &net("10.0.0.0/8")));
-        assert!(!p.discovers("home", &net("192.168.1.0/24")));
+        assert!(!p.discovers(&alice(), &Lists::default(), "lab", &net("10.0.0.0/8")));
+        assert!(!p.discovers(&alice(), &Lists::default(), "home", &net("192.168.1.0/24")));
         let plain = reach_policy(
             serde_json::json!({"from": "lab", "to": "192.168.1.0/24"}),
             serde_json::json!([]),
         );
-        assert!(!plain.discovers("lab", &net("192.168.1.0/24")));
+        assert!(!plain.discovers(&alice(), &Lists::default(), "lab", &net("192.168.1.0/24")));
+    }
+
+    fn discovering() -> VpnPolicy {
+        reach_policy(
+            serde_json::json!({"from": "lab", "to": "192.168.1.0/24", "discovery": true}),
+            serde_json::json!([]),
+        )
+    }
+
+    /// Crs-evv1, 0013 §16.2 and §10: the global deny hides a host from discovery as it refuses a
+    /// hub flow to it (B-560), its `from` matched against the consumer; one that names only
+    /// the offerer, or that limits ports, hides nothing.
+    #[test]
+    fn a_global_deny_hides_a_host_from_the_consumer_it_names() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        let p = discovering();
+        let host = ip("192.168.1.66");
+        let denied = lists(r#"{"deny": [{"from": "alice", "to": "192.168.1.66/32"}]}"#);
+        assert!(!p.sees(&alice(), &denied, "lab", host), "global deny");
+        assert!(p.sees(&alice(), &denied, "lab", ip("192.168.1.9")), "another host");
+        let owner = lists(r#"{"deny": [{"from": "lab", "to": "192.168.1.0/24"}]}"#);
+        assert!(p.sees(&alice(), &owner, "lab", host), "names only the offerer");
+        let ported = lists(r#"{"deny": [{"to": "192.168.1.66/32", "ports": "22"}]}"#);
+        assert!(p.sees(&alice(), &ported, "lab", host), "a ported deny hides no host");
+    }
+
+    /// Crs-evv1: a global allow list, when there is one, must cover the host for the consumer.
+    #[test]
+    fn a_global_allow_list_bounds_the_hosts_a_consumer_sees() {
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        let p = discovering();
+        let allow = lists(r#"{"allow": [{"from": "alice", "to": "192.168.1.0/25"}]}"#);
+        assert!(p.sees(&alice(), &allow, "lab", ip("192.168.1.9")));
+        assert!(!p.sees(&alice(), &allow, "lab", ip("192.168.1.200")), "outside");
+        let others = lists(r#"{"allow": [{"from": "bob", "to": "192.168.1.0/24"}]}"#);
+        assert!(!p.sees(&alice(), &others, "lab", ip("192.168.1.9")), "not alice's");
+    }
+
+    /// Crs-evv1 (the `discovers` half): the global lists bound which offers a consumer is
+    /// discovering. A global deny of the consumer that covers the whole offer, or a global allow
+    /// list that covers none of it, stops discovery there; a deny of part of it leaves the rest.
+    #[test]
+    fn the_global_lists_bound_the_offers_a_consumer_discovers() {
+        let net = |s: &str| Prefix::parse(s).unwrap();
+        let p = discovering();
+        let offer = net("192.168.1.0/24");
+        let all = lists(r#"{"deny": [{"from": "alice", "to": "192.168.0.0/16"}]}"#);
+        assert!(!p.discovers(&alice(), &all, "lab", &offer), "denied whole");
+        let any = lists(r#"{"deny": [{"from": "alice", "to": "*"}]}"#);
+        assert!(!p.discovers(&alice(), &any, "lab", &offer), "denied by *");
+        let part = lists(r#"{"deny": [{"from": "alice", "to": "192.168.1.66/32"}]}"#);
+        assert!(p.discovers(&alice(), &part, "lab", &offer), "denied in part");
+        let owner = lists(r#"{"deny": [{"from": "lab", "to": "*"}]}"#);
+        assert!(p.discovers(&alice(), &owner, "lab", &offer), "names only the offerer");
+        let ported = lists(r#"{"deny": [{"from": "alice", "to": "*", "ports": "22"}]}"#);
+        assert!(p.discovers(&alice(), &ported, "lab", &offer), "a ported deny");
+        let elsewhere = lists(r#"{"allow": [{"from": "alice", "to": "10.0.0.0/8"}]}"#);
+        assert!(!p.discovers(&alice(), &elsewhere, "lab", &offer), "allow misses it");
+        let inside = lists(r#"{"allow": [{"from": "alice", "to": "192.168.1.0/28"}]}"#);
+        assert!(p.discovers(&alice(), &inside, "lab", &offer), "allow covers some");
     }
 
     /// 0007 §2: `vpn`, version 1, with wire names of its own.
