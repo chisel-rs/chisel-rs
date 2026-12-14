@@ -306,6 +306,8 @@ cases, typed, so `npm run check` refuses one that does not fit).
 The app's commands (crs-jnep.30, B-550) are in it too: the profile, secret and link commands and their
 replies, the `fingerprint.mismatch` and `fingerprint.unpinned` events, and a `secret-required` refusal with
 `missing`. A `secret.set` request carries its secret's value as a string; no reply ever does.
+A secret's state is `saved`, `session` and `held`; `profile.pin` may carry `verified`; an import's reply
+names `skipped_secrets` and `skipped_settings`.
 
 ## profiles.json (`chisel-rs/profiles/v1`)
 
