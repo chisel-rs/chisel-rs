@@ -6,6 +6,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::admin::{DEFAULT_SCOPES, SCOPES};
+use crate::fleet::pull::{Pull, RawPull};
 use crate::fleet::release::{MAX_PART_BYTES, MIN_PART_BYTES};
 use crate::prefix::Prefix;
 
@@ -27,6 +28,8 @@ pub struct Limits {
     pub max_release_days: u32,
     /// The largest release part the node reads (0021 §3).
     pub max_bundle_bytes: usize,
+    /// The node-side pull (0015 §11); `None`: the node never fetches.
+    pub pull: Option<Pull>,
 }
 
 /// Which forms of push a node takes: under `accept: ["release"]` one stolen key cannot change
@@ -106,6 +109,7 @@ impl Default for Limits {
             accept: Accept::BOTH,
             max_release_days: DEFAULT_MAX_RELEASE_DAYS,
             max_bundle_bytes: crate::fleet::bundle::MAX_BYTES,
+            pull: None,
         }
     }
 }
@@ -137,6 +141,8 @@ struct RawLimits {
     accept: Option<Vec<String>>,
     max_release_days: Option<u32>,
     max_bundle_bytes: Option<usize>,
+    /// Read as a value first: serde would take a struct from an array of its fields too.
+    pull: Option<Value>,
 }
 
 #[derive(Default, Deserialize)]
@@ -197,6 +203,7 @@ impl Limits {
             },
             max_release_days: raw.max_release_days.unwrap_or(DEFAULT_MAX_RELEASE_DAYS),
             max_bundle_bytes,
+            pull: raw.pull.map(RawPull::from_value).transpose()?,
         })
     }
 

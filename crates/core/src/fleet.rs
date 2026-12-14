@@ -8,6 +8,7 @@ pub mod index;
 pub mod limits;
 pub mod model;
 pub mod plan;
+pub mod pull;
 pub mod push;
 pub mod release;
 pub mod store;
