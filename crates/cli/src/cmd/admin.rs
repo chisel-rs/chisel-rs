@@ -16,6 +16,7 @@
 pub mod ops;
 pub mod release;
 pub mod render;
+pub mod token;
 #[cfg(unix)]
 pub mod serve;
 

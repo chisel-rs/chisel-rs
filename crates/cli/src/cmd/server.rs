@@ -1233,6 +1233,92 @@ mod tests {
         );
     }
 
+    /// Decision 0015 §14, §15: the auto-join flags are extension flags passed to the config;
+    /// `--fleet-join` implies `--admin`; `$CHISEL_FLEET_JOIN` and `$CHISEL_FLEET_TRUST` are
+    /// read; `--fleet-tokens` needs a domain.
+    #[test]
+    fn fleet_flags_are_extension_flags_passed_to_the_config() {
+        let args = ServerArgs {
+            fleet_join: Some("home".into()),
+            fleet_trust: Some("anchor.pub".into()),
+            fleet_join_token: Some("token.txt".into()),
+            fleet_tokens: Some("tokens.json".into()),
+            fleet_accept_auto_join: true,
+            fleet_max_nodes: Some(5),
+            fleet_join_from: vec!["10.0.0.0/8".into()],
+            fleet_join_credentials: vec!["token".into()],
+            fleet_join_confirm: true,
+            ..ServerArgs::default()
+        };
+        assert_eq!(
+            args.extension_flags(),
+            [
+                "--fleet-join",
+                "--fleet-trust",
+                "--fleet-join-token",
+                "--fleet-tokens",
+                "--fleet-accept-auto-join",
+                "--fleet-max-nodes",
+                "--fleet-join-from",
+                "--fleet-join-credentials",
+                "--fleet-join-confirm"
+            ]
+        );
+        assert!(
+            args.flags_need_domain()
+                .unwrap_err()
+                .contains("--fleet-tokens")
+        );
+        let config = config_of(&args);
+        assert!(config.admin, "--fleet-join implies --admin");
+        assert_eq!(config.fleet_join, "home");
+        assert_eq!(config.fleet_trust, "anchor.pub");
+        assert_eq!(config.fleet_tokens, "tokens.json");
+        assert!(config.fleet_accept_auto_join);
+        assert_eq!(config.fleet_max_nodes, 5);
+        assert_eq!(config.fleet_join_from, ["10.0.0.0/8"]);
+        assert_eq!(config.fleet_join_credentials, ["token"]);
+        assert!(config.fleet_join_confirm);
+        let off = config_of(&ServerArgs::default());
+        assert!(!off.admin && !off.fleet_accept_auto_join && off.fleet_join.is_empty());
+        let env = super::config(
+            &ServerArgs::default(),
+            std::time::Duration::ZERO,
+            &|k| match k {
+                "CHISEL_FLEET_JOIN" => Some("home".to_owned()),
+                "CHISEL_FLEET_TRUST" => Some("anchor.pub".to_owned()),
+                _ => None,
+            },
+        );
+        assert_eq!(
+            (env.fleet_join.as_str(), env.fleet_trust.as_str()),
+            ("home", "anchor.pub")
+        );
+        assert!(env.admin);
+    }
+
+    /// Decision 0015 §14.3: the token is read from a file or standard input, never argv, and
+    /// within bounds.
+    #[test]
+    fn the_join_token_is_read_from_a_file_within_bounds() {
+        let dir = std::env::temp_dir().join(format!("chisel-join-token-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("token.txt");
+        std::fs::write(&path, "chisel-fleet-1:abc\n").unwrap();
+        assert_eq!(
+            super::read_join_token(path.to_str().unwrap()).unwrap(),
+            "chisel-fleet-1:abc"
+        );
+        std::fs::write(
+            &path,
+            "x".repeat(chisel_core::fleet::enrol::MAX_TOKEN_BYTES + 2),
+        )
+        .unwrap();
+        assert!(super::read_join_token(path.to_str().unwrap()).is_err());
+        assert!(super::read_join_token(dir.join("missing").to_str().unwrap()).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Decision 0015 §2, §15: `--admin` and its settings are extension flags passed to the
     /// config, and `$CHISEL_ADMIN` turns `--admin` on.
     #[test]

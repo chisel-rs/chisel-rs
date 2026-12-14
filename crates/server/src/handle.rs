@@ -2093,6 +2093,110 @@ mod tests {
         }
     }
 
+    /// 0015 §14: the auto-join settings are extension settings; the token store has a wire
+    /// name, the accepting side's settings need it, and a node's `fleet_join` needs `admin` and
+    /// a trust anchor, which needs `fleet_join`.
+    #[test]
+    fn fleet_settings_need_their_switches() {
+        let refused = |config: Config| match Server::new(config) {
+            Err(super::Error::Extension(e)) => e,
+            Err(e) => panic!("{e}"),
+            Ok(_) => panic!("accepted"),
+        };
+        let tokens = Config {
+            key_seed: "fleet".into(),
+            fleet_tokens: "tokens.json".into(),
+            ..Config::default()
+        };
+        assert_eq!(refused(tokens.clone()), "fleet_tokens requires extended");
+        let extended = Config {
+            extended: true,
+            ..tokens
+        };
+        assert_eq!(
+            refused(extended.clone()),
+            "fleet_tokens requires extension_domain"
+        );
+        let domain = Config {
+            extension_domain: "example.org".into(),
+            fleet_tokens: String::new(),
+            ..extended
+        };
+        for (name, config) in [
+            (
+                "fleet_accept_auto_join",
+                Config {
+                    fleet_accept_auto_join: true,
+                    ..domain.clone()
+                },
+            ),
+            (
+                "fleet_max_nodes",
+                Config {
+                    fleet_max_nodes: 3,
+                    ..domain.clone()
+                },
+            ),
+            (
+                "fleet_join_from",
+                Config {
+                    fleet_join_from: vec!["10.0.0.0/8".into()],
+                    ..domain.clone()
+                },
+            ),
+            (
+                "fleet_join_credentials",
+                Config {
+                    fleet_join_credentials: vec!["token".into()],
+                    ..domain.clone()
+                },
+            ),
+            (
+                "fleet_join_confirm",
+                Config {
+                    fleet_join_confirm: true,
+                    ..domain.clone()
+                },
+            ),
+        ] {
+            assert_eq!(refused(config), format!("{name} requires fleet_tokens"));
+        }
+        let accepting = Config {
+            fleet_tokens: "tokens.json".into(),
+            fleet_accept_auto_join: true,
+            ..domain.clone()
+        };
+        let bad_from = Config {
+            fleet_join_from: vec!["not-a-network".into()],
+            ..accepting.clone()
+        };
+        assert!(refused(bad_from).contains("fleet_join_from"));
+        let bad_kind = Config {
+            fleet_join_credentials: vec!["password".into()],
+            ..accepting
+        };
+        assert!(refused(bad_kind).contains("credentials"));
+
+        let joining = Config {
+            fleet_join: "home".into(),
+            ..domain.clone()
+        };
+        assert_eq!(refused(joining.clone()), "fleet_join requires admin");
+        let ids = crate::identities::tests::File::new("fleet-join-config", &serde_json::json!({}));
+        let admin = Config {
+            admin: true,
+            identities: ids.path().to_owned(),
+            ..joining
+        };
+        assert_eq!(refused(admin.clone()), "fleet_join requires fleet_trust");
+        let trust_only = Config {
+            fleet_join: String::new(),
+            fleet_trust: "anchor.pub".into(),
+            ..admin
+        };
+        assert_eq!(refused(trust_only), "fleet_trust requires fleet_join");
+    }
+
     /// 0015 §2: `--admin` is an extension setting with wire names, for key identities only,
     /// and its own settings need it.
     #[test]
