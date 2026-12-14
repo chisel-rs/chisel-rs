@@ -413,6 +413,19 @@ mod tests {
         }
     }
 
+    /// crs-1ojn: a local host that ends in a protocol suffix is written bare on the wire,
+    /// where `DecodeRemote` reads it as a port and protocol, so Go cannot round-trip it
+    /// either (`fixtures/remotes.json`, `local-host-ending-in-a-protocol`).
+    #[test]
+    fn a_local_host_ending_in_a_protocol_is_one_go_cannot_round_trip() {
+        let r = decode_remote("8080/tcp/tcp::<0/tcp::80/tcp").expect("Go accepts it");
+        assert_eq!(
+            (r.local_host.as_str(), r.local_port.as_str()),
+            ("8080/tcp", "80")
+        );
+        assert!(go_cannot_round_trip(&r), "{r:?}");
+    }
+
     /// The properties are not vacuous: a few cases with known outcomes.
     #[test]
     fn the_properties_see_real_input() {
