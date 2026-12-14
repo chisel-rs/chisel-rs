@@ -1059,7 +1059,12 @@ async fn an_adopt_over_the_socket_records_only_when_confirmed() {
     );
 }
 
-/// A fresh directory of mode `mode`, removed when dropped.
+/// The longest socket path every unix we build for takes: `sun_path` is 104 bytes on macOS and
+/// the BSDs (108 on Linux), counting the terminating NUL.
+const SUN_PATH_MAX: usize = 103;
+
+/// A fresh directory of mode `mode` under `/tmp`, removed when dropped. Not under the system
+/// temp dir: on macOS that is a long per-user path, and a socket inside it outgrows `sun_path`.
 struct Dir(std::path::PathBuf);
 
 impl Dir {
@@ -1068,9 +1073,9 @@ impl Dir {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
-            .as_nanos();
-        let path =
-            std::env::temp_dir().join(format!("chisel-admin-{tag}-{}-{nanos}", std::process::id()));
+            .subsec_nanos();
+        let path = std::path::Path::new("/tmp")
+            .join(format!("chs-{tag}-{}-{nanos:x}", std::process::id()));
         std::fs::create_dir(&path).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
         Dir(path)
@@ -1081,6 +1086,18 @@ impl Drop for Dir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
     }
+}
+
+#[test]
+fn a_socket_in_a_scratch_directory_fits_sun_path_on_every_unix() {
+    let dir = Dir::new("private", 0o700);
+    let socket = dir.0.join("admin.sock");
+    assert!(dir.0.starts_with("/tmp"), "{}", dir.0.display());
+    assert!(
+        socket.as_os_str().len() <= SUN_PATH_MAX,
+        "{}",
+        socket.display()
+    );
 }
 
 #[test]
