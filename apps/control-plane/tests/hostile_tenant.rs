@@ -297,6 +297,8 @@ async fn bs_export_holds_nothing_of_a_whatever_it_asks() {
         format!("/api/v1/export?tenant_id={a_id}&tenant=alpha"),
         "/api/v1/export?scope=all".to_string(),
     ] {
+        // Past the export bucket's refill, so each path is answered, not rate-limited.
+        w.h.clock.advance(60);
         let reply = w.h.get(&path, b).await;
         assert_eq!(reply.status, StatusCode::OK, "{path}: {}", reply.body);
         assert_eq!(reply.body["tenant"]["name"], "beta", "{path}");
