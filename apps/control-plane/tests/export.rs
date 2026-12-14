@@ -224,8 +224,12 @@ async fn no_secret_leaves_in_an_export() {
             secrets.push(("private key material", line.to_string()));
         }
     }
-    for (kind, secret) in &secrets {
-        assert!(!text.contains(secret.as_str()), "the export holds a {kind}");
+    // The message names the secret by its place in the list, never by anything derived from it.
+    for (i, (_, secret)) in secrets.iter().enumerate() {
+        assert!(
+            !text.contains(secret.as_str()),
+            "the export holds secret number {i} of the list above"
+        );
     }
 
     let mut names = Vec::new();
