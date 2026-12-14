@@ -42,7 +42,7 @@ export type Event = {
 /**
  * The API version the event is written in.
  */
-v: number, } & ({ "event": "status" } & StatusReply | { "event": "mappings" } & MappingsReply | { "event": "sessions" } & SessionsReply | { "event": "traffic" } & Traffic | { "event": "node.report" } & NodeEvent | { "event": "rollout" } & RolloutEvent | { "event": "release" } & ReleaseEvent);
+v: number, } & ({ "event": "status" } & StatusReply | { "event": "mappings" } & MappingsReply | { "event": "sessions" } & SessionsReply | { "event": "traffic" } & Traffic | { "event": "fingerprint.mismatch" } & FingerprintEvent | { "event": "fingerprint.unpinned" } & FingerprintEvent | { "event": "node.report" } & NodeEvent | { "event": "rollout" } & RolloutEvent | { "event": "release" } & ReleaseEvent);
 
 /**
  * A node that needs a look.
@@ -52,6 +52,27 @@ export type Exception = { node: string, name: string, wave: number, state: NodeS
  * The node's refusal code (0015 §4), and its text.
  */
 code: string | null, text: string | null, since: number, };
+
+/**
+ * A server's host key, as a profile's link met it.
+ */
+export type FingerprintEvent = { 
+/**
+ * The profile's id.
+ */
+profile: string, 
+/**
+ * Its server.
+ */
+server: string, 
+/**
+ * The fingerprint the profile pins; `null` when it pins none.
+ */
+pinned: string | null, 
+/**
+ * The SHA256 fingerprint of the key the server presented.
+ */
+presented: string, };
 
 /**
  * A fleet, as the control plane keeps it.

@@ -20,6 +20,8 @@ chisel-core.workspace = true
 chisel-rs = { path = "../cli", default-features = false, features = ["client", "server"] }
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json.workspace = true
+# The engine manager runs the embedding API's handles on the caller's runtime.
+tokio.workspace = true
 # The frontend's TypeScript types are generated from these Rust types (decision 0010 §14), so
 # the two cannot drift; serde-compat (its default) reads the serde attributes.
 ts-rs = "12.0.1"

@@ -30,8 +30,8 @@ pub use fleet::{
     RolloutEvent, RolloutReply, Wave, WaveEnforcement,
 };
 pub use node::{
-    ClientStatus, Mapping, MappingState, MappingTraffic, MappingsReply, ServerStatus, Session,
-    SessionTraffic, SessionsReply, StatusReply, Traffic,
+    ClientStatus, FingerprintEvent, Mapping, MappingState, MappingTraffic, MappingsReply,
+    ServerStatus, Session, SessionTraffic, SessionsReply, StatusReply, Traffic,
 };
 
 /// The version this crate writes.
@@ -302,6 +302,14 @@ pub enum EventKind {
     /// The counters' change over the last interval.
     #[serde(rename = "traffic")]
     Traffic(Traffic),
+    /// A profile's server presented a host key other than the pinned one: the link was
+    /// refused and stopped, never retried or re-pinned (decision 0010 §5.7).
+    #[serde(rename = "fingerprint.mismatch")]
+    FingerprintMismatch(FingerprintEvent),
+    /// A profile with no pinned fingerprint connected: the key its server presented, for the
+    /// user to confirm and pin.
+    #[serde(rename = "fingerprint.unpinned")]
+    FingerprintUnpinned(FingerprintEvent),
     /// A node of a watched fleet sent a status report.
     #[serde(rename = "node.report")]
     NodeReport(NodeEvent),
@@ -320,6 +328,8 @@ impl EventKind {
         "mappings",
         "sessions",
         "traffic",
+        "fingerprint.mismatch",
+        "fingerprint.unpinned",
         "node.report",
         "rollout",
         "release",

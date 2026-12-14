@@ -405,6 +405,7 @@ dependencies = [
  "chisel-rs-core",
  "serde",
  "serde_json",
+ "tokio",
  "ts-rs",
  "zeroize",
 ]

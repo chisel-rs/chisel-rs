@@ -795,6 +795,28 @@ export const events: { name: string; json: Event }[] = [
   },
   {
     "json": {
+      "event": "fingerprint.mismatch",
+      "pinned": "6Cs6lU7uGNeSAnIcBMsVJrL5IkoL3FzE5fWFUSqT6vE=",
+      "presented": "Lq0N3zpWb0f7yXkqJ6gS2jTn4mWcUeYwz1vTQbRkPs8=",
+      "profile": "office",
+      "server": "https://chisel.example.com",
+      "v": 1
+    },
+    "name": "fingerprint mismatch"
+  },
+  {
+    "json": {
+      "event": "fingerprint.unpinned",
+      "pinned": null,
+      "presented": "6Cs6lU7uGNeSAnIcBMsVJrL5IkoL3FzE5fWFUSqT6vE=",
+      "profile": "office",
+      "server": "https://chisel.example.com",
+      "v": 1
+    },
+    "name": "fingerprint unpinned"
+  },
+  {
+    "json": {
       "event": "node.report",
       "fleet": "fl_7a3e",
       "node": "SHA256:hub1",

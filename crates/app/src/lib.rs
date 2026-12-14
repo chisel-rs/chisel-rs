@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 
 pub mod api;
+pub mod engine;
 pub mod profile;
 pub mod secrets;
 pub mod typescript;
