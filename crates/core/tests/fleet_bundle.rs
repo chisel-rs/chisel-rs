@@ -12,7 +12,7 @@ use chisel_core::fleet::canonical;
 use chisel_core::identities::fingerprint;
 use jiff::Timestamp;
 use russh::keys::PrivateKey;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use sshsig::{Scratch, key, print, ssh_keygen, ssh_keygen_verify};
 
 const DOMAIN: &str = "chisel.test";
@@ -258,6 +258,55 @@ fn a_fleet_target_needs_overrides_and_returns_the_nodes_own() {
     let bundle = signed(b, &[&admin]);
     let verified = bundle.verify(&expect(&signers)).unwrap();
     assert_eq!(verified.node_override, Some(&json!({"vpn": {"allow": []}})));
+}
+
+/// [`body`] for the whole fleet, carrying `overrides`.
+fn for_the_fleet(overrides: Value) -> Body {
+    let mut b = body();
+    b.target = "fleet".into();
+    b.overrides = overrides.as_object().cloned();
+    b
+}
+
+/// 0015 §5: the signatures cover every override, so changing, removing or adding another
+/// node's entry fails them, though this node's own entry is untouched.
+#[test]
+fn tampering_with_another_nodes_override_fails_the_signature() {
+    let admin = key();
+    let signers = [print(&admin)];
+    let overrides = json!({NODE: {"vpn": {"allow": []}}, OTHER: {"vpn": {"allow": []}}});
+    let good = signed(for_the_fleet(overrides), &[&admin]);
+    good.verify(&expect(&signers)).unwrap();
+    let as_signed = good.body.overrides.clone().unwrap();
+    let mut widened = as_signed.clone();
+    widened.insert(OTHER.into(), json!({"vpn": {"allow": ["0.0.0.0/0"]}}));
+    let mut removed = as_signed.clone();
+    removed.remove(OTHER);
+    let mut added = as_signed;
+    added.insert(OTHER.replace("other", "third"), json!({}));
+    for overrides in [widened, removed, added] {
+        let mut bundle = good.clone();
+        bundle.body.overrides = Some(overrides);
+        let error = refused(&bundle, &expect(&signers), "Invalid");
+        assert!(error.to_string().contains("does not verify"), "{error}");
+    }
+}
+
+/// 0015 §5: a node takes the entry under exactly its own id; one that differs only in case is
+/// another node's, and the node applies the shared config.
+#[test]
+fn only_the_nodes_exact_id_selects_its_override() {
+    let admin = key();
+    let signers = [print(&admin)];
+    let upper = format!("SHA256:{}", NODE["SHA256:".len()..].to_uppercase());
+    let bundle = signed(
+        for_the_fleet(json!({upper: {"vpn": {"allow": []}}})),
+        &[&admin],
+    );
+    assert_eq!(
+        bundle.verify(&expect(&signers)).unwrap().node_override,
+        None
+    );
 }
 
 #[test]

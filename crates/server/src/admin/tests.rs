@@ -616,6 +616,168 @@ async fn a_missing_approval_is_reported_with_the_diff() {
     assert_eq!(two["ok"]["needs"], json!({"approvals": 2, "have": 2}));
 }
 
+/// A bundle document for the whole fleet (0015 §5, question 10): the shared `config` and the
+/// per-node `overrides`, signed by `signers`.
+fn for_the_fleet(config: Value, overrides: Value, signers: &[&TestKey]) -> String {
+    use chisel_core::fleet::bundle::Bundle;
+    let document = bundle(config, "fleet", &[]);
+    let mut bundle = Bundle::parse(document.as_bytes()).unwrap();
+    bundle.body.overrides = overrides.as_object().cloned();
+    for key in signers {
+        bundle.sign(&key.private, DOMAIN).unwrap();
+    }
+    String::from_utf8(bundle.to_json().unwrap()).unwrap()
+}
+
+/// Another node of the fleet: its id, in the shape OpenSSH prints.
+fn other_node() -> String {
+    format!("SHA256:{}", "B".repeat(43))
+}
+
+/// `document` with another node's override changed after it was signed.
+fn tampered(document: &str, entry: Value) -> String {
+    let mut bundle = chisel_core::fleet::bundle::Bundle::parse(document.as_bytes()).unwrap();
+    let overrides = bundle.body.overrides.as_mut().unwrap();
+    overrides.insert(other_node(), entry);
+    String::from_utf8(bundle.to_json().unwrap()).unwrap()
+}
+
+/// 0015 §5 (question 10): a node plans the shared `config` merged with its own entry of
+/// `overrides`, and answers the merged diff; another node's entry plays no part.
+#[tokio::test]
+async fn plan_of_a_fleet_bundle_answers_the_merged_diff() {
+    let node = node("plan-overrides", &fleet());
+    let (handle, _, _stop) = login(options(&node, true), alice()).await;
+    let mut admin = Admin::open(&handle).await.unwrap();
+    let overrides = json!({node_id(): mappings(3), other_node(): mappings(9)});
+    let document = for_the_fleet(mappings(2), overrides, &[alice()]);
+    let reply = admin.plan(&document).await;
+    assert_eq!(reply["ok"]["ok"], true, "{reply}");
+    assert_eq!(reply["ok"]["hash"], hash_of(&document), "{reply}");
+    assert_eq!(
+        reply["ok"]["diff"],
+        json!([{"path": "identities.bob.mappings", "from": null, "to": {"max": 3}}]),
+        "{reply}"
+    );
+    assert_eq!(bob_max(&node.ids), None);
+    let applied = admin.apply(&document, None).await;
+    assert_eq!(applied["ok"]["generation"], 1, "{applied}");
+    assert_eq!(bob_max(&node.ids), Some(3));
+}
+
+/// 0015 §5: a node the overrides do not name plans and applies the shared `config` as it is.
+#[tokio::test]
+async fn a_node_without_an_override_applies_the_shared_config() {
+    let node = node("plan-no-override", &fleet());
+    let (handle, _, _stop) = login(options(&node, true), alice()).await;
+    let mut admin = Admin::open(&handle).await.unwrap();
+    let document = for_the_fleet(mappings(2), json!({other_node(): mappings(9)}), &[alice()]);
+    let reply = admin.plan(&document).await;
+    assert_eq!(
+        reply["ok"]["diff"],
+        json!([{"path": "identities.bob.mappings", "from": null, "to": {"max": 2}}]),
+        "{reply}"
+    );
+    let applied = admin.apply(&document, None).await;
+    assert_eq!(applied["ok"]["generation"], 1, "{applied}");
+    assert_eq!(bob_max(&node.ids), Some(2));
+}
+
+/// 0015 §5: the signatures cover every override, so a bundle whose other node's entry was
+/// changed, added or removed after signing is refused whole, by `plan` and by `apply`, though
+/// this node's own entry is untouched; and no node takes the `*` template.
+#[tokio::test]
+async fn a_tampered_override_of_another_node_fails_the_signature() {
+    let node = node("plan-tampered", &fleet());
+    let (handle, _, _stop) = login(options(&node, true), alice()).await;
+    let mut admin = Admin::open(&handle).await.unwrap();
+    let overrides = json!({node_id(): mappings(3), other_node(): mappings(1)});
+    let document = for_the_fleet(mappings(2), overrides, &[alice()]);
+    let removed = {
+        let mut bundle = chisel_core::fleet::bundle::Bundle::parse(document.as_bytes()).unwrap();
+        bundle
+            .body
+            .overrides
+            .as_mut()
+            .unwrap()
+            .remove(&other_node());
+        String::from_utf8(bundle.to_json().unwrap()).unwrap()
+    };
+    let template = {
+        let mut bundle = chisel_core::fleet::bundle::Bundle::parse(document.as_bytes()).unwrap();
+        bundle.body.target = "*".into();
+        bundle.signatures.clear();
+        bundle.sign(&alice().private, DOMAIN).unwrap();
+        String::from_utf8(bundle.to_json().unwrap()).unwrap()
+    };
+    let broken = "does not verify";
+    for (bad, why) in [
+        (tampered(&document, mappings(9)), broken),
+        (tampered(&document, json!({})), broken),
+        (removed, broken),
+        (template, "for another node"),
+    ] {
+        for reply in [admin.plan(&bad).await, admin.apply(&bad, None).await] {
+            assert_eq!(reply["error"]["Code"], "invalid", "{reply}");
+            let text = reply["error"]["Text"].as_str().unwrap();
+            assert!(text.contains(why), "{why}: {reply}");
+        }
+    }
+    assert_eq!(bob_max(&node.ids), None);
+    let applied = admin.apply(&document, None).await;
+    assert_eq!(applied["ok"]["generation"], 1, "{applied}");
+}
+
+/// 0015 §5, §6, §7: it is the merged result that meets the node's scopes, ceilings and the
+/// strict loader: an override cannot go past a ceiling, out of scope or outside what is
+/// pushable, whatever the shared config holds.
+#[tokio::test]
+async fn an_override_meets_the_ceilings_scopes_and_pushable_keys() {
+    let limits = json!({"scopes": ["identities.mappings"], "ceiling": {"mappings_max": 5}});
+    let node = limited("plan-override-limits", &fleet(), Some(&limits));
+    let (handle, _, _stop) = login(options(&node, true), alice()).await;
+    let mut admin = Admin::open(&handle).await.unwrap();
+    let over = for_the_fleet(mappings(2), json!({node_id(): mappings(9)}), &[alice()]);
+    let reply = admin.plan(&over).await;
+    assert_eq!(reply["ok"]["ok"], false, "{reply}");
+    assert_eq!(reply["ok"]["refused"][0]["code"], "limit", "{reply}");
+    let reply = admin.apply(&over, None).await;
+    assert_eq!(reply["error"]["Code"], "limit", "{reply}");
+
+    let policy = json!({node_id(): {"identities": {"bob": {"remotes": ["^c:1$"]}}}});
+    let reply = admin
+        .plan(&for_the_fleet(mappings(2), policy, &[alice()]))
+        .await;
+    assert_eq!(reply["ok"]["refused"][0]["code"], "not-in-scope", "{reply}");
+
+    let keys = json!({node_id(): {"identities": {"bob": {"keys": ["ssh-ed25519 AAAA"]}}}});
+    let reply = admin
+        .plan(&for_the_fleet(mappings(2), keys, &[alice()]))
+        .await;
+    assert_eq!(reply["error"]["Code"], "invalid", "{reply}");
+    assert_eq!(bob_max(&node.ids), None);
+}
+
+/// 0015 §7: a fleet bundle held for the local operator is merged and checked again when it is
+/// accepted, and the node's own entry is what goes in force.
+#[tokio::test]
+async fn a_held_fleet_bundle_applies_the_nodes_override_when_accepted() {
+    let limits = json!({"scopes": ["identities", "policy"], "apply": "local-approval"});
+    let node = limited("approval-overrides", &fleet(), Some(&limits));
+    let watching = tokio::spawn(node.hub.clone().watch_local(crate::log::stderr()));
+    let (handle, _, _stop) = login(options(&node, true), alice()).await;
+    let mut admin = Admin::open(&handle).await.unwrap();
+    let overrides = json!({node_id(): mappings(3), other_node(): mappings(9)});
+    let document = for_the_fleet(mappings(2), overrides, &[alice()]);
+    let reply = admin.apply(&document, None).await;
+    assert_eq!(reply["ok"]["pending"], true, "{reply}");
+    assert_eq!(bob_max(&node.ids), None);
+    let accept = format!("{}/accept", node.store);
+    std::fs::write(&accept, format!("{}\n", hash_of(&document))).unwrap();
+    eventually("the bundle is accepted", || bob_max(&node.ids) == Some(3)).await;
+    watching.abort();
+}
+
 /// 0015 §7: the limits file bounds the scopes and the ceilings, `describe` reports it, and it
 /// reloads while the node runs; a file that does not load leaves the previous limits.
 #[tokio::test]

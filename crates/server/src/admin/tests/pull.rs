@@ -190,6 +190,29 @@ async fn a_pulled_bundle_applies_like_a_pushed_one_and_is_audited_via_pull() {
     assert_eq!(bob_max(&ids), Some(2));
 }
 
+/// 0015 §5, §11: a pulled fleet bundle is merged with the node's own override and checked like
+/// a pushed one; one whose other node's entry was changed after signing is refused.
+#[tokio::test]
+async fn a_pulled_fleet_bundle_applies_the_nodes_override() {
+    let overrides = json!({node_id(): mappings(3), other_node(): mappings(1)});
+    let document = for_the_fleet(mappings(2), overrides, &[alice()]);
+    let fake = Fake::serving(&tampered(&document, mappings(9)));
+    let node = puller(
+        "pull-overrides",
+        &fleet(),
+        &pulling("home", "alice", json!({})),
+        &fake,
+    );
+    let refused = node.hub.pull_once().await.expect("a document").unwrap_err();
+    assert_eq!(refused.code, Code::Invalid, "{refused:?}");
+    assert_eq!(bob_max(&node.ids), None);
+
+    fake.serve(&document);
+    let reply = node.hub.pull_once().await.expect("a document").unwrap();
+    assert_eq!(reply["generation"], 1, "{reply}");
+    assert_eq!(bob_max(&node.ids), Some(3));
+}
+
 /// 0021 §5: a pulled release part is verified as D2 says (signed header, salted leaf, proof,
 /// release number) and applied as a pushed part is.
 #[tokio::test]
