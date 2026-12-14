@@ -95,6 +95,12 @@ jobs:
         if: github.event_name != 'merge_group'
       - run: cargo test -p chisel-rs-core -p chisel-rs-server -p chisel-rs-client -p chisel-rs-ext-example --features chisel-rs-ext-example/ext
         if: github.event_name != 'merge_group'
+      # The app's opt-in `ui` feature (the node-served UI's guarded transport, crs-9ukk) is off
+      # above: build and test it on too.
+      - run: cargo clippy -p chisel-rs-app --all-targets --features ui -- -D warnings
+        if: github.event_name != 'merge_group'
+      - run: cargo test -p chisel-rs-app --features ui
+        if: github.event_name != 'merge_group'
       # The embedding example (decision 0004) must keep running, not just compiling.
       - run: cargo run -p chisel-rs --example embed
         if: github.event_name != 'merge_group'
@@ -181,6 +187,11 @@ jobs:
       - run: cargo clippy -p chisel-rs --all-targets --features ext -- -D warnings
         if: matrix.shard == 'features'
       - run: cargo test -p chisel-rs --features ext
+        if: matrix.shard == 'features'
+      # The app's opt-in `ui` feature, on (crs-9ukk).
+      - run: cargo clippy -p chisel-rs-app --all-targets --features ui -- -D warnings
+        if: matrix.shard == 'features'
+      - run: cargo test -p chisel-rs-app --features ui
         if: matrix.shard == 'features'
       - run: cargo build --release
         if: matrix.shard == 'features'

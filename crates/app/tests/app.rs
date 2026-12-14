@@ -7,7 +7,6 @@ use std::time::Duration;
 
 use chisel_app::api::decode_request;
 use chisel_app::app::App;
-use chisel_app::engine::{Engine, EngineOptions};
 use chisel_app::secrets::{MemoryStore, Secrets};
 use chisel_rs::server;
 use serde_json::{Value, json};
@@ -15,16 +14,9 @@ use tokio::time::timeout;
 
 #[allow(dead_code)]
 mod common;
-use common::TempDir;
+use common::{FP, TempDir, engine, free_port, profile};
 
 const LONG: Duration = Duration::from_secs(20);
-
-fn engine() -> Engine {
-    Engine::new(EngineOptions {
-        sample_every: Duration::from_millis(50),
-        ..EngineOptions::default()
-    })
-}
 
 fn app(dir: &TempDir, keychain: Option<Arc<MemoryStore>>) -> App {
     let secrets = match keychain {
@@ -56,40 +48,8 @@ fn refused(response: &Value) -> &str {
         .unwrap_or_else(|| panic!("not refused: {response}"))
 }
 
-fn mapping(local: u16, target: u16) -> Value {
-    json!({
-        "local_host": "127.0.0.1", "local_port": local.to_string(), "local_proto": "tcp",
-        "remote_host": "127.0.0.1", "remote_port": target.to_string(), "remote_proto": "tcp",
-        "socks": false, "udpsocks": false, "reverse": false, "stdio": false
-    })
-}
-
-/// The profile `office` of `server` (pinned to `fingerprint`), signing in as alice, with a
-/// secret header, mapping `local` to `target`.
-fn profile(server: &str, fingerprint: &str, local: u16, target: u16) -> Value {
-    json!({
-        "id": "office", "name": "Office", "server": server, "fingerprint": fingerprint,
-        "user": "alice", "proxy": "", "proxy_user": null,
-        "headers": [{ "name": "X-Token", "value": null, "secret": true }],
-        "tls": { "skip_verify": false, "ca": "", "cert": "", "key": "", "server_name": "" },
-        "remotes": [mapping(local, target)], "keepalive": null, "extended": false,
-        "require_pq": false, "identity": false, "auto_connect": false, "engine_host": "in-process"
-    })
-}
-
-/// A fingerprint no test server has.
-const FP: &str = "6Cs6lU7uGNeSAnIcBMsVJrL5IkoL3FzE5fWFUSqT6vE=";
-
 fn office() -> Value {
     profile("https://chisel.example.com", FP, 3000, 3000)
-}
-
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
 }
 
 #[tokio::test]

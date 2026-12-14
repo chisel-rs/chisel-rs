@@ -14,6 +14,10 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::timeout;
 
+#[allow(dead_code)]
+mod common;
+use common::free_port;
+
 const LONG: Duration = Duration::from_secs(20);
 
 /// A server on a free loopback port, with one user.
@@ -24,14 +28,6 @@ async fn server() -> server::Server {
     let server = server::Server::new(config).unwrap();
     server.start("127.0.0.1", "0").await.unwrap();
     server
-}
-
-fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
 }
 
 /// A TCP echo server on a free loopback port.
