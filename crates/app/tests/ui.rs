@@ -867,6 +867,66 @@ async fn connections_over_the_limit_are_closed_at_once() {
 }
 
 #[tokio::test]
+async fn a_body_that_stops_coming_is_timed_out() {
+    let limits = Limits {
+        body_timeout: Duration::from_millis(300),
+        ..Limits::default()
+    };
+    let ui = serve(Access::Full, limits).await;
+    let mut head = format!("POST /api HTTP/1.1\r\nContent-Length: 100\r\n");
+    for (name, value) in json_headers(&ui.own()) {
+        head.push_str(&format!("{name}: {value}\r\n"));
+    }
+    head.push_str("\r\n{\"v\":1,");
+    let mut stream = TcpStream::connect(ui.addr).await.unwrap();
+    stream.write_all(head.as_bytes()).await.unwrap();
+    // The rest of the body never comes, and the socket stays open.
+    let mut raw = Vec::new();
+    timeout(Duration::from_secs(3), stream.read_to_end(&mut raw))
+        .await
+        .expect("the place is given back, not held")
+        .ok();
+    let answer = parse(&raw);
+    assert_eq!(answer.status, 408, "{}", answer.all());
+}
+
+#[tokio::test]
+async fn an_idle_websocket_is_closed() {
+    let limits = Limits {
+        idle_timeout: Duration::from_millis(300),
+        ..Limits::default()
+    };
+    let ui = serve(Access::Full, limits).await;
+    let mut socket = websocket(&ui, &ui.own(), None).await.unwrap();
+    // A client that neither sends nor answers the pings.
+    tokio::time::sleep(Duration::from_millis(1000)).await;
+    assert_eq!(closed_with(&mut socket).await, Some(CloseCode::Away));
+}
+
+#[tokio::test]
+async fn a_websocket_that_answers_pings_stays_open() {
+    let limits = Limits {
+        idle_timeout: Duration::from_millis(300),
+        ..Limits::default()
+    };
+    let ui = serve(Access::Full, limits).await;
+    let mut socket = websocket(&ui, &ui.own(), None).await.unwrap();
+    let mut pings = 0;
+    let until = tokio::time::Instant::now() + Duration::from_millis(1200);
+    // Reading answers each ping with a pong, as a browser does.
+    while let Ok(next) = tokio::time::timeout_at(until, socket.next()).await {
+        match next {
+            Some(Ok(Message::Ping(_))) => pings += 1,
+            Some(Ok(Message::Close(frame))) => panic!("closed: {frame:?}"),
+            other => panic!("{other:?}"),
+        }
+    }
+    assert!(pings >= 2, "pinged {pings} times");
+    let hello = ask(&mut socket, json!({"cmd": "hello"})).await;
+    assert!(hello.get("ok").is_some(), "{hello}");
+}
+
+#[tokio::test]
 async fn wrong_tokens_are_throttled_and_the_right_one_always_passes() {
     let limits = Limits {
         failed_tokens: 3,
