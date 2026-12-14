@@ -263,7 +263,9 @@ fn dispatch(inner: &Inner, scope: TenantScope, command: Command) -> Result<Reply
         | Command::SecretSet { .. }
         | Command::SecretForget { .. }
         | Command::LinkConnect { .. }
-        | Command::LinkDisconnect => Err(refuse(
+        | Command::LinkDisconnect
+        | Command::VpnGet
+        | Command::VpnSet { .. } => Err(refuse(
             ErrorCode::NotAvailable,
             "the control plane holds no profiles, secrets or links: the app does",
         )),
