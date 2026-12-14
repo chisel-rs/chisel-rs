@@ -6279,30 +6279,8 @@ pub(crate) mod tests {
         /// two channels are piped, TCP or UDP.
         #[tokio::test]
         async fn a_vpn_flow_into_an_owned_offer_goes_to_its_owner() {
-            let (_file, ids, offers, fake) = alice_reaches_labs_offer(
-                "hub",
-                &["10.0.0.0/8"],
-                &[serde_json::json!({"from": "lab", "to": "10.8.0.0/16"})],
-            );
-            let (log, lines) = captured();
-            let (mut options, _egress) = vpn_server(&ids, log);
-            options.vpn_offers = Some(offers);
-            let (handle, _stop) = set_up(options).await;
-            let channel = handle
-                .channel_open_custom(tcp_channel(), &flow("10.8.1.5:22"))
-                .await
-                .unwrap();
-            let mut stream = channel.into_stream();
-            stream.write_all(b"to the owner").await.unwrap();
-            let mut far = loop {
-                if let Some(far) = fake.far.lock().unwrap().pop() {
-                    break far;
-                }
-                tokio::task::yield_now().await;
-            };
-            let mut got = [0u8; 12];
-            far.read_exact(&mut got).await.unwrap();
-            assert_eq!(&got, b"to the owner");
+            let (_file, _ids, fake, lines, handle, _stop) = alice_in_labs_offer("hub").await;
+            let (mut stream, mut far) = hub_flow(&handle, &fake, "10.8.1.5:22").await;
             far.write_all(b"and back").await.unwrap();
             let mut back = [0u8; 8];
             stream.read_exact(&mut back).await.unwrap();
@@ -6671,6 +6649,18 @@ pub(crate) mod tests {
             ids.reload().unwrap();
         }
 
+        /// Alice's `vpn-tcp@D` flow to `dst`, open.
+        async fn open_tcp(
+            handle: &client::Handle<Client>,
+            dst: std::net::SocketAddr,
+        ) -> russh::ChannelStream<russh::client::Msg> {
+            handle
+                .channel_open_custom(tcp_channel(), &flow_bytes(dst))
+                .await
+                .unwrap()
+                .into_stream()
+        }
+
         /// Whether `stream` ends (EOF or an error) within a few seconds.
         async fn ends<S: AsyncReadExt + Unpin>(stream: &mut S) -> bool {
             let mut byte = [0u8; 1];
@@ -6699,16 +6689,7 @@ pub(crate) mod tests {
             let (log, lines) = captured();
             let (options, _egress) = vpn_server(&ids, log);
             let (handle, _stop) = set_up(options).await;
-            let open = |dst: std::net::SocketAddr| {
-                let (handle, data) = (&handle, flow_bytes(dst));
-                async move {
-                    handle
-                        .channel_open_custom(tcp_channel(), &data)
-                        .await
-                        .unwrap()
-                        .into_stream()
-                }
-            };
+            let open = |dst| open_tcp(&handle, dst);
             let mut kept_stream = open(kept).await;
             let mut dropped_stream = open(dropped).await;
             round_trip(&mut kept_stream, b"before").await;
@@ -6744,16 +6725,7 @@ pub(crate) mod tests {
             let (log, lines) = captured();
             let (options, _egress) = vpn_server(&ids, log);
             let (handle, _stop) = set_up(options).await;
-            let open = |dst: std::net::SocketAddr| {
-                let (handle, data) = (&handle, flow_bytes(dst));
-                async move {
-                    handle
-                        .channel_open_custom(tcp_channel(), &data)
-                        .await
-                        .unwrap()
-                        .into_stream()
-                }
-            };
+            let open = |dst| open_tcp(&handle, dst);
             let mut kept_stream = open(kept).await;
             let mut denied_stream = open(denied).await;
             round_trip(&mut kept_stream, b"before").await;
@@ -6858,6 +6830,16 @@ pub(crate) mod tests {
             ids.reload().unwrap();
         }
 
+        /// The owner's end of the next flow the fake owner is asked to open.
+        async fn owners_end(fake: &crate::offer_flows::tests::Fake) -> tokio::io::DuplexStream {
+            loop {
+                if let Some(far) = fake.far.lock().unwrap().pop() {
+                    return far;
+                }
+                tokio::task::yield_now().await;
+            }
+        }
+
         /// A hub flow to `dst`: alice's end of it, and the owner's, once open and carrying.
         async fn hub_flow(
             handle: &client::Handle<Client>,
@@ -6873,12 +6855,7 @@ pub(crate) mod tests {
                 .unwrap()
                 .into_stream();
             near.write_all(b"ping").await.unwrap();
-            let mut far = loop {
-                if let Some(far) = fake.far.lock().unwrap().pop() {
-                    break far;
-                }
-                tokio::task::yield_now().await;
-            };
+            let mut far = owners_end(fake).await;
             let mut got = [0u8; 4];
             far.read_exact(&mut got).await.unwrap();
             assert_eq!(&got, b"ping");
