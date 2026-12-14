@@ -335,7 +335,11 @@ keepalive: string | null, extended: boolean, require_pq: boolean,
 /**
  * Whether an identity key is saved (the [`SecretKind::Identity`] secret).
  */
-identity: boolean, auto_connect: boolean, engine_host: EngineHost, };
+identity: boolean, auto_connect: boolean, engine_host: EngineHost, 
+/**
+ * The VPN's settings; `None` for none, which is off. Schema 3, and optional in the API.
+ */
+vpn?: ProfileVpn, };
 
 /**
  * A profile that was deleted, with its secrets.
@@ -351,6 +355,38 @@ export type ProfileEntry = { profile: Profile, secrets: Array<SecretState>, };
  * A remote as a structured mapping: the fields of Go's `settings.Remote`.
  */
 export type ProfileMapping = { local_host: string, local_port: string, local_proto: string, remote_host: string, remote_port: string, remote_proto: string, socks: boolean, udpsocks: boolean, reverse: boolean, stdio: boolean, };
+
+/**
+ * A profile's VPN (decision 0007, 0013, 0019): off until the user turns it on.
+ */
+export type ProfileVpn = { 
+/**
+ * Whether the link asks for the VPN.
+ */
+on: boolean, mode: ProfileVpnMode, 
+/**
+ * The networks to route; empty for every one the server grants.
+ */
+include: Array<string>, 
+/**
+ * Networks never routed, whatever is granted.
+ */
+exclude: Array<string>, 
+/**
+ * Networks this node offers (`NET[:PORTS][/PROTO]`, or `REAL=NET` for a translated
+ * offer): its own, so never routed through the VPN either.
+ */
+offers: Array<string>, 
+/**
+ * A SOCKS5 proxy into the VPN, on a loopback `host:port`; `None` for none.
+ */
+socks: string | null, };
+
+/**
+ * How the VPN carries traffic (decision 0019): as streams, or as packets when the engine has
+ * a packet device and the server grants L3. Packets fall back to streams, and say so.
+ */
+export type ProfileVpnMode = "streams" | "packets";
 
 /**
  * The saved profiles.

@@ -41,7 +41,8 @@ impl Profiles {
             .ok_or_else(|| invalid("no schema"))?;
         let profiles = match schema {
             1 => v1::migrate(value)?,
-            2 => {
+            // Schema 3 only added the optional VPN settings: a schema 2 file has none.
+            2 | 3 => {
                 File::deserialize(value)
                     .map_err(|e| invalid(e.to_string()))?
                     .profiles
@@ -211,6 +212,7 @@ mod v1 {
                     identity,
                     auto_connect: false,
                     engine_host: EngineHost::InProcess,
+                    vpn: None,
                 })
             })
             .collect()
