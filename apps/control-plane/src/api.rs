@@ -1035,11 +1035,14 @@ pub(crate) async fn export(State(inner): Shared, auth: Authed) -> Result<Respons
     let job = {
         let inner = inner.clone();
         let scope = auth.scope;
+        // The place goes with the build and comes back with its result, so it is held from the
+        // build's start to the send's end even when the client hangs up while the build runs.
         tokio::task::spawn_blocking(move || {
-            export::write(inner.store.as_ref(), scope, now, &bounds)
+            let written = export::write(inner.store.as_ref(), scope, now, &bounds);
+            (written, place)
         })
     };
-    let written = job
+    let (written, place) = job
         .await
         .map_err(|e| ApiError::internal(format_args!("export: {e}")))?;
     let refusal = match written {
