@@ -14,6 +14,7 @@
 //! nodes did and some did not, or a push went in and could not be recorded; 4 no node did.
 
 pub mod ops;
+pub mod release;
 pub mod render;
 #[cfg(unix)]
 pub mod serve;
@@ -33,6 +34,7 @@ use serde_json::{Map, Value};
 use tokio::sync::mpsc;
 
 use ops::{Desired, Ops, Reply, Request};
+use release::Desk;
 
 /// The largest desired file read.
 const MAX_DESIRED: u64 = 16 << 20;
@@ -67,6 +69,12 @@ pub struct AdminArgs {
     /// The control socket: `serve` listens on it; any other operation is sent to it.
     #[arg(long, global = true)]
     pub control: Option<String>,
+    /// The fleet model directory `release` compiles (decision 0021 §3).
+    #[arg(long, global = true)]
+    pub model: Option<String>,
+    /// The release archive directory: one private file per release (decision 0021 §8).
+    #[arg(long, global = true)]
+    pub archive: Option<String>,
     #[command(subcommand)]
     pub op: AdminOp,
 }
@@ -121,8 +129,58 @@ pub enum AdminOp {
         #[arg(long)]
         interval: Option<String>,
     },
+    /// Builds, signs and proves releases of the fleet model (decision 0021): offline, with
+    /// --model and --archive, and no fleet file or node.
+    Release {
+        #[command(subcommand)]
+        op: ReleaseOp,
+    },
     /// Serves these operations on the `--control` socket.
     Serve,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum ReleaseOp {
+    /// Shows the release a build would make: what changes, who must sign. Writes nothing.
+    Plan {
+        /// A key that will sign it, by fingerprint; repeat for each (default: --key's).
+        #[arg(long = "signer")]
+        signers: Vec<String>,
+    },
+    /// Builds the next release from the model into the archive, unsigned.
+    Build {
+        /// The most nodes it may change, removed ones included, as the plan showed them.
+        #[arg(long = "max-changed")]
+        max_changed: usize,
+        #[arg(long = "signer")]
+        signers: Vec<String>,
+        /// How long the release is valid (default 7d).
+        #[arg(long = "valid-for")]
+        valid_for: Option<String>,
+    },
+    /// Recompiles the model and signs the release with --key only if the roots agree.
+    Sign {
+        release: u64,
+        #[arg(long = "max-changed")]
+        max_changed: usize,
+    },
+    /// Shows a release (default: the latest), and with --node what that node was told.
+    Show {
+        release: Option<u64>,
+        #[arg(long)]
+        node: Option<String>,
+    },
+    /// Proves what a node was told: its whole part, checked against the signed root.
+    Prove {
+        release: u64,
+        #[arg(long)]
+        node: String,
+        /// Write the part here, to show a third party.
+        #[arg(long)]
+        out: Option<String>,
+    },
+    /// Lists the releases the archive keeps.
+    List,
 }
 
 /// Decision 0005 §1: `chisel admin` is an extension, so it needs `--extended`, reported as a
@@ -148,7 +206,14 @@ fn run_or_fail(args: AdminArgs) -> Result<u8, String> {
     }
     let request = request(&args.op)?;
     if let Some(socket) = &args.control {
-        return through(socket, request, args.json);
+        let reply = through(socket, request, args.json)?;
+        return finish(&args, &reply);
+    }
+    if request.is_release() {
+        let desk = desk(&args)?;
+        let reply = runtime()?.block_on(release::answer(Some(&desk), &request));
+        show_reply(&reply, args.json);
+        return finish(&args, &reply);
     }
     let ops = ops(&args)?;
     runtime()?.block_on(async move {
@@ -202,8 +267,73 @@ fn request(op: &AdminOp) -> Result<Request, String> {
         AdminOp::Watch { interval } => Request::Watch {
             interval: interval.clone(),
         },
+        AdminOp::Release { op } => match op {
+            ReleaseOp::Plan { signers } => Request::ReleasePlan {
+                signers: signers.clone(),
+            },
+            ReleaseOp::Build {
+                max_changed,
+                signers,
+                valid_for,
+            } => Request::ReleaseBuild {
+                max_changed: *max_changed,
+                signers: signers.clone(),
+                valid_for: valid_for.clone(),
+            },
+            ReleaseOp::Sign {
+                release,
+                max_changed,
+            } => Request::ReleaseSign {
+                release: *release,
+                max_changed: *max_changed,
+            },
+            ReleaseOp::Show { release, node } => Request::ReleaseShow {
+                release: *release,
+                node: node.clone(),
+            },
+            ReleaseOp::Prove { release, node, .. } => Request::ReleaseProve {
+                release: *release,
+                node: node.clone(),
+            },
+            ReleaseOp::List => Request::ReleaseList {},
+        },
         AdminOp::Serve => return Err("serve is not an operation to send".into()),
     })
+}
+
+/// The exit code for `reply`, once a proved part asked for with `--out` is written.
+fn finish(args: &AdminArgs, reply: &Reply) -> Result<u8, String> {
+    if let AdminOp::Release {
+        op: ReleaseOp::Prove {
+            out: Some(path), ..
+        },
+    } = &args.op
+        && reply.ok
+    {
+        let result = reply.result.clone().unwrap_or_default();
+        let bytes = release::part_bytes(&result).map_err(|e| format!("--out {path}: {e}"))?;
+        chisel_core::fsperm::write_private_file(std::path::Path::new(path), &bytes)
+            .map_err(|e| format!("--out {path}: {e}"))?;
+        if !args.json {
+            println!("the part is in {path}");
+        }
+    }
+    Ok(reply.exit_code())
+}
+
+/// The release desk on this machine: the model, the archive, and the key if one is given.
+fn desk(args: &AdminArgs) -> Result<Desk, String> {
+    let (Some(model), Some(archive)) = (&args.model, &args.archive) else {
+        return Err("chisel admin release needs --model <dir> and --archive <dir>".into());
+    };
+    let mut desk = Desk::new(model, archive);
+    if let Some(path) = &args.key {
+        desk = desk.signer(Arc::new(KeySigner::new(load_key(path)?)));
+    }
+    if let Some(domain) = &args.extension_domain {
+        desk = desk.domain(domain.clone());
+    }
+    Ok(desk)
 }
 
 /// The desired file: a JSON object of each node's config object, by name.
@@ -253,6 +383,9 @@ fn ops(args: &AdminArgs) -> Result<Ops, String> {
         let limits = Limits::parse(&text).map_err(|e| format!("--ceiling {path}: {e}"))?;
         ops = ops.ceiling(limits.ceiling);
     }
+    if args.model.is_some() || args.archive.is_some() {
+        ops = ops.releases(desk(args)?);
+    }
     Ok(ops)
 }
 
@@ -288,9 +421,9 @@ fn warn(err: &str) {
     }
 }
 
-/// Sends `request` to a running `chisel admin serve` and prints its lines.
+/// Sends `request` to a running `chisel admin serve`, prints its lines, and gives its reply.
 #[cfg(any(unix, windows))]
-fn through(socket: &str, request: Request, json: bool) -> Result<u8, String> {
+fn through(socket: &str, request: Request, json: bool) -> Result<Reply, String> {
     let fail = |e: &dyn std::fmt::Display| format!("control socket {socket}: {e}");
     let mut conn = super::control::connect_owned(socket).map_err(|e| fail(&e))?;
     let mut line = serde_json::to_string(&request).map_err(|e| fail(&e))?;
@@ -309,12 +442,12 @@ fn through(socket: &str, request: Request, json: bool) -> Result<u8, String> {
         }
         let reply: Reply = serde_json::from_value(value).map_err(|e| fail(&e))?;
         show_reply(&reply, json);
-        return Ok(reply.exit_code());
+        return Ok(reply);
     }
 }
 
 #[cfg(not(any(unix, windows)))]
-fn through(_: &str, _: Request, _: bool) -> Result<u8, String> {
+fn through(_: &str, _: Request, _: bool) -> Result<Reply, String> {
     Err("--control is not supported on this platform".into())
 }
 

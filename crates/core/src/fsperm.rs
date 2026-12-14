@@ -88,13 +88,20 @@ pub fn replace_private(path: &Path, content: &[u8]) -> std::io::Result<()> {
     std::fs::rename(&next, path)
 }
 
-/// [`replace_private`], first making `path`'s directory (`0700`) when it is missing.
+/// Makes `dir` and its missing parents private to their owner (`0700`). A directory that
+/// exists already is left as it is.
+pub fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.recursive(true).create(dir)
+}
+
+/// [`replace_private`], first making `path`'s directory ([`create_private_dir`]) when it is
+/// missing.
 pub fn write_private_file(path: &Path, content: &[u8]) -> std::io::Result<()> {
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-        let mut builder = std::fs::DirBuilder::new();
-        #[cfg(unix)]
-        std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-        builder.recursive(true).create(dir)?;
+        create_private_dir(dir)?;
     }
     replace_private(path, content)
 }

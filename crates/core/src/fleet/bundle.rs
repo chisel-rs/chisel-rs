@@ -459,6 +459,12 @@ fn read_signature(armored: &str) -> Result<(SshSig, PublicKey), Error> {
     }
 }
 
+/// The SSHSIG namespace an armoured signature was made in.
+pub(crate) fn namespace_of(armored: &str) -> Result<String, Error> {
+    let (signature, _) = read_signature(armored)?;
+    Ok(signature.namespace().to_owned())
+}
+
 /// Whether an `sk-` signature, which ends in a flags byte and a 4-byte counter, has the
 /// user-presence flag.
 fn user_present(signature: &SshSig) -> bool {

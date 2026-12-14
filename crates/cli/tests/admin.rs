@@ -292,3 +292,77 @@ fn serve_and_control_answer_as_the_cli_does() {
         "{reply}"
     );
 }
+
+/// `chisel admin release` (decision 0021 §4 and §8, crs-rdqf.13): build, sign and prove a
+/// release from a model directory into an archive, offline, with no fleet file or node.
+#[test]
+fn release_build_sign_and_prove_from_the_command_line() {
+    let dir = TempDir::new("admin-release");
+    let admin = test_keys::ed25519();
+    let key = TempFile::new("admin_key", &test_keys::openssh(&admin));
+    let print = admin
+        .public_key()
+        .fingerprint(Default::default())
+        .to_string();
+    let model = dir.join("model");
+    let put = |file: &str, value: Value| {
+        let path = model.join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, value.to_string()).unwrap();
+    };
+    put("fleet.json", json!({"fleet": "lab"}));
+    put("groups/site.json", json!({"signers": [print]}));
+    let id = |c: char| format!("SHA256:{}", c.to_string().repeat(43));
+    put(
+        "nodes/hub.json",
+        json!({"fingerprint": id('H'), "url": "https://hub.example", "group": "site"}),
+    );
+    put(
+        "nodes/edge.json",
+        json!({"fingerprint": id('E'), "url": "https://edge.example", "group": "site"}),
+    );
+    put(
+        "relations/edges.json",
+        json!({"kind": "link", "from": ["node:edge"], "to": ["node:hub"]}),
+    );
+    let archive = dir.join("releases");
+    let release = |args: &[&str]| {
+        let mut all = vec![
+            "admin",
+            "--extended",
+            "--extension-domain",
+            DOMAIN,
+            "--key",
+            key.path(),
+            "--model",
+            path(&model),
+            "--archive",
+            path(&archive),
+            "release",
+        ];
+        all.extend_from_slice(args);
+        Command::new(BIN).args(&all).output().expect("run chisel")
+    };
+
+    let o = release(&["build", "--max-changed", "1"]);
+    assert_eq!(code(&o), 1, "{}{}", out(&o), err(&o));
+    assert!(err(&o).contains("too_wide"), "{}", err(&o));
+    let o = release(&["build", "--max-changed", "2"]);
+    assert_eq!(code(&o), 0, "{}{}", out(&o), err(&o));
+    assert!(out(&o).contains("built release 1"), "{}", out(&o));
+    let o = release(&["sign", "1", "--max-changed", "2"]);
+    assert_eq!(code(&o), 0, "{}{}", out(&o), err(&o));
+    let o = release(&["--json", "list"]);
+    assert_eq!(code(&o), 0, "{}", err(&o));
+    let reply: Value = serde_json::from_str(out(&o).trim()).unwrap();
+    assert_eq!(reply["result"]["releases"][0]["signatures"], 1, "{reply}");
+
+    let evidence = dir.join("edge.part.json");
+    let o = release(&["prove", "1", "--node", "edge", "--out", path(&evidence)]);
+    assert_eq!(code(&o), 0, "{}{}", out(&o), err(&o));
+    let part: Value = serde_json::from_slice(&std::fs::read(&evidence).unwrap()).unwrap();
+    assert_eq!(part["kind"], "release-part");
+    assert_eq!(part["view"]["target"], id('E'));
+    // The edge dials the hub; its view, and so its proof, names no other node.
+    assert!(!part.to_string().contains(&id('H')), "{part}");
+}

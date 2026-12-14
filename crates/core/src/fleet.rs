@@ -11,6 +11,7 @@ pub mod plan;
 pub mod pull;
 pub mod push;
 pub mod release;
+pub mod releases;
 pub mod store;
 pub mod topology;
 

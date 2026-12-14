@@ -5,7 +5,8 @@
 //! ```text
 //! fleet.json                {"fleet": NAME, "nodes"?: {NAME: {fingerprint, url?, via?}}}
 //! nodes/NAME.json           {fingerprint, url?, via?, group?, labels?, override?}
-//! groups/A/B.json           {share?: "members", policy?: {allow?, deny?}}   (group "A/B")
+//! groups/A/B.json           {share?: "members", policy?: {allow?, deny?},  (group "A/B")
+//!                            signers?: [FINGERPRINT], approvals?: N}
 //! networks/NAME.json        {cidr, owner: NODE}
 //! relations/NAME.json       {kind: "link", from: [SEL], to: [SEL], remotes?: [REGEX]}
 //!                           {kind: "reach", from: [SEL], networks: [NETWORK]}
@@ -45,7 +46,7 @@ use serde_json::{Map, Value, json};
 use super::canonical;
 use super::plan::check_schema;
 use super::push::Waves;
-use super::topology::{FleetFile, NAME_RULE, NodeEntry, is_name};
+use super::topology::{FleetFile, NAME_RULE, NodeEntry, is_name, is_node_id};
 use crate::control::safe_text;
 use crate::prefix::Prefix;
 use crate::watch::{FileStamp, file_stamp, watch_since_async};
@@ -120,6 +121,14 @@ pub struct Group {
     /// this is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub policy: Option<Map<String, Value>>,
+    /// The fingerprints of the keys that sign releases for its members (0021 §4, segments sign
+    /// their own): a member may be signed for by the signers of any group it sits under.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub signers: Vec<String>,
+    /// How many distinct signers a release that changes a member needs: the most any group it
+    /// sits under asks for, and at least 1.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub approvals: Option<u32>,
 }
 
 /// What a group shares with its members.
@@ -362,6 +371,9 @@ impl Model {
         for node in self.nodes.values_mut() {
             node.labels.sort();
         }
+        for group in self.groups.values_mut() {
+            set(&mut group.signers);
+        }
         for relation in self.relations.values_mut() {
             match relation {
                 Relation::Link { from, to, remotes } => {
@@ -405,8 +417,9 @@ impl Model {
             }
         }
         for (name, group) in &self.groups {
+            let path = format!("groups/{name}.json");
+            check_signers(group).map_err(|e| format!("{path}: {e}"))?;
             if let Some(policy) = &group.policy {
-                let path = format!("groups/{name}.json");
                 check_schema(&Map::from_iter([("policy".into(), policy.clone().into())]))
                     .map_err(|e| format!("{path}: {e}"))?;
                 crate::policy::parse_lists(&Value::Object(policy.clone()).to_string())
@@ -648,6 +661,27 @@ fn stem(path: &str, file: &str) -> Result<String, String> {
         return Err(format!("{path}: '{name}' {NAME_RULE}"));
     }
     Ok(name.to_owned())
+}
+
+/// A group's signers are key fingerprints, at most as many as a header may carry, and its
+/// `approvals` is 1 to that many.
+fn check_signers(group: &Group) -> Result<(), String> {
+    let most = super::bundle::MAX_SIGNATURES;
+    if group.signers.len() > most {
+        return Err(format!(
+            "{} signers; at most {most} are allowed",
+            group.signers.len()
+        ));
+    }
+    if let Some(bad) = group.signers.iter().find(|s| !is_node_id(s)) {
+        return Err(format!(
+            "signer '{bad}' is not a key fingerprint, SHA256:<43 base64 characters>"
+        ));
+    }
+    match group.approvals {
+        Some(n) if n == 0 || n as usize > most => Err(format!("approvals {n} is not 1 to {most}")),
+        _ => Ok(()),
+    }
 }
 
 /// The groups a node in `group` sits under, deepest first: `a/b/c`, `a/b`, `a`.

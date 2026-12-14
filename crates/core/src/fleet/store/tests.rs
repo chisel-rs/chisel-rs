@@ -309,7 +309,7 @@ fn a_held_pulled_bundle_keeps_its_fleet() {
 #[test]
 fn a_damaged_current_fails_the_open() {
     let dir = Dir::new("damaged");
-    private_dir().create(&dir.0).unwrap();
+    fsperm::create_private_dir(&dir.0).unwrap();
     std::fs::write(dir.0.join("current"), b"nonsense").unwrap();
     let error = Store::open(&dir.0).unwrap_err();
     assert!(error.contains("current"), "{error}");
