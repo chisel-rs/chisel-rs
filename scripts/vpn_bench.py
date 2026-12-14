@@ -1432,12 +1432,22 @@ def run_udp_contender(c, env, duration, wait):
             "rss_mb": rss_kb / 1024 if rss_kb else None,
         }
     finally:
-        if tunnel:
-            tunnel.undo()
-        env.procs.stop([p for p in env.procs.items if p not in env.keep])
-        for ns in (NS_CLIENT, NS_SERVER):
-            for dev in ("wg0", "tun0", TUN_DEV, *BORINGTUN.values()):
-                run("ip", "-n", ns, "link", "delete", dev, check=False)
+        tear_down(env, tunnel)
+
+
+# The devices a contender may leave behind in either namespace.
+TUNNEL_DEVICES = ("wg0", "tun0", TUN_DEV, *BORINGTUN.values())
+
+
+def tear_down(env, tunnel):
+    """Undo what a contender set up: its tunnel's own changes, its processes (not the peers),
+    and any device it made."""
+    if tunnel:
+        tunnel.undo()
+    env.procs.stop([p for p in env.procs.items if p not in env.keep])
+    for ns in (NS_CLIENT, NS_SERVER):
+        for dev in TUNNEL_DEVICES:
+            run("ip", "-n", ns, "link", "delete", dev, check=False)
 
 
 def run_contender(c, env, duration, pings, wait):
@@ -1476,12 +1486,7 @@ def run_contender(c, env, duration, pings, wait):
     finally:
         if env.flame:
             env.flame.stop()
-        if tunnel:
-            tunnel.undo()
-        env.procs.stop([p for p in env.procs.items if p not in env.keep])
-        for ns in (NS_CLIENT, NS_SERVER):
-            for dev in ("wg0", "tun0", TUN_DEV, *BORINGTUN.values()):
-                run("ip", "-n", ns, "link", "delete", dev, check=False)
+        tear_down(env, tunnel)
 
 
 def speeds(result):
