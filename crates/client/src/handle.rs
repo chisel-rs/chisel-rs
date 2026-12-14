@@ -550,6 +550,8 @@ struct Prepared {
     ssh_wait: Duration,
     /// What the client is doing, for [`Client::status`].
     status: Publisher,
+    /// The last host key the server presented, for [`Client::host_key`].
+    host_key: crate::status::HostKeySlot,
 }
 
 /// The enabled extensions of `config`, checked and initialised as a server's are (0016 §8),
@@ -716,6 +718,7 @@ impl Client {
                 ssh_wait,
                 log,
                 status: crate::status::idle(),
+                host_key: Default::default(),
             }),
             lifecycle: Lifecycle::default(),
             running: Mutex::new(None),
@@ -789,6 +792,7 @@ impl Client {
             let mut opts = p.last.options(connect::Options {
                 quic_link: Some(&p.quic_link),
                 status: Some(&p.status),
+                host_key: Some(&p.host_key),
                 ..base
             });
             match chain.first_mut() {
@@ -887,6 +891,14 @@ impl Client {
     /// The client's status changes: the status now first, then each change.
     pub fn status_changes(&self) -> StatusChanges {
         crate::status::changes(&self.prepared.status)
+    }
+
+    /// The host key the server presented at the last handshake, and whether the client took
+    /// it (decision 0010 §5.7): `None` before the first. Recorded before the status moves on,
+    /// so after a `Retrying` it tells a refused key from any other failure. Jump hops record
+    /// nothing.
+    pub fn host_key(&self) -> Option<crate::HostKey> {
+        self.prepared.host_key.lock().unwrap().clone()
     }
 
     /// The extensions agreed with the server for the current connection (decision 0005 §7):

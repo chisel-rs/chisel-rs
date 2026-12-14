@@ -70,6 +70,7 @@ const ERROR_CODES: Record<ErrorCode, true> = {
   conflict: true,
   internal: true,
   "rate-limited": true,
+  "secret-required": true,
 };
 
 /** An endpoint's refusal: a code to act on and a text to show. */

@@ -133,3 +133,16 @@ pub struct SessionTraffic {
     pub sent: u64,
     pub received: u64,
 }
+
+/// A server's host key, as a profile's link met it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+pub struct FingerprintEvent {
+    /// The profile's id.
+    pub profile: String,
+    /// Its server.
+    pub server: String,
+    /// The fingerprint the profile pins; `null` when it pins none.
+    pub pinned: Option<String>,
+    /// The SHA256 fingerprint of the key the server presented.
+    pub presented: String,
+}

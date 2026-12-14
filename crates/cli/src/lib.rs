@@ -153,7 +153,7 @@ pub mod server {
 #[cfg(feature = "client")]
 pub mod client {
     pub use chisel_client::{
-        Client, Config, Error, Hop, Mapping, MappingError, MappingLimits, MappingState,
+        Client, Config, Error, Hop, HostKey, Mapping, MappingError, MappingLimits, MappingState,
         MappingStats, Negotiated, Status, StatusChanges, TlsConfig,
     };
     pub use chisel_core::extensions::{Extensions, IdentityData};

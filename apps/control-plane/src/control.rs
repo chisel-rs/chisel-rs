@@ -129,6 +129,8 @@ fn status(response: &Response) -> StatusCode {
         ErrorCode::Conflict => StatusCode::CONFLICT,
         ErrorCode::Internal => StatusCode::INTERNAL_SERVER_ERROR,
         ErrorCode::RateLimited => StatusCode::TOO_MANY_REQUESTS,
+        // An engine host's (the app's), which needs secrets; the control plane never sends it.
+        ErrorCode::SecretRequired => StatusCode::PRECONDITION_REQUIRED,
     }
 }
 
@@ -251,6 +253,19 @@ fn dispatch(inner: &Inner, scope: TenantScope, command: Command) -> Result<Reply
         Command::Watch { .. } => Err(refuse(
             ErrorCode::NotAvailable,
             format!("watch on the WebSocket at {EVENTS_PATH}"),
+        )),
+        Command::ProfilesList
+        | Command::ProfileSave { .. }
+        | Command::ProfileDelete { .. }
+        | Command::ProfileImport { .. }
+        | Command::ProfileExport { .. }
+        | Command::ProfilePin { .. }
+        | Command::SecretSet { .. }
+        | Command::SecretForget { .. }
+        | Command::LinkConnect { .. }
+        | Command::LinkDisconnect => Err(refuse(
+            ErrorCode::NotAvailable,
+            "the control plane holds no profiles, secrets or links: the app does",
         )),
         Command::FleetsList => {
             let fleets = inner

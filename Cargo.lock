@@ -401,9 +401,13 @@ dependencies = [
 name = "chisel-rs-app"
 version = "0.5.0-dev"
 dependencies = [
+ "chisel-rs",
+ "chisel-rs-core",
  "serde",
  "serde_json",
+ "tokio",
  "ts-rs",
+ "zeroize",
 ]
 
 [[package]]

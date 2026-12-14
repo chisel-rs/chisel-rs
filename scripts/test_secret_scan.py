@@ -34,9 +34,11 @@ PUBLIC_TEST_KEYS = {
 }
 
 # path -> why it writes a key header with no key in it. gitleaks' `private-key` rule reads the
-# header and what follows it; these build the key at run time, so none is committed.
+# header and what follows it; these build the key at run time or put a placeholder with no key
+# body after it, so none is committed.
 HEADER_ONLY = {
     "e2e/vpn_test.go": "writes the OPENSSH header for a client key the test generates at run time",
+    "crates/app/tests/profiles.rs": "a placeholder OPENSSH header around \"AAAA\" as a secret's value, not a key",
 }
 HEADER = "-----BEGIN OPENSSH " + "PRIVATE KEY-----"
 

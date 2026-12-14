@@ -47,6 +47,13 @@ paths = [
 ]
 
 [[allowlists]]
+description = "crates/app/tests/profiles.rs uses an OPENSSH private key header around the placeholder AAAA as a secret's value, to check it never reaches the profile file: a placeholder header, not a key. Scoped to the private-key rule and this one file (scripts/test_secret_scan.py lists it with its reason)."
+targetRules = ["private-key"]
+paths = [
+  '''^crates/app/tests/profiles\.rs$''',
+]
+
+[[allowlists]]
 description = "The name of the TLS key-exchange group X25519MLKEM768 (a public algorithm name), which the generic-api-key rule reads as a key next to the words 'key exchange' (crs-nuc5). Matches that name only, for that rule only (scripts/test_secret_scan.py)."
 targetRules = ["generic-api-key"]
 regexes = [

@@ -37,7 +37,7 @@ use crate::quic::State as QuicState;
 use crate::retry::{Backoff, Retry, exhausted};
 use crate::reverse::{self, Exit, Target};
 use crate::server_url::ServerUrl;
-use crate::status::{Publisher, Status};
+use crate::status::{HostKey, HostKeySlot, Publisher, Status};
 use crate::vpn::Vpn;
 use chisel_core::duration::format_duration;
 use chisel_core::log::Logger;
@@ -129,6 +129,8 @@ fn io_cause(err: &(dyn std::error::Error + 'static)) -> Option<String> {
 pub(crate) struct Handler {
     fingerprint: String,
     rejection: Rejection,
+    /// Where the presented host key goes, for [`crate::Client::host_key`]; `None` on a jump hop.
+    host_key: Option<HostKeySlot>,
     /// What this client does for the server's `chisel` channels.
     exit: Exit,
     /// Why the session ended, for the retry loop's `Connection error` line.
@@ -173,7 +175,14 @@ impl client::Handler for Handler {
         if let Some(notice) = legacy_md5_notice(&self.fingerprint, &blob) {
             info!(self.log, "{notice}");
         }
-        match verify_fingerprint(&self.fingerprint, &blob) {
+        let verdict = verify_fingerprint(&self.fingerprint, &blob);
+        if let Some(slot) = &self.host_key {
+            *slot.lock().unwrap() = Some(HostKey {
+                fingerprint: fingerprint_sha256(&blob),
+                accepted: verdict.is_ok(),
+            });
+        }
+        match verdict {
             Ok(matched) => {
                 log_match(&self.log, &blob, &matched);
                 Ok(true)
@@ -416,6 +425,9 @@ pub struct Options<'a> {
     pub mappings: Option<&'a Arc<Mappings>>,
     /// Where the client's status goes (decision 0010 §4); `None` on a jump hop.
     pub status: Option<&'a Publisher>,
+    /// Where the host key the server presents goes, for [`crate::Client::host_key`]; `None` on
+    /// a jump hop.
+    pub host_key: Option<&'a HostKeySlot>,
     /// The enabled extensions of the extension API (decision 0016); `None`: none.
     #[cfg(feature = "ext")]
     pub(crate) ext: Option<&'a Arc<chisel_core::ext::Host>>,
@@ -455,6 +467,7 @@ impl Default for Options<'_> {
             vpn: None,
             mappings: None,
             status: None,
+            host_key: None,
         }
     }
 }
@@ -1357,6 +1370,7 @@ where
         announce: opts.extensions.is_some(),
         fingerprint: opts.fingerprint.to_string(),
         rejection: rejection.clone(),
+        host_key: opts.host_key.cloned(),
         exit: serves.exit(log.clone(), opts.dial_timeout),
         mappings: opts.mappings.cloned(),
         vpn: opts.vpn.cloned(),

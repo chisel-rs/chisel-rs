@@ -150,6 +150,15 @@ async fn every_fixture_request_is_answered_over_post() {
                 assert_eq!(code, ErrorCode::NotAvailable, "{cmd}");
                 assert_eq!(text, "the control plane runs no engine", "{cmd}");
             }
+            "profiles.list" | "profile.save" | "profile.delete" | "profile.import"
+            | "profile.export" | "profile.pin" | "secret.set" | "secret.forget"
+            | "link.connect" | "link.disconnect" => {
+                // The app's commands (crs-jnep.30): its profiles, secrets and links are its own.
+                assert_eq!(reply.status, StatusCode::NOT_IMPLEMENTED, "{cmd}");
+                let (code, text) = refusal(&answer);
+                assert_eq!(code, ErrorCode::NotAvailable, "{cmd}");
+                assert!(text.contains("the app does"), "{cmd}: {text}");
+            }
             _ => {
                 assert_eq!(reply.status, StatusCode::NOT_IMPLEMENTED, "{cmd}");
                 let (code, text) = refusal(&answer);

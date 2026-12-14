@@ -1,6 +1,7 @@
 //! The client's status (decision 0010 §4, slice G0): what it is doing now, and a stream of
 //! its changes, for a GUI or any embedder that shows a link's state.
 
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use chisel_core::latest::{Follower, Latest};
@@ -48,6 +49,22 @@ impl StatusChanges {
         self.status.next().await
     }
 }
+
+/// The host key a server presented, from [`Client::host_key`](crate::Client::host_key): so an
+/// embedder that pins fingerprints can tell a refused key from any other failure, and show a
+/// first key for the user to confirm.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct HostKey {
+    /// Its SHA256 fingerprint, in the form [`Config::fingerprint`](crate::Config::fingerprint)
+    /// takes.
+    pub fingerprint: String,
+    /// Whether the client took it: it matched the pinned fingerprint, or none is pinned.
+    pub accepted: bool,
+}
+
+/// Where the handshake records the last host key the server presented.
+pub(crate) type HostKeySlot = Arc<Mutex<Option<HostKey>>>;
 
 /// Where a client publishes its status.
 pub(crate) type Publisher = Latest<Status>;

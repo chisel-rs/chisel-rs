@@ -132,6 +132,159 @@ export const requests: { name: string; json: Request }[] = [
       "v": 1
     },
     "name": "halt"
+  },
+  {
+    "json": {
+      "cmd": "profiles.list",
+      "id": 20,
+      "v": 1
+    },
+    "name": "profiles"
+  },
+  {
+    "json": {
+      "cmd": "profile.save",
+      "id": 21,
+      "profile": {
+        "auto_connect": false,
+        "engine_host": "in-process",
+        "extended": false,
+        "fingerprint": "6Cs6lU7uGNeSAnIcBMsVJrL5IkoL3FzE5fWFUSqT6vE=",
+        "headers": [
+          {
+            "name": "X-Token",
+            "secret": true,
+            "value": null
+          }
+        ],
+        "id": "office",
+        "identity": false,
+        "keepalive": null,
+        "name": "Office",
+        "proxy": "",
+        "proxy_user": null,
+        "remotes": [
+          {
+            "local_host": "0.0.0.0",
+            "local_port": "3000",
+            "local_proto": "tcp",
+            "remote_host": "127.0.0.1",
+            "remote_port": "3000",
+            "remote_proto": "tcp",
+            "reverse": false,
+            "socks": false,
+            "stdio": false,
+            "udpsocks": false
+          }
+        ],
+        "require_pq": false,
+        "server": "https://chisel.example.com",
+        "tls": {
+          "ca": "",
+          "cert": "",
+          "key": "",
+          "server_name": "",
+          "skip_verify": false
+        },
+        "user": "alice"
+      },
+      "v": 1
+    },
+    "name": "save a profile"
+  },
+  {
+    "json": {
+      "cmd": "profile.delete",
+      "id": 22,
+      "profile": "office",
+      "v": 1
+    },
+    "name": "delete a profile"
+  },
+  {
+    "json": {
+      "cmd": "profile.import",
+      "config": "{\"client\":{\"server\":\"https://chisel.example.com\",\"remotes\":[\"3000\"],\"fingerprint\":\"6Cs6lU7uGNeSAnIcBMsVJrL5IkoL3FzE5fWFUSqT6vE=\",\"auth\":\"alice:pa55word\"}}",
+      "id": 23,
+      "name": "Office",
+      "profile": "office",
+      "v": 1
+    },
+    "name": "import a node config"
+  },
+  {
+    "json": {
+      "cmd": "profile.export",
+      "id": 24,
+      "profile": "office",
+      "v": 1
+    },
+    "name": "export a profile"
+  },
+  {
+    "json": {
+      "cmd": "profile.pin",
+      "fingerprint": "6Cs6lU7uGNeSAnIcBMsVJrL5IkoL3FzE5fWFUSqT6vE=",
+      "id": 25,
+      "profile": "office",
+      "v": 1
+    },
+    "name": "pin a fingerprint"
+  },
+  {
+    "json": {
+      "cmd": "profile.pin",
+      "fingerprint": "6Cs6lU7uGNeSAnIcBMsVJrL5IkoL3FzE5fWFUSqT6vE=",
+      "id": 30,
+      "profile": "office",
+      "v": 1,
+      "verified": true
+    },
+    "name": "pin a fingerprint verified out of band, not presented"
+  },
+  {
+    "json": {
+      "cmd": "secret.set",
+      "id": 26,
+      "keep": "keychain",
+      "profile": "office",
+      "secret": {
+        "kind": "auth"
+      },
+      "v": 1,
+      "value": "pa55word"
+    },
+    "name": "set a secret"
+  },
+  {
+    "json": {
+      "cmd": "secret.forget",
+      "id": 27,
+      "profile": "office",
+      "secret": {
+        "kind": "header",
+        "name": "X-Token"
+      },
+      "v": 1
+    },
+    "name": "forget a secret"
+  },
+  {
+    "json": {
+      "cmd": "link.connect",
+      "id": 28,
+      "profile": "office",
+      "v": 1
+    },
+    "name": "connect"
+  },
+  {
+    "json": {
+      "cmd": "link.disconnect",
+      "id": 29,
+      "v": 1
+    },
+    "name": "disconnect"
   }
 ];
 
@@ -712,6 +865,384 @@ export const responses: { name: string; json: Response }[] = [
       "v": 1
     },
     "name": "a rate-limited request"
+  },
+  {
+    "json": {
+      "id": 20,
+      "ok": {
+        "cmd": "profiles.list",
+        "profiles": [
+          {
+            "profile": {
+              "auto_connect": false,
+              "engine_host": "in-process",
+              "extended": false,
+              "fingerprint": "6Cs6lU7uGNeSAnIcBMsVJrL5IkoL3FzE5fWFUSqT6vE=",
+              "headers": [
+                {
+                  "name": "X-Token",
+                  "secret": true,
+                  "value": null
+                }
+              ],
+              "id": "office",
+              "identity": false,
+              "keepalive": null,
+              "name": "Office",
+              "proxy": "",
+              "proxy_user": null,
+              "remotes": [
+                {
+                  "local_host": "0.0.0.0",
+                  "local_port": "3000",
+                  "local_proto": "tcp",
+                  "remote_host": "127.0.0.1",
+                  "remote_port": "3000",
+                  "remote_proto": "tcp",
+                  "reverse": false,
+                  "socks": false,
+                  "stdio": false,
+                  "udpsocks": false
+                }
+              ],
+              "require_pq": false,
+              "server": "https://chisel.example.com",
+              "tls": {
+                "ca": "",
+                "cert": "",
+                "key": "",
+                "server_name": "",
+                "skip_verify": false
+              },
+              "user": "alice"
+            },
+            "secrets": [
+              {
+                "held": false,
+                "saved": true,
+                "secret": {
+                  "kind": "auth"
+                },
+                "session": false
+              },
+              {
+                "held": false,
+                "saved": false,
+                "secret": {
+                  "kind": "header",
+                  "name": "X-Token"
+                },
+                "session": true
+              }
+            ]
+          }
+        ]
+      },
+      "v": 1
+    },
+    "name": "profiles"
+  },
+  {
+    "json": {
+      "id": 21,
+      "ok": {
+        "cmd": "profile.save",
+        "profile": {
+          "auto_connect": false,
+          "engine_host": "in-process",
+          "extended": false,
+          "fingerprint": "6Cs6lU7uGNeSAnIcBMsVJrL5IkoL3FzE5fWFUSqT6vE=",
+          "headers": [
+            {
+              "name": "X-Token",
+              "secret": true,
+              "value": null
+            }
+          ],
+          "id": "office",
+          "identity": false,
+          "keepalive": null,
+          "name": "Office",
+          "proxy": "",
+          "proxy_user": null,
+          "remotes": [
+            {
+              "local_host": "0.0.0.0",
+              "local_port": "3000",
+              "local_proto": "tcp",
+              "remote_host": "127.0.0.1",
+              "remote_port": "3000",
+              "remote_proto": "tcp",
+              "reverse": false,
+              "socks": false,
+              "stdio": false,
+              "udpsocks": false
+            }
+          ],
+          "require_pq": false,
+          "server": "https://chisel.example.com",
+          "tls": {
+            "ca": "",
+            "cert": "",
+            "key": "",
+            "server_name": "",
+            "skip_verify": false
+          },
+          "user": "alice"
+        },
+        "secrets": [
+          {
+            "held": false,
+            "saved": true,
+            "secret": {
+              "kind": "auth"
+            },
+            "session": false
+          },
+          {
+            "held": false,
+            "saved": false,
+            "secret": {
+              "kind": "header",
+              "name": "X-Token"
+            },
+            "session": true
+          }
+        ]
+      },
+      "v": 1
+    },
+    "name": "save a profile"
+  },
+  {
+    "json": {
+      "id": 22,
+      "ok": {
+        "cmd": "profile.delete",
+        "profile": "office"
+      },
+      "v": 1
+    },
+    "name": "delete a profile"
+  },
+  {
+    "json": {
+      "id": 23,
+      "ok": {
+        "cmd": "profile.import",
+        "profile": {
+          "auto_connect": false,
+          "engine_host": "in-process",
+          "extended": false,
+          "fingerprint": "6Cs6lU7uGNeSAnIcBMsVJrL5IkoL3FzE5fWFUSqT6vE=",
+          "headers": [],
+          "id": "office",
+          "identity": false,
+          "keepalive": null,
+          "name": "Office",
+          "proxy": "",
+          "proxy_user": null,
+          "remotes": [
+            {
+              "local_host": "0.0.0.0",
+              "local_port": "3000",
+              "local_proto": "tcp",
+              "remote_host": "127.0.0.1",
+              "remote_port": "3000",
+              "remote_proto": "tcp",
+              "reverse": false,
+              "socks": false,
+              "stdio": false,
+              "udpsocks": false
+            }
+          ],
+          "require_pq": false,
+          "server": "https://chisel.example.com",
+          "tls": {
+            "ca": "",
+            "cert": "",
+            "key": "",
+            "server_name": "",
+            "skip_verify": false
+          },
+          "user": null
+        },
+        "secrets": [],
+        "skipped_secrets": [
+          "auth"
+        ],
+        "skipped_settings": [
+          "tls-skip-verify"
+        ]
+      },
+      "v": 1
+    },
+    "name": "import a node config"
+  },
+  {
+    "json": {
+      "id": 24,
+      "ok": {
+        "cmd": "profile.export",
+        "config": "{\"client\":{\"fingerprint\":\"6Cs6lU7uGNeSAnIcBMsVJrL5IkoL3FzE5fWFUSqT6vE=\",\"remotes\":[\"0.0.0.0:3000:127.0.0.1:3000\"],\"server\":\"https://chisel.example.com\"}}"
+      },
+      "v": 1
+    },
+    "name": "export a profile"
+  },
+  {
+    "json": {
+      "id": 25,
+      "ok": {
+        "cmd": "profile.pin",
+        "profile": {
+          "auto_connect": false,
+          "engine_host": "in-process",
+          "extended": false,
+          "fingerprint": "6Cs6lU7uGNeSAnIcBMsVJrL5IkoL3FzE5fWFUSqT6vE=",
+          "headers": [
+            {
+              "name": "X-Token",
+              "secret": true,
+              "value": null
+            }
+          ],
+          "id": "office",
+          "identity": false,
+          "keepalive": null,
+          "name": "Office",
+          "proxy": "",
+          "proxy_user": null,
+          "remotes": [
+            {
+              "local_host": "0.0.0.0",
+              "local_port": "3000",
+              "local_proto": "tcp",
+              "remote_host": "127.0.0.1",
+              "remote_port": "3000",
+              "remote_proto": "tcp",
+              "reverse": false,
+              "socks": false,
+              "stdio": false,
+              "udpsocks": false
+            }
+          ],
+          "require_pq": false,
+          "server": "https://chisel.example.com",
+          "tls": {
+            "ca": "",
+            "cert": "",
+            "key": "",
+            "server_name": "",
+            "skip_verify": false
+          },
+          "user": "alice"
+        },
+        "secrets": [
+          {
+            "held": false,
+            "saved": true,
+            "secret": {
+              "kind": "auth"
+            },
+            "session": false
+          },
+          {
+            "held": false,
+            "saved": false,
+            "secret": {
+              "kind": "header",
+              "name": "X-Token"
+            },
+            "session": true
+          }
+        ]
+      },
+      "v": 1
+    },
+    "name": "pin a fingerprint"
+  },
+  {
+    "json": {
+      "id": 26,
+      "ok": {
+        "cmd": "secret.set",
+        "held": false,
+        "saved": true,
+        "secret": {
+          "kind": "auth"
+        },
+        "session": false
+      },
+      "v": 1
+    },
+    "name": "set a secret"
+  },
+  {
+    "json": {
+      "id": 27,
+      "ok": {
+        "cmd": "secret.forget",
+        "held": false,
+        "saved": false,
+        "secret": {
+          "kind": "header",
+          "name": "X-Token"
+        },
+        "session": false
+      },
+      "v": 1
+    },
+    "name": "forget a secret"
+  },
+  {
+    "json": {
+      "id": 28,
+      "ok": {
+        "client": {
+          "state": "connecting"
+        },
+        "cmd": "link.connect",
+        "server": null
+      },
+      "v": 1
+    },
+    "name": "connect"
+  },
+  {
+    "json": {
+      "id": 29,
+      "ok": {
+        "client": {
+          "error": null,
+          "state": "stopped"
+        },
+        "cmd": "link.disconnect",
+        "server": null
+      },
+      "v": 1
+    },
+    "name": "disconnect"
+  },
+  {
+    "json": {
+      "error": {
+        "code": "secret-required",
+        "missing": [
+          {
+            "kind": "auth"
+          },
+          {
+            "kind": "header",
+            "name": "X-Token"
+          }
+        ],
+        "text": "the profile needs secrets that are not saved: ask for them, then connect again"
+      },
+      "id": 28,
+      "v": 1
+    },
+    "name": "a refusal naming the secrets to ask for"
   }
 ];
 
@@ -792,6 +1323,28 @@ export const events: { name: string; json: Event }[] = [
       "v": 1
     },
     "name": "traffic"
+  },
+  {
+    "json": {
+      "event": "fingerprint.mismatch",
+      "pinned": "6Cs6lU7uGNeSAnIcBMsVJrL5IkoL3FzE5fWFUSqT6vE=",
+      "presented": "Lq0N3zpWb0f7yXkqJ6gS2jTn4mWcUeYwz1vTQbRkPs8=",
+      "profile": "office",
+      "server": "https://chisel.example.com",
+      "v": 1
+    },
+    "name": "fingerprint mismatch"
+  },
+  {
+    "json": {
+      "event": "fingerprint.unpinned",
+      "pinned": null,
+      "presented": "6Cs6lU7uGNeSAnIcBMsVJrL5IkoL3FzE5fWFUSqT6vE=",
+      "profile": "office",
+      "server": "https://chisel.example.com",
+      "v": 1
+    },
+    "name": "fingerprint unpinned"
   },
   {
     "json": {

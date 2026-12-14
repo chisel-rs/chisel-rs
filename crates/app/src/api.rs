@@ -18,10 +18,13 @@
 
 mod fleet;
 mod node;
+mod profiles;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use ts_rs::TS;
+
+use crate::profile::Profile;
 
 pub use fleet::{
     ApplyOutcome, Approval, Exception, Fleet, FleetsReply, GroupChange, Halt, HaltAction,
@@ -30,8 +33,12 @@ pub use fleet::{
     RolloutEvent, RolloutReply, Wave, WaveEnforcement,
 };
 pub use node::{
-    ClientStatus, Mapping, MappingState, MappingTraffic, MappingsReply, ServerStatus, Session,
-    SessionTraffic, SessionsReply, StatusReply, Traffic,
+    ClientStatus, FingerprintEvent, Mapping, MappingState, MappingTraffic, MappingsReply,
+    ServerStatus, Session, SessionTraffic, SessionsReply, StatusReply, Traffic,
+};
+pub use profiles::{
+    ExportReply, ImportReply, Keep, ProfileDeleted, ProfileEntry, ProfilesReply, SecretRef,
+    SecretState, SecretText,
 };
 
 /// The version this crate writes.
@@ -101,6 +108,56 @@ pub enum Command {
         release: u64,
         action: HaltAction,
     },
+    /// The saved profiles, each with the state of its secrets.
+    #[serde(rename = "profiles.list")]
+    ProfilesList,
+    /// Saves a profile, new or in place of the one with its id; a link of it reconnects with
+    /// the new settings.
+    #[serde(rename = "profile.save")]
+    ProfileSave { profile: Box<Profile> },
+    /// Deletes a profile and its secrets, and stops its link.
+    #[serde(rename = "profile.delete")]
+    ProfileDelete { profile: String },
+    /// Imports a node config file's client section (decision 0015 §17) as a new profile; its
+    /// secrets are left out.
+    #[serde(rename = "profile.import")]
+    ProfileImport {
+        profile: String,
+        name: String,
+        config: String,
+    },
+    /// A profile as a node config file, without secrets.
+    #[serde(rename = "profile.export")]
+    ProfileExport { profile: String },
+    /// Pins the fingerprint the user confirmed (decision 0010 §5.7).
+    #[serde(rename = "profile.pin")]
+    ProfilePin {
+        profile: String,
+        fingerprint: String,
+        /// The user checked this key another way (out of band): it may differ from the one
+        /// the server last presented.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        verified: Option<bool>,
+    },
+    /// Sets one of a profile's secrets, kept in the keychain or for the session. Write only.
+    #[serde(rename = "secret.set")]
+    SecretSet {
+        profile: String,
+        secret: SecretRef,
+        #[ts(type = "string")]
+        value: SecretText,
+        keep: Keep,
+    },
+    /// Forgets one of a profile's secrets, from the keychain and the session.
+    #[serde(rename = "secret.forget")]
+    SecretForget { profile: String, secret: SecretRef },
+    /// Connects a profile's link, in place of the link there is.
+    #[serde(rename = "link.connect")]
+    LinkConnect { profile: String },
+    /// Stops the link.
+    #[serde(rename = "link.disconnect")]
+    LinkDisconnect,
 }
 
 impl Command {
@@ -120,6 +177,16 @@ impl Command {
         "rollout.pause",
         "rollout.resume",
         "halt.request",
+        "profiles.list",
+        "profile.save",
+        "profile.delete",
+        "profile.import",
+        "profile.export",
+        "profile.pin",
+        "secret.set",
+        "secret.forget",
+        "link.connect",
+        "link.disconnect",
     ];
 }
 
@@ -195,6 +262,26 @@ pub enum Reply {
     RolloutResume(RolloutReply),
     #[serde(rename = "halt.request")]
     HaltRequest(HaltReply),
+    #[serde(rename = "profiles.list")]
+    ProfilesList(ProfilesReply),
+    #[serde(rename = "profile.save")]
+    ProfileSave(Box<ProfileEntry>),
+    #[serde(rename = "profile.delete")]
+    ProfileDelete(ProfileDeleted),
+    #[serde(rename = "profile.import")]
+    ProfileImport(Box<ImportReply>),
+    #[serde(rename = "profile.export")]
+    ProfileExport(ExportReply),
+    #[serde(rename = "profile.pin")]
+    ProfilePin(Box<ProfileEntry>),
+    #[serde(rename = "secret.set")]
+    SecretSet(SecretState),
+    #[serde(rename = "secret.forget")]
+    SecretForget(SecretState),
+    #[serde(rename = "link.connect")]
+    LinkConnect(StatusReply),
+    #[serde(rename = "link.disconnect")]
+    LinkDisconnect(StatusReply),
 }
 
 /// What an endpoint speaks.
@@ -218,6 +305,10 @@ pub struct ApiError {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub retry_after: Option<u64>,
+    /// For `secret-required`: the secrets to ask the user for. Absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub missing: Option<Vec<SecretRef>>,
 }
 
 impl ApiError {
@@ -226,6 +317,18 @@ impl ApiError {
             code,
             text: text.into(),
             retry_after: None,
+            missing: None,
+        }
+    }
+
+    /// `secret-required`: the link needs these secrets, which are neither saved nor held.
+    pub fn secret_required(missing: Vec<SecretRef>) -> ApiError {
+        ApiError {
+            missing: Some(missing),
+            ..ApiError::new(
+                ErrorCode::SecretRequired,
+                "the profile needs secrets that are not saved: ask for them, then connect again",
+            )
         }
     }
 
@@ -269,6 +372,9 @@ pub enum ErrorCode {
     /// The caller's request rate is spent; `retry_after` says when to try again. Nothing was
     /// done, so the same request may be sent again then.
     RateLimited,
+    /// The link needs secrets that are neither saved nor held for the session; `missing` names
+    /// them, for the shell to ask the user and send with `secret.set`.
+    SecretRequired,
 }
 
 /// An event: `{"v", "event", …}`, sent after `watch`.
@@ -302,6 +408,14 @@ pub enum EventKind {
     /// The counters' change over the last interval.
     #[serde(rename = "traffic")]
     Traffic(Traffic),
+    /// A profile's server presented a host key other than the pinned one: the link was
+    /// refused and stopped, never retried or re-pinned (decision 0010 §5.7).
+    #[serde(rename = "fingerprint.mismatch")]
+    FingerprintMismatch(FingerprintEvent),
+    /// A profile with no pinned fingerprint connected: the key its server presented, for the
+    /// user to confirm and pin.
+    #[serde(rename = "fingerprint.unpinned")]
+    FingerprintUnpinned(FingerprintEvent),
     /// A node of a watched fleet sent a status report.
     #[serde(rename = "node.report")]
     NodeReport(NodeEvent),
@@ -320,6 +434,8 @@ impl EventKind {
         "mappings",
         "sessions",
         "traffic",
+        "fingerprint.mismatch",
+        "fingerprint.unpinned",
         "node.report",
         "rollout",
         "release",
