@@ -4959,8 +4959,57 @@ pub(crate) mod tests {
                 let p = principal_of(&handle, &spy, "[2]").await.unwrap();
                 assert_eq!(p.identity(), "alice");
                 assert_eq!(p.fingerprint(), leaf.fingerprint());
-                assert_ne!(p.algorithm(), "ssh-ed25519");
+                assert_eq!(p.algorithm(), "x509");
+                assert_eq!(p.auth_method(), AuthMethod::Certificate);
+                assert_eq!(
+                    p.certificate_fingerprint(),
+                    Some(leaf.fingerprint().as_str())
+                );
                 assert!(p.has_remotes());
+            }
+
+            /// Both factors (`require` `all`): the key completed the login, so the principal
+            /// is a key login, and it also names the certificate that was the first factor.
+            #[tokio::test]
+            async fn a_two_factor_session_names_its_key_and_its_certificate() {
+                let rig = Rig::new();
+                let (_f, ids) = ids("ext-both", both());
+                let leaf = rig.leaf(DNS);
+                let (options, spy) = spied(rig.options(&ids));
+                let (mut handle, _stop) = rig.connect(options, &leaf).await;
+                let none = handle.authenticate_none("").await.unwrap();
+                assert_eq!(methods(&none), (vec![MethodKind::PublicKey], true));
+                assert!(with_key(&mut handle, "", alice()).await.success());
+                let p = principal_of(&handle, &spy, "[2]").await.unwrap();
+                assert_eq!(p.identity(), "alice");
+                assert_eq!(p.auth_method(), AuthMethod::Key);
+                assert_eq!(p.fingerprint(), alice().fingerprint);
+                assert_eq!(p.algorithm(), "ssh-ed25519");
+                assert_eq!(
+                    p.certificate_fingerprint(),
+                    Some(leaf.fingerprint().as_str())
+                );
+            }
+
+            /// Under `require` `any`, a key login over a connection whose certificate binds the
+            /// same identity carries the certificate too: both were verified.
+            #[tokio::test]
+            async fn a_key_login_whose_certificate_also_binds_names_both() {
+                let rig = Rig::new();
+                let mut json = both();
+                json["alice"]["require"] = "any".into();
+                let (_f, ids) = ids("ext-any", json);
+                let leaf = rig.leaf(DNS);
+                let (options, spy) = spied(rig.options(&ids));
+                let (mut handle, _stop) = rig.connect(options, &leaf).await;
+                assert!(with_key(&mut handle, "", alice()).await.success());
+                let p = principal_of(&handle, &spy, "[2]").await.unwrap();
+                assert_eq!(p.auth_method(), AuthMethod::Key);
+                assert_eq!(p.fingerprint(), alice().fingerprint);
+                assert_eq!(
+                    p.certificate_fingerprint(),
+                    Some(leaf.fingerprint().as_str())
+                );
             }
 
             /// A key alone is reported as it always was.
@@ -4981,6 +5030,7 @@ pub(crate) mod tests {
                 assert_eq!(p.fingerprint(), ci().fingerprint);
                 assert_eq!(p.algorithm(), "ssh-ed25519");
                 assert_eq!(p.auth_method(), AuthMethod::Key);
+                assert_eq!(p.certificate_fingerprint(), None);
             }
 
             /// A password user is no identity, so an extension sees no principal, as before.

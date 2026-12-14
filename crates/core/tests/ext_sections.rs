@@ -412,6 +412,20 @@ fn a_password_session_and_an_unauthenticated_one_never_see_a_section() {
 }
 
 #[test]
+fn a_certificate_identity_sees_its_section_as_a_key_identity_does() {
+    let fleet = Demo::new("fleet-x", &[&["fleet-x"]]);
+    let policy = policy(&[&fleet], &[]);
+    load(
+        &policy,
+        json!({"alice": {"keys": [key("a")], "fleet-x": {}}}),
+    )
+    .unwrap();
+    // 0006 §11.2: a certificate signs in an identity, so its sections are its own.
+    let by_cert = ctx_of(&policy, "fleet-x", Some(("alice", AuthMethod::Certificate)));
+    assert!(by_cert.section::<Grant>().is_some());
+}
+
+#[test]
 fn an_extension_reads_only_its_own_sections_and_only_as_the_type_it_made() {
     let l2 = Demo::new("vpn-l2", &[&["vpn", "l2"]]);
     let fleet = Demo::new("fleet-x", &[&["fleet-x"]]);
