@@ -692,5 +692,84 @@ class LinkTypes(unittest.TestCase):
         self.assertEqual(sorted(spawned), sorted([vb.NS_SERVER, vb.NS_CLIENT]))
 
 
+
+def iperf3_report(bits, lost_percent, jitter_ms, received_bits=None):
+    """An iperf3 -u -J report: `end.sum` as every version writes it, and `end.sum_received`
+    as newer ones add."""
+    end = {"sum": {"bits_per_second": bits, "lost_percent": lost_percent, "jitter_ms": jitter_ms}}
+    if received_bits is not None:
+        end["sum_received"] = {"bits_per_second": received_bits}
+    return json.dumps({"start": {}, "intervals": [], "end": end})
+
+
+class Udp(unittest.TestCase):
+    """crs-y8to: UDP links (chisel's /udp remotes, over SSH and QUIC) measured with a paced
+    offered load, beside the carriers that take UDP natively, in a table of their own."""
+
+    UDP_ROWS = (
+        "chisel-rs udp", "chisel-rs quic udp", "go chisel udp", "chisel-rs vpn-tun udp",
+        "chisel-rs vpn-l3 udp", "wireguard (kernel) udp", "tailscale kernel udp",
+    )
+
+    def test_the_udp_rows_exist_and_are_measured_as_udp(self):
+        by_name = {c.name: c for c in vb.contenders()}
+        for name in self.UDP_ROWS:
+            self.assertEqual(by_name[name].measure, "udp", name)
+            self.assertIn("iperf3", by_name[name].needs, name)
+        self.assertEqual(by_name["chisel-rs ws"].measure, "tcp")
+
+    def test_a_udp_remote_forwards_iperf3s_control_and_its_datagrams(self):
+        for kind in ("udp", "quic-udp"):
+            server, client = vb.chisel_commands("chisel", kind, "10.99.0.1", "bench.example.org")
+            port = vb.IPERF_PORT
+            self.assertEqual(
+                client[-2:],
+                [f"127.0.0.1:{port}:10.99.0.1:{port}", f"127.0.0.1:{port}:10.99.0.1:{port}/udp"],
+            )
+            self.assertEqual("--quic" in server and "--quic" in client, kind == "quic-udp")
+
+    def test_the_offered_load_is_the_link_rate_or_a_high_fixed_one(self):
+        self.assertEqual(vb.UDP_OFFERED_MBIT, {"lan": 2000, "wan": 100, "lossy": 100})
+        self.assertEqual(set(vb.UDP_OFFERED_MBIT), set(vb.PROFILES))
+
+    def test_iperf3_is_paced_and_sized_to_fit_every_tunnel(self):
+        argv = vb.iperf3_argv("10.98.0.1", 100, 5, reverse=False)
+        self.assertEqual(
+            argv,
+            ["iperf3", "-c", "10.98.0.1", "-p", str(vb.IPERF_PORT), "-u", "-b", "100M", "-t", "5",
+             "-l", "1200", "-J"],
+        )
+        self.assertEqual(vb.iperf3_argv("fd98::1", 2000, 5, reverse=True)[-1], "-R")
+
+    def test_the_delivered_rate_and_the_loss_are_read_from_its_report(self):
+        got = vb.parse_iperf3(iperf3_report(100e6, 10.0, 0.5, received_bits=90e6))
+        self.assertEqual(got, {"mbit": 90.0, "loss_pct": 10.0, "jitter_ms": 0.5})
+        # An older iperf3 gives the sender's rate only: delivered is that less what was lost.
+        got = vb.parse_iperf3(iperf3_report(100e6, 25.0, 1.0))
+        self.assertEqual(got, {"mbit": 75.0, "loss_pct": 25.0, "jitter_ms": 1.0})
+
+    def test_an_iperf3_error_is_the_rows_error(self):
+        with self.assertRaisesRegex(RuntimeError, "unable to connect"):
+            vb.parse_iperf3(json.dumps({"error": "unable to connect to server"}))
+
+    def test_the_udp_rows_have_their_own_table_and_say_what_was_offered(self):
+        tcp = {"connect_ms": 1, "latency": {"median": 1, "p95": 1, "jitter": 0}, "down_mbit": 1,
+               "up_mbit": 1, "cpu_s": 1, "rss_mb": 1}
+        udp = {"udp": True, "offered_mbit": 100, "down_mbit": 90.0, "down_loss_pct": 10.0,
+               "up_mbit": 80.0, "up_loss_pct": 20.0, "jitter_ms": 0.5, "cpu_s": 2.0, "rss_mb": 3.0}
+        md = vb.render_markdown({"wan": {"chisel-rs ws": tcp, "chisel-rs udp": udp}})
+        tcp_table, udp_table = md.split("| UDP contender |")
+        self.assertIn("| chisel-rs ws |", tcp_table)
+        self.assertNotIn("chisel-rs udp", tcp_table)
+        self.assertIn("| chisel-rs udp | 90.0 | 10.0 | 80.0 | 20.0 | 0.5 | 2.0 | 3.0 |", udp_table)
+        self.assertIn("100 Mbit/s offered", md)
+        self.assertIn("download loss %", udp_table.splitlines()[0])
+
+    def test_iperf3s_server_runs_behind_the_server(self):
+        self.assertIn((vb.NS_SERVER, ["iperf3", "-s", "-p", str(vb.IPERF_PORT)]),
+                      vb.peer_spawns(iperf3=True))
+        self.assertNotIn("iperf3", str(vb.peer_spawns()))
+
+
 if __name__ == "__main__":
     unittest.main()
