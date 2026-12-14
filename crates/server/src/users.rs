@@ -2,6 +2,7 @@
 
 use crate::log::{debug, info};
 use chisel_core::log::Logger;
+use chisel_core::redact::constant_time_eq;
 use chisel_core::users::{User, parse_auth, parse_authfile};
 use chisel_core::watch::watch_file;
 use std::sync::RwLock;
@@ -189,11 +190,6 @@ fn read_authfile(path: &str, log: &Logger) -> Result<Vec<User>, String> {
         }
     }
     Ok(users)
-}
-
-/// Go's `subtle.ConstantTimeCompare`: no early exit on the first differing byte.
-pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
 #[cfg(test)]

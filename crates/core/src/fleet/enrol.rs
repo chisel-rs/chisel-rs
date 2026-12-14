@@ -33,6 +33,7 @@ use crate::admin::AdminGrant;
 use crate::control::hides_or_moves_text;
 use crate::fsperm::{private_options, replace_private};
 use crate::identities::fingerprint;
+use crate::redact::find_constant_time;
 
 pub use crate::join::{DEFAULT_TTL, MAX_TTL};
 
@@ -292,11 +293,6 @@ fn token_id(digest: &[u8; 32]) -> String {
     format!("sha256:{}", &hex(digest)[..12])
 }
 
-/// Go's `subtle.ConstantTimeCompare`: no early exit on the first differing byte.
-fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
-}
-
 /// The id of `secret` as the store and the audit name it: its SHA-256's prefix.
 pub fn secret_id(secret: &str) -> String {
     token_id(&digest(secret))
@@ -530,13 +526,7 @@ impl StoreFile {
     /// time.
     fn find(&self, secret: &str) -> Option<usize> {
         let hash = hex(&digest(secret));
-        let mut found = None;
-        for (i, entry) in self.tokens.iter().enumerate() {
-            if constant_time_eq(entry.sha256.as_bytes(), hash.as_bytes()) && found.is_none() {
-                found = Some(i);
-            }
-        }
-        found
+        find_constant_time(self.tokens.iter().map(|t| t.sha256.as_str()), &hash)
     }
 
     /// The pending, unexpired token of `secret`.
