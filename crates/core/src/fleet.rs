@@ -2,8 +2,11 @@
 
 pub mod bundle;
 pub mod canonical;
+pub mod compile;
 pub mod drift;
+pub mod index;
 pub mod limits;
+pub mod model;
 pub mod plan;
 pub mod push;
 pub mod release;

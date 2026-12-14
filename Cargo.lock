@@ -434,6 +434,7 @@ dependencies = [
  "curve25519-dalek",
  "getrandom 0.4.3",
  "jiff",
+ "libc",
  "md5",
  "ml-kem",
  "p256",

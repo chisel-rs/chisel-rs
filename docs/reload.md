@@ -18,6 +18,7 @@ table of how each file behaves. The behaviour rows are in [behaviour.md](behavio
 | client identity key | `--identity` (client, a file) | re-read at every connection attempt | a reconnect signs in with the key the file holds then. An inline key has no file | B-392 |
 | client TLS files | `--tls-ca`, `--tls-cert`, `--tls-key` (client, each hop of a chain too) | re-read at every connection attempt | the next attempt uses them; a client that could not connect yet picks up a corrected file on its retry | B-392 |
 | fleet file | `Fleet::load` (the admin's side, embedding crates) | watched (`Fleet::watch`) | the next map and the next ask use it; a file that does not load is reported and the last one stays. Not on a node | B-517 |
+| fleet model | `Workspace::load` (the admin's side, embedding crates) | watched (`Workspace::watch`, every file of the directory, looked at each second) | the next compile uses it; a model that does not load is reported and the last one stays. Not on a node | B-523 |
 | **server host key** | `--keyfile`, `--key`, `CHISEL_KEY_FILE` | **not reloaded** | a change needs a restart, see below | B-393 |
 | ACME certificates | `--tls-domain` | managed by the ACME manager | renewed by it; not a file you edit | |
 | CRL (planned) | `--tls-crl` (v0.5, 0006 §11.3) | will reload with the TLS files | | |

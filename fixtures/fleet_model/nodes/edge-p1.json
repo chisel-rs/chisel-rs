@@ -1,0 +1,8 @@
+{
+  "fingerprint": "SHA256:BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+  "group": "emea/paris/edge",
+  "labels": [
+    "edge"
+  ],
+  "url": "https://edge-p1.example:443"
+}

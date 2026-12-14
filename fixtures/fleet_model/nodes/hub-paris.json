@@ -1,0 +1,8 @@
+{
+  "fingerprint": "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+  "group": "emea/paris/hub",
+  "labels": [
+    "hub"
+  ],
+  "url": "https://hub-paris.example:443"
+}

@@ -118,7 +118,7 @@ pub struct View {
 }
 
 impl View {
-    fn to_value(&self) -> Value {
+    pub(crate) fn to_value(&self) -> Value {
         json!({"format": FORMAT, "fleet": self.fleet, "target": self.target, "config": self.config})
     }
 

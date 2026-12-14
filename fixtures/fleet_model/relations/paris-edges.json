@@ -1,0 +1,12 @@
+{
+  "from": [
+    "group:emea/paris/edge"
+  ],
+  "kind": "link",
+  "remotes": [
+    "^R:0.0.0.0:80$"
+  ],
+  "to": [
+    "node:hub-paris"
+  ]
+}

@@ -1,0 +1,8 @@
+{
+  "fingerprint": "SHA256:CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC",
+  "group": "emea/paris/edge",
+  "labels": [
+    "edge"
+  ],
+  "via": "hub-paris"
+}
