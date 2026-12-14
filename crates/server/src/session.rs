@@ -5545,19 +5545,19 @@ pub(crate) mod tests {
             use super::*;
             use chisel_core::ext::{AuthMethod, BoxFuture, Decision, Error, Extension, SessionCtx};
 
-            /// An extension that records the principal each session gave it, and agrees
-            /// unless told to decline; and the mTLS identity of each session's facts.
+            /// An extension that records the principal and the mTLS identity each session gave
+            /// it, and agrees unless told to decline.
             #[derive(Default)]
-            struct Spy(
-                Mutex<Vec<Option<chisel_core::ext::Principal>>>,
-                bool,
-                Mutex<Vec<Option<String>>>,
-            );
+            struct Spy {
+                principals: Mutex<Vec<Option<chisel_core::ext::Principal>>>,
+                mtls: Mutex<Vec<Option<String>>>,
+                decline: bool,
+            }
 
             impl Spy {
                 /// The mTLS identity the one session it saw had in its facts.
                 fn mtls(&self) -> Option<String> {
-                    let seen = self.2.lock().unwrap();
+                    let seen = self.mtls.lock().unwrap();
                     assert_eq!(seen.len(), 1, "{seen:?}");
                     seen[0].clone()
                 }
@@ -5575,10 +5575,13 @@ pub(crate) mod tests {
                     ctx: &'a SessionCtx,
                     _: &'a [u32],
                 ) -> BoxFuture<'a, Decision> {
-                    self.0.lock().unwrap().push(ctx.principal().cloned());
+                    self.principals
+                        .lock()
+                        .unwrap()
+                        .push(ctx.principal().cloned());
                     let mtls = ctx.facts().mtls_identity().map(str::to_owned);
-                    self.2.lock().unwrap().push(mtls);
-                    let decision = if self.1 {
+                    self.mtls.lock().unwrap().push(mtls);
+                    let decision = if self.decline {
                         Decision::decline("not today")
                     } else {
                         Decision::accept(1)
@@ -5628,7 +5631,7 @@ pub(crate) mod tests {
                     .await
                     .unwrap();
                 assert_eq!(answer(reply)["Accept"]["spy-x"], 1);
-                let seen = spy.0.lock().unwrap();
+                let seen = spy.principals.lock().unwrap();
                 assert_eq!(seen.len(), 1, "{seen:?}");
                 seen[0].clone()
             }
@@ -5729,8 +5732,13 @@ pub(crate) mod tests {
                     log,
                     ..rig.options(&ids)
                 };
-                let (options, _spy) =
-                    spied_with(options, Spy(Mutex::default(), true, Mutex::default()));
+                let (options, _spy) = spied_with(
+                    options,
+                    Spy {
+                        decline: true,
+                        ..Spy::default()
+                    },
+                );
                 let (mut handle, _stop) = rig.connect(options, &leaf).await;
                 assert!(handle.authenticate_none("").await.unwrap().success());
                 let reply = handle
