@@ -24,6 +24,7 @@ use chisel_core::vpn::pool::Addresses;
 use chisel_core::vpn::{Prefix, SetupReply, SetupRequest, VpnPolicy, grant, granted_mtu, inspect};
 use chisel_tunnel::l3::{self, DropReason, Parsed};
 use chisel_tunnel::packets;
+use chisel_tunnel::quic_flows::Lane;
 use chisel_tunnel::udp::Limits;
 use chisel_tunnel::udp_flows::serve_connected;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -613,20 +614,44 @@ impl Drop for ClosingCounts {
         let counts = Counts::from(self.pumped);
         debug!(
             self.log,
-            "{}: packet channel closed (sent {}, received {}, dropped {})",
+            "{}: packet channel closed (sent {}, received {}, dropped {}), over datagrams {}",
             self.prefix,
             counts.sent,
             counts.received,
-            counts.dropped
+            counts.dropped,
+            self.pumped.datagrams
         );
     }
 }
 
-/// Serve one `vpn-packets@D` channel until either side ends it or a frame is malformed.
+/// Where a session's packet channel takes its datagram lanes (decision 0018 §7): open while
+/// the channel is served, so a lane asked for without one is refused.
+#[derive(Clone, Default)]
+pub struct LaneSlot(Arc<std::sync::Mutex<Option<mpsc::Sender<Lane>>>>);
+
+impl LaneSlot {
+    /// Opens the slot for a packet channel: the lanes it takes, one at a time, each replacing
+    /// the one before.
+    pub fn open(&self) -> mpsc::Receiver<Lane> {
+        let (tx, rx) = mpsc::channel(1);
+        *self.0.lock().unwrap() = Some(tx);
+        rx
+    }
+
+    /// Where a lane goes, while a packet channel is served.
+    pub fn sender(&self) -> Option<mpsc::Sender<Lane>> {
+        let tx = self.0.lock().unwrap().clone();
+        tx.filter(|tx| !tx.is_closed())
+    }
+}
+
+/// Serve one `vpn-packets@D` channel until either side ends it or a frame is malformed. The
+/// packets of the lanes from `lanes` (0018 §7) are judged by the same policy.
 pub async fn serve_packets<S>(
     stream: S,
     mtu: usize,
     pipe: PacketPipe,
+    mut lanes: mpsc::Receiver<Lane>,
     policy: LivePolicy,
     log: Logger,
     prefix: String,
@@ -662,8 +687,9 @@ where
         log: log.clone(),
         prefix: prefix.clone(),
     };
+    let pumped = &mut closing.pumped;
     let error =
-        packets::pump_counting(stream, mtu, &mut from_egress, deliver, &mut closing.pumped).await;
+        packets::pump_lanes(stream, mtu, &mut from_egress, &mut lanes, deliver, pumped).await;
     if let Some(e) = error {
         debug!(log, "{prefix}: {e}; closing the packet channel");
     }
@@ -994,6 +1020,7 @@ pub(crate) mod tests {
             server,
             mtu,
             egress(&principal),
+            mpsc::channel(1).1,
             LivePolicy::new(ids.clone(), "alice"),
             crate::log::stderr(),
             "session#1: vpn".into(),
@@ -1098,6 +1125,7 @@ pub(crate) mod tests {
             server,
             1400,
             egress(&principal),
+            mpsc::channel(1).1,
             LivePolicy::new(ids.clone(), "alice").refusing_offers(Some(offers)),
             crate::log::stderr(),
             "session#1: vpn".into(),
@@ -1241,6 +1269,7 @@ mod stub_tests {
             server,
             1400,
             stub_egress()(&principal),
+            mpsc::channel(1).1,
             LivePolicy::new(file.load(), "alice"),
             log,
             "session#1: vpn".into(),

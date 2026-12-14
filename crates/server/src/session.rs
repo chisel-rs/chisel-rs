@@ -37,7 +37,7 @@ use crate::log::{debug, info};
 use crate::offer_flows::{Flow as HubFlow, FlowError, Origin as HubOrigin};
 use crate::reverse::bind_reverse;
 use crate::users::Users;
-use crate::vpn::{Egress, LivePolicy, serve_packets, serve_udp_flow};
+use crate::vpn::{Egress, LaneSlot, LivePolicy, serve_packets, serve_udp_flow};
 use chisel_tunnel::Prefixed;
 use chisel_tunnel::listen::can_listen;
 use chisel_tunnel::stats::{ConnCount, Traffic, counted_pipe};
@@ -566,6 +566,7 @@ where
             vpn_mtu: None,
             l3: Default::default(),
             packets_open: false,
+            packets_lane: LaneSlot::default(),
             udp_flows: Arc::default(),
             live_flows: Default::default(),
             offering: None,
@@ -758,6 +759,8 @@ struct ChiselHandler {
     l3: crate::l3::Owned,
     /// Whether this session's one packet channel was opened (§2.2).
     packets_open: bool,
+    /// Where that channel takes a QUIC datagram lane (0018 §7).
+    packets_lane: LaneSlot,
     /// This session's open `vpn-udp@D` flows, capped by `CHISEL_UDP_MAX_CONNS` (§4).
     udp_flows: Arc<AtomicUsize>,
     /// The established VPN flows, closed when a reload stops allowing them.
@@ -1339,6 +1342,7 @@ impl ChiselHandler {
             user: self.user.clone(),
             conns: self.conns.clone(),
             l3: self.l3.0.clone(),
+            packets_lane: self.packets_lane.clone(),
         };
         let serve: crate::quic::Serve = Arc::new(move |incoming| {
             tokio::spawn(serve_quic_stream(exit.clone(), incoming));
@@ -1598,6 +1602,7 @@ impl ChiselHandler {
         self.packets_open = true;
         reply.accept().await;
         let pipe = egress(&principal);
+        let lanes = self.packets_lane.open();
         let policy =
             LivePolicy::new(ids, &principal.name).refusing_offers(self.options.vpn_offers.clone());
         let (log, prefix) = (
@@ -1605,7 +1610,7 @@ impl ChiselHandler {
             format!("session#{}: vpn", self.id),
         );
         self.spawn(async move {
-            serve_packets(channel.into_stream(), mtu, pipe, policy, log, prefix).await;
+            serve_packets(channel.into_stream(), mtu, pipe, lanes, policy, log, prefix).await;
         });
     }
 }
@@ -2924,9 +2929,12 @@ async fn serve_quic_stream(exit: QuicExit, incoming: chisel_tunnel::quic::Incomi
     }
 }
 
-/// A packet lane a session asks for (decision 0019 §2): the L3 lane, once, for a session
-/// that was granted the mode.
+/// A packet lane a session asks for: the L3 lane, once, for a session that was granted the
+/// mode (decision 0019 §2), or the packet channel's datagram lane (0018 §7).
 async fn serve_lane(exit: QuicExit, incoming: chisel_tunnel::quic::Incoming, lane: &str) {
+    if lane == vpn::PACKETS {
+        return serve_packets_lane(exit, incoming).await;
+    }
     let (options, id) = (&exit.options, exit.id);
     let claim = (lane == l3::LANE).then(|| exit.l3.take()).flatten();
     let (Some(claim), Some(hub), Some(principal), Some(ids)) = (
@@ -2945,6 +2953,23 @@ async fn serve_lane(exit: QuicExit, incoming: chisel_tunnel::quic::Incoming, lan
     hub.serve(lane, claim, policy, &options.log, &prefix).await;
 }
 
+/// The packet channel's datagram lane (0018 §7), for a session whose channel is served: its
+/// packets are judged there, by the channel's policy.
+async fn serve_packets_lane(exit: QuicExit, incoming: chisel_tunnel::quic::Incoming) {
+    let Some(to_channel) = exit.packets_lane.sender() else {
+        return incoming.refuse("no such lane for this session").await;
+    };
+    let Ok(lane) = incoming.accept_lane().await else {
+        return;
+    };
+    if to_channel.send(lane).await.is_ok() {
+        debug!(
+            exit.options.log,
+            "session#{}: vpn: packet channel: QUIC datagram lane added", exit.id
+        );
+    }
+}
+
 /// What a session's QUIC streams need to be served as its channels are.
 #[derive(Clone)]
 struct QuicExit {
@@ -2956,6 +2981,8 @@ struct QuicExit {
     user: Option<User>,
     conns: Arc<ConnCount>,
     l3: crate::l3::SessionL3,
+    /// Where the packet channel takes its datagram lane (0018 §7).
+    packets_lane: LaneSlot,
 }
 
 #[cfg(test)]

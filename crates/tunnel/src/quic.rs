@@ -1200,13 +1200,21 @@ pub(crate) mod tests {
                 let _ = exits.send(incoming.accept_lane().await.unwrap());
             });
         });
-        let (listener, mut rx) =
-            Listener::bind_with(LOOPBACK.parse().unwrap(), Settings::default(), Some(handler))
-                .unwrap();
+        let (listener, mut rx) = Listener::bind_with(
+            LOOPBACK.parse().unwrap(),
+            Settings::default(),
+            Some(handler),
+        )
+        .unwrap();
         let token = listener.issue(1);
-        let conn = connect(listener.local_addr(), &listener.cert_sha256(), &token, false)
-            .await
-            .unwrap();
+        let conn = connect(
+            listener.local_addr(),
+            &listener.cert_sha256(),
+            &token,
+            false,
+        )
+        .await
+        .unwrap();
         event(&mut rx).await;
         let entry = Path::new(conn.clone()).open_lane("pair").await.unwrap();
         let exit = exit.recv().await.expect("the exit side accepts");

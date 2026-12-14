@@ -3,28 +3,64 @@
 //! name over a setup stream. A server that refuses the lane leaves the packets on the channel.
 
 use chisel_core::log::Logger;
+use chisel_core::vpn::PACKETS;
+use chisel_tunnel::quic::OpenError;
 use chisel_tunnel::quic_flows::Lane;
 use tokio::sync::mpsc;
 
 use crate::connect::QuicSlot;
+use crate::log::{debug, info};
 
 /// Opens the packet channel's lane on each QUIC connection `quic` attaches, and hands it to
 /// `lanes`. Ends with the server's refusal text when it refuses one, or with `None` once
 /// nothing takes lanes or the session's QUIC slot is gone.
 pub(super) async fn watch(
-    quic: QuicSlot,
+    mut quic: QuicSlot,
     lanes: mpsc::Sender<Lane>,
     log: &Logger,
 ) -> Option<String> {
-    let _ = (quic, lanes, log);
-    None
+    loop {
+        let path = quic.borrow_and_update().path();
+        if let Some(path) = path {
+            match path.open_lane(PACKETS).await {
+                Ok(lane) => {
+                    if lanes.send(lane).await.is_err() {
+                        return None;
+                    }
+                    info!(log, "VPN: packet channel: QUIC datagram lane up");
+                }
+                Err(OpenError::Refused(why)) => {
+                    info!(
+                        log,
+                        "VPN: packet channel: QUIC datagram lane refused ({why}): \
+                         packets stay on the SSH channel"
+                    );
+                    return Some(why);
+                }
+                Err(OpenError::Transport(why)) => {
+                    debug!(log, "VPN: packet channel: QUIC datagram lane: {why}");
+                }
+            }
+        }
+        if quic.changed().await.is_err() {
+            return None;
+        }
+    }
+}
+
+/// [`watch`] for as long as the packet channel is served: it never ends. Without QUIC there
+/// is nothing to watch, and the channel carries every packet.
+pub(super) async fn serve(quic: Option<QuicSlot>, lanes: mpsc::Sender<Lane>, log: &Logger) {
+    if let Some(quic) = quic {
+        watch(quic, lanes, log).await;
+    }
+    std::future::pending().await
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::quic::State;
-    use chisel_core::vpn::PACKETS;
     use chisel_tunnel::quic::{Event, Incoming, Listener, Path, Settings, TunnelHandler, connect};
     use std::sync::Arc;
     use tokio::sync::watch;

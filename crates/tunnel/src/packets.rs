@@ -7,7 +7,9 @@ use chisel_core::vpn::{FrameError, FrameReader, MIN_PACKET, encode_frame};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
 
-use crate::quic_flows::Lane;
+use bytes::Bytes;
+
+use crate::quic_flows::{Lane, Sent};
 
 /// What one packet channel carried.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -46,6 +48,24 @@ pub async fn pump_counting<S>(
     stream: S,
     mtu: usize,
     outgoing: &mut mpsc::Receiver<Vec<u8>>,
+    deliver: impl FnMut(Vec<u8>) -> bool,
+    counts: &mut Counts,
+) -> Option<FrameError>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let (_, mut no_lanes) = mpsc::channel(1);
+    pump_lanes(stream, mtu, outgoing, &mut no_lanes, deliver, counts).await
+}
+
+/// [`pump_counting`] for a channel that may gain datagram lanes (decision 0018 §7): each lane
+/// from `lanes` replaces the one before. A packet for the peer takes the lane when it fits
+/// and the channel otherwise; packets from the peer are taken from both, judged alike.
+pub async fn pump_lanes<S>(
+    stream: S,
+    mtu: usize,
+    outgoing: &mut mpsc::Receiver<Vec<u8>>,
+    lanes: &mut mpsc::Receiver<Lane>,
     mut deliver: impl FnMut(Vec<u8>) -> bool,
     counts: &mut Counts,
 ) -> Option<FrameError>
@@ -55,14 +75,36 @@ where
     let (mut from_peer, mut to_peer) = tokio::io::split(stream);
     let mut frames = FrameReader::new(mtu);
     let (mut buf, mut out) = (vec![0u8; 16 * 1024], Vec::new());
-    let mut outgoing_open = true;
+    let (mut outgoing_open, mut lanes_open) = (true, true);
+    let mut lane: Option<Lane> = None;
+    let fits = |len: usize| (MIN_PACKET..=mtu).contains(&len);
     let error = 'serve: loop {
-        tokio::select! {
-            read = from_peer.read(&mut buf) => {
-                let n = match read {
-                    Ok(0) | Err(_) => break None,
-                    Ok(n) => n,
-                };
+        // A new lane is taken before anything else, and the rest is served fairly.
+        let step = tokio::select! {
+            biased;
+            new = lanes.recv(), if lanes_open => Step::Lane(new),
+            step = async {
+                tokio::select! {
+                    datagram = next_datagram(&mut lane) => Step::Datagram(datagram),
+                    read = from_peer.read(&mut buf) => Step::Read(read.unwrap_or(0)),
+                    packet = outgoing.recv(), if outgoing_open => Step::Outgoing(packet),
+                }
+            } => step,
+        };
+        match step {
+            Step::Lane(Some(new)) => lane = Some(new),
+            Step::Lane(None) => lanes_open = false,
+            Step::Datagram(None) => lane = None,
+            Step::Datagram(Some(packet)) => {
+                counts.datagrams += 1;
+                if fits(packet.len()) && deliver(packet.to_vec()) {
+                    counts.from_peer += 1;
+                } else {
+                    counts.dropped += 1;
+                }
+            }
+            Step::Read(0) => break None,
+            Step::Read(n) => {
                 frames.push(&buf[..n]);
                 loop {
                     match frames.next_packet() {
@@ -78,47 +120,65 @@ where
                     }
                 }
             }
-            packet = outgoing.recv(), if outgoing_open => match packet {
-                None => outgoing_open = false,
-                Some(p) if !(MIN_PACKET..=mtu).contains(&p.len()) => counts.dropped += 1,
-                Some(p) => {
-                    out.clear();
-                    encode_frame(&p, &mut out);
-                    if to_peer.write_all(&out).await.is_err() {
-                        break None;
+            Step::Outgoing(None) => outgoing_open = false,
+            Step::Outgoing(Some(p)) if !fits(p.len()) => counts.dropped += 1,
+            Step::Outgoing(Some(p)) => {
+                match lane.as_ref().map(|l| send_if_it_fits(l, &p)) {
+                    Some(Sent::Sent) => {
+                        counts.to_peer += 1;
+                        counts.datagrams += 1;
+                        continue;
                     }
-                    counts.to_peer += 1;
+                    Some(Sent::Closed) => lane = None,
+                    Some(Sent::TooBig) | None => {}
                 }
-            },
+                out.clear();
+                encode_frame(&p, &mut out);
+                if to_peer.write_all(&out).await.is_err() {
+                    break None;
+                }
+                counts.to_peer += 1;
+            }
         }
     };
     let _ = to_peer.shutdown().await;
     error
 }
 
-/// [`pump_counting`] for a channel that may gain datagram lanes (decision 0018 §7): each lane
-/// from `lanes` replaces the one before. A packet for the peer takes the lane when it fits
-/// and the channel otherwise; packets from the peer are taken from both, judged alike.
-pub async fn pump_lanes<S>(
-    stream: S,
-    mtu: usize,
-    outgoing: &mut mpsc::Receiver<Vec<u8>>,
-    lanes: &mut mpsc::Receiver<Lane>,
-    deliver: impl FnMut(Vec<u8>) -> bool,
-    counts: &mut Counts,
-) -> Option<FrameError>
-where
-    S: AsyncRead + AsyncWrite + Unpin,
-{
-    let _ = lanes;
-    pump_counting(stream, mtu, outgoing, deliver, counts).await
+/// What the pump does next.
+enum Step {
+    /// A new lane, or `None` once no more can come.
+    Lane(Option<Lane>),
+    /// A packet from the lane, or `None` once it has ended.
+    Datagram(Option<Bytes>),
+    /// Bytes read from the channel; 0 at its end, or on an error.
+    Read(usize),
+    /// A packet for the peer, or `None` once there will be no more.
+    Outgoing(Option<Vec<u8>>),
+}
+
+/// The next packet from `lane`; never, without one.
+async fn next_datagram(lane: &mut Option<Lane>) -> Option<Bytes> {
+    match lane {
+        Some(lane) => lane.recv().await,
+        None => std::future::pending().await,
+    }
+}
+
+/// Sends `packet` on `lane` when the lane's budget takes it; [`Sent::TooBig`] (not counted as
+/// a drop, since the channel carries it instead) when not.
+fn send_if_it_fits(lane: &Lane, packet: &[u8]) -> Sent {
+    match lane.max_packet() {
+        None => Sent::Closed,
+        Some(max) if packet.len() > max => Sent::TooBig,
+        Some(_) => lane.send(packet),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::quic::tests::lane_pair;
-    use crate::quic_flows::Sent;
     use chisel_core::vpn::FrameReader;
     use tokio::io::DuplexStream;
     use tokio::task::JoinHandle;
@@ -159,7 +219,15 @@ mod tests {
         let pumped = tokio::spawn(async move {
             let deliver = |p: Vec<u8>| p[0] != 0xee && took.send(p).is_ok();
             let mut counts = Counts::default();
-            pump_lanes(ours, mtu, &mut outgoing, &mut from_lanes, deliver, &mut counts).await;
+            pump_lanes(
+                ours,
+                mtu,
+                &mut outgoing,
+                &mut from_lanes,
+                deliver,
+                &mut counts,
+            )
+            .await;
             counts
         });
         Running {

@@ -23,6 +23,7 @@ use std::time::Duration;
 
 use chisel_core::vpn::icmp::checksum;
 use chisel_core::vpn::{Datagram, DatagramReader, encode_datagram};
+use chisel_tunnel::quic_flows::Lane;
 use smoltcp::iface::{Config, Interface, PollResult, SocketHandle, SocketSet};
 use smoltcp::phy::{self, ChecksumCapabilities, DeviceCapabilities, Medium};
 use smoltcp::socket::tcp;
@@ -76,7 +77,13 @@ const STACK_V6: [u16; 8] = [0x100, 0, 0, 0, 0, 0, 0, 1];
 type Key = (SocketAddr, SocketAddr);
 
 /// Serve one packet channel over `device` with the stack in front, until the channel ends.
-pub(crate) async fn run<S>(stream: S, mtu: usize, device: &PacketDevice, vpn: Arc<Vpn>) -> Counts
+pub(crate) async fn run<S>(
+    stream: S,
+    mtu: usize,
+    device: &PacketDevice,
+    vpn: Arc<Vpn>,
+    lanes: &mut mpsc::Receiver<Lane>,
+) -> Counts
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
@@ -84,7 +91,7 @@ where
     let mut from_device = device.outgoing().lock().await;
     let mut engine = Engine::new(&vpn, device, mtu, to_channel);
     tokio::select! {
-        counts = carry(stream, mtu, &mut for_channel, device, &vpn.log) => counts,
+        counts = carry(stream, mtu, &mut for_channel, device, lanes, &vpn.log) => counts,
         () = engine.run(&mut from_device) => Counts::default(),
     }
 }

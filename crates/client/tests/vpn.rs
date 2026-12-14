@@ -311,10 +311,18 @@ async fn the_packet_channel_takes_a_datagram_lane_with_quic_and_judges_packets_a
         let (log, lines) = sink();
         let vpn = VpnConfig::new(device);
         let client = started_with(&server, &key, vpn, &[], log, |c| c.quic = quic).await;
-        let me = vpn_outcome(&client).await.expect("granted").address4.unwrap();
+        let me = vpn_outcome(&client)
+            .await
+            .expect("granted")
+            .address4
+            .unwrap();
         if quic {
             logged(&lines, "VPN: packet channel: QUIC datagram lane up").await;
-            logged(&server_lines, "vpn: packet channel: QUIC datagram lane added").await;
+            logged(
+                &server_lines,
+                "vpn: packet channel: QUIC datagram lane added",
+            )
+            .await;
         }
         let echo = |dst: [u8; 4], seq| Echo {
             src: me.into(),
@@ -328,7 +336,11 @@ async fn the_packet_channel_takes_a_datagram_lane_with_quic_and_judges_packets_a
         // The ping after it settles that the denied one has been judged.
         let answered = ping(&mut end, &server_lines, &echo([127, 0, 0, 1], 2)).await;
         client.close();
-        let (sent, received, dropped) = if answered.is_some() { (1, 1, 1) } else { (0, 0, 2) };
+        let (sent, received, dropped) = if answered.is_some() {
+            (1, 1, 1)
+        } else {
+            (0, 0, 2)
+        };
         let datagrams = if quic { sent + received + dropped } else { 0 };
         logged(
             &server_lines,
@@ -340,7 +352,10 @@ async fn the_packet_channel_takes_a_datagram_lane_with_quic_and_judges_packets_a
         .await;
         if !quic {
             let lines = lines.lock().unwrap();
-            assert!(!lines.iter().any(|l| l.contains("datagram lane")), "{lines:#?}");
+            assert!(
+                !lines.iter().any(|l| l.contains("datagram lane")),
+                "{lines:#?}"
+            );
         }
     }
 }
