@@ -4877,6 +4877,132 @@ pub(crate) mod tests {
             );
             assert!(!lines.iter().any(|l| l.contains("expired")), "{lines:?}");
         }
+        /// What an extension is told of a session that a certificate signed in (decision 0016
+        /// §4, 0006 §11.2): the principal names the certificate, never an empty key.
+        #[cfg(feature = "ext")]
+        mod ext_principal {
+            use super::*;
+            use chisel_core::ext::{AuthMethod, BoxFuture, Decision, Error, Extension, SessionCtx};
+
+            /// An extension that agrees and records the principal each session gave it.
+            #[derive(Default)]
+            struct Spy(Mutex<Vec<Option<chisel_core::ext::Principal>>>);
+
+            impl Extension for Spy {
+                fn capability(&self) -> chisel_core::ext::Capability {
+                    chisel_core::ext::Capability::new("spy-x", &[1])
+                }
+                fn init(&self, _: &serde_json::Value) -> Result<(), Error> {
+                    Ok(())
+                }
+                fn accept<'a>(
+                    &'a self,
+                    ctx: &'a SessionCtx,
+                    _: &'a [u32],
+                ) -> BoxFuture<'a, Decision> {
+                    self.0.lock().unwrap().push(ctx.principal().cloned());
+                    Box::pin(async { Decision::accept(1) })
+                }
+            }
+
+            /// `options` with the spy enabled and offered beside `identity`.
+            fn spied(options: Options) -> (Options, Arc<Spy>) {
+                let spy = Arc::new(Spy::default());
+                let enabled: Vec<Arc<dyn Extension>> = vec![spy.clone()];
+                let host = chisel_core::ext::Host::new(
+                    &enabled,
+                    Duration::from_secs(30),
+                    8,
+                    Duration::ZERO,
+                    options.log.clone(),
+                );
+                let mut capabilities = vec![chisel_core::identities::CAPABILITY];
+                capabilities.extend(host.capabilities());
+                let options = Options {
+                    extensions: Some(Negotiation {
+                        capabilities,
+                        domain: None,
+                    }),
+                    ext: Some(Arc::new(host)),
+                    ..options
+                };
+                (options, spy)
+            }
+
+            /// Sends `config` offering `identity` and the spy; the principal the spy was given.
+            async fn principal_of(
+                handle: &client::Handle<Client>,
+                spy: &Spy,
+                identity: &str,
+            ) -> Option<chisel_core::ext::Principal> {
+                let offer = format!(r#"{{"identity":{identity},"spy-x":[1]}}"#);
+                let reply = handle
+                    .global_request("config", &offering(&offer))
+                    .await
+                    .unwrap();
+                assert_eq!(answer(reply)["Accept"]["spy-x"], 1);
+                let seen = spy.0.lock().unwrap();
+                assert_eq!(seen.len(), 1, "{seen:?}");
+                seen[0].clone()
+            }
+
+            /// A certificate alone: the principal carries the certificate's fingerprint, not
+            /// an empty key fingerprint under a key algorithm it never used.
+            #[tokio::test]
+            async fn a_certificate_session_names_its_certificate() {
+                let rig = Rig::new();
+                let (_f, ids) = ids("ext-cert", cert_only());
+                let leaf = rig.leaf(DNS);
+                let (options, spy) = spied(rig.options(&ids));
+                let (mut handle, _stop) = rig.connect(options, &leaf).await;
+                assert!(handle.authenticate_none("").await.unwrap().success());
+                let p = principal_of(&handle, &spy, "[2]").await.unwrap();
+                assert_eq!(p.identity(), "alice");
+                assert_eq!(p.fingerprint(), leaf.fingerprint());
+                assert_ne!(p.algorithm(), "ssh-ed25519");
+                assert!(p.has_remotes());
+            }
+
+            /// A key alone is reported as it always was.
+            #[tokio::test]
+            async fn a_key_session_is_unchanged() {
+                let (_f, ids) = ids(
+                    "ext-key",
+                    serde_json::json!({"ci": {"keys": [ci().line], "remotes": ["*"]}}),
+                );
+                let (options, spy) = spied(Options {
+                    identities: Some(ids.clone()),
+                    ..Options::default()
+                });
+                let (mut handle, _stop) = connect_ssh(options).await;
+                assert!(with_key(&mut handle, "", ci()).await.success());
+                let p = principal_of(&handle, &spy, "[1]").await.unwrap();
+                assert_eq!(p.identity(), "ci");
+                assert_eq!(p.fingerprint(), ci().fingerprint);
+                assert_eq!(p.algorithm(), "ssh-ed25519");
+                assert_eq!(p.auth_method(), AuthMethod::Key);
+            }
+
+            /// A password user is no identity, so an extension sees no principal, as before.
+            #[tokio::test]
+            async fn a_password_session_has_no_principal() {
+                let users = Arc::new(Users::default());
+                users.upsert(User::allow_all("bob", "secret"));
+                let (options, spy) = spied(Options {
+                    users,
+                    ..Options::default()
+                });
+                let (mut handle, _stop) = connect_ssh(options).await;
+                assert!(
+                    handle
+                        .authenticate_password("bob", "secret")
+                        .await
+                        .unwrap()
+                        .success()
+                );
+                assert_eq!(principal_of(&handle, &spy, "[1]").await, None);
+            }
+        }
     }
 
     mod vpn {
