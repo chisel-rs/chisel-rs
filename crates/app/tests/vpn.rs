@@ -31,6 +31,8 @@ async fn vpn_server(key: &PrivateKey, vpn: Value, offers: bool) -> (server::Serv
     let mut config = server::Config::default();
     config.key_seed = "chisel-app-vpn-test".into();
     config.extended = true;
+    // The VPN's wire names need a domain; a profile pins none, so takes the server's.
+    config.extension_domain = "vpn.example.test".into();
     config.identities = file.path().to_owned();
     config.vpn = true;
     config.vpn_offer = offers;
