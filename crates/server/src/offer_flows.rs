@@ -16,11 +16,11 @@ use chisel_core::offers::Route;
 use chisel_core::policy::{self, Consumer, Lists, Rule};
 use chisel_core::prefix::Prefix;
 use chisel_core::redact::constant_time_eq;
-use chisel_core::vpn::VpnPolicy;
 use chisel_tunnel::socks;
 use russh::ChannelOpenFailure;
 use tokio::io::{AsyncRead, AsyncWrite};
 
+use crate::identities::VpnGrant;
 use crate::vpn::Offers;
 
 /// A channel to a client, whatever carries it.
@@ -458,14 +458,16 @@ impl Offers {
             .await
     }
 
-    /// Open a `proto` flow to `dst` for the VPN client `origin`, whose policy is `policy`
+    /// Open a `proto` flow to `dst` for the VPN client `origin`, under its grant `grant`
     /// (0013 §6): the destination must lie in an owned offer, the client must have a `reach`
-    /// rule for its owner, and the owner is never the client itself. Anything else fails, and
+    /// rule for its owner that no deny, its own or the global one, overrides, the global allow
+    /// list (when there is one) must let the client reach it, and the owner is never the
+    /// client itself. Anything else fails, and
     /// is never sent to the server's own egress; [`FlowError::NotOffered`] is the caller's cue
     /// that the flow is an ordinary one.
     pub async fn open_hub(
         &self,
-        policy: &VpnPolicy,
+        grant: &VpnGrant,
         origin: &Origin,
         dst: SocketAddr,
         proto: Proto,
@@ -474,8 +476,15 @@ impl Offers {
         if owner == origin.via {
             return Err(FlowError::Denied("it is the client's own offer".into()));
         }
-        policy
-            .decide_reach(&owner, dst, proto)
+        grant
+            .policy
+            .decide_reach(
+                &grant.consumer(&origin.via),
+                &grant.global,
+                &owner,
+                dst,
+                proto,
+            )
             .map_err(|denial| FlowError::Denied(denial.to_string()))?;
         self.open_to(&owner, proto, Dial::Addr(dst), Some(origin.clone()))
             .await
@@ -972,16 +981,20 @@ pub(crate) mod tests {
     }
 
     /// A consumer VPN client `who`, at pool address `10.99.0.7`, whose `reach` rules are `reach`.
-    fn consumer(who: &str, reach: &[&str]) -> (Origin, VpnPolicy) {
+    fn consumer(who: &str, reach: &[&str]) -> (Origin, VpnGrant) {
         let origin = Origin {
             via: who.into(),
             address: Some("10.99.0.7".parse().unwrap()),
         };
-        let policy = VpnPolicy {
-            reach: rules(reach),
-            ..VpnPolicy::default()
+        let grant = VpnGrant {
+            policy: VpnPolicy {
+                reach: rules(reach),
+                ..VpnPolicy::default()
+            },
+            addresses: None,
+            global: Default::default(),
         };
-        (origin, policy)
+        (origin, grant)
     }
 
     /// 0013 §6: a client with a `reach` rule for the offerer reaches the offer through the
@@ -1031,7 +1044,7 @@ pub(crate) mod tests {
             ),
         ] {
             let (origin, mut policy) = consumer("bob", &reach);
-            policy.deny = rules(&deny);
+            policy.policy.deny = rules(&deny);
             let e = offers
                 .open_hub(&policy, &origin, flow_dst, proto)
                 .await

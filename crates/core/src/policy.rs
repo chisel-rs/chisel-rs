@@ -663,16 +663,64 @@ pub fn evaluate_name(
 
 /// A matching deny rule, the global list's first.
 fn denied(deny: &[Rule], global: &Lists, flow: &Flow<'_>, portless: bool) -> Result<(), Denial> {
-    let first = |rules: &[Rule], global: bool| {
-        rules
-            .iter()
-            .position(|r| r.from.matches(&flow.consumer) && r.denies(flow, portless))
-            .map(|index| Denial::Deny { global, index })
-    };
-    match first(&global.deny, true).or_else(|| first(deny, false)) {
+    match first_deny(&global.deny, true, flow, portless)
+        .or_else(|| first_deny(deny, false, flow, portless))
+    {
         Some(denial) => Err(denial),
         None => Ok(()),
     }
+}
+
+/// The first rule of `rules` (the global list when `global`) that denies `flow`.
+fn first_deny(rules: &[Rule], global: bool, flow: &Flow<'_>, portless: bool) -> Option<Denial> {
+    rules
+        .iter()
+        .position(|r| r.from.matches(&flow.consumer) && r.denies(flow, portless))
+        .map(|index| Denial::Deny { global, index })
+}
+
+/// [`evaluate`] for a hub flow (0013 §6): `consumer` opens a `proto` flow to `dst`, in an offer
+/// that `owner` owns. A `reach` rule's `from`, and a `deny` rule's of the consumer's own entry,
+/// name the offerer; the global lists' `from` names the consumer, as for any other flow, so an
+/// operator's global deny and allow list hold through the hub as they do for egress (§10,
+/// T-RVPN-10). The order is §10's: the internal-address rule, the global deny, the entry's
+/// deny, then `reach` AND the global allow list when there is one.
+pub fn evaluate_hub(
+    reach: &[Rule],
+    deny: &[Rule],
+    global: &Lists,
+    consumer: Consumer<'_>,
+    owner: &str,
+    dst: SocketAddr,
+    proto: Proto,
+) -> Result<(), Denial> {
+    let as_consumer = Flow {
+        consumer,
+        dst,
+        proto,
+        host: None,
+    };
+    let to_owner = Flow {
+        consumer: Consumer::Identity {
+            name: owner,
+            address: None,
+        },
+        ..as_consumer
+    };
+    let ip = dst.ip();
+    if crate::prefix::internal(ip) {
+        let names = |rules: &[Rule]| rules.iter().any(|r| r.to.reaches(ip));
+        if !names(reach) || global.allow.as_deref().is_some_and(|a| !names(a)) {
+            return Err(Denial::InternalAddress);
+        }
+    }
+    if let Some(denial) = first_deny(&global.deny, true, &as_consumer, false)
+        .or_else(|| first_deny(deny, false, &to_owner, false))
+    {
+        return Err(denial);
+    }
+    permits(reach, &to_owner, false)?;
+    global_permits(global, &as_consumer, false)
 }
 
 /// Some rule of `rules` covers the flow; why not if none does.
@@ -753,6 +801,116 @@ mod tests {
 
     fn rules(list: &[&str]) -> Vec<Rule> {
         list.iter().map(|s| rule(s)).collect()
+    }
+
+    /// `bob` (pool address 100.64.0.9) opens a hub flow to `dst` in `lab`'s offer.
+    fn hub(reach: &[&str], deny: &[&str], global: &Lists, dst: &str) -> Result<(), Denial> {
+        let bob = Consumer::Identity {
+            name: "bob",
+            address: Some("100.64.0.9".parse().unwrap()),
+        };
+        let dst: SocketAddr = dst.parse().unwrap();
+        evaluate_hub(
+            &rules(reach),
+            &rules(deny),
+            global,
+            bob,
+            "lab",
+            dst,
+            Proto::Tcp,
+        )
+    }
+
+    /// Crs-fu28, 0013 §6, §10: the `from` of `reach` and of the entry's own `deny` names the
+    /// owner; the global lists' `from` names the consumer, by name or pool address.
+    #[test]
+    fn a_hub_flow_matches_reach_by_owner_and_the_global_lists_by_consumer() {
+        let reach = ["lab -> 10.8.0.0/16"];
+        let none = Lists::default();
+        assert_eq!(hub(&reach, &[], &none, "10.8.1.5:22"), Ok(()));
+        assert_eq!(
+            hub(&["bob -> 10.8.0.0/16"], &[], &none, "10.8.1.5:22"),
+            Err(Denial::NoAllowRule)
+        );
+        assert_eq!(
+            hub(&reach, &["lab -> 10.8.1.5"], &none, "10.8.1.5:22"),
+            Err(Denial::Deny {
+                global: false,
+                index: 0
+            })
+        );
+        assert_eq!(
+            hub(&reach, &["bob -> 10.8.1.5"], &none, "10.8.1.5:22"),
+            Ok(())
+        );
+        let global = |allow: Option<&[&str]>, deny: &[&str]| Lists {
+            allow: allow.map(rules),
+            deny: rules(deny),
+        };
+        for by in ["bob -> 10.8.1.5", "100.64.0.0/16 -> 10.8.1.5", "10.8.1.5"] {
+            assert_eq!(
+                hub(&reach, &[], &global(None, &[by]), "10.8.1.5:22"),
+                Err(Denial::Deny {
+                    global: true,
+                    index: 0
+                }),
+                "{by}"
+            );
+        }
+        assert_eq!(
+            hub(
+                &reach,
+                &[],
+                &global(None, &["lab -> 10.8.1.5"]),
+                "10.8.1.5:22"
+            ),
+            Ok(()),
+            "a global deny names the consumer, never the owner"
+        );
+        let allow = global(Some(&["bob -> 10.8.1.0/24"]), &[]);
+        assert_eq!(hub(&reach, &[], &allow, "10.8.1.5:22"), Ok(()));
+        assert_eq!(
+            hub(&reach, &[], &allow, "10.8.2.5:22"),
+            Err(Denial::GlobalAllow)
+        );
+        assert_eq!(
+            hub(
+                &reach,
+                &[],
+                &global(Some(&["lab -> 10.8.0.0/16"]), &[]),
+                "10.8.1.5:22"
+            ),
+            Err(Denial::GlobalAllow),
+            "the global allow list names the consumer, never the owner"
+        );
+    }
+
+    /// Crs-fu28: the internal-address rule comes first for hub flows too: `reach` and the
+    /// global allow list (when there is one) must both name the block.
+    #[test]
+    fn a_hub_flow_to_an_internal_address_needs_rules_that_name_it() {
+        let none = Lists::default();
+        assert_eq!(
+            hub(&["lab -> *"], &[], &none, "169.254.169.254:80"),
+            Err(Denial::InternalAddress)
+        );
+        assert_eq!(
+            hub(&["lab -> 169.254.0.0/16"], &[], &none, "169.254.169.254:80"),
+            Ok(())
+        );
+        let allow = Lists {
+            allow: Some(rules(&["*"])),
+            deny: vec![],
+        };
+        assert_eq!(
+            hub(
+                &["lab -> 169.254.0.0/16"],
+                &[],
+                &allow,
+                "169.254.169.254:80"
+            ),
+            Err(Denial::InternalAddress)
+        );
     }
 
     fn net(s: &str) -> Prefix {

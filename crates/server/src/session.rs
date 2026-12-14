@@ -1661,7 +1661,7 @@ impl ChiselHandler {
                     IpAddr::V6(_) => IpAddr::V6(a.v6),
                 }),
             };
-            match offers.open_hub(&grant.policy, &origin, dst, proto).await {
+            match offers.open_hub(grant, &origin, dst, proto).await {
                 Ok(flow) => return Ok(VpnTarget::Hub(dst, flow)),
                 // Not an offered network: an ordinary flow, below.
                 Err(FlowError::NotOffered) => {}
