@@ -19,6 +19,7 @@ This is the changelog of chisel-rs, the Rust port. The history of the upstream G
 ### Reverse VPN: the global policy file holds through the hub (security)
 
 - **Upgrade note:** a hub flow (one VPN client reaching another's offer, 0013 §6) is now judged by the global policy file (`--vpn-policy`) as egress is, with each rule's `from` naming the client that opens the flow. A global `deny` now refuses such flows and closes live ones on reload; before, any identity with a `reach` rule went round it. **A global `allow` list now gates hub flows too:** one written only for egress prefixes, or holding only `@local` rules for the proxies (B-330), refuses every hub flow, logged `(policy: global allow list)`. Add the offered prefixes to it, scoped by `from` if you like, or drop the list. Split-DNS grants in `vpn-setup` follow the same decision. (B-560)
+- The discovery relay follows the same decision: a global `deny` that matches a consumer hides the hosts it covers from that consumer's discovery, and a global `allow` list hides the hosts it leaves out; a query goes to no offer the consumer is wholly denied. Before, a consumer that opted in still learned that a denied host existed and what it served. (B-567)
 
 ## [0.4.1] - unreleased
 
