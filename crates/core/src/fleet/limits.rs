@@ -225,6 +225,12 @@ impl Limits {
         grant.max(self.approvals)
     }
 
+    /// The most bytes of a pushed or pulled document the node reads: a single bundle's cap or
+    /// `max_bundle_bytes`, whichever is larger.
+    pub fn largest_document(&self) -> usize {
+        self.max_bundle_bytes.max(crate::fleet::bundle::MAX_BYTES)
+    }
+
     /// What `describe` reports of the limits (0015 §3).
     pub fn describe(&self) -> Value {
         json!({"scopes": self.scopes, "approvals": self.approvals})

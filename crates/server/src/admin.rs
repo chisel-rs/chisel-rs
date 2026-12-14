@@ -737,13 +737,7 @@ impl Context {
             .hub
             .grant(Some(&self.peer.principal))
             .map_err(|why| Refusal::new(Code::Denied, why))?;
-        if !matches!(grant.role.as_deref(), Some("operator" | "owner")) {
-            return Err(Refusal::new(
-                Code::Denied,
-                format!("{op} needs the operator role"),
-            ));
-        }
-        Ok(grant)
+        writer(grant, op)
     }
 
     /// A token of the bucket `plan`, `apply` and `rollback` share (0015 §4).
@@ -797,6 +791,17 @@ impl Context {
     }
 }
 
+/// `grant`, if its role may `op`, a write: operator or owner.
+fn writer(grant: AdminGrant, op: &str) -> Result<AdminGrant, Refusal> {
+    if !matches!(grant.role.as_deref(), Some("operator" | "owner")) {
+        return Err(Refusal::new(
+            Code::Denied,
+            format!("{op} needs the operator role"),
+        ));
+    }
+    Ok(grant)
+}
+
 /// What the audit records of a bundle `plan` planned: its `seq`, `hash`, `signers` and the
 /// diff's paths, never a value or the bundle's text; the op adds its verdict.
 fn audited(seq: u64, hash: &str, signers: &[String], plan: &Plan) -> Value {
@@ -808,7 +813,7 @@ fn audited(seq: u64, hash: &str, signers: &[String], plan: &Plan) -> Value {
 /// larger of a bundle's cap and the node's `max_bundle_bytes` before it is read, and refused
 /// `denied` in a form the limits' `accept` leaves out.
 fn admit(document: &[u8], limits: &Limits) -> Result<Form, Refusal> {
-    let largest = limits.max_bundle_bytes.max(bundle::MAX_BYTES);
+    let largest = limits.largest_document();
     if document.len() > largest {
         let why = format!("a document over {largest} bytes");
         return Err(Refusal::new(Code::Limit, why));

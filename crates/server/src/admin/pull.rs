@@ -9,12 +9,11 @@ use std::time::Duration;
 
 use chisel_core::admin::{AdminGrant, Code, Refusal};
 use chisel_core::control::safe_text;
-use chisel_core::fleet::bundle;
 use chisel_core::fleet::pull::{MIN_EVERY, Pull, Wanted};
 use serde_json::{Value, json};
 
-use super::Hub;
 use super::apply::Window;
+use super::{Hub, writer};
 use crate::log::info;
 
 /// The longest one fetch may take.
@@ -52,7 +51,7 @@ impl Hub {
                 return Some(Err(refused));
             }
         };
-        let largest = limits.max_bundle_bytes.max(bundle::MAX_BYTES);
+        let largest = limits.largest_document();
         let wanted = Wanted {
             node: &self.node,
             fleet: &pull.fleet,
@@ -74,7 +73,7 @@ impl Hub {
             }
         };
         let mut detail = None;
-        let result = self.apply_pulled(&document, &grant, &pull, &mut detail);
+        let result = self.apply_pulled(&document, largest, &grant, &pull, &mut detail);
         self.record_pull(&pull, "apply", result.as_ref().err(), detail);
         Some(result)
     }
@@ -84,21 +83,19 @@ impl Hub {
         let grant = self
             .grant_of(&pull.identity)
             .map_err(|why| Refusal::new(Code::Denied, why))?;
-        if !matches!(grant.role.as_deref(), Some("operator" | "owner")) {
-            return Err(Refusal::new(Code::Denied, "pull needs the operator role"));
-        }
-        Ok(grant)
+        writer(grant, "pull")
     }
 
-    /// `document` through every check of a pushed one, bounded before it is read.
+    /// `document` through every check of a pushed one, refused over `largest` bytes before it
+    /// is read.
     fn apply_pulled(
         self: &Arc<Self>,
         document: &[u8],
+        largest: usize,
         grant: &AdminGrant,
         pull: &Pull,
         detail: &mut Option<Value>,
     ) -> Result<Value, Refusal> {
-        let largest = self.limits().max_bundle_bytes.max(bundle::MAX_BYTES);
         if document.len() > largest {
             let why = format!("a document over {largest} bytes");
             return Err(Refusal::new(Code::Limit, why));
