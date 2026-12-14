@@ -477,8 +477,8 @@ with `invalid` (an error of the admin's side), `bad-request`, `busy` or `timeout
 prints exactly these lines.
 
 Bounds: a request line is at most 1 MiB (a longer one is refused and the connection closed); an unknown
-field or command is `bad-request`; at most four operations run at once, and one push, rollback or adopt
-among them; at most eight watches run apart from those; a request past any of these is `busy`. A client
+field or command is `bad-request`; at most four operations run at once, and one push, rollback, adopt,
+or release build or sign among them; at most eight watches run apart from those; a request past any of these is `busy`. A client
 waits at most two minutes for a reply (a push: its validity and an hour of confirm windows past it), then
 is answered `timeout`; a push, rollback or adopt goes on regardless and records what it did, whatever
 becomes of its client (it hangs up, is interrupted, or stops waiting), and a read-only one is stopped. A
@@ -501,7 +501,7 @@ pushable config that node needs and nothing more. A fleet file alone is still a 
 ```text
 fleet.json                {"fleet": "acme"}                (inline "nodes" still allowed)
 nodes/edge-p1.json        {"fingerprint", "url", "via", "group": "emea/paris/edge", "labels": ["edge"], "override"}
-groups/emea.json          {"policy": {"deny": ["10.66.0.0/16"]}}      the group "emea"
+groups/emea.json          {"policy": {"deny": ["10.66.0.0/16"]}, "signers": ["SHA256:…"], "approvals": 1}   the group "emea"
 groups/emea/paris/edge.json {"share": "members"}
 networks/paris-lan.json   {"cidr": "10.10.0.0/16", "owner": "hub-paris"}
 relations/paris-edges.json {"kind": "link", "from": ["group:emea/paris/edge"], "to": ["node:hub-paris"], "remotes": ["^R:0.0.0.0:80$"]}
@@ -524,8 +524,74 @@ that covers no node is an error. The files are read strictly and boundedly, a sy
 the directory is refused, so are FIFOs, hard links and names that differ only in case, `.git` and other hidden entries are skipped, and no file may hold a secret. An `override` may change what a relation gives a peer, never name a node no relation connects.
 `Model::files` writes the model one field per line with sorted keys (merges stay small), and
 `Model::hash` names a revision by its content, whatever tool keeps the history. `Workspace::watch`
-reloads the model when a file changes. Signing views into a release comes with the release tooling
-(crs-rdqf.13).
+reloads the model when a file changes.
+
+A group's `signers` (key fingerprints, at most 16) and `approvals` (1 to 16) say who signs releases
+for its members: a node may be signed for by the signers of every group it sits under, and needs the
+most approvals any of them asks for. They are what segments a fleet (0021 §4): a site's operator can
+release the site's nodes alone, and the release tool refuses to change a node its planned signers
+cannot sign for. The node's own grant still decides; the model only lets the tool refuse early.
+
+## Building and signing releases
+
+`chisel admin release` makes [releases](#releases) from the model, offline, on the admin's machine
+([decision 0021](decisions/0021-fleet-config-distribution.md) §4, §8). It needs `--extended`, the model
+directory and an archive directory, and no fleet file or node:
+
+```bash
+A="chisel admin --extended --extension-domain example.com --key admin_key --model fleet --archive releases"
+$A release plan                         # what the next release changes; writes nothing
+$A release build --max-changed 3        # build it, unsigned, if it changes at most 3 nodes
+$A release sign 7 --max-changed 3       # recompile, compare roots, sign with --key
+$A release show 7 --node edge-p1        # what edge-p1 was told in release 7
+$A release prove 7 --node edge-p1 --out edge-p1.part.json
+$A release list
+```
+
+- **plan** builds the next release in memory and shows it: its number and base (the latest release with
+  a signature), how many nodes changed, were removed or are unchanged, their names, and which changed
+  nodes do not yet have the signatures they need.
+- **build** keeps it in the archive, unsigned, but only if it changes no more nodes (removed ones count)
+  than `--max-changed` confirms: an unexpectedly wide release, a typo in a group selector, is refused
+  (`too_wide`) with the count to confirm. It plans who will sign (`--signer FINGERPRINT`, repeated, or
+  `--key`'s key), and refuses a release that changes a node none of them can sign for, or that needs
+  more of its signers than are planned (`unsignable`). An unchanged node keeps its salt and leaf from
+  the base release; a changed one gets a fresh salt. `--valid-for` (default `7d`) sets `not_after`.
+- **sign** is the same for the proposer and every co-signer: it **recompiles the signer's own copy of
+  the model**, rebuilds every leaf from its own views and the archive's salts, and signs only if its
+  root equals the header's exactly, after checking the leaves, which nodes changed, the width against
+  `--max-changed` and the planned signers. A different model revision is `model_mismatch`, a different
+  root `root_mismatch`; the key is never asked. A key the release did not plan is `not_planned`, a key
+  that signed already `already_signed`. One signature covers the whole release, whatever its size: one
+  touch of a hardware key.
+- **show** answers from the archive alone; with the release's model revision at hand it also names
+  the nodes and says who still has to sign. **prove** gives a node's whole part (what the node is sent),
+  checked against the signed root; `--out` writes it, and it proves to anyone what that node was told
+  without showing any other node's view (`check_proof` in `chisel_core::fleet::releases`).
+
+The **archive** keeps one file per release, `<n>.json`, written private (`0600`, through a new file
+renamed over the old): the header and its signatures, the planned signers, the base, and for every node
+its salt, rollout entry, leaf and whether its view changed. It holds no view and no key; the model in
+version control is the other half. It is read at every operation, strictly: leaves that do not hash up
+to the root, a signature that does not hold, an unknown field or a file named for another release, and
+the read fails. A release kept already is only ever given more signatures, never another header.
+
+Every `release` operation is also a control-socket request (`release.plan`, `release.build`,
+`release.sign`, `release.show`, `release.prove`, `release.list`) when `chisel admin serve` is given
+`--model` and `--archive`; `build` and `sign` hold the socket's one-at-a-time lock, as a push does. A
+proved part comes back as hex in 256-character chunks. Errors reply with their code and exit 1. The
+library is `chisel_core::fleet::releases` (`build`, `verify`, `sign`, `Archive`, `Record::prove`), and
+the key is reached only through the `Signer` seam (`Signer::sign_release`). Delivering releases to the
+nodes, by push or through stores, comes with D4 and D6.
+
+### Releases at scale
+
+`crates/core/tests/fleet_releases_scale.rs` loads a generated model of 50 001 nodes (a hub, 50 sites,
+a link and 50 reaches), builds the release, signs it after a recompile, writes and reads the archive,
+and proves one node's part. **The budget, in a debug build of the tests: 60 seconds and 512 MiB of peak
+heap.** Measured on the maintainer's laptop: about 11 seconds and 341 MiB (load 0.6 s, compile and build
+2.6 s, recompile and sign 3.3 s, archive write 1.4 s, read 0.7 s, prove 1.9 s). A node's proof is 16
+hashes.
 
 ## Reaching a node behind a firewall
 
