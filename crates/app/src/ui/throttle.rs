@@ -72,15 +72,19 @@ mod tests {
     #[test]
     fn the_bucket_empties_after_burst_failures_and_refills() {
         let throttle = Throttle::new(2, Duration::from_millis(50));
-        assert!(throttle.wait().is_none());
-        throttle.failed();
-        assert!(throttle.wait().is_none());
-        throttle.failed();
-        let wait = throttle.wait().expect("empty");
-        assert!(wait <= Duration::from_millis(50));
-        std::thread::sleep(Duration::from_millis(60));
-        assert!(throttle.wait().is_none(), "one came back");
-        throttle.failed();
-        assert!(throttle.wait().is_some(), "and only one");
+        let start = throttle.state.lock().unwrap().1;
+        let at = |ms| start + Duration::from_millis(ms);
+        assert!(throttle.wait_at(at(0)).is_none());
+        throttle.failed_at(at(0));
+        assert!(throttle.wait_at(at(0)).is_none());
+        throttle.failed_at(at(0));
+        assert_eq!(throttle.wait_at(at(10)), Some(Duration::from_millis(40)));
+        assert!(throttle.wait_at(at(60)).is_none(), "one came back");
+        throttle.failed_at(at(60));
+        assert!(throttle.wait_at(at(60)).is_some(), "and only one");
+        assert!(
+            throttle.wait_at(at(500)).is_none(),
+            "a long pause refills it"
+        );
     }
 }
