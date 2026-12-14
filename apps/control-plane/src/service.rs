@@ -117,9 +117,13 @@ impl Inner {
 
     /// One request from `subject`'s bucket of `kind`, or `rate-limited`.
     pub fn take(&self, kind: Kind, subject: Subject) -> Result<(), ApiError> {
-        locked(&self.limiter)
-            .take(kind, subject, self.now())
+        self.limit(kind, subject)
             .map_err(|Limited { retry_after }| ApiError::rate_limited(retry_after))
+    }
+
+    /// One request from `subject`'s bucket of `kind`, or when there will be one.
+    pub fn limit(&self, kind: Kind, subject: Subject) -> Result<(), Limited> {
+        locked(&self.limiter).take(kind, subject, self.now())
     }
 
     /// Takes one request from each bucket, in order: all of them or, at the first refusal, none,

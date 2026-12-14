@@ -190,12 +190,47 @@ describe("invoke", () => {
   });
 
   it("treats an error code it does not know as a plain failure with its text", async () => {
-    const { api } = harness((request) => ({ v: 1, id: request.id, error: { code: "rate-limited", text: "slow down" } }));
+    const { api } = harness((request) => ({ v: 1, id: request.id, error: { code: "quota-spent", text: "slow down" } }));
     await expect(api.invoke({ cmd: "fleets.list" })).rejects.toMatchObject({
-      code: "rate-limited",
+      code: "quota-spent",
       text: "slow down",
       known: false,
     });
+  });
+
+  it("maps rate-limited to a known refusal that says when to retry", async () => {
+    const { api } = harness((request) => ({
+      v: 1,
+      id: request.id,
+      error: { code: "rate-limited", text: "too many requests: try again in 4 s", retry_after: 4 },
+    }));
+    await expect(api.invoke({ cmd: "fleets.list" })).rejects.toMatchObject({
+      code: "rate-limited",
+      known: true,
+      retry_in_ms: 4000,
+    });
+  });
+
+  it("reads the retry time of the service's 429, which carries no id", async () => {
+    const { api } = harness(() => ({
+      error: { code: "rate-limited", text: "too many requests: try again in 10 s", retry_after: 10 },
+    }));
+    await expect(api.invoke({ cmd: "fleets.list" })).rejects.toMatchObject({
+      code: "rate-limited",
+      known: true,
+      retry_in_ms: 10_000,
+    });
+  });
+
+  it("gives a refusal with no readable retry time none", async () => {
+    for (const retry_after of [undefined, -1, "4", 1.5]) {
+      const { api } = harness((request) => ({
+        v: 1,
+        id: request.id,
+        error: { code: "rate-limited", text: "slow down", retry_after },
+      }));
+      await expect(api.invoke({ cmd: "fleets.list" }), String(retry_after)).rejects.toMatchObject({ retry_in_ms: null });
+    }
   });
 
   it("surfaces a guard's refusal, which carries no id", async () => {

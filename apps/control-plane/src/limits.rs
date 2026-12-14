@@ -100,8 +100,8 @@ pub enum Kind {
     /// Credentials that find no session (a bearer token, a session or pending cookie, or none
     /// where one is needed), by address, counted before the lookup.
     Credentials,
-    /// Every signed-in REST request and `POST /api/v1/control`, by tenant (not yet the
-    /// messages on an open event socket).
+    /// Every signed-in REST request, `POST /api/v1/control` and message on an open event
+    /// socket, by tenant.
     TenantApi,
 }
 

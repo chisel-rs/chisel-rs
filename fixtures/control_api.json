@@ -277,6 +277,10 @@
     {
       "name": "a capability the endpoint lacks",
       "json": { "v": 1, "id": 3, "error": { "code": "not-available", "text": "this endpoint runs no engine" } }
+    },
+    {
+      "name": "a rate-limited request",
+      "json": { "v": 1, "id": 9, "error": { "code": "rate-limited", "text": "too many requests: try again in 4 s", "retry_after": 4 } }
     }
   ],
   "events": [

@@ -59,6 +59,13 @@ fn assert_limited(reply: &Reply, retry_after: &str) {
             .map(|v| v.to_str().unwrap()),
         Some(retry_after)
     );
+    // The body says it too, for a client that reads only the body (the GUI's fetch transport).
+    assert_eq!(
+        reply.body["error"]["retry_after"].to_string(),
+        retry_after,
+        "{}",
+        reply.body
+    );
 }
 
 /// A lookup of `code` by the CLI session `cli`, from `peer`.

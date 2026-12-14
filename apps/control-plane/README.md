@@ -50,7 +50,9 @@ Every limit has a default and a flag (behaviour B-522, threat model T-CP-10 and 
 `--limit NAME=BURST/PER_MINUTE` for the buckets `sign-in`, `tenant-sign-in`, `tenant-network`,
 `codes`, `tenant-codes`, `events`, `tenant-events`, `tenant-api` and `credentials`;
 `--max-body BYTES` (64 KiB); `--pending N` and `--pending-per-address N` (the waiting room, 10 000 and 32);
-`--limit-buckets N` (65 536). A refusal is `429 rate-limited` with `Retry-After`.
+`--limit-buckets N` (65 536). A refusal is `429 rate-limited` with `Retry-After` (and
+`retry_after` in its body). `tenant-api` counts every signed-in request, over REST, the control
+POST or the event socket alike.
 
 The sign-ins naming a tenant count twice: against that tenant's share for the client's network
 (`tenant-network`, an IPv4 /24 or an IPv6 /48, 30 at once then 20 a minute) and then against the
@@ -101,6 +103,9 @@ real transport).
 
 Both need a signed-in session and keep the routes' guards (the upgrade checks `Origin` itself).
 A message is at most 64 KiB, a session holds at most four sockets, and a socket closes when its
-session ends. `hello` says what is served: today `hello`, `watch` and `fleets.list`. The
+session ends. Every socket message counts against the tenant's `tenant-api` rate before it is
+read; over it, the socket answers the control API's `rate-limited` refusal with the request's id
+and `retry_after` (seconds), and stays open, but a socket refused more than 32 times in a row is
+closed with 4029. `hello` says what is served: today `hello`, `watch` and `fleets.list`. The
 engine's commands are `not-available`, and so are the node, release and rollout commands until
 slices C2 to C4 bring their data.

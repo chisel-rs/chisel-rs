@@ -69,19 +69,28 @@ const ERROR_CODES: Record<ErrorCode, true> = {
   "sign-in-required": true,
   conflict: true,
   internal: true,
+  "rate-limited": true,
 };
 
 /** An endpoint's refusal: a code to act on and a text to show. */
 export class Refusal extends Error {
   /** The code is one this client knows; otherwise treat it as a plain failure. */
   readonly known: boolean;
+  /**
+   * For `rate-limited`: wait this long before sending the request again (nothing was done, so
+   * it is safe to resend). `null` when the endpoint said no time.
+   */
+  readonly retry_in_ms: number | null;
   constructor(
     readonly code: ErrorCode | (string & {}),
     readonly text: string,
+    retry_after?: unknown,
   ) {
     super(`${code}: ${text}`);
     this.name = "Refusal";
     this.known = Object.hasOwn(ERROR_CODES, code);
+    const seconds = Number.isSafeInteger(retry_after) && (retry_after as number) >= 0 ? (retry_after as number) : null;
+    this.retry_in_ms = seconds === null ? null : seconds * 1000;
   }
 }
 
@@ -136,11 +145,11 @@ function parse(text: string): Record<string, unknown> {
   return value;
 }
 
-/** A response, or a refusal with no readable id (id 0), as the service's guards send. */
+/** A response, or a refusal with no readable id (id 0), as the service's guards and its 429 send. */
 function decodeResponse(message: Record<string, unknown>): Decoded {
   const { id, ok, error } = message;
   if (isObject(error) && typeof error.code === "string" && typeof error.text === "string") {
-    return { id: typeof id === "number" ? id : 0, error: new Refusal(error.code, error.text) };
+    return { id: typeof id === "number" ? id : 0, error: new Refusal(error.code, error.text, error.retry_after) };
   }
   if (typeof id === "number" && isObject(ok) && typeof ok.cmd === "string") {
     return { id, ok: ok as Record<string, unknown> & { cmd: string } };

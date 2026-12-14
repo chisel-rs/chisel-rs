@@ -214,6 +214,10 @@ pub struct HelloReply {
 pub struct ApiError {
     pub code: ErrorCode,
     pub text: String,
+    /// For `rate-limited`: the seconds until a retry can succeed. Absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub retry_after: Option<u64>,
 }
 
 impl ApiError {
@@ -221,6 +225,18 @@ impl ApiError {
         ApiError {
             code,
             text: text.into(),
+            retry_after: None,
+        }
+    }
+
+    /// `rate-limited`: try again in `retry_after` seconds.
+    pub fn rate_limited(retry_after: u64) -> ApiError {
+        ApiError {
+            retry_after: Some(retry_after),
+            ..ApiError::new(
+                ErrorCode::RateLimited,
+                format!("too many requests: try again in {retry_after} s"),
+            )
         }
     }
 }
@@ -250,6 +266,9 @@ pub enum ErrorCode {
     Conflict,
     /// The endpoint failed to do it.
     Internal,
+    /// The caller's request rate is spent; `retry_after` says when to try again. Nothing was
+    /// done, so the same request may be sent again then.
+    RateLimited,
 }
 
 /// An event: `{"v", "event", …}`, sent after `watch`.
@@ -305,6 +324,20 @@ impl EventKind {
         "rollout",
         "release",
     ];
+}
+
+/// The id of a request, read without decoding it, for a refusal decided before it is read (a
+/// rate limit); 0 when it has none that [`decode_request`] would read. The other fields are
+/// skipped, not kept, so it allocates nothing for them.
+pub fn request_id(body: &[u8]) -> u64 {
+    #[derive(Deserialize)]
+    struct Id {
+        id: Option<u64>,
+    }
+    serde_json::from_slice::<Id>(body)
+        .ok()
+        .and_then(|i| i.id)
+        .unwrap_or(0)
 }
 
 /// Read one request, or the response that refuses it, with the request's id when it has one.
