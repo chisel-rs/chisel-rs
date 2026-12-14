@@ -93,18 +93,19 @@ async fn run() {
     let (server_saw, client_saw): (Seen, Seen) = Default::default();
     let (server_io, client_io) = tokio::io::duplex(256 * 1024);
     let handler = TestServer(server_saw.clone(), Default::default());
-    let running = server::run_stream(Arc::new(config), server_io, handler)
-        .await
-        .unwrap();
+    // The server's handshake needs the client's, so the two run together.
+    let (running, session) = tokio::join!(
+        server::run_stream(Arc::new(config), server_io, handler),
+        client::connect_stream(
+            Arc::new(client::Config::default()),
+            client_io,
+            TestClient(client_saw.clone(), Default::default()),
+        )
+    );
+    let running = running.unwrap();
     let server = running.handle();
     tokio::spawn(running);
-    let mut session = client::connect_stream(
-        Arc::new(client::Config::default()),
-        client_io,
-        TestClient(client_saw.clone(), Default::default()),
-    )
-    .await
-    .unwrap();
+    let mut session = session.unwrap();
     assert!(session.authenticate_none("user").await.unwrap().success());
 
     let from_client = futures::future::join_all((0..EACH).map(|i| {
@@ -116,7 +117,6 @@ async fn run() {
         async move { server.channel_open_custom("s", &[i][..]).await.unwrap() }
     }));
     let (from_client, from_server) = tokio::join!(from_client, from_server);
-
 
     let client_numbers: Vec<_> = from_client.iter().map(|c| c.id()).collect();
     let drifted_here = check(&from_client, &server_saw);
