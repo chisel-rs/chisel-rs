@@ -280,8 +280,9 @@ A flow that read its grant before a reload but registers only after the reload's
 was waiting on the owner's channel, or on its dial for an egress flow) is not missed
 (crs-93d9): it takes a ticket, the session's sweep count, before its policy read, and a flow
 that finds the count moved when it registers is judged again by the same function against the
-grant current then, and closed and logged like a swept one if refused. The common path costs one
-comparison.
+grant current then, and closed and logged like a swept one if refused. An egress TCP flow is
+also judged again, the same way, just before it dials, so a flow a reload has refused never
+connects to the destination it forbade. The common path costs one comparison.
 
 **Not in v1:** ICMP and the packet channel (`vpn-packets@D`). A reverse VPN carries TCP and UDP.
 Ping to an offered host is out, since the proxies cannot carry it anyway; it would be a reverse
