@@ -36,7 +36,8 @@ const STATE_KEYS: Record<string, true> = Object.fromEntries(
 /** Why a network is not routed, as a sentence. */
 export function skippedText(skipped: SkippedRoute): string {
   const reason = skipped.reason;
-  if (reason.kind === "own-network") return t("vpn.ownNetwork", { network: skipped.network, offer: reason.offer });
+  // An offer is `range` or `real=range`: the range is what everyone else sees.
+  if (reason.kind === "own-network") return t("vpn.ownNetwork", { network: skipped.network, offer: reason.offer.split("=").pop()! });
   return t("vpn.excluded", { network: skipped.network });
 }
 
