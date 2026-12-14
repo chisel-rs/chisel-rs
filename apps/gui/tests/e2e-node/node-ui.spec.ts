@@ -8,7 +8,7 @@ import { expect, test } from "@playwright/test";
 import { axe } from "../axe.ts";
 import { NODE_CSP } from "../../src/app/csp.ts";
 import { FULL, READ_ONLY, launchUrl, origin, tokenOf } from "./harness.ts";
-import { call, launched, watch } from "./page.ts";
+import { call, launched, tabTo, watch } from "./page.ts";
 
 test("the launch URL opens the shell and leaves the token in no address, request or Referer", async ({ browser }) => {
   const token = tokenOf(launchUrl(FULL));
@@ -125,14 +125,7 @@ test("the shell's tasks work by pointer", async ({ browser }) => {
 test("the shell's tasks work by keyboard alone", async ({ browser }) => {
   const { page, watched } = await launched(browser, FULL);
   // Tab, never a click, to the Links section, and Enter on it.
-  let reached = false;
-  for (let i = 0; i < 30 && !reached; i++) {
-    await page.keyboard.press("Tab");
-    reached = await page.evaluate(() => document.activeElement?.textContent?.trim() === "Links");
-  }
-  expect(reached).toBe(true);
-  await page.keyboard.press("Enter");
-  await expect(page.getByRole("link", { name: "Links" })).toHaveAttribute("aria-current", "page");
+  await tabTo(page, "Links");
   // The command palette: open, find, run, and the theme changes.
   const before = await page.locator("html").getAttribute("data-theme");
   await page.keyboard.press("Control+k");

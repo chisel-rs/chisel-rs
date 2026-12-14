@@ -3,25 +3,13 @@
 // access, turning it on against a real chisel server with VPN mode saves the setting in the
 // profile, says the userspace engine carries streams, and lists the granted routes and the
 // translated offer with both its ranges.
-import { expect, test, type Page } from "@playwright/test";
+import { expect, test } from "@playwright/test";
 import { axe } from "../axe.ts";
 import { FULL, READ_ONLY, SEEDED_PROFILE, vpnServer } from "./harness.ts";
-import { call, launched } from "./page.ts";
+import { call, launched, savedVpn, tabTo } from "./page.ts";
 
 // The tests on the full harness share its one link.
 test.describe.configure({ mode: "serial" });
-
-/** Tabs, never clicking, to the section named `name`, and opens it with Enter. */
-async function tabTo(page: Page, name: string): Promise<void> {
-  let reached = false;
-  for (let i = 0; i < 40 && !reached; i++) {
-    await page.keyboard.press("Tab");
-    reached = await page.evaluate((want) => document.activeElement?.textContent?.trim() === want, name);
-  }
-  expect(reached, `Tab never reached ${name}`).toBe(true);
-  await page.keyboard.press("Enter");
-  await expect(page.getByRole("link", { name })).toHaveAttribute("aria-current", "page");
-}
 
 for (const theme of ["light", "dark"]) {
   test(`the VPN and Networks screens are reached by keyboard and pass axe in ${theme}`, async ({ browser }) => {
@@ -44,9 +32,7 @@ test("read-only refuses turning the VPN on, says so, and keeps it off", async ({
   await vpnSwitch.click();
   await expect(page.getByRole("alert")).toContainText(/read-only|forbidden|refuse/i);
   await expect(vpnSwitch).toHaveAttribute("aria-checked", "false");
-  const list = (await call(page, { cmd: "profiles.list" })) as { body: { ok: { profiles: { profile: { id: string; vpn?: { on: boolean } } }[] } } };
-  const office = list.body.ok.profiles.find((e) => e.profile.id === SEEDED_PROFILE.id)!;
-  expect(office.profile.vpn?.on).toBe(false);
+  expect((await savedVpn(page, SEEDED_PROFILE.id))?.on).toBe(false);
 });
 
 test("turning the VPN on through a real server saves it, states the fallback and shows both ranges", async ({ browser }) => {
@@ -80,8 +66,7 @@ test("turning the VPN on through a real server saves it, states the fallback and
   const routed = page.getByRole("region", { name: "What goes through the VPN" });
   await expect(routed).toContainText("192.168.77.0/24 is your own network (offered as 10.201.1.0/24) and is not routed");
 
-  const list = (await call(page, { cmd: "profiles.list" })) as { body: { ok: { profiles: { profile: { id: string; vpn?: { on: boolean } } }[] } } };
-  expect(list.body.ok.profiles.find((e) => e.profile.id === "lab")!.profile.vpn?.on).toBe(true);
+  expect((await savedVpn(page, "lab"))?.on).toBe(true);
 
   await page.getByRole("link", { name: "Networks" }).click();
   const offers = page.getByRole("table", { name: /offers/i });

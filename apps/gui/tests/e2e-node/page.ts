@@ -44,3 +44,22 @@ export async function call(page: Page, request: object, credential = true): Prom
     { request, credential },
   );
 }
+
+/** Tabs, never clicking, to the section named `name`, and opens it with Enter. */
+export async function tabTo(page: Page, name: string): Promise<void> {
+  let reached = false;
+  for (let i = 0; i < 40 && !reached; i++) {
+    await page.keyboard.press("Tab");
+    reached = await page.evaluate((want) => document.activeElement?.textContent?.trim() === want, name);
+  }
+  expect(reached, `Tab never reached ${name}`).toBe(true);
+  await page.keyboard.press("Enter");
+  await expect(page.getByRole("link", { name })).toHaveAttribute("aria-current", "page");
+}
+
+/** The VPN settings saved in profile `id`, as `profiles.list` answers them. */
+export async function savedVpn(page: Page, id: string): Promise<{ on: boolean } | undefined> {
+  type List = { body: { ok: { profiles: { profile: { id: string; vpn?: { on: boolean } } }[] } } };
+  const list = (await call(page, { cmd: "profiles.list" })) as List;
+  return list.body.ok.profiles.find((entry) => entry.profile.id === id)?.profile.vpn;
+}
