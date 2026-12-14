@@ -143,6 +143,9 @@ jobs:
       - run: cargo test --no-fail-fast
         working-directory: vendor/russh
 
+  # macOS and Windows run and report on every change, but no gate waits for them: they are nice
+  # to have, not critical, and follow a release as an update when they fail (crs-c0dy,
+  # docs/orchestration.md "Releases").
   os:
     name: build, clippy, test (${{ matrix.os }}, ${{ matrix.shard }})
     needs: changes
@@ -221,7 +224,7 @@ jobs:
 
   gate:
     name: Rust gate
-    needs: [changes, rust, doc, russh, os, tun]
+    needs: [changes, rust, doc, russh, tun]
     if: always()
     runs-on: ubuntu-24.04
     steps:
@@ -313,7 +316,37 @@ jobs:
     strategy:
       matrix:
         go-version: ["stable"]
-        platform: [ubuntu-24.04, macos-latest, windows-latest]
+        platform: [ubuntu-24.04]
+    runs-on: ${{ matrix.platform }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: ${{ matrix.go-version }}
+          check-latest: true
+          cache-dependency-path: upstream/chisel/go.sum
+      - name: Build
+        working-directory: upstream/chisel
+        run: go build -v -o /dev/null .
+      - name: Test
+        working-directory: upstream/chisel
+        run: go test -v ./...
+
+  # Upstream Go on macOS and Windows: reported, never gated (crs-c0dy), like `os` above.
+  ci-test-os:
+    name: Build & Test
+    needs: ci-changes
+    if: needs.ci-changes.outputs.run == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        go-version: ["stable"]
+        platform: [macos-latest, windows-latest]
     runs-on: ${{ matrix.platform }}
     steps:
       - name: Checkout
