@@ -1012,6 +1012,138 @@ def start_wireguard(env):
     return Tunnel(("direct", None), ("10.100.0.1", PEER_PORT), time.time())
 
 
+BORINGTUN = {"server": "wgbs", "client": "wgbc"}
+WG_USER = {"server": "10.102.0.1", "client": "10.102.0.2"}
+
+
+def boringtun_argv(dev):
+    """boringtun's userspace WireGuard on a TUN named dev, kept in the foreground; it stays
+    root, as the wg tool configures it through a socket only root may use."""
+    return ["boringtun-cli", "--foreground", "--disable-drop-privileges", dev]
+
+
+def start_boringtun(env):
+    """WireGuard in userspace: boringtun at each end, configured with wg as the kernel's is."""
+    keys = {}
+    for side in ("server", "client"):
+        private = run("wg", "genkey").stdout.strip()
+        keys[side] = (private, run("wg", "pubkey", input=private + "\n").stdout.strip())
+    pids = []
+    for side, ns in (("server", NS_SERVER), ("client", NS_CLIENT)):
+        dev = BORINGTUN[side]
+        pids.append(env.procs.spawn(ns, boringtun_argv(dev), f"boringtun-{side}").pid)
+        wait_link(ns, dev, env.wait)
+    t0 = time.time()
+    for side, ns, other in (("server", NS_SERVER, "client"), ("client", NS_CLIENT, "server")):
+        dev = BORINGTUN[side]
+        settings = ["wg", "set", dev, "private-key", "/dev/stdin"]
+        if side == "server":
+            settings += ["listen-port", "51821"]
+        settings += ["peer", keys[other][1], "allowed-ips", f"{WG_USER[other]}/32"]
+        if side == "client":
+            settings += ["endpoint", f"{SERVER_IP}:51821"]
+        run(*ns_argv(ns, settings), input=keys[side][0] + "\n")
+        run("ip", "-n", ns, "addr", "add", f"{WG_USER[side]}/24", "dev", dev)
+        run("ip", "-n", ns, "link", "set", dev, "mtu", "1420", "up")
+    return Tunnel(("direct", None), (WG_USER["server"], PEER_PORT), t0, pids)
+
+
+IPSEC_INNER = {"server": "10.103.0.1", "client": "10.103.0.2"}
+
+
+def ipsec_spi(src):
+    """The SA's SPI, from its sender's address, so each end names both SAs alike."""
+    return f"0x{0x1000 + int(src.rsplit('.', 1)[1]):x}"
+
+
+def ipsec_commands(local, remote, local_inner, remote_inner, key_hex):
+    """One end's ESP tunnel, in kernel xfrm with static keys (AES-GCM, as IKE would agree):
+    the SA each way, the policies that send the inner addresses through them, and the inner
+    address and its route. Run inside that end's namespace."""
+    aead = ["aead", "rfc4106(gcm(aes))", f"0x{key_hex}", "128"]
+    out = []
+    for src, dst in ((local, remote), (remote, local)):
+        out.append(["ip", "xfrm", "state", "add", "src", src, "dst", dst, "proto", "esp",
+                    "spi", ipsec_spi(src), "reqid", "1", "mode", "tunnel", *aead])
+    for direction, src, dst, outer in (
+        ("out", local_inner, remote_inner, (local, remote)),
+        ("in", remote_inner, local_inner, (remote, local)),
+    ):
+        out.append(["ip", "xfrm", "policy", "add", "src", f"{src}/32", "dst", f"{dst}/32",
+                    "dir", direction, "tmpl", "src", outer[0], "dst", outer[1], "proto", "esp",
+                    "reqid", "1", "mode", "tunnel"])
+    out.append(["ip", "addr", "add", f"{local_inner}/32", "dev", "lo"])
+    out.append(["ip", "route", "add", f"{remote_inner}/32", "via", remote, "src", local_inner])
+    return out
+
+
+def start_ipsec(env):
+    key = os.urandom(20).hex()  # AES-128 key and 4-byte salt
+    ends = {"server": (NS_SERVER, SERVER_IP, CLIENT_IP), "client": (NS_CLIENT, CLIENT_IP, SERVER_IP)}
+
+    def undo():
+        for ns, _, _ in ends.values():
+            for what in ("state", "policy"):
+                run("ip", "-n", ns, "xfrm", what, "flush", check=False)
+        for side, (ns, _, _) in ends.items():
+            run("ip", "-n", ns, "addr", "del", f"{IPSEC_INNER[side]}/32", "dev", "lo", check=False)
+
+    t0 = time.time()
+    try:
+        for side, other in (("server", "client"), ("client", "server")):
+            ns, local, remote = ends[side]
+            for argv in ipsec_commands(local, remote, IPSEC_INNER[side], IPSEC_INNER[other], key):
+                run(*ns_argv(ns, argv))
+    except Exception:
+        undo()
+        raise
+    return Tunnel(("direct", None), (IPSEC_INNER["server"], PEER_PORT), t0, undo=undo)
+
+
+def offer_identities(offerer_key, consumer_key, peer_ip):
+    """The reverse VPN's identities: `lab` offers the peer, and `bench` may reach it only
+    through lab's offer, so every packet crosses the server's hub."""
+    to = f"{peer_ip}/32"
+    return {
+        "lab": {"keys": [offerer_key], "remotes": ["*"], "vpn": {"offer": [{"to": to}]}},
+        "bench": {"keys": [consumer_key], "remotes": ["*"],
+                  "vpn": {"reach": [{"from": "lab", "to": to}]}},
+    }
+
+
+def offer_commands(binary, server_ip, domain, identities, offerer, consumer):
+    """(server, offerer, consumer) argv of the reverse VPN: the offerer runs beside the peer and
+    offers it; the consumer reaches it with the VPN's userspace SOCKS proxy."""
+    url = f"http://{server_ip}:8080"
+    ext = ["--extended", "--extension-domain", domain]
+    server = [binary, "server", "--port", "8080", *ext, "--vpn", "--vpn-offer",
+              "--identities", identities]
+    offering = [binary, "client", *ext, "--identity", offerer,
+                "--vpn-offer", f"{VPN_PEER_IP}/32", url]
+    consuming = [binary, "client", *ext, "--identity", consumer,
+                 "--vpn-socks", "127.0.0.1:1081", url]
+    return server, offering, consuming
+
+
+def start_vpn_offer(env):
+    keys = {who: str(ssh_key(env.work / f"chisel-{who}")) for who in ("lab", "bench")}
+    public = {who: Path(k + ".pub").read_text().strip() for who, k in keys.items()}
+    identities = env.work / "offer-identities.json"
+    identities.write_text(json.dumps(offer_identities(public["lab"], public["bench"], VPN_PEER_IP)))
+    server, offering, consuming = offer_commands(
+        env.chisel_rs, SERVER_IP, env.domain, str(identities), keys["lab"], keys["bench"]
+    )
+    tag = f"{env.profile}-chisel_rs-vpn-offer"
+    s = env.procs.spawn(NS_SERVER, server, f"{tag}-server")
+    if not wait_listen(NS_SERVER, SERVER_IP, 8080):
+        raise RuntimeError("the chisel server did not listen")
+    o = env.procs.spawn(NS_SERVER, offering, f"{tag}-offerer")
+    t0 = time.time()
+    c = env.procs.spawn(NS_CLIENT, consuming, f"{tag}-client")
+    return Tunnel(("socks", ("127.0.0.1", 1081)), (VPN_PEER_IP, PEER_PORT), t0,
+                  [s.pid, o.pid, c.pid])
+
+
 def tls_cert(env):
     """The chisel server's TLS key and certificate, for its address (crs-y8to)."""
     key, cert = env.work / "tls.key", env.work / "tls.crt"
@@ -1054,7 +1186,25 @@ def start_openvpn(proto):
     return start
 
 
-def start_ssh_socks(env):
+def sshd_argv(hostkey, authorized):
+    """OpenSSH's server on SERVER_IP:2222 for the bench's one key, allowing point-to-point
+    tunnels (ssh -w)."""
+    sshd = shutil.which("sshd") or "/usr/sbin/sshd"
+    return [sshd, "-D", "-e", "-h", str(hostkey), "-p", "2222", "-o", f"ListenAddress={SERVER_IP}",
+            "-o", f"AuthorizedKeysFile={authorized}", "-o", "StrictModes=no",
+            "-o", "PidFile=none", "-o", "UsePAM=no", "-o", "PermitRootLogin=yes",
+            "-o", "PasswordAuthentication=no", "-o", "PermitTunnel=point-to-point"]
+
+
+def ssh_tun_argv(key, user):
+    """ssh -w: a point-to-point TUN, tun0 at each end."""
+    return ["ssh", "-N", "-w", "0:0", "-o", "Tunnel=point-to-point", "-p", "2222", "-i", str(key),
+            "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
+            "-o", "IdentitiesOnly=yes", "-o", "BatchMode=yes", f"{user}@{SERVER_IP}"]
+
+
+def ssh_server(env):
+    """sshd up behind the server for the bench's key: (its process, the key, the user)."""
     key = ssh_key(env.work / "ssh-key")
     hostkey = ssh_key(env.work / "ssh-host")
     authorized = env.work / "authorized_keys"
@@ -1062,14 +1212,36 @@ def start_ssh_socks(env):
     os.chmod(authorized, 0o600)
     Path("/run/sshd").mkdir(exist_ok=True)
     user = os.environ.get("USER") or run("id", "-un").stdout.strip()
-    sshd = shutil.which("sshd") or "/usr/sbin/sshd"
-    server = [sshd, "-D", "-e", "-h", str(hostkey), "-p", "2222", "-o", f"ListenAddress={SERVER_IP}",
-              "-o", f"AuthorizedKeysFile={authorized}", "-o", "StrictModes=no",
-              "-o", "PidFile=none", "-o", "UsePAM=no", "-o", "PermitRootLogin=yes",
-              "-o", "PasswordAuthentication=no"]
-    s = env.procs.spawn(NS_SERVER, server, "ssh-server")
+    s = env.procs.spawn(NS_SERVER, sshd_argv(hostkey, authorized), "ssh-server")
     if not wait_listen(NS_SERVER, SERVER_IP, 2222):
         raise RuntimeError("sshd did not listen")
+    return s, key, user
+
+
+def wait_link(ns, dev, timeout=15):
+    deadline = time.time() + timeout
+    while run("ip", "-n", ns, "link", "show", dev, check=False).returncode != 0:
+        if time.time() > deadline:
+            raise RuntimeError(f"{dev} did not appear in {ns} within {timeout}s")
+        time.sleep(0.1)
+
+
+SSH_TUN = {"server": "10.104.0.1", "client": "10.104.0.2"}
+
+
+def start_ssh_tun(env):
+    s, key, user = ssh_server(env)
+    t0 = time.time()
+    c = env.procs.spawn(NS_CLIENT, ssh_tun_argv(key, user), "ssh-tun-client")
+    for side, ns, other in (("server", NS_SERVER, "client"), ("client", NS_CLIENT, "server")):
+        wait_link(ns, "tun0", env.wait)
+        run("ip", "-n", ns, "addr", "add", SSH_TUN[side], "peer", SSH_TUN[other], "dev", "tun0")
+        run("ip", "-n", ns, "link", "set", "tun0", "up")
+    return Tunnel(("direct", None), (SSH_TUN["server"], PEER_PORT), t0, [s.pid, c.pid])
+
+
+def start_ssh_socks(env):
+    s, key, user = ssh_server(env)
     t0 = time.time()
     client = ["ssh", "-N", "-D", "127.0.0.1:1082", "-p", "2222", "-i", str(key),
               "-o", "StrictHostKeyChecking=no", "-o", "UserKnownHostsFile=/dev/null",
@@ -1110,6 +1282,7 @@ def chisel_rs_contenders():
         ("wss", "wss", ("openssl",)),
     ):
         out.append(Contender(f"chisel-rs {label}", chisel_contender("chisel_rs", kind), needs))
+    out.append(Contender("chisel-rs vpn-offer", start_vpn_offer, ("ssh-keygen",)))
     return out
 
 
@@ -1134,9 +1307,12 @@ def contenders():
         Contender("go chisel reverse ws", chisel_contender("chisel_go", "reverse-ws")),
         Contender("go chisel wss", chisel_contender("chisel_go", "wss"), ("openssl",)),
         Contender("wireguard (kernel)", start_wireguard, ("wg",)),
+        Contender("wireguard (boringtun userspace)", start_boringtun, ("wg", "boringtun-cli")),
+        Contender("ipsec esp (static keys)", start_ipsec, ("ip",)),
         Contender("openvpn udp", start_openvpn("udp"), ("openvpn", "openssl")),
         Contender("openvpn tcp", start_openvpn("tcp"), ("openvpn", "openssl")),
         Contender("ssh socks", start_ssh_socks, ("ssh", "ssh-keygen")),
+        Contender("ssh tun", start_ssh_tun, ("ssh", "ssh-keygen")),
     ] + [
         Contender(
             f"tailscale {mode}{' derp' if derp else ''}", tailscale_contender(mode, derp), ("openssl",)
@@ -1260,7 +1436,7 @@ def run_udp_contender(c, env, duration, wait):
             tunnel.undo()
         env.procs.stop([p for p in env.procs.items if p not in env.keep])
         for ns in (NS_CLIENT, NS_SERVER):
-            for dev in ("wg0", "tun0", TUN_DEV):
+            for dev in ("wg0", "tun0", TUN_DEV, *BORINGTUN.values()):
                 run("ip", "-n", ns, "link", "delete", dev, check=False)
 
 
@@ -1304,7 +1480,7 @@ def run_contender(c, env, duration, pings, wait):
             tunnel.undo()
         env.procs.stop([p for p in env.procs.items if p not in env.keep])
         for ns in (NS_CLIENT, NS_SERVER):
-            for dev in ("wg0", "tun0", TUN_DEV):
+            for dev in ("wg0", "tun0", TUN_DEV, *BORINGTUN.values()):
                 run("ip", "-n", ns, "link", "delete", dev, check=False)
 
 
