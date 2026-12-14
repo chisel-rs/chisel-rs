@@ -8,10 +8,13 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
-use std::path::PathBuf;
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;
+
+#[allow(dead_code)]
+mod common;
+use common::TempDir;
 
 const BIN: &str = env!("CARGO_BIN_EXE_chisel-ui");
 const LONG: Duration = Duration::from_secs(20);
@@ -32,28 +35,6 @@ fn skipped(test: &str, with: bool) -> bool {
         "skipped {test}: it needs chisel-ui built {needs} its frontend (CHISEL_UI_DIST)"
     );
     true
-}
-
-/// A directory of its own, removed when dropped.
-struct Dir(PathBuf);
-
-impl Dir {
-    fn new(tag: &str) -> Dir {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        static N: AtomicUsize = AtomicUsize::new(0);
-        let n = N.fetch_add(1, Ordering::Relaxed);
-        let dir =
-            std::env::temp_dir().join(format!("chisel-ui-bin-{tag}-{}-{n}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        Dir(dir)
-    }
-}
-
-impl Drop for Dir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
 }
 
 /// Runs `chisel-ui args` to its end, within `LONG`.
@@ -158,13 +139,13 @@ struct Running {
     url: String,
     stdout: String,
     stderr: std::thread::JoinHandle<String>,
-    _dir: Dir,
+    _dir: TempDir,
 }
 
 impl Running {
     fn start(extra: &[&str]) -> Running {
-        let dir = Dir::new("run");
-        let profiles = dir.0.join("profiles.json");
+        let dir = TempDir::new("chisel-ui");
+        let profiles = dir.file();
         let mut child = Command::new(BIN)
             .args(["--port", "0", "--profiles", profiles.to_str().unwrap()])
             .args(extra)
