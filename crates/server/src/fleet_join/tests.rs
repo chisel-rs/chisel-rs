@@ -652,3 +652,56 @@ fn the_rate_limit_counts_ipv6_by_64_and_evicts_the_oldest() {
         "a new source still gets in"
     );
 }
+
+/// An IPv4 client reaching a server listening on `[::]` arrives IPv4-mapped
+/// (`::ffff:a.b.c.d`): it is counted by its own IPv4 address, never in one /64 with every other
+/// IPv4 client.
+#[test]
+fn ipv4_mapped_peers_are_counted_by_their_ipv4_address() {
+    let dir = Dir::new("mapped");
+    let accept = Accept::new(settings(&dir, true)).unwrap();
+    for _ in 0..ATTEMPTS_PER_MINUTE {
+        assert!(accept.within_rate("[::ffff:192.0.2.1]:1"));
+    }
+    assert!(
+        !accept.within_rate("[::ffff:192.0.2.1]:2"),
+        "the same client"
+    );
+    assert!(
+        !accept.within_rate("192.0.2.1:3"),
+        "the same client, unmapped"
+    );
+    assert!(
+        accept.within_rate("[::ffff:192.0.2.2]:1"),
+        "another IPv4 client"
+    );
+}
+
+/// A joined grant the node's limits have since cut short (`join_max_days` lowered below its
+/// age) is no longer a reason to skip the token: a fresh token is read and sent.
+#[tokio::test]
+async fn a_grant_the_limits_have_ended_reads_a_fresh_token() {
+    let admin = Dir::new("admin-clamped");
+    let accept = Accept::new(settings(&admin, true)).unwrap();
+    let node = node("clamped", alice(), &json!({}));
+    let first = mint(&admin, alice(), "gw-b", JoinRole::Reader, MINUTE);
+    enrol(&node, &accept, &first).await.0.unwrap();
+    // Two days old, with the default seven-day grant still running...
+    let mut joined: Value =
+        serde_json::from_str(&std::fs::read_to_string(node.joined_file()).unwrap()).unwrap();
+    let two_days_ago = jiff::Timestamp::now() - jiff::SignedDuration::from_hours(48);
+    joined["joined"] = two_days_ago.to_string().into();
+    std::fs::write(node.joined_file(), joined.to_string()).unwrap();
+    let (kept, dialled) = enrol(&node, &accept, &first).await;
+    assert!(
+        kept.is_ok() && !dialled,
+        "still alive under the default limits"
+    );
+    // ...until the operator allows joins only one day.
+    node.limits
+        .rewrite(&json!({"join_max_days": 1}).to_string());
+    let fresh = mint(&admin, alice(), "gw-b", JoinRole::Reader, MINUTE);
+    let (renewed, dialled) = enrol(&node, &accept, &fresh).await;
+    assert!(dialled, "the ended grant does not hold the token back");
+    assert_eq!(renewed.unwrap().token, fresh.id());
+}
