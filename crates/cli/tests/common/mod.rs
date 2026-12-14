@@ -280,16 +280,21 @@ pub fn with_bindable_port(
     );
 }
 
-/// A fresh scratch directory, `chisel-<tag>-<pid>` under the system temp dir, removed when
-/// dropped: also when the test fails, so a failed run leaves nothing behind for the next one.
+/// A fresh scratch directory, `chisel-<tag>-<pid>-<n>` under the system temp dir, by its
+/// canonical path, removed when dropped: also when the test fails, so a failed run leaves
+/// nothing behind for the next one. `n` counts the calls, so two with one tag (a test run in
+/// threads, say) never share or remove each other's directory.
 pub struct TempDir(std::path::PathBuf);
 
 impl TempDir {
     pub fn new(tag: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!("chisel-{tag}-{}", std::process::id()));
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static N: AtomicUsize = AtomicUsize::new(0);
+        let n = N.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("chisel-{tag}-{}-{n}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("create temp dir");
-        TempDir(dir)
+        TempDir(dir.canonicalize().expect("canonical temp dir"))
     }
 }
 

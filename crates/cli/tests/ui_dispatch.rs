@@ -8,38 +8,39 @@ use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-/// A directory of its own, removed when dropped.
-struct Dir(PathBuf);
+mod common;
+use common::TempDir as Dir;
 
-impl Dir {
-    fn new(tag: &str) -> Dir {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        static N: AtomicUsize = AtomicUsize::new(0);
-        let n = N.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "chisel-ui-dispatch-{tag}-{}-{n}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        Dir(dir.canonicalize().unwrap())
-    }
+/// Held while a test has an executable open for writing, and while it starts a process (until
+/// that process has exec'd, which `Command::spawn` waits for). A child forked while a file is
+/// open for writing inherits the write and keeps it until it execs, and running the file in
+/// that window fails with ETXTBSY (crs-reyl). Writing under another name and renaming would
+/// not help: the inherited write is to the same file.
+static FORKS: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-    fn path(&self, name: &str) -> PathBuf {
-        self.0.join(name)
-    }
+fn no_forks() -> std::sync::MutexGuard<'static, ()> {
+    FORKS
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-impl Drop for Dir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
+/// Writes an executable file at `path` with `mode`, closed before any test forks again.
+fn write_executable(path: &Path, write: impl FnOnce(&Path), mode: u32) {
+    let _held = no_forks();
+    write(path);
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
 }
 
 /// A copy of the `chisel` binary in `dir`, with no `chisel-ui` beside it unless a test puts one.
 fn chisel_in(dir: &Dir) -> PathBuf {
-    let copy = dir.path("chisel");
-    std::fs::copy(env!("CARGO_BIN_EXE_chisel"), &copy).unwrap();
+    let copy = dir.join("chisel");
+    write_executable(
+        &copy,
+        |to| {
+            std::fs::copy(env!("CARGO_BIN_EXE_chisel"), to).unwrap();
+        },
+        0o755,
+    );
     copy
 }
 
@@ -50,8 +51,7 @@ fn fake_ui(path: &Path, record: &Path, code: i32, mode: u32) {
         "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\n' \"$a\"; done > '{}'\necho 'hello from chisel-ui'\nexit {code}\n",
         record.display()
     );
-    std::fs::write(path, script).unwrap();
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+    write_executable(path, |to| std::fs::write(to, script).unwrap(), mode);
 }
 
 fn run(chisel: &Path, args: &[&str], path_env: Option<&Path>) -> Output {
@@ -60,7 +60,26 @@ fn run(chisel: &Path, args: &[&str], path_env: Option<&Path>) -> Output {
     if let Some(dir) = path_env {
         command.env("PATH", dir);
     }
-    command.output().unwrap()
+    // A file another process (of another test binary, say) still holds for writing: tried
+    // again, a few times, before the test fails.
+    let mut tries = 0;
+    let child = loop {
+        let spawned = {
+            let _held = no_forks();
+            command
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+        };
+        match spawned {
+            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && tries < 5 => {
+                tries += 1;
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            spawned => break spawned.unwrap(),
+        }
+    };
+    child.wait_with_output().unwrap()
 }
 
 fn stderr(output: &Output) -> String {
@@ -71,8 +90,8 @@ fn stderr(output: &Output) -> String {
 fn the_sibling_gets_the_arguments_unchanged_and_its_exit_code_comes_back() {
     let dir = Dir::new("sibling");
     let chisel = chisel_in(&dir);
-    let record = dir.path("args");
-    fake_ui(&dir.path("chisel-ui"), &record, 7, 0o755);
+    let record = dir.join("args");
+    fake_ui(&dir.join("chisel-ui"), &record, 7, 0o755);
     let args = [
         "--port",
         "8080",
@@ -104,7 +123,7 @@ fn a_missing_sibling_says_where_to_get_it() {
     let message = stderr(&output);
     assert!(message.contains("chisel-ui"), "{message}");
     assert!(
-        message.contains(&dir.path("chisel-ui").display().to_string()),
+        message.contains(&dir.join("chisel-ui").display().to_string()),
         "names where it looked: {message}"
     );
     assert!(
@@ -118,9 +137,9 @@ fn a_chisel_ui_on_path_is_never_run() {
     let dir = Dir::new("path");
     let chisel = chisel_in(&dir);
     let planted = Dir::new("planted");
-    let record = planted.path("ran");
-    fake_ui(&planted.path("chisel-ui"), &record, 0, 0o755);
-    let output = run(&chisel, &["ui"], Some(&planted.0));
+    let record = planted.join("ran");
+    fake_ui(&planted.join("chisel-ui"), &record, 0, 0o755);
+    let output = run(&chisel, &["ui"], Some(&planted));
     assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
     assert!(!record.exists(), "the chisel-ui on PATH ran");
 }
@@ -130,10 +149,10 @@ fn a_chisel_ui_beside_a_symlink_to_chisel_is_never_run() {
     let real = Dir::new("real");
     let chisel = chisel_in(&real);
     let linked = Dir::new("linked");
-    symlink(&chisel, linked.path("chisel")).unwrap();
-    let record = linked.path("ran");
-    fake_ui(&linked.path("chisel-ui"), &record, 0, 0o755);
-    let output = run(&linked.path("chisel"), &["ui"], None);
+    symlink(&chisel, linked.join("chisel")).unwrap();
+    let record = linked.join("ran");
+    fake_ui(&linked.join("chisel-ui"), &record, 0, 0o755);
+    let output = run(&linked.join("chisel"), &["ui"], None);
     assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
     assert!(!record.exists(), "the chisel-ui beside the symlink ran");
 }
@@ -142,8 +161,8 @@ fn a_chisel_ui_beside_a_symlink_to_chisel_is_never_run() {
 fn a_sibling_that_is_not_executable_is_refused() {
     let dir = Dir::new("mode");
     let chisel = chisel_in(&dir);
-    let record = dir.path("ran");
-    fake_ui(&dir.path("chisel-ui"), &record, 0, 0o644);
+    let record = dir.join("ran");
+    fake_ui(&dir.join("chisel-ui"), &record, 0, 0o644);
     let output = run(&chisel, &["ui"], None);
     assert_eq!(output.status.code(), Some(1));
     assert!(
@@ -158,7 +177,7 @@ fn a_sibling_that_is_not_executable_is_refused() {
 fn a_sibling_that_is_a_directory_is_refused() {
     let dir = Dir::new("dir");
     let chisel = chisel_in(&dir);
-    std::fs::create_dir(dir.path("chisel-ui")).unwrap();
+    std::fs::create_dir(dir.join("chisel-ui")).unwrap();
     let output = run(&chisel, &["ui"], None);
     assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
 }
@@ -179,4 +198,29 @@ fn the_ui_topic_is_in_the_extensions_section_only() {
         .expect("the extensions section");
     assert!(!go.contains("chisel ui"), "Go's part is unchanged:\n{go}");
     assert!(extensions.contains("chisel help ui"), "{extensions}");
+}
+
+/// crs-reyl: tests write executables and run them while other test threads fork. A child forked
+/// while a file is open for writing holds that write until it execs, and running the file in
+/// that window fails with ETXTBSY (Text file busy). Many threads writing and running at once
+/// must all run.
+#[test]
+fn executables_written_and_run_in_parallel_all_run() {
+    let threads: Vec<_> = (0..8)
+        .map(|t| {
+            std::thread::spawn(move || {
+                let dir = Dir::new(&format!("stress-{t}"));
+                for i in 0..40 {
+                    let script = dir.join(format!("run-{i}"));
+                    let record = dir.join(format!("args-{i}"));
+                    fake_ui(&script, &record, 3, 0o755);
+                    let output = run(&script, &["x"], None);
+                    assert_eq!(output.status.code(), Some(3), "{}", stderr(&output));
+                }
+            })
+        })
+        .collect();
+    for thread in threads {
+        thread.join().unwrap();
+    }
 }
