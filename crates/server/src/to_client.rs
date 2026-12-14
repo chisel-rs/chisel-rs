@@ -7,11 +7,8 @@ use russh::Channel;
 use russh::server::{self, Msg};
 
 use crate::log::debug;
-use crate::session::Deadline;
+use crate::session::{CERT_EXPIRED, Deadline};
 use chisel_core::log::Logger;
-
-/// Why an open towards a client is refused past its certificate's `notAfter`.
-const EXPIRED: &str = "the client certificate has expired";
 
 /// A session's way to open channels towards its client.
 #[derive(Clone)]
@@ -52,10 +49,10 @@ impl ToClient {
         }
         debug!(
             self.log,
-            "session#{}: Denied {what} to the client: {EXPIRED}", self.id
+            "session#{}: Denied {what} to the client: {CERT_EXPIRED}", self.id
         );
         Err(russh::Error::ChannelOpenFailure(
-            chisel_tunnel::ssh::prohibited(EXPIRED),
+            chisel_tunnel::ssh::prohibited(CERT_EXPIRED),
         ))
     }
 
