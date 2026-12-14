@@ -119,8 +119,9 @@ struct Inner {
     link: Mutex<Option<Arc<Link>>>,
     /// The client's status once its link is gone.
     last_client: Mutex<Option<ClientStatus>>,
-    /// The last host key a server presented that was not taken: the profile and the key.
-    presented: Mutex<Option<(String, String)>>,
+    /// The last host key a server presented that was not taken: the profile, its server and
+    /// the key.
+    presented: Mutex<Option<(String, String, String)>>,
     served: Mutex<Option<Arc<Served>>>,
 }
 
@@ -263,14 +264,15 @@ impl Engine {
         }
     }
 
-    /// The last key the server of `profile` presented that was not taken (a probe's, or one
-    /// that did not match the pin): the one a user may confirm and pin.
-    pub fn presented(&self, profile: &str) -> Option<String> {
+    /// The last key `profile`'s server presented that was not taken (a probe's, or one that
+    /// did not match the pin): the one a user may confirm and pin. A key another server of the
+    /// profile presented, before its server changed, is not one.
+    pub fn presented(&self, profile: &Profile) -> Option<String> {
         let presented = self.inner.presented.lock().unwrap();
         presented
             .as_ref()
-            .filter(|(p, _)| p == profile)
-            .map(|(_, key)| key.clone())
+            .filter(|(id, server, _)| *id == profile.id && *server == profile.server)
+            .map(|(_, _, key)| key.clone())
     }
 
     /// The id of the profile whose link is up or being tried.
@@ -461,8 +463,11 @@ async fn watch_link(weak: Weak<Inner>, link: Arc<Link>, mut changes: client::Sta
                 };
                 *link.refused.lock().unwrap() = Some(why);
                 link.client.close();
-                *inner.presented.lock().unwrap() =
-                    Some((link.profile.id.clone(), key.fingerprint.clone()));
+                *inner.presented.lock().unwrap() = Some((
+                    link.profile.id.clone(),
+                    link.profile.server.clone(),
+                    key.fingerprint.clone(),
+                ));
                 let event = fingerprint(key.fingerprint);
                 inner.emit(if link.probe {
                     EventKind::FingerprintUnpinned(event)

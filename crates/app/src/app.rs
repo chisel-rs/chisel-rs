@@ -193,7 +193,7 @@ impl App {
                         "a fingerprint is a key's SHA-256 in base64, as the server prints it",
                     ));
                 }
-                let presented = self.engine.presented(&profile);
+                let presented = self.engine.presented(&pinned);
                 if presented.as_deref() != Some(fingerprint.as_str()) && verified != Some(true) {
                     return Err(refuse(
                         ErrorCode::BadRequest,
