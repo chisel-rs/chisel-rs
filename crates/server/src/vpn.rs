@@ -35,9 +35,11 @@ use crate::identities::{Identities, Principal, VpnGrant};
 use crate::log::{debug, info};
 
 /// The established `vpn-tcp@D` and `vpn-udp@D` flows of one session, so a reload that narrows
-/// the identity's policy can close the ones it no longer allows (crs-wwxa.21). A flow is
-/// closed by failing its stream, so the pipe that serves it ends the way it does for a
-/// peer's close, and logs and counts it the same.
+/// the identity's policy can close the ones it no longer allows (crs-wwxa.21), hub flows into
+/// another client's offer among them (crs-2hc2). The session is the flows' consumer; a hub
+/// flow also keeps its owner. A flow is closed by failing its stream, so the pipe that serves
+/// it ends the way it does for a peer's close, and logs and counts it the same; its entry goes
+/// when that stream is dropped, however the flow ends.
 #[derive(Clone, Default)]
 pub struct LiveFlows(Arc<std::sync::Mutex<Registry>>);
 
@@ -50,13 +52,48 @@ struct Registry {
 struct Flow {
     proto: Proto,
     dst: SocketAddr,
+    /// The offer's owner for a hub flow (0013 §6), `None` for one by the server's egress.
+    owner: Option<String>,
     kill: Option<oneshot::Sender<()>>,
 }
 
+/// A flow a reload closed, and why.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Closed {
+    pub proto: Proto,
+    pub dst: SocketAddr,
+    /// The offer's owner, for a hub flow.
+    pub owner: Option<String>,
+    /// The rule that refuses it now, or `None` when the identity has no VPN access at all.
+    pub why: Option<Denial>,
+}
+
 impl LiveFlows {
-    /// Register a flow to `dst`; `stream` is the one that carries it, and fails once the flow
-    /// is closed. The flow is forgotten when the returned stream is dropped.
+    /// Register a flow to `dst` by the server's egress; `stream` is the one that carries it,
+    /// and fails once the flow is closed. The flow is forgotten when the returned stream is
+    /// dropped.
     pub fn admit<S>(&self, proto: Proto, dst: SocketAddr, stream: S) -> Killable<S> {
+        self.register(proto, dst, None, stream)
+    }
+
+    /// [`admit`](Self::admit) for a hub flow into an offer that `owner` owns (0013 §6).
+    pub fn admit_hub<S>(
+        &self,
+        proto: Proto,
+        dst: SocketAddr,
+        owner: &str,
+        stream: S,
+    ) -> Killable<S> {
+        self.register(proto, dst, Some(owner.to_owned()), stream)
+    }
+
+    fn register<S>(
+        &self,
+        proto: Proto,
+        dst: SocketAddr,
+        owner: Option<String>,
+        stream: S,
+    ) -> Killable<S> {
         let (kill, killed) = oneshot::channel();
         let mut registry = self.0.lock().unwrap();
         let id = registry.next;
@@ -66,6 +103,7 @@ impl LiveFlows {
             Flow {
                 proto,
                 dst,
+                owner,
                 kill: Some(kill),
             },
         );
@@ -79,25 +117,40 @@ impl LiveFlows {
     }
 
     /// Close every flow that `grant` (`None`: no VPN access at all) of the identity `name`
-    /// does not allow, its own entry and the global lists together, and say which.
-    pub fn close_disallowed(
-        &self,
-        name: &str,
-        grant: Option<&VpnGrant>,
-    ) -> Vec<(Proto, SocketAddr)> {
+    /// does not allow, and say which, each once: an egress flow by `allow`, its own entry and
+    /// the global lists together; a hub flow by `reach` and `deny`, as its admission was.
+    /// Closing only signals the flow; nothing here waits for it to drain.
+    pub fn close_disallowed(&self, name: &str, grant: Option<&VpnGrant>) -> Vec<Closed> {
         let mut closed = Vec::new();
         for flow in self.0.lock().unwrap().open.values_mut() {
-            let allowed = grant.is_some_and(|g| {
-                g.policy
-                    .decide(&g.consumer(name), &g.global, flow.dst, flow.proto)
-                    .is_ok()
+            let verdict = grant.map(|g| match &flow.owner {
+                None => g
+                    .policy
+                    .decide(&g.consumer(name), &g.global, flow.dst, flow.proto),
+                Some(owner) => g.policy.decide_reach(owner, flow.dst, flow.proto),
             });
-            if let (false, Some(kill)) = (allowed, flow.kill.take()) {
+            let why = match verdict {
+                Some(Ok(())) => continue,
+                Some(Err(denial)) => Some(denial),
+                None => None,
+            };
+            if let Some(kill) = flow.kill.take() {
                 let _ = kill.send(());
-                closed.push((flow.proto, flow.dst));
+                closed.push(Closed {
+                    proto: flow.proto,
+                    dst: flow.dst,
+                    owner: flow.owner.clone(),
+                    why,
+                });
             }
         }
         closed
+    }
+
+    /// How many flows are registered.
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.0.lock().unwrap().open.len()
     }
 }
 
@@ -638,6 +691,71 @@ pub(crate) mod tests {
     use std::sync::Mutex;
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// A grant of `vpn`, a `vpn` entry as the identities file writes it.
+    fn grant_of(vpn: serde_json::Value) -> VpnGrant {
+        VpnGrant {
+            policy: serde_json::from_value(vpn).unwrap(),
+            addresses: None,
+            global: Default::default(),
+        }
+    }
+
+    /// Crs-2hc2: a hub flow is judged by `reach` and `deny`, as its admission was, never by
+    /// `allow`; an egress flow by `allow`.
+    #[test]
+    fn a_hub_flow_is_rechecked_by_reach_and_an_egress_flow_by_allow() {
+        let flows = LiveFlows::default();
+        let (hub, egress) = (
+            "10.8.1.5:22".parse().unwrap(),
+            "10.1.1.1:22".parse().unwrap(),
+        );
+        let _hub = flows.admit_hub(Proto::Tcp, hub, "lab", ());
+        let _egress = flows.admit(Proto::Tcp, egress, ());
+        let reach_only = grant_of(serde_json::json!({
+            "reach": [{"from": "lab", "to": "10.8.0.0/16"}]}));
+        assert_eq!(
+            flows.close_disallowed("alice", Some(&reach_only)),
+            [Closed {
+                proto: Proto::Tcp,
+                dst: egress,
+                owner: None,
+                why: Some(Denial::NoAllowRule),
+            }]
+        );
+        let denied = grant_of(serde_json::json!({
+            "reach": [{"from": "lab", "to": "10.8.0.0/16"}], "deny": ["10.8.1.5/32"]}));
+        let closed = flows.close_disallowed("alice", Some(&denied));
+        assert_eq!(closed.len(), 1);
+        assert_eq!(closed[0].owner.as_deref(), Some("lab"));
+        assert!(matches!(
+            closed[0].why,
+            Some(Denial::Deny {
+                global: false,
+                index: 0
+            })
+        ));
+        assert!(
+            flows.close_disallowed("alice", None).is_empty(),
+            "a flow is closed once"
+        );
+    }
+
+    /// Crs-2hc2: a hub flow's entry goes with its stream, however the flow ends, closed by a
+    /// reload or not, so the registry never grows past the open flows.
+    #[test]
+    fn a_hub_flows_entry_goes_with_its_stream() {
+        let flows = LiveFlows::default();
+        let dst = "10.8.1.5:22".parse().unwrap();
+        let first = flows.admit_hub(Proto::Tcp, dst, "lab", ());
+        let second = flows.admit_hub(Proto::Udp, dst, "lab", ());
+        assert_eq!(flows.len(), 2);
+        drop(first);
+        assert_eq!(flows.len(), 1);
+        assert_eq!(flows.close_disallowed("alice", None).len(), 1);
+        drop(second);
+        assert_eq!(flows.len(), 0);
+    }
 
     /// The test egress's queue: beyond it, packets are dropped (0007 §5).
     pub(crate) const QUEUE: usize = 256;

@@ -474,17 +474,8 @@ impl Offers {
         if owner == origin.via {
             return Err(FlowError::Denied("it is the client's own offer".into()));
         }
-        // A reach rule's `from` names the offerer, as a source rule's names the consumer.
-        let flow = policy::Flow {
-            consumer: Consumer::Identity {
-                name: &owner,
-                address: None,
-            },
-            dst,
-            host: None,
-            proto,
-        };
-        policy::evaluate(&policy.reach, &policy.deny, &Lists::default(), &flow)
+        policy
+            .decide_reach(&owner, dst, proto)
             .map_err(|denial| FlowError::Denied(denial.to_string()))?;
         self.open_to(&owner, proto, Dial::Addr(dst), Some(origin.clone()))
             .await

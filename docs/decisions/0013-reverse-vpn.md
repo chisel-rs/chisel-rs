@@ -263,6 +263,11 @@ rather than hairpinned back.
 **The offerer sees** `Src` as B's pool address and `Via` as B's identity, never B's real network
 address (0007 §3); a client's source list (§10) matches on those.
 
+**Reload** (crs-2hc2). As for egress flows (0007 §7), an identities reload applies to the hub
+flows already open: each is re-checked against the consumer's new `reach` and `deny` rules by the
+function that admitted it, and closed at both ends if it would now be refused. A hub flow is
+never re-checked against `allow`, since `allow` never admitted it.
+
 **Not in v1:** ICMP and the packet channel (`vpn-packets@D`). A reverse VPN carries TCP and UDP.
 Ping to an offered host is out, since the proxies cannot carry it anyway; it would be a reverse
 packet channel in a later version of the capability.
