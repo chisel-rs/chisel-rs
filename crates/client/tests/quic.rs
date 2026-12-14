@@ -545,6 +545,22 @@ async fn reversed(local: u16, to: &str, setup: Setup) -> Pair {
     .await
 }
 
+/// crs-gna0: a reverse remote's port can be taken between `free_port` picking it and the server
+/// binding it (by a parallel test's connection, say), and the server then ends the session, so
+/// the pair moves to another port rather than fail.
+#[tokio::test]
+async fn a_reverse_port_taken_before_the_server_binds_it_is_tried_again() {
+    let target = echo().await;
+    let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let taken = held.local_addr().unwrap().port();
+    let mut ports = [taken].into_iter().chain(std::iter::repeat_with(free_port));
+    let to = format!("127.0.0.1:{target}");
+    let (p, local) = reversed_on(|| ports.next().unwrap(), &to, Setup::default()).await;
+    assert_ne!(local, taken);
+    attached(&p).await;
+    assert!(round_trips(local).await);
+}
+
 #[tokio::test]
 async fn a_reverse_tunnel_goes_over_quic_once_attached() {
     let (target, local) = (echo().await, free_port());
