@@ -30,16 +30,11 @@ pub struct Plan {
 /// The plan for `vpn`'s settings, which must have passed the profile's checks.
 pub fn plan(vpn: &Vpn) -> Result<Plan, ProfileError> {
     let bad = |why: String| ProfileError::Invalid(why);
-    let include: Vec<Net> = vpn
-        .include
-        .iter()
-        .map(|r| Net::parse(r).ok_or_else(|| bad(format!("VPN route {r:?}"))))
-        .collect::<Result<_, _>>()?;
-    let mut left_out: Vec<(Net, SkipReason)> = Vec::new();
-    for r in &vpn.exclude {
-        let net = Net::parse(r).ok_or_else(|| bad(format!("VPN route {r:?}")))?;
-        left_out.push((net, SkipReason::Excluded));
-    }
+    let include = nets(&vpn.include)?;
+    let mut left_out: Vec<(Net, SkipReason)> = nets(&vpn.exclude)?
+        .into_iter()
+        .map(|net| (net, SkipReason::Excluded))
+        .collect();
     for o in &vpn.offers {
         let offer: chisel_core::offers::Offer = o
             .parse()
@@ -102,6 +97,13 @@ pub fn plan(vpn: &Vpn) -> Result<Plan, ProfileError> {
         ask: ask.iter().map(Net::route).collect(),
         skipped: skipped.into_iter().map(|(_, s)| s).collect(),
     })
+}
+
+/// Each route of `list` as a network, or a refusal naming the first that is not one.
+fn nets(list: &[String]) -> Result<Vec<Net>, ProfileError> {
+    list.iter()
+        .map(|r| Net::parse(r).ok_or_else(|| ProfileError::Invalid(format!("VPN route {r:?}"))))
+        .collect()
 }
 
 /// A network as bits: its family, its first address and its prefix length.
