@@ -305,23 +305,23 @@ async fn the_changed_node_guard_refuses_a_release_wider_than_confirmed() {
     }
     files.remove("nodes/n4.json");
     let next = model(&files);
-    // Two changed and one removed: three.
-    let refused = build(&next, Some(&base), 2, &options(2, &[&a]));
+    // Two changed, one removed, and the hub, whose view names every edge node: four.
+    let refused = build(&next, Some(&base), 2, &options(3, &[&a]));
     match refused {
-        Err(Error::TooWide { changed, confirmed }) => assert_eq!((changed, confirmed), (3, 2)),
+        Err(Error::TooWide { changed, confirmed }) => assert_eq!((changed, confirmed), (4, 3)),
         other => panic!("expected TooWide, got {other:?}"),
     }
-    let mut record = build(&next, Some(&base), 2, &options(3, &[&a])).unwrap();
+    let mut record = build(&next, Some(&base), 2, &options(4, &[&a])).unwrap();
     assert_eq!(record.removed, vec![id(4)]);
 
     // Each signer confirms the width on their own recompile.
     let signer = KeySigner::new(a.clone());
-    let refused = sign(&mut record, &next, Some(&base), 2, &signer, DOMAIN).await;
+    let refused = sign(&mut record, &next, Some(&base), 3, &signer, DOMAIN).await;
     assert!(matches!(refused, Err(Error::TooWide { .. })), "{refused:?}");
-    let summary = sign(&mut record, &next, Some(&base), 3, &signer, DOMAIN)
+    let summary = sign(&mut record, &next, Some(&base), 4, &signer, DOMAIN)
         .await
         .unwrap();
-    assert_eq!(summary.changed.len(), 2);
+    assert_eq!(summary.changed, vec!["hub", "n0", "n2"]);
     assert_eq!(summary.removed.len(), 1);
 
     // A record that calls a changed node unchanged is caught by the recompile.
@@ -355,7 +355,8 @@ async fn an_unchanged_node_keeps_its_salt_and_leaf() {
     let trusted = [print(&a)];
     let mut part = record.prove(&next, &id(1)).unwrap();
     part.own = None;
-    let mut held = expect(&id(1), &trusted, 1);
+    let node = id(1);
+    let mut held = expect(&node, &trusted, 1);
     held.accepted = Some(Accepted {
         fleet: "home",
         release: 1,
