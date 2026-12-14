@@ -4,7 +4,8 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, RwLock};
 
 use chisel_core::admin::AdminGrant;
-use chisel_core::fleet::enrol::{Joined, MAX_ANCHOR_BYTES, MAX_JOINED_BYTES, read_anchor};
+use chisel_core::fleet::cert::{self, Certificate, read_trust};
+use chisel_core::fleet::enrol::{Joined, MAX_ANCHOR_BYTES, MAX_JOINED_BYTES};
 use chisel_core::fleet::plan::POLICY_FIELDS;
 use chisel_core::identities::{CertBinding, Identity, PeerCert, fingerprint};
 use chisel_core::log::Logger;
@@ -494,14 +495,21 @@ impl Identities {
             .as_deref()
             .ok_or_else(|| "--fleet-trust is not set".to_owned())
             .and_then(|path| crate::fleet_join::read_bounded(path, MAX_ANCHOR_BYTES))
-            .and_then(|text| read_anchor(&text));
+            .and_then(|text| read_trust(&text));
         match anchor {
-            Ok(anchor) if fingerprint(&anchor) == joined.signer() => Some(joined),
+            Ok(anchor)
+                if anchor.fingerprint() == joined.signer() && anchor.is_ca() == joined.ca =>
+            {
+                Some(joined)
+            }
             Ok(anchor) => {
+                let kind = |ca| if ca { "fleet CA" } else { "key" };
                 not_loaded(format!(
-                    "its key {} is not the trust anchor {}",
+                    "its {} {} is not the trust anchor, the {} {}",
+                    kind(joined.ca),
                     joined.signer(),
-                    fingerprint(&anchor)
+                    kind(anchor.is_ca()),
+                    anchor.fingerprint()
                 ));
                 None
             }
@@ -528,12 +536,20 @@ impl Identities {
                 .min(now + jiff::SignedDuration::from_hours(i64::from(days) * 24)),
             None => return Err("admin is not enabled (--admin)".into()),
         };
+        // A CA grant lists the CA's key so the grant has an owner the session checks are made
+        // against, but it never signs in by it (`certificate_login` is its only way in), and it
+        // lists no signer: a certificate gives a login, never a bundle signature (§14.6).
+        let signers = if joined.ca {
+            Vec::new()
+        } else {
+            vec![joined.signer()]
+        };
         file.insert(
             name,
             serde_json::json!({
                 "keys": [joined.key],
                 "admin": {"role": joined.role.as_str(), "scopes": joined.scopes,
-                          "not_after": not_after.to_string(), "signers": [joined.signer()]},
+                          "not_after": not_after.to_string(), "signers": signers},
             }),
         );
         Ok(Value::Object(file).to_string())
@@ -542,6 +558,51 @@ impl Identities {
     /// The joined grant the last load took (decision 0015 §14.4).
     pub(crate) fn joined(&self) -> Option<Joined> {
         self.read().joined.clone()
+    }
+
+    /// Whether `principal` is a fleet CA's joined grant, which signs in only by certificate.
+    pub(crate) fn is_ca_grant(&self, principal: &Principal) -> bool {
+        self.read()
+            .joined
+            .as_ref()
+            .is_some_and(|j| j.ca && j.identity() == principal.name)
+    }
+
+    /// Whether any key could sign in by certificate here: a fleet CA's joined grant is loaded.
+    pub(crate) fn takes_certificates(&self) -> bool {
+        self.read().joined.as_ref().is_some_and(|j| j.ca)
+    }
+
+    /// The fleet admin's login by `cert` (decision 0015 §14.3, §14.4): a user certificate from
+    /// the CA of the joined grant, for the principal `<fleet>`, certifying an ed25519 key, valid
+    /// now. The session is the grant's identity, held by the CA's key, so revoking or dropping
+    /// the grant closes it. The error says why not, for the log alone.
+    pub(crate) fn certificate_login(&self, cert: &Certificate) -> Result<Principal, String> {
+        let joined = self
+            .read()
+            .joined
+            .clone()
+            .filter(|j| j.ca)
+            .ok_or("no fleet CA grant is loaded")?;
+        let ca = PublicKey::from_openssh(&joined.key).map_err(|e| e.to_string())?;
+        cert::check(
+            cert,
+            &ca,
+            cert::CertType::User,
+            &joined.fleet,
+            chisel_core::join::now(),
+        )?;
+        if cert.public_key().algorithm() != russh::keys::Algorithm::Ed25519 {
+            return Err("the certificate does not certify an ed25519 key".into());
+        }
+        let principal = Principal {
+            name: joined.identity(),
+            fingerprint: fingerprint(&ca),
+        };
+        // The grant's identity as loaded, which a local identity of its name would replace.
+        (self.owner(&principal.fingerprint).as_deref() == Some(principal.name.as_str()))
+            .then_some(principal)
+            .ok_or_else(|| "the fleet CA grant is not loaded".to_owned())
     }
 
     /// The pushable config as of the last reload.

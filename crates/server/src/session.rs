@@ -698,6 +698,8 @@ enum Joining {
     Invite(String),
     /// A fleet token of `--fleet-tokens` (decision 0015 §14).
     Fleet(String),
+    /// A node's certificate from the fleet CA (decision 0015 §14.3, credential 2).
+    Certificate(Box<crate::fleet_join::CertJoin>),
 }
 
 /// Where a session is in Go's config-first handshake (`server_handler.go:96-148`).
@@ -803,6 +805,9 @@ impl ChiselHandler {
             }
             (Joining::Fleet(secret), _, Some(fleet)) if fleet.request_name() == name => {
                 fleet.redeem(secret, data, &self.peer)
+            }
+            (Joining::Certificate(join), _, Some(fleet)) if fleet.request_name() == name => {
+                fleet.redeem_certificate(join, data, &self.peer)
             }
             _ => Err("an enrolment session only joins".to_string()),
         };
@@ -2408,10 +2413,21 @@ impl Handler for ChiselHandler {
         offer: russh::server::PublicKeyOffer<'_>,
     ) -> Result<Auth, Self::Error> {
         self.throttle_wait(user).await;
+        // A certificate is offered as its key: the reserved user may enrol by one (0015 §14.3),
+        // and a joined fleet CA's admin may sign in by one. `auth_openssh_certificate` checks it.
+        if user == chisel_core::join::JOIN_USER
+            && self
+                .options
+                .fleet_joins
+                .as_ref()
+                .is_some_and(|f| f.takes_certificates())
+        {
+            return Ok(Auth::Accept);
+        }
         let Some(ids) = &self.options.identities else {
             return Ok(Auth::reject());
         };
-        if ids.find(offer.public_key).is_some() {
+        if ids.find(offer.public_key).is_some() || ids.takes_certificates() {
             return Ok(Auth::Accept);
         }
         info!(
@@ -2441,6 +2457,20 @@ impl Handler for ChiselHandler {
         if key.public_key.algorithm() != russh::keys::Algorithm::Ed25519 {
             return Ok(self.login_refused(user));
         }
+        if self
+            .options
+            .identities
+            .as_ref()
+            .is_some_and(|ids| ids.is_ca_grant(&principal))
+        {
+            info!(
+                self.options.log,
+                "Login failed for key {}: a fleet CA signs in only by certificate ({})",
+                principal.fingerprint,
+                self.peer
+            );
+            return Ok(self.login_refused(user));
+        }
         if !user.is_empty() && user != principal.name {
             info!(
                 self.options.log,
@@ -2457,6 +2487,67 @@ impl Handler for ChiselHandler {
         if let Some(refused) = self.admin_listener_refuses(&principal, user) {
             return Ok(refused);
         }
+        self.identity = Some(principal);
+        Ok(self.login_accepted(user))
+    }
+
+    /// The certificate is its key's (russh checked the signature): the reserved user enrols by
+    /// a node's certificate from the fleet CA (decision 0015 §14.3, credential 2), and any other
+    /// user is the fleet admin signing in to a joined node by the CA's user certificate (§14.4).
+    /// Every refusal's reason goes to the log and the audit, never to the peer.
+    async fn auth_openssh_certificate(
+        &mut self,
+        user: &str,
+        certificate: &russh::keys::Certificate,
+    ) -> Result<Auth, Self::Error> {
+        if user == chisel_core::join::JOIN_USER {
+            let join = self
+                .options
+                .fleet_joins
+                .as_ref()
+                .and_then(|fleet| fleet.certificate_sign_in(certificate, &self.peer));
+            let accepted = join.is_some();
+            self.joining = join.map(|j| Joining::Certificate(Box::new(j)));
+            return Ok(if accepted {
+                self.login_accepted(user)
+            } else {
+                self.login_refused(user)
+            });
+        }
+        let login = self
+            .options
+            .identities
+            .as_ref()
+            .ok_or_else(|| "no identities".to_owned())
+            .and_then(|ids| ids.certificate_login(certificate));
+        let principal = match login {
+            Ok(principal) if user.is_empty() || user == principal.name => principal,
+            Ok(principal) => {
+                info!(
+                    self.options.log,
+                    "Login failed for certificate as {user:?}: it signs in as {:?} ({})",
+                    principal.name,
+                    self.peer
+                );
+                return Ok(self.login_refused(user));
+            }
+            Err(why) => {
+                info!(
+                    self.options.log,
+                    "Login failed for certificate {}: {} ({})",
+                    chisel_core::fleet::cert::credential_id(certificate),
+                    chisel_core::control::safe_text(&why, 256),
+                    self.peer
+                );
+                return Ok(self.login_refused(user));
+            }
+        };
+        info!(
+            self.options.log,
+            "Login by certificate {} as identity {}",
+            chisel_core::fleet::cert::credential_id(certificate),
+            principal.name
+        );
         self.identity = Some(principal);
         Ok(self.login_accepted(user))
     }

@@ -58,6 +58,8 @@ type Ended = (oneshot::Receiver<()>, Cause, Negotiated);
 
 /// The SSH key exchange the handshake agreed, set by russh's `kex_done` callback.
 type Kex = Arc<Mutex<Option<String>>>;
+/// The `SHA256:` fingerprint of the host key the handshake reached, once it has.
+pub(crate) type Reached = Arc<Mutex<Option<String>>>;
 
 /// The current connection's key exchanges: `None` while (re)connecting.
 pub(crate) type Agreement = Mutex<Option<Negotiated>>;
@@ -131,6 +133,8 @@ pub(crate) struct Handler {
     rejection: Rejection,
     /// Where the presented host key goes, for [`crate::Client::host_key`]; `None` on a jump hop.
     host_key: Option<HostKeySlot>,
+    /// Where the host key's fingerprint goes, for a caller that checks it itself.
+    reached: Option<Reached>,
     /// What this client does for the server's `chisel` channels.
     exit: Exit,
     /// Why the session ended, for the retry loop's `Connection error` line.
@@ -172,6 +176,10 @@ impl client::Handler for Handler {
         key: &PublicKeyOrCertificate,
     ) -> Result<bool, Self::Error> {
         let blob = host_key_blob(key).map_err(|_| russh::Error::UnknownKey)?;
+        if let (Some(reached), PublicKeyOrCertificate::PublicKey { key, .. }) = (&self.reached, key)
+        {
+            *reached.lock().unwrap() = Some(chisel_core::identities::fingerprint(key));
+        }
         if let Some(notice) = legacy_md5_notice(&self.fingerprint, &blob) {
             info!(self.log, "{notice}");
         }
@@ -383,6 +391,14 @@ pub struct Options<'a> {
     /// `--tls-cert` is set: try SSH `none` first, which a server that binds the certificate to
     /// an identity accepts (decision 0006 §11.2).
     pub cert_login: bool,
+    /// Sign in by this key and its OpenSSH certificate only: a node enrolling by its fleet CA
+    /// certificate (decision 0015 §14.3).
+    pub certified: Option<(
+        &'a Arc<russh::keys::PrivateKey>,
+        &'a russh::keys::Certificate,
+    )>,
+    /// Where the host key's fingerprint goes once the handshake reaches it.
+    pub reached: Option<&'a Reached>,
     /// `--fingerprint`; empty accepts any host key.
     pub fingerprint: &'a str,
     /// The handshake settings for `wss://` servers.
@@ -443,6 +459,8 @@ impl Default for Options<'_> {
             auth: None,
             identity: None,
             cert_login: false,
+            certified: None,
+            reached: None,
             fingerprint: "",
             tls: None,
             headers: &[],
@@ -1371,6 +1389,7 @@ where
         fingerprint: opts.fingerprint.to_string(),
         rejection: rejection.clone(),
         host_key: opts.host_key.cloned(),
+        reached: opts.reached.cloned(),
         exit: serves.exit(log.clone(), opts.dial_timeout),
         mappings: opts.mappings.cloned(),
         vpn: opts.vpn.cloned(),
@@ -1416,6 +1435,19 @@ fn password_fallback(opts: &Options<'_>) -> Result<(), &'static str> {
 async fn authenticate(session: &mut Handle<Handler>, opts: Options<'_>) -> Result<(), String> {
     let log = opts.log;
     let (user, pass) = credentials(opts.auth);
+    if let Some((key, certificate)) = opts.certified {
+        let result = session
+            .authenticate_openssh_cert(user, key.clone(), certificate.clone())
+            .await
+            .map_err(|e| log_handshake_failed(log, e))?;
+        if !result.success() {
+            return Err(log_handshake_failed(
+                log,
+                "the server refused the certificate",
+            ));
+        }
+        return Ok(());
+    }
     if opts.cert_login {
         // The certificate is already proven by TLS; a server that binds it says yes to `none`.
         // Otherwise (Go, or a certificate no identity lists) this is the refusal a Go client's

@@ -14,7 +14,7 @@
 //! - no critical option: this side acts on none, so it ignores none.
 
 pub use russh::keys::ssh_key::Certificate;
-use russh::keys::ssh_key::certificate::CertType;
+pub use russh::keys::ssh_key::certificate::CertType;
 use russh::keys::{Algorithm, HashAlg, PublicKey};
 
 use super::topology::{NAME_RULE, is_name};
@@ -152,6 +152,16 @@ pub fn node_of(cert: &Certificate, fleet: &str) -> Result<(String, String), Stri
         ));
     }
     Ok((fleet.to_owned(), node.to_owned()))
+}
+
+/// The fleets a host certificate names as principals (the accepting side's own: `<fleet>`),
+/// those that are names by the rule.
+pub fn fleets_of(cert: &Certificate) -> Vec<String> {
+    cert.valid_principals()
+        .iter()
+        .filter(|p| is_name(p))
+        .cloned()
+        .collect()
 }
 
 /// Whether `cert` holds for `principal` as a certificate of type `kind`, signed by `ca`, at

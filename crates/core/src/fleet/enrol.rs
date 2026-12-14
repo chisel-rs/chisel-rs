@@ -323,6 +323,10 @@ pub struct JoinAnswer {
     pub fleet: String,
     pub node: String,
     pub state: String,
+    /// A certificate join's answer: the accepting side's own host certificate from the fleet
+    /// CA (principal `<fleet>`), by which the node checks the key it reached (§14.3).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cert: Option<String>,
 }
 
 impl JoinRequest {
@@ -358,6 +362,10 @@ impl JoinAnswer {
             .map_err(|e| format!("invalid answer from the accepting node: {e}"))?;
         if !["joined", "pending"].contains(&answer.state.as_str()) {
             return Err("invalid answer from the accepting node: unknown state".into());
+        }
+        if let Some(cert) = &answer.cert {
+            plain("cert", cert)
+                .map_err(|e| format!("invalid answer from the accepting node: {e}"))?;
         }
         Ok(answer)
     }
@@ -509,7 +517,7 @@ pub struct NodeRecord {
     pub address: String,
     /// Unix seconds.
     pub joined: u64,
-    /// The token it joined with.
+    /// The token it joined with, or the certificate's id ([`super::cert::credential_id`]).
     pub token: String,
     /// Held until a person accepts it (`--fleet-join-confirm`).
     pub pending: bool,
@@ -540,6 +548,37 @@ impl StoreFile {
             State::Pending => Ok(i),
         }
     }
+}
+
+/// Records the node of `claim`, joined with `credential`, if `rules` leave room: its own
+/// record from an earlier join is replaced, so it takes no slot.
+fn record_node(
+    file: &mut StoreFile,
+    claim: &Claim,
+    rules: &Rules,
+    credential: &str,
+    now: u64,
+) -> Result<(), Refused> {
+    let joined = file
+        .nodes
+        .iter()
+        .filter(|n| n.fleet == claim.fleet && n.node != claim.node)
+        .count();
+    if rules.max_nodes.is_some_and(|max| joined >= max) {
+        return Err(Refused::Full);
+    }
+    file.nodes
+        .retain(|n| !(n.fleet == claim.fleet && n.node == claim.node));
+    file.nodes.push(NodeRecord {
+        fleet: claim.fleet.clone(),
+        node: claim.node.clone(),
+        key: claim.key.clone(),
+        address: claim.address.clone(),
+        joined: now,
+        token: credential.to_owned(),
+        pending: rules.confirm,
+    });
+    Ok(())
 }
 
 /// The accepting node's token store (`--fleet-tokens`), written by `chisel admin token` and
@@ -713,33 +752,30 @@ impl Tokens {
                     claim.node, claim.fleet
                 )));
             }
-            // The node's own record, from an earlier join, is replaced, so it takes no slot.
-            let joined = file
-                .nodes
-                .iter()
-                .filter(|n| n.fleet == claim.fleet && n.node != claim.node)
-                .count();
-            if rules.max_nodes.is_some_and(|max| joined >= max) {
-                return Err(Refused::Full);
-            }
             let consumed = Consumed {
                 id: entry.id.clone(),
                 role: entry.role,
                 pending: rules.confirm,
             };
+            record_node(file, claim, rules, &consumed.id, now)?;
             file.tokens[i].state = State::Used;
-            file.nodes
-                .retain(|n| !(n.fleet == claim.fleet && n.node == claim.node));
-            file.nodes.push(NodeRecord {
-                fleet: claim.fleet.clone(),
-                node: claim.node.clone(),
-                key: claim.key.clone(),
-                address: claim.address.clone(),
-                joined: now,
-                token: consumed.id.clone(),
-                pending: rules.confirm,
-            });
             Ok(consumed)
+        })
+    }
+
+    /// Records the node of `claim`, joined by a certificate whose id is `credential`, under the
+    /// same rules as a token join: room under `max_nodes` (its own earlier record takes no
+    /// slot), and pending with `confirm`. Whether it is pending.
+    pub fn admit(
+        &self,
+        claim: &Claim,
+        rules: &Rules,
+        credential: &str,
+        now: u64,
+    ) -> Result<bool, Refused> {
+        self.locked(now, |file| {
+            record_node(file, claim, rules, credential, now)?;
+            Ok(rules.confirm)
         })
     }
 

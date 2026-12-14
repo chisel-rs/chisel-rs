@@ -2,10 +2,12 @@
 //!
 //! **The accepting side** ([`Accept`], `--fleet-accept-auto-join`): an enrolment is an ordinary
 //! session to this server, signed in as the reserved user `chisel-join` with the token's secret,
-//! as `chisel join` signs in for an invite (§16), that sends one `fleet-join@D` request with the
-//! node's fleet, name and host key. The token store (`--fleet-tokens`) is read at every check,
-//! so `chisel admin token` changes it live. Off by default; a refusal and the setting itself are
-//! audited in this side's own append-only file.
+//! as `chisel join` signs in for an invite (§16), or by the node's host key and its certificate
+//! from the fleet CA (`--fleet-join-ca`, credential 2), that sends one `fleet-join@D` request
+//! with the node's fleet, name and host key. The token store (`--fleet-tokens`), the CA, this
+//! side's own host certificate (`--fleet-join-host-cert`) and the KRL (`--fleet-krl`) are read
+//! at every check, so a change to any of them is live. Off by default; a refusal and the
+//! setting itself are audited in this side's own append-only file.
 //!
 //! **The node side** ([`NodeJoin`], `--fleet-join` and `--fleet-trust`): the node checks the
 //! token against its trust anchor before it sends anything, dials the accepting node the token
@@ -21,15 +23,21 @@ use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use chisel_core::control::safe_text;
-use chisel_core::fleet::enrol::{
-    Claim, JOINED_FILE, JoinAnswer, JoinRequest, Joined, MAX_ANCHOR_BYTES, MAX_JOINED_BYTES,
-    MAX_TOKEN_BYTES, Refused, Rules, Token, Tokens, read_anchor, secret_id,
+use chisel_core::fleet::cert::{
+    self, Certificate, MAX_CERTIFICATE_BYTES, Trust, credential_id, node_of, node_principal,
+    parse_certificate, read_ca, read_trust,
 };
+use chisel_core::fleet::enrol::{
+    Certified, Claim, JOINED_FILE, JoinAnswer, JoinRequest, Joined, MAX_ANCHOR_BYTES,
+    MAX_JOINED_BYTES, MAX_TOKEN_BYTES, Refused, Rules, Token, Tokens, secret_id,
+};
+use chisel_core::fleet::krl::Krl;
 use chisel_core::fleet::limits::Limits;
 use chisel_core::identities::fingerprint;
 use chisel_core::join::now;
 use chisel_core::log::Logger;
 use chisel_core::prefix::Prefix;
+use russh::keys::ssh_key::certificate::CertType;
 use serde_json::{Value, json};
 
 use crate::admin::audit::Log;
@@ -47,8 +55,8 @@ const MAX_LOGGED: usize = 256;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Credentials {
     pub token: bool,
-    /// Fleet CA certificates (§14.3, crs-rdqf.9.2): named here so the setting is stable, and
-    /// accepted by nothing yet.
+    /// Fleet CA certificates (§14.3, credential 2): needs `--fleet-join-ca` and
+    /// `--fleet-join-host-cert`.
     pub cert: bool,
 }
 
@@ -111,8 +119,31 @@ pub(crate) struct AcceptSettings {
     pub confirm: bool,
     /// The extension domain: the request is `fleet-join@<domain>`.
     pub domain: String,
+    /// `--fleet-join-ca`: the fleet CA's public key file; empty: none.
+    pub ca: String,
+    /// `--fleet-join-host-cert`: this side's own host certificate from the CA, principal
+    /// `<fleet>` for each fleet it serves, sent to a joining node in the answer.
+    pub host_cert: String,
+    /// `--fleet-krl`: the CA's key revocation list; empty: none.
+    pub krl: String,
+    /// This side's host public key line: its host certificate must certify it.
+    pub host_key: String,
     pub log: Logger,
 }
+
+/// A certificate sign-in this side accepted: the node it names, its key and the certificate,
+/// checked again when the request arrives.
+#[derive(Debug, Clone)]
+pub(crate) struct CertJoin {
+    pub fleet: String,
+    pub node: String,
+    /// The certified key's fingerprint, which signed in.
+    pub key: String,
+    pub cert: Certificate,
+}
+
+/// What a refused certificate join tells the node: nothing more (the reason is audited).
+const CERT_REFUSED: &str = "the enrolment was refused";
 
 /// The accepting side of auto-join.
 pub(crate) struct Accept {
@@ -160,6 +191,11 @@ impl Accept {
         }
     }
 
+    /// Whether a node may enrol here by certificate: auto-join and the credential are on.
+    pub fn takes_certificates(&self) -> bool {
+        self.settings.accept && self.settings.credentials.cert
+    }
+
     /// The wire name of the one request an enrolment session may send.
     pub fn request_name(&self) -> String {
         chisel_core::vpn::wire_name(chisel_core::join::REQUEST, &self.settings.domain)
@@ -176,25 +212,57 @@ impl Accept {
 
     /// Audits and logs a refusal of the attempt from `peer`; always `false`.
     fn refuse(&self, peer: &str, code: &str, reason: &str, token: Option<String>) -> bool {
+        let mut entry = json!({"credential": "token"});
+        if let Some(token) = token {
+            entry["token"] = token.into();
+        }
+        self.refuse_with(peer, code, reason, entry)
+    }
+
+    /// A refusal of a certificate join from `peer`, with the certificate's id if there is one.
+    fn refuse_cert(&self, peer: &str, code: &str, reason: &str, cert: Option<&Certificate>) {
+        let mut entry = json!({"credential": "cert"});
+        if let Some(cert) = cert {
+            entry["certificate"] = credential_id(cert).into();
+        }
+        self.refuse_with(peer, code, reason, entry);
+    }
+
+    /// Audits and logs a refusal of the attempt from `peer`, its entry `fields` and the code
+    /// and reason; always `false`.
+    fn refuse_with(&self, peer: &str, code: &str, reason: &str, mut fields: Value) -> bool {
         info!(
             self.settings.log,
             "fleet join: refused: {} ({})",
             safe_text(reason, MAX_LOGGED),
             safe_text(peer, MAX_LOGGED)
         );
-        let mut entry = json!({"op": "join", "result": "refused", "code": code,
-                               "reason": safe_text(reason, MAX_LOGGED),
-                               "address": address(peer), "credential": "token"});
-        if let Some(token) = token {
-            entry["token"] = token.into();
+        for (key, value) in [
+            ("op", json!("join")),
+            ("result", json!("refused")),
+            ("code", json!(code)),
+            ("reason", json!(safe_text(reason, MAX_LOGGED))),
+            ("address", json!(address(peer))),
+        ] {
+            fields[key] = value;
         }
-        self.record(entry);
+        self.record(fields);
         false
     }
 
     /// The checks that come before the token: the setting, the credential type and the source
     /// range. `Err` holds the code and the reason.
     fn admissible(&self, peer: &str) -> Result<(), (&'static str, String)> {
+        self.admissible_for(peer, "token", self.settings.credentials.token)
+    }
+
+    /// [`Accept::admissible`] for the credential type `kind`, which is on or not.
+    fn admissible_for(
+        &self,
+        peer: &str,
+        kind: &str,
+        on: bool,
+    ) -> Result<(), (&'static str, String)> {
         let s = &self.settings;
         if !s.accept {
             return Err((
@@ -202,10 +270,10 @@ impl Accept {
                 "auto-join is not accepted here (--fleet-accept-auto-join)".into(),
             ));
         }
-        if !s.credentials.token {
+        if !on {
             return Err((
                 "credentials",
-                "token credentials are not accepted here (--fleet-join-credentials)".into(),
+                format!("{kind} credentials are not accepted here (--fleet-join-credentials)"),
             ));
         }
         if !s.join_from.is_empty() {
@@ -340,6 +408,7 @@ impl Accept {
                     fleet: request.fleet,
                     node: request.node,
                     state: state.into(),
+                    cert: None,
                 };
                 Ok(serde_json::to_vec(&answer).expect("plain data"))
             }
@@ -348,6 +417,189 @@ impl Accept {
                 Err(e.to_string())
             }
         }
+    }
+}
+
+impl Accept {
+    /// A sign-in as the reserved user by `cert` from `peer` (russh has checked that the peer
+    /// holds its key): rate-limited first, then the setting, the credential type, the source
+    /// range and every certificate check. `None` refuses it, and the refusal is audited.
+    pub fn certificate_sign_in(&self, cert: &Certificate, peer: &str) -> Option<CertJoin> {
+        if !self.within_rate(peer) {
+            let reason = "too many enrolment attempts from this address";
+            self.refuse_cert(peer, "rate-limited", reason, Some(cert));
+            return None;
+        }
+        if let Err((code, reason)) =
+            self.admissible_for(peer, "cert", self.settings.credentials.cert)
+        {
+            self.refuse_cert(peer, code, &reason, Some(cert));
+            return None;
+        }
+        match self.check_certificate(cert) {
+            Ok(join) => Some(join),
+            Err((code, reason)) => {
+                self.refuse_cert(peer, code, &reason, Some(cert));
+                None
+            }
+        }
+    }
+
+    /// Every check of a node's certificate, against the CA, this side's fleets and the KRL as
+    /// they are now. `Err` holds the code and the reason.
+    fn check_certificate(&self, cert: &Certificate) -> Result<CertJoin, (&'static str, String)> {
+        let s = &self.settings;
+        let ca = read_bounded(&s.ca, MAX_CERTIFICATE_BYTES)
+            .and_then(|text| read_ca(&text))
+            .map_err(|e| ("ca", format!("--fleet-join-ca: {e}")))?;
+        if cert.signature_key() != ca.key_data() {
+            return Err(("ca", "the certificate is not from the fleet CA".into()));
+        }
+        let served = self.served_fleets(&ca)?;
+        let named: Vec<_> = served
+            .iter()
+            .filter_map(|f| node_of(cert, f).ok())
+            .collect();
+        let [(fleet, node)] = named.as_slice() else {
+            return Err((
+                "certificate",
+                format!(
+                    "the certificate names no single node of the fleets served here ({})",
+                    served.join(", ")
+                ),
+            ));
+        };
+        cert::check(
+            cert,
+            &ca,
+            CertType::Host,
+            &node_principal(fleet, node),
+            now(),
+        )
+        .map_err(|e| ("certificate", e))?;
+        if !s.krl.is_empty() {
+            let krl = Krl::load(std::path::Path::new(&s.krl)).map_err(|e| ("krl", e))?;
+            if krl.revokes(cert) {
+                return Err(("revoked", "the certificate is revoked by the KRL".into()));
+            }
+        }
+        let key = russh::keys::PublicKey::from(cert.public_key().clone());
+        Ok(CertJoin {
+            fleet: fleet.clone(),
+            node: node.clone(),
+            key: fingerprint(&key),
+            cert: cert.clone(),
+        })
+    }
+
+    /// The fleets this side serves: the principals of its own host certificate, which must be
+    /// from `ca`, for its host key and valid now.
+    fn served_fleets(
+        &self,
+        ca: &russh::keys::PublicKey,
+    ) -> Result<Vec<String>, (&'static str, String)> {
+        let host = self.host_certificate()?;
+        let ours = russh::keys::PublicKey::from_openssh(&self.settings.host_key)
+            .is_ok_and(|key| key.key_data() == host.public_key());
+        let fleets = cert::fleets_of(&host);
+        let valid = fleets
+            .first()
+            .is_some_and(|fleet| cert::check(&host, ca, CertType::Host, fleet, now()).is_ok());
+        if !ours || !valid {
+            return Err((
+                "host-cert",
+                "--fleet-join-host-cert is not a valid host certificate from the fleet CA for \
+                 this server's key"
+                    .into(),
+            ));
+        }
+        Ok(fleets)
+    }
+
+    fn host_certificate(&self) -> Result<Certificate, (&'static str, String)> {
+        read_bounded(&self.settings.host_cert, MAX_CERTIFICATE_BYTES)
+            .and_then(|text| parse_certificate(&text))
+            .map_err(|e| ("host-cert", format!("--fleet-join-host-cert: {e}")))
+    }
+
+    /// The enrolment request of a session signed in by `join`: the request must name the node
+    /// and the key the certificate does; the certificate is checked again, and the node is
+    /// recorded under the limits a token join has. `Err` is all the node is told.
+    pub fn redeem_certificate(
+        &self,
+        join: &CertJoin,
+        payload: &[u8],
+        peer: &str,
+    ) -> Result<Vec<u8>, String> {
+        let refuse = |code: &str, reason: &str| {
+            self.refuse_cert(peer, code, reason, Some(&join.cert));
+            CERT_REFUSED.to_owned()
+        };
+        if let Err((code, reason)) =
+            self.admissible_for(peer, "cert", self.settings.credentials.cert)
+        {
+            return Err(refuse(code, &reason));
+        }
+        let (request, key) = JoinRequest::parse(payload)
+            .map_err(|e| refuse("invalid", &format!("invalid join request: {e}")))?;
+        if request.fleet != join.fleet || request.node != join.node {
+            return Err(refuse(
+                "mismatch",
+                &format!(
+                    "the request is for node {:?} of fleet {:?}, not the certificate's",
+                    request.node, request.fleet
+                ),
+            ));
+        }
+        if fingerprint(&key) != join.key {
+            return Err(refuse(
+                "key",
+                "the request names another key than the one that signed in",
+            ));
+        }
+        self.check_certificate(&join.cert)
+            .map_err(|(code, reason)| refuse(code, &reason))?;
+        let host = self
+            .host_certificate()
+            .and_then(|c| c.to_openssh().map_err(|e| ("host-cert", e.to_string())))
+            .map_err(|(code, reason)| refuse(code, &reason))?;
+        let claim = Claim {
+            fleet: join.fleet.clone(),
+            node: join.node.clone(),
+            key: join.key.clone(),
+            address: address(peer),
+        };
+        let rules = Rules {
+            max_nodes: self.settings.max_nodes,
+            confirm: self.settings.confirm,
+        };
+        let id = credential_id(&join.cert);
+        let pending = self
+            .tokens
+            .admit(&claim, &rules, &id, now())
+            .map_err(|e| refuse(e.code(), &e.to_string()))?;
+        let state = if pending { "pending" } else { "joined" };
+        info!(
+            self.settings.log,
+            "fleet join: node {} of fleet {} joined ({state}) by certificate ({}), key {} ({})",
+            claim.node,
+            claim.fleet,
+            id,
+            claim.key,
+            safe_text(peer, MAX_LOGGED)
+        );
+        self.record(json!({
+            "op": "join", "result": "ok", "credential": "cert", "certificate": id,
+            "fleet": claim.fleet, "node": claim.node, "key": claim.key,
+            "address": claim.address, "state": state,
+        }));
+        let answer = JoinAnswer {
+            fleet: claim.fleet,
+            node: claim.node,
+            state: state.into(),
+            cert: Some(host),
+        };
+        Ok(serde_json::to_vec(&answer).expect("plain data"))
     }
 }
 
@@ -375,14 +627,17 @@ fn address(peer: &str) -> String {
 }
 
 /// What the node dials for a join: the accepting node the token names, its pinned host key, its
-/// domain, the secret to sign in with as `chisel-join`, and the request body. Its `Debug` hides
-/// the secret.
+/// domain, the secret to sign in with as `chisel-join`, and the request body. A certificate join
+/// has no pin and no secret: it signs in by the node's host key and `certificate`, and checks the
+/// accepting node by the host certificate in its answer. Its `Debug` hides the secret.
 pub struct Dial {
     pub url: String,
     pub fingerprint: String,
     pub domain: String,
     secret: String,
     pub payload: Vec<u8>,
+    /// A certificate join: the node's certificate line, to sign in with by its host key.
+    pub certificate: Option<String>,
 }
 
 impl Dial {
@@ -421,6 +676,12 @@ pub struct NodeJoin {
     pub identities: String,
     /// The node's host public key line: what the accepting side pins.
     pub host_key: String,
+    /// `--fleet-join-cert`: the node's host certificate from the fleet CA; empty: none.
+    pub cert: String,
+    /// `--fleet-join-url`: the accepting node a certificate join dials.
+    pub url: String,
+    /// The extension domain: a certificate join's request is `fleet-join@<domain>`.
+    pub domain: String,
 }
 
 impl NodeJoin {
@@ -456,6 +717,9 @@ impl NodeJoin {
             audit: crate::handle::admin_audit(config),
             identities: config.identities.clone(),
             host_key,
+            cert: config.fleet_join_cert.clone(),
+            url: config.fleet_join_url.clone(),
+            domain: config.extension_domain.clone(),
         }))
     }
 
@@ -475,11 +739,42 @@ impl NodeJoin {
         F: FnOnce(Dial) -> Fut,
         Fut: Future<Output = Result<Vec<u8>, String>>,
     {
-        let audit = Log::open(&self.audit)?;
         let id = Token::parse(text).ok().map(|t| t.id());
         let outcome = self.try_enrol(text, dial).await;
-        let mut entry = json!({"op": "join", "source": "join", "fleet": self.fleet,
-                               "credential": "token", "token": id});
+        self.audited(json!({"credential": "token", "token": id}), outcome)
+    }
+
+    /// Enrols this node by its certificate (`--fleet-join-cert`, §14.3 credential 2), dialling
+    /// `--fleet-join-url` with `dial`, which answers the reply and the fingerprint of the host
+    /// key it reached. As [`NodeJoin::enrol`], a node already joined keeps its grant and does
+    /// not dial. Otherwise the certificate is checked against the CA anchor (for this node's
+    /// fleet and its own host key) before anything is sent, and the accepting node's host
+    /// certificate in the answer is checked against the CA and the key reached before the
+    /// grant is written. The join or its refusal is audited with the certificate's id.
+    pub async fn enrol_by_certificate<F, Fut>(&self, dial: F) -> Result<Joined, String>
+    where
+        F: FnOnce(Dial) -> Fut,
+        Fut: Future<Output = Result<(Vec<u8>, String), String>>,
+    {
+        let id = read_bounded(&self.cert, MAX_CERTIFICATE_BYTES)
+            .and_then(|text| parse_certificate(&text))
+            .ok()
+            .map(|cert| credential_id(&cert));
+        let outcome = self.try_enrol_by_certificate(dial).await;
+        self.audited(json!({"credential": "cert", "certificate": id}), outcome)
+    }
+
+    /// Audits a new join, or a refusal, in the admin audit with `fields`; a grant kept from an
+    /// earlier join is not audited again.
+    fn audited(
+        &self,
+        mut entry: Value,
+        outcome: Result<(Joined, bool), String>,
+    ) -> Result<Joined, String> {
+        let audit = Log::open(&self.audit)?;
+        entry["op"] = "join".into();
+        entry["source"] = "join".into();
+        entry["fleet"] = self.fleet.clone().into();
         match &outcome {
             Ok((joined, true)) => {
                 entry["result"] = "ok".into();
@@ -502,22 +797,133 @@ impl NodeJoin {
         outcome.map(|(joined, _)| joined)
     }
 
-    /// The join, and whether it is new.
-    async fn try_enrol<F, Fut>(&self, text: &str, dial: F) -> Result<(Joined, bool), String>
-    where
-        F: FnOnce(Dial) -> Fut,
-        Fut: Future<Output = Result<Vec<u8>, String>>,
-    {
-        let anchor = read_anchor(&read_bounded(&self.trust, MAX_ANCHOR_BYTES)?)
+    /// The trust anchor and the join limits as they are now.
+    fn anchor_and_limits(&self) -> Result<(Trust, Limits), String> {
+        let anchor = read_trust(&read_bounded(&self.trust, MAX_ANCHOR_BYTES)?)
             .map_err(|e| format!("--fleet-trust {}: {e}", self.trust))?;
         let limits = match &self.limits {
             // Only the join keys are read here: the hub refuses a `pull` it cannot act on.
             Some(path) => crate::admin::read_limits(path, true)?,
             None => Limits::default(),
         };
+        Ok((anchor, limits))
+    }
+
+    /// The certificate join, and whether it is new.
+    async fn try_enrol_by_certificate<F, Fut>(&self, dial: F) -> Result<(Joined, bool), String>
+    where
+        F: FnOnce(Dial) -> Fut,
+        Fut: Future<Output = Result<(Vec<u8>, String), String>>,
+    {
+        let (anchor, limits) = self.anchor_and_limits()?;
+        let Trust::Ca(ca) = &anchor else {
+            return Err(
+                "--fleet-trust is the admin's key, not a fleet CA: a certificate join needs \
+                 `cert-authority <key>`"
+                    .into(),
+            );
+        };
         if let Some(joined) = self.still_joined(&anchor, &limits) {
             return Ok((joined, false));
         }
+        if self.url.is_empty() {
+            return Err("a certificate join needs --fleet-join-url".into());
+        }
+        let text = read_bounded(&self.cert, MAX_CERTIFICATE_BYTES)
+            .map_err(|e| format!("--fleet-join-cert: {e}"))?;
+        let cert = parse_certificate(&text).map_err(|e| format!("--fleet-join-cert: {e}"))?;
+        let own = russh::keys::PublicKey::from_openssh(&self.host_key)
+            .map_err(|e| format!("the node's host key: {e}"))?;
+        if cert.public_key() != own.key_data() {
+            return Err("--fleet-join-cert certifies another key than this node's host key".into());
+        }
+        let (fleet, node) =
+            node_of(&cert, &self.fleet).map_err(|e| format!("--fleet-join-cert: {e}"))?;
+        cert::check(
+            &cert,
+            ca,
+            CertType::Host,
+            &node_principal(&fleet, &node),
+            now(),
+        )
+        .map_err(|e| format!("--fleet-join-cert: {e}"))?;
+        self.check_unshadowed()?;
+        let request = JoinRequest {
+            fleet: fleet.clone(),
+            node: node.clone(),
+            key: self.host_key.clone(),
+        };
+        let (reply, reached) = dial(Dial {
+            url: self.url.clone(),
+            fingerprint: String::new(),
+            domain: self.domain.clone(),
+            secret: String::new(),
+            payload: serde_json::to_vec(&request).expect("plain data"),
+            certificate: Some(text.trim().to_owned()),
+        })
+        .await?;
+        let answer = JoinAnswer::parse(&reply)?;
+        if answer.fleet != fleet || answer.node != node {
+            return Err("the accepting node answered for another node".into());
+        }
+        let host = answer
+            .cert
+            .as_deref()
+            .ok_or("the accepting node sent no host certificate")
+            .and_then(|text| parse_certificate(text).map_err(|_| "its host certificate is damaged"))
+            .map_err(|e| format!("cannot verify the accepting node: {e}"))?;
+        cert::check(&host, ca, CertType::Host, &fleet, now())
+            .map_err(|e| format!("the accepting node's host certificate: {e}"))?;
+        let certified_key = fingerprint(&russh::keys::PublicKey::from(host.public_key().clone()));
+        if certified_key != reached {
+            return Err(format!(
+                "the accepting node's host certificate is for {certified_key}, not the key \
+                 reached ({})",
+                safe_text(&reached, MAX_LOGGED)
+            ));
+        }
+        let certified = Certified {
+            fleet,
+            node,
+            ca: ca.to_openssh().map_err(|e| e.to_string())?,
+            credential: credential_id(&cert),
+            endpoint: self.url.clone(),
+        };
+        let joined = Joined::certified(
+            &certified,
+            &limits,
+            self.max_grant_days,
+            jiff::Timestamp::now(),
+        );
+        self.write_joined(&joined)?;
+        Ok((joined, true))
+    }
+
+    fn write_joined(&self, joined: &Joined) -> Result<(), String> {
+        chisel_core::fsperm::write_private_file(
+            std::path::Path::new(&self.joined_file()),
+            joined.to_json().as_bytes(),
+        )
+        .map_err(|e| format!("cannot write {}: {e}", self.joined_file()))
+    }
+
+    /// The join, and whether it is new.
+    async fn try_enrol<F, Fut>(&self, text: &str, dial: F) -> Result<(Joined, bool), String>
+    where
+        F: FnOnce(Dial) -> Fut,
+        Fut: Future<Output = Result<Vec<u8>, String>>,
+    {
+        let (anchor, limits) = self.anchor_and_limits()?;
+        if let Some(joined) = self.still_joined(&anchor, &limits) {
+            return Ok((joined, false));
+        }
+        let Trust::Key(anchor) = anchor else {
+            return Err(
+                "--fleet-trust is a fleet CA, which signs no enrolment token: a CA joins by \
+                 --fleet-join-cert"
+                    .into(),
+            );
+        };
         if text.len() > MAX_TOKEN_BYTES {
             return Err(format!(
                 "an enrolment token is at most {MAX_TOKEN_BYTES} bytes"
@@ -537,6 +943,7 @@ impl NodeJoin {
             domain: token.domain.clone(),
             secret: token.secret().to_owned(),
             payload: serde_json::to_vec(&request).expect("plain data"),
+            certificate: None,
         })
         .await?;
         let answer = JoinAnswer::parse(&reply)?;
@@ -544,17 +951,14 @@ impl NodeJoin {
             return Err("the accepting node answered for another node".into());
         }
         let joined = Joined::new(&token, &limits, self.max_grant_days, jiff::Timestamp::now());
-        chisel_core::fsperm::write_private_file(
-            std::path::Path::new(&self.joined_file()),
-            joined.to_json().as_bytes(),
-        )
-        .map_err(|e| format!("cannot write {}: {e}", self.joined_file()))?;
+        self.write_joined(&joined)?;
         Ok((joined, true))
     }
 
-    /// The joined grant already written, if it is for this fleet and `anchor` and still alive
-    /// under `limits` (its own end, and `join_max_days` from the join as the limits say now).
-    fn still_joined(&self, anchor: &russh::keys::PublicKey, limits: &Limits) -> Option<Joined> {
+    /// The joined grant already written, if it is for this fleet and `anchor` (its key, and
+    /// whether it is a CA) and still alive under `limits` (its own end, and `join_max_days` from
+    /// the join as the limits say now).
+    fn still_joined(&self, anchor: &Trust, limits: &Limits) -> Option<Joined> {
         let bytes = read_bounded(&self.joined_file(), MAX_JOINED_BYTES).ok()?;
         let joined = Joined::parse(bytes.as_bytes()).ok()?;
         let now = jiff::Timestamp::now();
@@ -562,8 +966,8 @@ impl NodeJoin {
             .grant(limits, now)
             .not_after
             .is_some_and(|end| end > now);
-        (joined.fleet == self.fleet && joined.signer() == fingerprint(anchor) && alive)
-            .then_some(joined)
+        let ours = joined.signer() == anchor.fingerprint() && joined.ca == anchor.is_ca();
+        (joined.fleet == self.fleet && ours && alive).then_some(joined)
     }
 
     /// Refuses the join when a local identity already has the joined grant's name: the local

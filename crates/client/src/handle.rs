@@ -851,6 +851,46 @@ impl Client {
     /// sends an invite's; a node auto-joining a fleet sends its own (`chisel_server::NodeJoin`).
     /// It signs in and pins as [`Client::enrol`] does, and opens no tunnel.
     pub async fn join_fleet(&self, payload: &[u8]) -> Result<Vec<u8>, Error> {
+        self.join_session(payload, |opts| opts).await
+    }
+
+    /// [`Client::join_fleet`] for a node enrolling by its certificate from the fleet CA
+    /// (decision 0015 §14.3, credential 2): it signs in as `chisel-join` by `key` and the
+    /// OpenSSH `certificate` for it, pins nothing, and returns the reply with the `SHA256:`
+    /// fingerprint of the host key it reached, which the node checks against the accepting
+    /// node's host certificate before it trusts the reply.
+    pub async fn join_fleet_certified(
+        &self,
+        payload: &[u8],
+        key: russh::keys::PrivateKey,
+        certificate: &str,
+    ) -> Result<(Vec<u8>, String), Error> {
+        let certificate =
+            chisel_core::fleet::cert::parse_certificate(certificate).map_err(Error::Identity)?;
+        let key = Arc::new(key);
+        let reached = connect::Reached::default();
+        let auth = format!("{}:", chisel_core::join::JOIN_USER);
+        let reply = self
+            .join_session(payload, |opts| connect::Options {
+                auth: Some(&auth),
+                certified: Some((&key, &certificate)),
+                reached: Some(&reached),
+                fingerprint: "",
+                ..opts
+            })
+            .await?;
+        let host = reached.lock().unwrap().take();
+        let host = host.ok_or_else(|| Error::Connection("no host key was reached".into()))?;
+        Ok((reply, host))
+    }
+
+    /// The one `fleet-join@D` request of an enrolment session, with the connection options
+    /// `adjust` makes of the client's own.
+    async fn join_session<'a>(
+        &'a self,
+        payload: &[u8],
+        adjust: impl FnOnce(connect::Options<'a>) -> connect::Options<'a>,
+    ) -> Result<Vec<u8>, Error> {
         let p = &*self.prepared;
         let domain = p
             .extensions
@@ -866,7 +906,7 @@ impl Client {
             ..connect::Options::default()
         });
         opts.proxy = p.proxy.as_ref();
-        connect::once(&p.last.server, opts, &request, payload)
+        connect::once(&p.last.server, adjust(opts), &request, payload)
             .await
             .map_err(Error::Connection)
     }
