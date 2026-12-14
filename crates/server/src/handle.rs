@@ -2406,6 +2406,93 @@ mod tests {
         assert_eq!(refused(trust_only), "fleet_trust requires fleet_join");
     }
 
+    /// 0015 §14.3, credential 2: a node's certificate needs the accepting node's URL and the
+    /// consent to join, and the URL needs the certificate; taking certificates needs the fleet
+    /// CA and the accepting node's own host certificate, and the CA settings need the store.
+    #[test]
+    fn fleet_certificate_settings_need_their_partners() {
+        let refused = |config: Config| match Server::new(config) {
+            Err(super::Error::Extension(e)) => e,
+            Err(e) => panic!("{e}"),
+            Ok(_) => panic!("accepted"),
+        };
+        let ids = crate::identities::tests::File::new("fleet-cert-config", &serde_json::json!({}));
+        let domain = Config {
+            key_seed: "fleet".into(),
+            extended: true,
+            extension_domain: "example.org".into(),
+            ..Config::default()
+        };
+        let joining = Config {
+            admin: true,
+            identities: ids.path().to_owned(),
+            fleet_join: "home".into(),
+            fleet_trust: "ca.pub".into(),
+            ..domain.clone()
+        };
+        let cert = Config {
+            fleet_join_cert: "node-cert.pub".into(),
+            ..joining.clone()
+        };
+        assert_eq!(
+            refused(cert.clone()),
+            "fleet_join_cert requires fleet_join_url"
+        );
+        assert_eq!(
+            refused(Config {
+                fleet_join_url: "https://hub.example.org".into(),
+                ..joining
+            }),
+            "fleet_join_url requires fleet_join_cert"
+        );
+        assert_eq!(
+            refused(Config {
+                admin: false,
+                identities: String::new(),
+                fleet_join: String::new(),
+                fleet_trust: String::new(),
+                fleet_join_url: "https://hub.example.org".into(),
+                ..cert
+            }),
+            "fleet_join_cert requires fleet_join"
+        );
+        for (name, config) in [
+            (
+                "fleet_join_ca",
+                Config {
+                    fleet_join_ca: "fleet-ca.pub".into(),
+                    ..domain.clone()
+                },
+            ),
+            (
+                "fleet_join_host_cert",
+                Config {
+                    fleet_join_host_cert: "host-cert.pub".into(),
+                    ..domain.clone()
+                },
+            ),
+            (
+                "fleet_krl",
+                Config {
+                    fleet_krl: "fleet.krl".into(),
+                    ..domain.clone()
+                },
+            ),
+        ] {
+            assert_eq!(refused(config), format!("{name} requires fleet_tokens"));
+        }
+        let taking = Config {
+            fleet_tokens: "tokens.json".into(),
+            fleet_join_credentials: vec!["cert".into()],
+            fleet_join_ca: "fleet-ca.pub".into(),
+            ..domain
+        };
+        assert_eq!(
+            refused(taking),
+            "fleet_join_credentials cert requires fleet_join_ca and fleet_join_host_cert"
+        );
+    }
+
     /// 0015 §2: `--admin` is an extension setting with wire names, for key identities only,
     /// and its own settings need it.
     #[test]
