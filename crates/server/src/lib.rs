@@ -12,8 +12,6 @@ mod discovery_hub;
 mod env;
 #[cfg(feature = "ext")]
 mod ext;
-// Wired into the server's config and the CLI in the next step of crs-rdqf.9.1.
-#[cfg_attr(not(test), allow(dead_code, unused_imports))]
 mod fleet_join;
 mod handle;
 mod handshake;
@@ -38,6 +36,7 @@ mod users;
 mod vpn;
 
 pub use chisel_tunnel::packet_device::{DeviceEnd, PacketDevice, packet_device};
+pub use fleet_join::{Dial, NodeJoin};
 pub use handle::{Config, Error, Server, TlsConfig, User};
 pub use sessions::{SessionChanges, SessionStats};
 pub use status::{Status, StatusChanges};

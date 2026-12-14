@@ -38,6 +38,23 @@
       --control "$XDG_RUNTIME_DIR/chisel-admin.sock" serve
     chisel admin --extended --control "$XDG_RUNTIME_DIR/chisel-admin.sock" watch
 
+  Auto-join: a new node joins by a one-time token you sign. One node takes
+  enrolments (off unless --fleet-accept-auto-join; bounded and audited):
+    chisel server --extended --extension-domain example.org \
+      --fleet-tokens tokens.json --fleet-accept-auto-join \
+      --fleet-max-nodes 50 --fleet-join-from 10.0.0.0/8 \
+      --fleet-join-credentials token --fleet-join-confirm
+  Make a token there (reader for 15m by default; it goes to a private file):
+    chisel admin --extended --extension-domain example.org \
+      --fleet fleet.json --key ~/.chisel/fleet_ed25519 \
+      token create --node-name edge-1 --tokens tokens.json \
+      --url https://hub.example.org --fingerprint SHA256:... --out edge-1.token
+  The new node trusts only your public key, and enrols at start:
+    chisel server --extended --extension-domain example.org \
+      --identities identities.json --fleet-join home \
+      --fleet-trust fleet_ed25519.pub --fleet-join-token edge-1.token
+  token list, token revoke <node|id> and token accept <node> manage the store.
+
   Exit codes: 0 done, 1 usage error or not run, 3 partial, 4 refused.
   --json prints the socket's lines; --no-drift tracks nothing.
 

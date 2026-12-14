@@ -191,6 +191,37 @@ pub struct ServerArgs {
     /// API, for when no server or direct path reaches the node; implies --admin.
     #[arg(long)]
     pub admin_listen: Option<String>,
+    /// Consent to join this fleet by enrolment token (decision 0015 §14); implies --admin
+    /// ($CHISEL_FLEET_JOIN).
+    #[arg(long)]
+    pub fleet_join: Option<String>,
+    /// The trust anchor: the fleet admin's public key file, the only signer of a token;
+    /// requires --fleet-join ($CHISEL_FLEET_TRUST).
+    #[arg(long)]
+    pub fleet_trust: Option<String>,
+    /// Enrol at start with the token in this file (`-`: standard input), never on the command
+    /// line; requires --fleet-join.
+    #[arg(long)]
+    pub fleet_join_token: Option<String>,
+    /// The token store of the node that takes enrolments (`chisel admin token`); requires
+    /// --extension-domain.
+    #[arg(long)]
+    pub fleet_tokens: Option<String>,
+    /// Take enrolments (off by default, audited either way); requires --fleet-tokens.
+    #[arg(long)]
+    pub fleet_accept_auto_join: bool,
+    /// The most nodes that may join; requires --fleet-tokens.
+    #[arg(long)]
+    pub fleet_max_nodes: Option<usize>,
+    /// A source range enrolments may come from (CIDR, repeatable); requires --fleet-tokens.
+    #[arg(long)]
+    pub fleet_join_from: Vec<String>,
+    /// The credential types taken: `token` (default) or `cert`; requires --fleet-tokens.
+    #[arg(long)]
+    pub fleet_join_credentials: Vec<String>,
+    /// Hold each joined node until `chisel admin token accept`; requires --fleet-tokens.
+    #[arg(long)]
+    pub fleet_join_confirm: bool,
     /// Serve a QUIC data path on the UDP port with the TCP port's number; requires --extended
     /// and --extension-domain.
     #[arg(long)]
@@ -256,6 +287,18 @@ impl ServerArgs {
             (self.admin_store.is_some(), "--admin-store"),
             (self.admin_freeze_file.is_some(), "--admin-freeze-file"),
             (self.admin_listen.is_some(), "--admin-listen"),
+            (self.fleet_join.is_some(), "--fleet-join"),
+            (self.fleet_trust.is_some(), "--fleet-trust"),
+            (self.fleet_join_token.is_some(), "--fleet-join-token"),
+            (self.fleet_tokens.is_some(), "--fleet-tokens"),
+            (self.fleet_accept_auto_join, "--fleet-accept-auto-join"),
+            (self.fleet_max_nodes.is_some(), "--fleet-max-nodes"),
+            (!self.fleet_join_from.is_empty(), "--fleet-join-from"),
+            (
+                !self.fleet_join_credentials.is_empty(),
+                "--fleet-join-credentials",
+            ),
+            (self.fleet_join_confirm, "--fleet-join-confirm"),
             (self.require_pq, "--require-pq"),
         ]);
         used.extend(self.quic_flags());
@@ -283,6 +326,9 @@ impl ServerArgs {
         used.extend(self.quic_flags());
         if self.invites.is_some() {
             used.push("--invites");
+        }
+        if self.fleet_tokens.is_some() {
+            used.push("--fleet-tokens");
         }
         used
     }
@@ -462,6 +508,16 @@ fn config(
     config.admin_limits = args.admin_limits.clone().unwrap_or_default();
     config.admin_store = args.admin_store.clone().unwrap_or_default();
     config.admin_freeze_file = args.admin_freeze_file.clone().unwrap_or_default();
+    config.fleet_join = or_env(&args.fleet_join, "CHISEL_FLEET_JOIN");
+    config.fleet_trust = or_env(&args.fleet_trust, "CHISEL_FLEET_TRUST");
+    // Consenting to join a fleet is consenting to its admin API (§14.1).
+    config.admin |= !config.fleet_join.is_empty();
+    config.fleet_tokens = args.fleet_tokens.clone().unwrap_or_default();
+    config.fleet_accept_auto_join = args.fleet_accept_auto_join;
+    config.fleet_max_nodes = args.fleet_max_nodes.unwrap_or_default();
+    config.fleet_join_from = args.fleet_join_from.clone();
+    config.fleet_join_credentials = args.fleet_join_credentials.clone();
+    config.fleet_join_confirm = args.fleet_join_confirm;
     config.quic = args.quic;
     config.quic_advertise = args.quic_advertise.clone().unwrap_or_default();
     config.vpn_pool = args.vpn_pool.clone();
@@ -513,6 +569,9 @@ pub fn run(args: ServerArgs) -> Result<(), String> {
         let _tun = tun_device(args.vpn_tun_fd, &mut config)?;
         // Held while the server runs: the helper removes its routes and rules when it goes.
         let mut l3 = l3_helper(args.vpn_helper.as_deref(), &mut config)?;
+        if let Some(path) = args.fleet_join_token.as_deref() {
+            enrol(&config, path).await?;
+        }
         let server = Server::new(config).map_err(|e| e.to_string())?;
         if let Some(l3) = l3.as_mut() {
             let pool = server
@@ -547,6 +606,63 @@ pub fn run(args: ServerArgs) -> Result<(), String> {
             }
         }
     })
+}
+
+/// The token of `--fleet-join-token`: from the file at `path`, or standard input for `-`,
+/// within bounds (decision 0015 §14.3).
+fn read_join_token(path: &str) -> Result<String, String> {
+    use chisel_core::fleet::enrol::MAX_TOKEN_BYTES;
+    use std::io::Read;
+    let fail = |e: &dyn std::fmt::Display| format!("--fleet-join-token {path}: {e}");
+    let mut text = String::new();
+    let limit = MAX_TOKEN_BYTES as u64 + 1;
+    if path == "-" {
+        std::io::stdin()
+            .lock()
+            .take(limit)
+            .read_to_string(&mut text)
+    } else {
+        std::fs::File::open(path).and_then(|f| f.take(limit).read_to_string(&mut text))
+    }
+    .map_err(|e| fail(&e))?;
+    if text.len() > MAX_TOKEN_BYTES {
+        return Err(fail(&format!("longer than {MAX_TOKEN_BYTES} bytes")));
+    }
+    Ok(text.trim().to_owned())
+}
+
+/// `--fleet-join-token`: enrols this node with the token's accepting node before the server
+/// starts, so it starts with the joined grant (decision 0015 §14).
+async fn enrol(config: &Config, path: &str) -> Result<(), String> {
+    let join = chisel_rs::server::NodeJoin::from_config(config)
+        .map_err(|e| e.to_string())?
+        .ok_or("flag --fleet-join-token requires --fleet-join")?;
+    let text = read_join_token(path)?;
+    let joined = join
+        .enrol(&text, |dial| async move {
+            let mut client = chisel_rs::client::Config::default();
+            client.server = dial.url.clone();
+            client.fingerprint = dial.fingerprint.clone();
+            client.auth = format!("{}:{}", chisel_core::join::JOIN_USER, dial.secret());
+            client.extended = true;
+            client.extension_domain = dial.domain.clone();
+            client.tls.ca = config.tls.ca.clone();
+            client.require_pq = config.require_pq;
+            chisel_rs::client::Client::new(client)
+                .map_err(|e| e.to_string())?
+                .join_fleet(&dial.payload)
+                .await
+                .map_err(|e| e.to_string())
+        })
+        .await?;
+    chisel_core::log::print_stamped(&format!(
+        "Joined fleet {} as {} ({}, until {})",
+        joined.fleet,
+        joined.node,
+        joined.role.as_str(),
+        joined.not_after
+    ));
+    Ok(())
 }
 
 /// The L3 device's name when the server opens it through the TUN helper (`--vpn-helper`).

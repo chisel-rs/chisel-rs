@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use chisel_core::extensions::{Capability, Negotiation, require_domain, require_extended};
+use chisel_core::fleet::enrol::JOINED_FILE;
 use chisel_core::keys::HostKey;
 use chisel_core::lifecycle::Lifecycle;
 use chisel_core::log::{LogSink, Logger};
@@ -162,6 +163,28 @@ pub struct Config {
     /// loopback) or `IP:PORT` (an IP literal), serving the admin API and nothing else, for when no server or
     /// direct path reaches the node. Empty: none. Needs `admin`.
     pub admin_listen: String,
+    /// Auto-join (decision 0015 §14): the fleet this node consents to join by enrolment token;
+    /// empty: none. Needs `admin` and `fleet_trust`. The joined grant is
+    /// `joined.fleet.json` in the admin store; without this setting it is dropped.
+    pub fleet_join: String,
+    /// The trust anchor file: the fleet admin's public key, the only key a token may be signed
+    /// by. Needs `fleet_join`.
+    pub fleet_trust: String,
+    /// The accepting side's token store (`chisel admin token`); empty: no enrolment is taken.
+    /// An extension setting with a wire name (`fleet-join@D`).
+    pub fleet_tokens: String,
+    /// Take enrolments (§14.2). Off by default, and audited either way. Needs `fleet_tokens`.
+    pub fleet_accept_auto_join: bool,
+    /// The most nodes that may join; 0: no cap. Needs `fleet_tokens`.
+    pub fleet_max_nodes: usize,
+    /// The source ranges enrolments may come from (CIDR); empty: any. Needs `fleet_tokens`.
+    pub fleet_join_from: Vec<String>,
+    /// The credential types taken: `token` (the default) or `cert` (crs-rdqf.9.2). Needs
+    /// `fleet_tokens`.
+    pub fleet_join_credentials: Vec<String>,
+    /// Hold each joined node as pending until `chisel admin token accept`. Needs
+    /// `fleet_tokens`.
+    pub fleet_join_confirm: bool,
     /// The extensions this binary registers (decision 0016 §3). Registered ones are checked;
     /// only those named in `enabled_extensions` run. Needs the `ext` feature.
     #[cfg(feature = "ext")]
@@ -233,6 +256,14 @@ impl std::fmt::Debug for Config {
             .field("admin_limits", &self.admin_limits)
             .field("admin_store", &self.admin_store)
             .field("admin_freeze_file", &self.admin_freeze_file)
+            .field("fleet_join", &self.fleet_join)
+            .field("fleet_trust", &self.fleet_trust)
+            .field("fleet_tokens", &self.fleet_tokens)
+            .field("fleet_accept_auto_join", &self.fleet_accept_auto_join)
+            .field("fleet_max_nodes", &self.fleet_max_nodes)
+            .field("fleet_join_from", &self.fleet_join_from)
+            .field("fleet_join_credentials", &self.fleet_join_credentials)
+            .field("fleet_join_confirm", &self.fleet_join_confirm)
             .field("quic", &self.quic)
             .field("quic_advertise", &self.quic_advertise);
         #[cfg(feature = "ext")]
@@ -297,6 +328,14 @@ impl Default for Config {
             admin_store: String::new(),
             admin_freeze_file: String::new(),
             admin_listen: String::new(),
+            fleet_join: String::new(),
+            fleet_trust: String::new(),
+            fleet_tokens: String::new(),
+            fleet_accept_auto_join: false,
+            fleet_max_nodes: 0,
+            fleet_join_from: Vec::new(),
+            fleet_join_credentials: Vec::new(),
+            fleet_join_confirm: false,
             #[cfg(feature = "ext")]
             extensions: Vec::new(),
             #[cfg(feature = "ext")]
@@ -591,6 +630,9 @@ fn domain_settings(config: &Config) -> Vec<&'static str> {
     if config.admin {
         set.push("admin");
     }
+    if !config.fleet_tokens.is_empty() {
+        set.push("fleet_tokens");
+    }
     set
 }
 
@@ -704,6 +746,7 @@ fn extension_settings(config: &Config) -> Vec<&'static str> {
         set.push("admin");
     }
     set.extend(admin_settings(config));
+    set.extend(fleet_settings(config));
     set
 }
 
@@ -799,6 +842,8 @@ pub struct Server {
     admin: Option<Arc<crate::admin::Hub>>,
     /// `admin_listen`, read at load: the host and port of the node's own admin listener.
     admin_listen: Option<(String, String)>,
+    /// The accepting side of auto-join: `Some` with `fleet_tokens`.
+    fleet_joins: Option<Arc<crate::fleet_join::Accept>>,
     /// The VPN address pool and resolvers: `Some` with `vpn`.
     vpn: Option<VpnAddressing>,
     /// What the offer proxies, as `@local`, may reach.
@@ -906,6 +951,7 @@ impl Server {
             .map(admin_listen_addr)
             .transpose()
             .map_err(|e| Error::Extension(format!("admin_listen: {e}")))?;
+        check_fleet_settings(&config).map_err(Error::Extension)?;
         let identities = load_identities(
             &config,
             &users,
@@ -927,6 +973,7 @@ impl Server {
         let mappings = mappings_hub(&config, audit.clone());
         let joins = joins(&config, identities.as_ref(), &log)?;
         let admin = admin_hub(&config, &key, identities.as_ref(), &log)?;
+        let fleet_joins = fleet_accept(&config, &log)?;
         let backend = non_empty(&config.backend)
             .map(http::Backend::parse)
             .transpose()
@@ -956,6 +1003,7 @@ impl Server {
             joins,
             admin,
             admin_listen,
+            fleet_joins,
             vpn,
             offer_local: offer_local(&config.vpn_offer_local)?,
             offer_consumers: load_consumers(&config.vpn_offer_consumers, &config.vpn_offer_local)?,
@@ -1199,6 +1247,7 @@ impl Server {
             ext: Some(self.ext_host.clone()),
             mappings: self.mappings.clone(),
             joins: self.joins.clone(),
+            fleet_joins: self.fleet_joins.clone(),
             // One throttle for every listener: a source's failures and its unauthenticated
             // connections count the same wherever it connects.
             throttle: self.config.extended.then(|| {
@@ -1600,7 +1649,11 @@ fn load_identities(
         ext,
         config.admin.then_some(crate::identities::AdminLoad {
             max_days: config.admin_max_grant,
-            joined: None,
+            joined: Some(crate::identities::JoinedSource {
+                file: format!("{}/{}", admin_store(config), JOINED_FILE),
+                fleet: non_empty(&config.fleet_join).map(str::to_owned),
+                trust: non_empty(&config.fleet_trust).map(str::to_owned),
+            }),
         }),
     )
     .map(|i| Some(Arc::new(i)))
@@ -1618,20 +1671,14 @@ fn admin_hub(
     let Some(identities) = identities.filter(|_| config.admin) else {
         return Ok(None);
     };
-    let audit = match non_empty(&config.admin_audit) {
-        Some(path) => path.to_owned(),
-        None => format!("{}.admin-audit.jsonl", config.identities),
-    };
+    let audit = admin_audit(config);
     let settings = crate::admin::Settings {
         node: chisel_core::identities::fingerprint(key.ssh_key().public_key()),
         name: config.admin_name.clone(),
         audit,
         domain: config.extension_domain.clone(),
         limits: non_empty(&config.admin_limits).map(str::to_owned),
-        store: match non_empty(&config.admin_store) {
-            Some(path) => path.to_owned(),
-            None => format!("{}.fleet.d", config.identities),
-        },
+        store: admin_store(config),
         freeze: non_empty(&config.admin_freeze_file).map(str::to_owned),
         // The fetch mechanism (stores, mirrors, `fleet-fetch@D`) is crs-rdqf.14's.
         fetch: None,
@@ -1640,6 +1687,111 @@ fn admin_hub(
     crate::admin::Hub::new(settings, identities.clone())
         .map(|hub| Some(Arc::new(hub)))
         .map_err(Error::Extension)
+}
+
+/// The admin audit: `admin_audit`, or `<identities>.admin-audit.jsonl`.
+pub(crate) fn admin_audit(config: &Config) -> String {
+    match non_empty(&config.admin_audit) {
+        Some(path) => path.to_owned(),
+        None => format!("{}.admin-audit.jsonl", config.identities),
+    }
+}
+
+/// The admin store: `admin_store`, or `<identities>.fleet.d` beside the identities file.
+pub(crate) fn admin_store(config: &Config) -> String {
+    match non_empty(&config.admin_store) {
+        Some(path) => path.to_owned(),
+        None => format!("{}.fleet.d", config.identities),
+    }
+}
+
+/// The auto-join settings of `config` that are set, by field name (decision 0015 §14).
+fn fleet_settings(config: &Config) -> Vec<&'static str> {
+    let mut set = vec![
+        (!config.fleet_join.is_empty(), "fleet_join"),
+        (!config.fleet_trust.is_empty(), "fleet_trust"),
+        (!config.fleet_tokens.is_empty(), "fleet_tokens"),
+    ];
+    set.extend(fleet_accept_settings(config));
+    set.into_iter()
+        .filter_map(|(set, name)| set.then_some(name))
+        .collect()
+}
+
+/// The accepting side's settings apart from `fleet_tokens`: each needs it.
+fn fleet_accept_settings(config: &Config) -> [(bool, &'static str); 5] {
+    [
+        (config.fleet_accept_auto_join, "fleet_accept_auto_join"),
+        (config.fleet_max_nodes != 0, "fleet_max_nodes"),
+        (!config.fleet_join_from.is_empty(), "fleet_join_from"),
+        (
+            !config.fleet_join_credentials.is_empty(),
+            "fleet_join_credentials",
+        ),
+        (config.fleet_join_confirm, "fleet_join_confirm"),
+    ]
+}
+
+/// What the auto-join settings need of each other (§14): the accepting side's settings need
+/// `fleet_tokens`; a node's `fleet_join` needs `admin` and `fleet_trust`, which needs it.
+pub(crate) fn check_fleet_settings(config: &Config) -> Result<(), String> {
+    if config.fleet_tokens.is_empty()
+        && let Some((_, name)) = fleet_accept_settings(config).iter().find(|(set, _)| *set)
+    {
+        return Err(format!("{name} requires fleet_tokens"));
+    }
+    if !config.fleet_join.is_empty() {
+        if !config.admin {
+            return Err("fleet_join requires admin".into());
+        }
+        if config.fleet_trust.is_empty() {
+            return Err("fleet_join requires fleet_trust".into());
+        }
+    } else if !config.fleet_trust.is_empty() {
+        return Err("fleet_trust requires fleet_join".into());
+    }
+    Ok(())
+}
+
+/// The accepting side of auto-join, with `fleet_tokens`; its audit sits beside the store.
+fn fleet_accept(
+    config: &Config,
+    log: &Logger,
+) -> Result<Option<Arc<crate::fleet_join::Accept>>, Error> {
+    let Some(tokens) = non_empty(&config.fleet_tokens) else {
+        return Ok(None);
+    };
+    let join_from = config
+        .fleet_join_from
+        .iter()
+        .flat_map(|l| l.split(','))
+        .map(|range| {
+            range
+                .trim()
+                .parse::<chisel_core::prefix::Prefix>()
+                .map_err(|e| {
+                    Error::Extension(format!(
+                        "fleet_join_from {:?}: {e}",
+                        chisel_core::control::safe_text(range, 64)
+                    ))
+                })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let credentials = crate::fleet_join::Credentials::parse(&config.fleet_join_credentials)
+        .map_err(Error::Extension)?;
+    crate::fleet_join::Accept::new(crate::fleet_join::AcceptSettings {
+        accept: config.fleet_accept_auto_join,
+        tokens: tokens.to_owned(),
+        audit: format!("{tokens}.admin-audit.jsonl"),
+        max_nodes: (config.fleet_max_nodes != 0).then_some(config.fleet_max_nodes),
+        join_from,
+        credentials,
+        confirm: config.fleet_join_confirm,
+        domain: config.extension_domain.clone(),
+        log: log.clone(),
+    })
+    .map(|accept| Some(Arc::new(accept)))
+    .map_err(Error::Extension)
 }
 
 /// The admin settings of `config` that are set apart from `admin` itself, by field name: they

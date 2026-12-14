@@ -16,7 +16,7 @@ use super::*;
 use crate::admin::{Hub, Settings};
 use crate::identities::test_keys::*;
 use crate::identities::tests::File;
-use crate::identities::{Identities, Principal};
+use crate::identities::{Identities, JoinedSource, Principal};
 use crate::session::Options;
 use crate::session::tests::connect_ssh;
 

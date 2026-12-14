@@ -35,8 +35,6 @@ use serde_json::{Value, json};
 use crate::admin::audit::Log;
 use crate::log::info;
 
-pub(crate) use crate::identities::JoinedSource;
-
 /// How many enrolment attempts one source address may make in a minute.
 pub(crate) const ATTEMPTS_PER_MINUTE: u32 = 10;
 /// The most source addresses the rate limit remembers; a new one past it is refused.
@@ -381,6 +379,40 @@ pub struct NodeJoin {
 }
 
 impl NodeJoin {
+    /// The node side of `config`: `None` without `fleet_join`. The settings are checked as
+    /// [`crate::Server::new`] checks them, and the host key is loaded as it loads it.
+    pub fn from_config(config: &crate::Config) -> Result<Option<NodeJoin>, crate::Error> {
+        if config.fleet_join.is_empty() {
+            return Ok(None);
+        }
+        chisel_core::extensions::require_extended(config.extended, &["fleet_join"], "extended")
+            .map_err(crate::Error::Extension)?;
+        crate::handle::check_fleet_settings(config).map_err(crate::Error::Extension)?;
+        if config.identities.is_empty() {
+            return Err(crate::Error::Extension("admin requires identities".into()));
+        }
+        let key = chisel_core::keys::server_key(
+            Some(config.key_file.as_str()).filter(|k| !k.is_empty()),
+            Some(config.key_seed.as_str()).filter(|k| !k.is_empty()),
+            &|_| None,
+        )
+        .map_err(|e| crate::Error::Key(format!("server: {e}")))?;
+        let host_key = key
+            .ssh_key()
+            .public_key()
+            .to_openssh()
+            .map_err(|e| crate::Error::Key(e.to_string()))?;
+        Ok(Some(NodeJoin {
+            fleet: config.fleet_join.clone(),
+            trust: config.fleet_trust.clone(),
+            store: crate::handle::admin_store(config),
+            limits: Some(config.admin_limits.clone()).filter(|l| !l.is_empty()),
+            max_grant_days: config.admin_max_grant,
+            audit: crate::handle::admin_audit(config),
+            host_key,
+        }))
+    }
+
     /// The joined grant's file.
     pub fn joined_file(&self) -> String {
         format!("{}/{JOINED_FILE}", self.store)
@@ -457,7 +489,7 @@ impl NodeJoin {
         };
         let reply = dial(Dial {
             url: token.url.clone(),
-            fingerprint: token.fingerprint.clone(),
+            fingerprint: client_pin(&token.fingerprint),
             domain: token.domain.clone(),
             secret: token.secret().to_owned(),
             payload: serde_json::to_vec(&request).expect("plain data"),
@@ -474,6 +506,21 @@ impl NodeJoin {
         )
         .map_err(|e| format!("cannot write {}: {e}", self.joined_file()))?;
         Ok((joined, true))
+    }
+}
+
+/// A host key pin as a client's `fingerprint` takes it: a fleet file's `SHA256:<unpadded>` is
+/// Go's padded base64; any other form is the client's to check.
+fn client_pin(pin: &str) -> String {
+    match pin.strip_prefix("SHA256:") {
+        Some(base64) => {
+            let mut padded = base64.to_owned();
+            while padded.len() % 4 != 0 {
+                padded.push('=');
+            }
+            padded
+        }
+        None => pin.to_owned(),
     }
 }
 
