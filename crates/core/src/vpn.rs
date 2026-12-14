@@ -458,7 +458,7 @@ impl VpnPolicy {
     /// rule's `from` the offerer; ports and protocol play no part.
     pub fn sees(&self, consumer: &Consumer<'_>, global: &Lists, offerer: &str, ip: IpAddr) -> bool {
         policy::evaluate_hub_host(
-            &self.discovery_reach(),
+            self.discovery_reach(),
             &self.deny,
             global,
             *consumer,
@@ -480,7 +480,7 @@ impl VpnPolicy {
         net: &Prefix,
     ) -> bool {
         policy::evaluate_hub_net(
-            &self.discovery_reach(),
+            self.discovery_reach(),
             &self.deny,
             global,
             *consumer,
@@ -490,9 +490,9 @@ impl VpnPolicy {
         .is_ok()
     }
 
-    /// The `reach` rules that opt in to discovery.
-    fn discovery_reach(&self) -> Vec<Rule> {
-        self.reach.iter().filter(|r| r.discover).cloned().collect()
+    /// The `reach` rules that opt in to discovery, borrowed.
+    fn discovery_reach(&self) -> impl Iterator<Item = &Rule> + Clone {
+        self.reach.iter().filter(|r| r.discover)
     }
 
     /// Whether the identity has a VPN at all: it reaches through the server's egress, or it
