@@ -14,6 +14,7 @@ use relay::Relay;
 
 #[allow(dead_code)]
 mod common;
+use chisel_test_keys::free_port;
 
 const LONG: Duration = Duration::from_secs(10);
 const DOMAIN: &str = "jlcodesource.github.io";
@@ -85,35 +86,6 @@ async fn setup(mappings: Option<serde_json::Value>) -> Setup {
     }
 }
 
-/// A port that is free on TCP and UDP, that no other call of this test process has been
-/// given, and that lies below the OS's ephemeral range. Windows hands a just-closed
-/// ephemeral port out again at once, so two parallel tests asking for one got the same
-/// number; and a test that frees its port and rebinds it later (a reconnect) lost it to
-/// another test's `bind(0)`. Nothing draws from below that range but this function.
-fn free_port() -> u16 {
-    const LOWEST: u16 = 10_000;
-    static GIVEN: std::sync::Mutex<Vec<u16>> = std::sync::Mutex::new(Vec::new());
-    let span = ephemeral_start() - LOWEST;
-    loop {
-        // The OS's own random port, folded into the range, spreads the tests of other
-        // processes apart too.
-        let seed = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
-        let port = LOWEST + seed % span;
-        let mut given = GIVEN.lock().unwrap();
-        if !given.contains(&port)
-            && free(&format!("127.0.0.1:{port}"))
-            && udp_free(&format!("127.0.0.1:{port}"))
-        {
-            given.push(port);
-            return port;
-        }
-    }
-}
-
 /// Nothing listens on `addr`: it can be bound. Unlike a refused connect, which takes about
 /// 2 s on Windows, this answers at once on every platform.
 fn free(addr: &str) -> bool {
@@ -122,30 +94,6 @@ fn free(addr: &str) -> bool {
 
 fn udp_free(addr: &str) -> bool {
     std::net::UdpSocket::bind(addr).is_ok()
-}
-
-/// The first port the OS may hand to a `bind(0)`: Linux reads its configured range, the
-/// others use the IANA one.
-fn ephemeral_start() -> u16 {
-    std::fs::read_to_string("/proc/sys/net/ipv4/ip_local_port_range")
-        .ok()
-        .and_then(|range| range.split_whitespace().next()?.parse().ok())
-        .unwrap_or(49152)
-}
-
-/// crs-k0bj: a port a test frees and then expects to rebind must not be one an unrelated
-/// `bind(0)` (an echo server, a relay) can draw in between, so `free_port` stays out of the
-/// OS's ephemeral range.
-#[test]
-fn a_test_port_is_never_one_the_os_hands_out() {
-    let start = ephemeral_start();
-    for _ in 0..50 {
-        let port = free_port();
-        assert!(
-            port < start,
-            "{port} is inside the ephemeral range {start}.."
-        );
-    }
 }
 
 /// A TCP echo server on loopback; its address.

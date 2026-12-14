@@ -313,16 +313,6 @@ async fn the_acl_refuses_a_tunnel_over_quic_as_it_does_over_ssh() {
     );
 }
 
-/// A port no UDP socket has: `free_port` checks TCP only, and a parallel test's echo server
-/// may hold the same number on UDP.
-fn free_udp_port() -> u16 {
-    std::net::UdpSocket::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
-
 /// A UDP echo server on loopback; its port.
 async fn udp_echo() -> u16 {
     let socket = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
@@ -347,7 +337,7 @@ async fn udp_round_trip(port: u16, payload: &[u8]) -> Option<Vec<u8>> {
 
 #[tokio::test]
 async fn a_udp_tunnel_goes_over_quic_datagrams_once_attached() {
-    let (target, local) = (udp_echo().await, free_udp_port());
+    let (target, local) = (udp_echo().await, free_port());
     let p = connected(Setup {
         remotes: vec![format!("127.0.0.1:{local}:127.0.0.1:{target}/udp")],
         ..Setup::default()
@@ -371,7 +361,7 @@ async fn a_udp_tunnel_goes_over_quic_datagrams_once_attached() {
 
 #[tokio::test]
 async fn a_udp_tunnel_goes_over_the_websocket_path_when_quic_is_unavailable() {
-    let (target, local) = (udp_echo().await, free_udp_port());
+    let (target, local) = (udp_echo().await, free_port());
     let p = connected(Setup {
         advertise: "127.0.0.1:9",
         remotes: vec![format!("127.0.0.1:{local}:127.0.0.1:{target}/udp")],
@@ -388,7 +378,7 @@ async fn a_udp_tunnel_goes_over_the_websocket_path_when_quic_is_unavailable() {
 
 #[tokio::test]
 async fn a_udp_tunnel_over_quic_works_with_require_pq() {
-    let (target, local) = (udp_echo().await, free_udp_port());
+    let (target, local) = (udp_echo().await, free_port());
     let p = connected(Setup {
         require_pq: true,
         remotes: vec![format!("127.0.0.1:{local}:127.0.0.1:{target}/udp")],
@@ -403,19 +393,9 @@ async fn a_udp_tunnel_over_quic_works_with_require_pq() {
     assert!(said(&p.server_log, "QUIC flow to"));
 }
 
-/// A port free on both TCP and UDP, as a `udpsocks` remote needs.
-fn free_shared_port() -> u16 {
-    loop {
-        let port = free_udp_port();
-        if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
-            return port;
-        }
-    }
-}
-
 /// A connected pair with one `udpsocks` remote, and its local port.
 async fn udpsocks(setup: Setup) -> (Pair, u16) {
-    let local = free_shared_port();
+    let local = free_port();
     let p = connected(Setup {
         remotes: vec![format!("127.0.0.1:{local}:udpsocks")],
         ..setup
@@ -611,7 +591,7 @@ async fn a_reverse_dial_failure_over_quic_is_logged_as_over_ssh() {
 
 #[tokio::test]
 async fn a_reverse_udp_tunnel_goes_over_quic_datagrams_once_attached() {
-    let (target, local) = (udp_echo().await, free_udp_port());
+    let (target, local) = (udp_echo().await, free_port());
     let p = reversed(local, &format!("127.0.0.1:{target}/udp"), Setup::default()).await;
     attached(&p).await;
     assert_eq!(
@@ -631,7 +611,7 @@ async fn a_reverse_udp_tunnel_goes_over_quic_datagrams_once_attached() {
 
 #[tokio::test]
 async fn a_reverse_socks_connect_and_association_go_over_quic_once_attached() {
-    let local = free_shared_port();
+    let local = free_port();
     let p = reversed(local, "udpsocks", Setup::default()).await;
     attached(&p).await;
     let (mut control, code, _) = socks_request(local, 1, echo().await).await;

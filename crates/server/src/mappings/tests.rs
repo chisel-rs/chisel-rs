@@ -286,14 +286,7 @@ pub(super) async fn request<H: client::Handler>(
     }
 }
 
-/// A port nothing listens on, from the kernel's ephemeral range.
-pub(super) fn free_port() -> u16 {
-    std::net::TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
-}
+pub(super) use chisel_test_keys::free_port;
 
 /// An echo server on 127.0.0.1; its address.
 pub(super) async fn echo() -> String {
