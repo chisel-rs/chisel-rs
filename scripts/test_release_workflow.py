@@ -57,6 +57,26 @@ class ReleaseWorkflow(unittest.TestCase):
         self.assertRegex(self.text, r"unpack/\$NAME/chisel-tun-helper\" --help")
         self.assertRegex(self.text, r"test -s \"unpack/\$NAME/chisel-tun-helper.service\"")
 
+    def test_the_linux_binaries_carry_the_vpn_feature_and_the_others_do_not(self):
+        """crs-y7yp: `--vpn-tun-fd` and `--vpn-helper`, and so the L3 mode, are in the released
+        Linux binary. The TUN and the helper are Linux-only, so elsewhere the feature would add
+        code and no use."""
+        entries = re.findall(r"(?m)^          - target: (\S+)\n((?:            \S.*\n)*)", self.text)
+        self.assertEqual(len(entries), len(TARGETS))
+        for target, body in entries:
+            with self.subTest(target=target):
+                has = re.search(r"(?m)^            features: vpn$", body) is not None
+                self.assertEqual(has, "-linux-" in target)
+        self.assertIn("FEATURES: ${{ matrix.features }}", self.text)
+        self.assertIn(
+            'cargo build --release --locked -p chisel-rs --features "$FEATURES" --target', self.text
+        )
+
+    def test_the_verify_step_checks_the_linux_binary_takes_the_tun_flags(self):
+        # The binary reaches for the helper's socket rather than saying it lacks the feature.
+        self.assertIn('client --extended --vpn-helper "$NO_HELPER" http://127.0.0.1:1', self.text)
+        self.assertIn("built with the vpn feature", self.text)
+
     def test_every_archive_also_holds_chisel_ui_beside_chisel(self):
         """crs-jnep.5 (decision 0010 section 5, option A): `chisel ui` runs the chisel-ui beside
         chisel, so every archive holds both. Its frontend is the node build, embedded at build
@@ -158,6 +178,11 @@ class SupplyChain(unittest.TestCase):
     def test_the_sbom_names_the_release_and_lists_the_binarys_dependencies(self):
         self.assertIn("chisel-rs_${VERSION}_sbom.cdx.json", self.sbom)
         self.assertIn("crates/cli", self.sbom)  # the chisel-rs crate: the shipped binary
+
+    def test_chisels_sbom_lists_the_vpn_features_crates(self):
+        # crs-y7yp: the Linux archives link smoltcp and its dependencies; one SBOM serves every
+        # archive, so it is the Linux binary's, a superset of the others'.
+        self.assertIn("--manifest-path crates/cli/Cargo.toml --features vpn", self.sbom)
 
     def test_chisel_ui_has_an_sbom_of_its_own(self):
         # crs-jnep.5: chisel-ui links the app core and its HTTP stack, which chisel does not.
