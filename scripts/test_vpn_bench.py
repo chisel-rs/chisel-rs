@@ -775,5 +775,63 @@ class Udp(unittest.TestCase):
         self.assertNotIn("iperf3", str(vb.peer_spawns()))
 
 
+
+class OtherModels(unittest.TestCase):
+    """crs-y8to: the reverse VPN (an offered network reached through the hub), WireGuard in
+    userspace, IPsec and ssh -w."""
+
+    def test_the_rows_exist(self):
+        names = [c.name for c in vb.contenders()]
+        for want in (
+            "chisel-rs vpn-offer", "wireguard (boringtun userspace)",
+            "ipsec esp (static keys)", "ssh tun",
+        ):
+            self.assertIn(want, names)
+        self.assertEqual(len(names), len(set(names)))
+        # --only takes a comma-separated list of names.
+        self.assertFalse([n for n in names if "," in n])
+
+    def test_the_offerer_offers_the_peer_and_the_consumer_reaches_it_through_the_hub(self):
+        ids = vb.offer_identities("ssh-ed25519 LAB", "ssh-ed25519 ME", vb.VPN_PEER_IP)
+        self.assertEqual(ids["lab"]["vpn"]["offer"], [{"to": f"{vb.VPN_PEER_IP}/32"}])
+        self.assertEqual(
+            ids["bench"]["vpn"]["reach"], [{"from": "lab", "to": f"{vb.VPN_PEER_IP}/32"}]
+        )
+        server, offerer, consumer = vb.offer_commands(
+            "chisel", "10.99.0.1", "bench.example.org", "/x/ids.json", "/x/lab", "/x/me"
+        )
+        for flag in ("--vpn", "--vpn-offer", "--extended"):
+            self.assertIn(flag, server)
+        self.assertEqual(offerer[offerer.index("--vpn-offer") + 1], f"{vb.VPN_PEER_IP}/32")
+        self.assertEqual(offerer[offerer.index("--identity") + 1], "/x/lab")
+        self.assertEqual(consumer[consumer.index("--identity") + 1], "/x/me")
+        self.assertIn("--vpn-socks", consumer)
+        self.assertNotIn("--vpn-offer", consumer)
+
+    def test_boringtun_runs_in_the_foreground_as_root(self):
+        self.assertEqual(
+            vb.boringtun_argv("wgbc"),
+            ["boringtun-cli", "--foreground", "--disable-drop-privileges", "wgbc"],
+        )
+
+    def test_ipsec_is_esp_in_tunnel_mode_with_aes_gcm_both_ways(self):
+        cmds = vb.ipsec_commands("10.99.0.2", "10.99.0.1", "10.103.0.2", "10.103.0.1", "ab" * 20)
+        text = [" ".join(c) for c in cmds]
+        states = [t for t in text if " xfrm state add " in f" {t} "]
+        policies = [t for t in text if " xfrm policy add " in f" {t} "]
+        self.assertEqual(len(states), 2)
+        self.assertEqual({p.split(" dir ")[1].split()[0] for p in policies}, {"out", "in"})
+        for state in states:
+            self.assertIn("proto esp", state)
+            self.assertIn("mode tunnel", state)
+            self.assertIn("rfc4106(gcm(aes))", state)
+
+    def test_ssh_tun_asks_for_a_point_to_point_tunnel_the_server_allows(self):
+        self.assertIn("PermitTunnel=point-to-point", " ".join(vb.sshd_argv("/x/host", "/x/keys")))
+        client = vb.ssh_tun_argv("/x/key", "me")
+        self.assertEqual(client[client.index("-w") + 1], "0:0")
+        self.assertIn("Tunnel=point-to-point", client)
+
+
 if __name__ == "__main__":
     unittest.main()
