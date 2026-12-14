@@ -226,13 +226,14 @@ mod tests {
     #[tokio::test]
     async fn a_packet_for_the_peer_takes_the_lane_when_it_fits_and_the_channel_when_not() {
         let (lane, mut peer, _conn, _l) = soon(lane_pair()).await;
-        let budget = lane.max_packet().unwrap();
         let mut r = run(MTU);
         r.lanes.send(lane).await.unwrap();
         r.out.send(packet(100, 3)).await.unwrap();
         assert_eq!(soon(peer.recv()).await.unwrap(), packet(100, 3));
-        r.out.send(packet(budget + 1, 4)).await.unwrap();
-        assert_eq!(soon(next_frame(&mut r.channel)).await, packet(budget + 1, 4));
+        // The budget grows as path-MTU discovery settles, but never past a UDP packet on
+        // loopback's default ceiling (1452): the MTU is well over it.
+        r.out.send(packet(MTU, 4)).await.unwrap();
+        assert_eq!(soon(next_frame(&mut r.channel)).await, packet(MTU, 4));
         let counts = r.end().await;
         assert_eq!(
             counts,
