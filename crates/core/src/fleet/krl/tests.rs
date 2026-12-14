@@ -31,8 +31,8 @@ fn krls_from_ssh_keygen_revoke_what_openssh_revokes() {
             .unwrap();
         let list = Krl::parse(&bytes).unwrap();
         let name = case["certificate"].as_str().unwrap();
-        let cert = Certificate::from_openssh(fixture["certificates"][name].as_str().unwrap())
-            .unwrap();
+        let cert =
+            Certificate::from_openssh(fixture["certificates"][name].as_str().unwrap()).unwrap();
         assert_eq!(
             list.revokes(&cert),
             case["revoked"].as_bool().unwrap(),
@@ -46,8 +46,13 @@ fn key(seed: u8) -> PrivateKey {
 }
 
 fn cert(ca: &PrivateKey, subject: u8, serial: u64, id: &str) -> Certificate {
-    let mut builder =
-        Builder::new([1u8; 16], key(subject).public_key().key_data().clone(), 0, 100).unwrap();
+    let mut builder = Builder::new(
+        [1u8; 16],
+        key(subject).public_key().key_data().clone(),
+        0,
+        100,
+    )
+    .unwrap();
     builder
         .cert_type(CertType::Host)
         .unwrap()
@@ -82,7 +87,9 @@ fn krl(sections: &[(u8, Vec<u8>)]) -> Vec<u8> {
 
 /// A certificates section for `ca` (empty: any CA) holding `subsections`.
 fn certificates(ca: Option<&PrivateKey>, subsections: &[(u8, Vec<u8>)]) -> (u8, Vec<u8>) {
-    let blob = ca.map(|k| k.public_key().to_bytes().unwrap()).unwrap_or_default();
+    let blob = ca
+        .map(|k| k.public_key().to_bytes().unwrap())
+        .unwrap_or_default();
     let mut body = string(&blob);
     body.extend(string(b""));
     for (kind, data) in subsections {
@@ -117,14 +124,22 @@ fn serials_revoke_under_their_ca_only() {
     for serial in [0, 6, 8, 19, 30, 63, 65, 72, 74] {
         assert!(!list.revokes(&cert(&ca, 1, serial, "x")), "{serial}");
     }
-    assert!(!list.revokes(&cert(&other, 1, 7, "x")), "another CA's serial 7");
+    assert!(
+        !list.revokes(&cert(&other, 1, 7, "x")),
+        "another CA's serial 7"
+    );
 }
 
 /// Key ids revoke under their CA, or under any CA when the section names none.
 #[test]
 fn key_ids_revoke_under_their_ca_or_any() {
     let (ca, other) = (key(40), key(41));
-    let ids = |list: &[&str]| (0x23, list.iter().flat_map(|i| string(i.as_bytes())).collect());
+    let ids = |list: &[&str]| {
+        (
+            0x23,
+            list.iter().flat_map(|i| string(i.as_bytes())).collect(),
+        )
+    };
     let list = Krl::parse(&krl(&[
         certificates(Some(&ca), &[ids(&["lost-laptop"])]),
         certificates(None, &[ids(&["stolen"])]),
@@ -219,7 +234,10 @@ fn a_krl_is_read_strictly_and_within_bounds() {
             "padded bitmap",
             krl(&[certificates(None, &[(0x22, padded)])]),
         ),
-        ("odd serial list", krl(&[certificates(None, &[odd_serials])])),
+        (
+            "odd serial list",
+            krl(&[certificates(None, &[odd_serials])]),
+        ),
         ("spare bytes", krl(&[certificates(None, &[spare])])),
         ("empty", Vec::new()),
     ];

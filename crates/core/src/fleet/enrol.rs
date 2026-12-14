@@ -805,6 +805,23 @@ pub struct Joined {
     pub token: String,
     /// The accepting node it joined through.
     pub endpoint: String,
+    /// The anchor is a fleet CA (§14.3, credential 2): `key` is the CA, whose admin principal
+    /// logs in by certificate, and the grant has no signers. Absent in a token join's file.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ca: bool,
+}
+
+/// What a certificate join is made of (§14.3, credential 2): the node's fleet and name from its
+/// certificate, the CA, the certificate's id and the accepting node.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Certified {
+    pub fleet: String,
+    pub node: String,
+    /// The CA's public key line.
+    pub ca: String,
+    /// [`super::cert::credential_id`]: serial, key id and CA, never anything secret.
+    pub credential: String,
+    pub endpoint: String,
 }
 
 impl Joined {
@@ -823,6 +840,32 @@ impl Joined {
             joined: now,
             token: token.id(),
             endpoint: token.url.clone(),
+            ca: false,
+        }
+    }
+
+    /// What a certificate join (`certified`) grants on a node with `limits` and
+    /// `--admin-max-grant` `max_grant_days`, at `now`: `join_role`, as no token asks for less,
+    /// for the CA.
+    pub fn certified(
+        certified: &Certified,
+        limits: &Limits,
+        max_grant_days: u32,
+        now: Timestamp,
+    ) -> Joined {
+        let days = limits.join_days().min(max_grant_days);
+        Joined {
+            source: "join".into(),
+            fleet: certified.fleet.clone(),
+            node: certified.node.clone(),
+            key: certified.ca.clone(),
+            role: limits.join_role,
+            scopes: limits.join_scopes(),
+            not_after: now + days_of(days),
+            joined: now,
+            token: certified.credential.clone(),
+            endpoint: certified.endpoint.clone(),
+            ca: true,
         }
     }
 
@@ -840,7 +883,8 @@ impl Joined {
 
     /// The grant as the node's `limits` allow it now: the role no higher than `join_role`,
     /// the scopes within `join_scopes` and the §7 scopes, the end no later than
-    /// `join_max_days` and `max_grant_days` after the join, and the §7 approvals floor.
+    /// `join_max_days` and `max_grant_days` after the join, and the §7 approvals floor. A CA
+    /// grant has no signers: a certificate gives a login, never a bundle signature (§14.6).
     pub fn grant(&self, limits: &Limits, _now: Timestamp) -> AdminGrant {
         let end = self.joined + days_of(limits.join_days());
         let allowed = limits.join_scopes();
@@ -853,7 +897,11 @@ impl Joined {
                 .cloned()
                 .collect(),
             not_after: Some(self.not_after.min(end)),
-            signers: vec![self.signer()],
+            signers: if self.ca {
+                Vec::new()
+            } else {
+                vec![self.signer()]
+            },
             approvals: limits.approvals,
         }
     }

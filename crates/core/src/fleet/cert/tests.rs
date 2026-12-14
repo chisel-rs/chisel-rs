@@ -60,10 +60,7 @@ fn node_certificate(principals: &[&str]) -> Certificate {
 fn a_node_certificate_from_the_pinned_ca_is_accepted() {
     let cert = node_certificate(&["home/gw-b"]);
     let ca = ca().public_key().clone();
-    assert_eq!(
-        check(&cert, &ca, CertType::Host, "home/gw-b", NOW),
-        Ok(())
-    );
+    assert_eq!(check(&cert, &ca, CertType::Host, "home/gw-b", NOW), Ok(()));
     assert_eq!(node_principal("home", "gw-b"), "home/gw-b");
     assert_eq!(
         node_of(&cert, "home"),
@@ -171,7 +168,11 @@ fn the_validity_window_is_checked_with_a_small_skew() {
     let early = window(NOW + CLOCK_SKEW, NOW + DAY);
     assert!(check_at(&early, NOW).is_ok(), "within the skew");
     let too_early = window(NOW + CLOCK_SKEW + 1, NOW + DAY);
-    assert!(check_at(&too_early, NOW).unwrap_err().contains("not valid yet"));
+    assert!(
+        check_at(&too_early, NOW)
+            .unwrap_err()
+            .contains("not valid yet")
+    );
     let long = window(NOW - DAY, NOW - DAY + MAX_VALIDITY + 1);
     assert!(check_at(&long, NOW).unwrap_err().contains("days"));
     let forever = window(0, u64::MAX);
@@ -230,7 +231,10 @@ fn the_trust_anchor_is_a_key_or_a_marked_ca() {
     }
     // The accepting side's `--fleet-join-ca` is a CA by its flag: either form names it.
     assert_eq!(&read_ca(&line).unwrap(), ca().public_key());
-    assert_eq!(&read_ca(&format!("cert-authority {line}")).unwrap(), ca().public_key());
+    assert_eq!(
+        &read_ca(&format!("cert-authority {line}")).unwrap(),
+        ca().public_key()
+    );
 }
 
 /// A CA must be an ed25519 key, as an anchor is.
@@ -245,9 +249,18 @@ fn a_ca_is_an_ed25519_key() {
 /// safe-text path.
 #[test]
 fn a_certificate_is_described_for_the_audit_without_hidden_text() {
-    let mut builder =
-        Builder::new([7u8; 16], key(1).public_key().key_data().clone(), NOW, NOW + DAY).unwrap();
-    builder.cert_type(CertType::Host).unwrap().serial(9).unwrap();
+    let mut builder = Builder::new(
+        [7u8; 16],
+        key(1).public_key().key_data().clone(),
+        NOW,
+        NOW + DAY,
+    )
+    .unwrap();
+    builder
+        .cert_type(CertType::Host)
+        .unwrap()
+        .serial(9)
+        .unwrap();
     builder.key_id("gw\u{1b}[31m-b").unwrap();
     builder.valid_principal("home/gw-b").unwrap();
     let cert = builder.sign(&ca()).unwrap();
