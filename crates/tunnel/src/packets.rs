@@ -37,30 +37,16 @@ pub async fn pump<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    let mut counts = Counts::default();
-    let error = pump_counting(stream, mtu, outgoing, deliver, &mut counts).await;
+    let (mut counts, mut no_lanes) = (Counts::default(), mpsc::channel(1).1);
+    let error = pump_lanes(stream, mtu, outgoing, &mut no_lanes, deliver, &mut counts).await;
     (counts, error)
 }
 
-/// [`pump`], adding to the caller's `counts` as it goes, so that a caller whose future is
-/// dropped mid-pump (a session that ended) still has what the channel carried.
-pub async fn pump_counting<S>(
-    stream: S,
-    mtu: usize,
-    outgoing: &mut mpsc::Receiver<Vec<u8>>,
-    deliver: impl FnMut(Vec<u8>) -> bool,
-    counts: &mut Counts,
-) -> Option<FrameError>
-where
-    S: AsyncRead + AsyncWrite + Unpin,
-{
-    let (_, mut no_lanes) = mpsc::channel(1);
-    pump_lanes(stream, mtu, outgoing, &mut no_lanes, deliver, counts).await
-}
-
-/// [`pump_counting`] for a channel that may gain datagram lanes (decision 0018 §7): each lane
-/// from `lanes` replaces the one before. A packet for the peer takes the lane when it fits
-/// and the channel otherwise; packets from the peer are taken from both, judged alike.
+/// [`pump`] for a channel that may gain datagram lanes (decision 0018 §7), adding to the
+/// caller's `counts` as it goes, so that a caller whose future is dropped mid-pump (a session
+/// that ended) still has what the channel carried. Each lane from `lanes` replaces the one
+/// before. A packet for the peer takes the lane when it fits and the channel otherwise;
+/// packets from the peer are taken from both, judged alike.
 pub async fn pump_lanes<S>(
     stream: S,
     mtu: usize,
