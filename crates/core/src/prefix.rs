@@ -72,6 +72,24 @@ impl Prefix {
         self.len <= other.len && self.contains(other.addr)
     }
 
+    /// The prefixes that hold every address of this one but `ip`: one per bit past the
+    /// prefix length, widest first, none overlapping. This prefix itself when it lacks `ip`
+    /// (another family included), and none for a host prefix of `ip`.
+    pub fn without(&self, ip: IpAddr) -> Vec<Prefix> {
+        if !self.contains(ip) {
+            return vec![*self];
+        }
+        let width = Prefix::width(self.addr);
+        (self.len + 1..=width)
+            .map(|len| {
+                // The half at `len` bits that does not hold `ip`: `ip`'s own, its last bit flipped.
+                let own = bits(ip) & netmask(width, len);
+                let sibling = own ^ (1u128 << (width - len));
+                Prefix::new(self.nth(sibling & !self.mask()), len)
+            })
+            .collect()
+    }
+
     /// Whether an allowlist entry of this prefix reaches `ip`: it contains `ip`, and if `ip`
     /// is a loopback, link-local or unspecified address, this prefix lies wholly within such
     /// a block, so `0.0.0.0/0` does not reach cloud metadata. Shared by VPN flows and
@@ -107,15 +125,19 @@ impl Prefix {
 
     /// The prefix's netmask, in the low bits for IPv4.
     fn mask(&self) -> u128 {
-        let width = Prefix::width(self.addr);
-        let all = if width == 32 {
-            u128::from(u32::MAX)
-        } else {
-            u128::MAX
-        };
-        let host = u32::from(width - self.len);
-        all.checked_shr(host).map_or(0, |m| m << host)
+        netmask(Prefix::width(self.addr), self.len)
     }
+}
+
+/// The netmask of `len` bits in an address `width` bits wide, in the low bits for IPv4.
+fn netmask(width: u8, len: u8) -> u128 {
+    let all = if width == 32 {
+        u128::from(u32::MAX)
+    } else {
+        u128::MAX
+    };
+    let host = u32::from(width - len);
+    all.checked_shr(host).map_or(0, |m| m << host)
 }
 
 impl FromStr for Prefix {
@@ -226,6 +248,43 @@ pub fn internal(ip: IpAddr) -> bool {
 
 #[cfg(test)]
 mod tests {
+
+    /// crs-javd: a prefix without one of its addresses is the prefixes that hold every other
+    /// address of it, disjoint, at most one per bit, and without that address.
+    #[test]
+    fn a_prefix_without_an_address_covers_the_rest_of_it_exactly() {
+        let p: Prefix = "10.0.0.0/8".parse().unwrap();
+        let ip: IpAddr = "10.1.2.3".parse().unwrap();
+        let rest = p.without(ip);
+        assert_eq!(rest.len(), 24);
+        assert!(rest.iter().all(|r| p.covers(r) && !r.contains(ip)));
+        let size = |r: &Prefix| 1u128 << r.host_bits();
+        assert_eq!(rest.iter().map(size).sum::<u128>(), (1 << 24) - 1);
+        for (i, a) in rest.iter().enumerate() {
+            for b in &rest[i + 1..] {
+                assert!(!a.covers(b) && !b.covers(a), "{a} and {b} overlap");
+            }
+        }
+        let v6: Prefix = "::/0".parse().unwrap();
+        let rest = v6.without("2001:db8::1".parse().unwrap());
+        assert_eq!(rest.len(), 128);
+        assert!(
+            !rest
+                .iter()
+                .any(|r| r.contains("2001:db8::1".parse().unwrap()))
+        );
+    }
+
+    /// crs-javd: an address outside the prefix, or of the other family, leaves it whole; a
+    /// host prefix without its own address is nothing.
+    #[test]
+    fn a_prefix_without_an_address_it_lacks_is_itself() {
+        let p: Prefix = "10.0.0.0/8".parse().unwrap();
+        assert_eq!(p.without("192.168.0.1".parse().unwrap()), vec![p]);
+        assert_eq!(p.without("::1".parse().unwrap()), vec![p]);
+        let host = Prefix::host("10.0.0.1".parse().unwrap());
+        assert_eq!(host.without("10.0.0.1".parse().unwrap()), vec![]);
+    }
     use super::*;
 
     fn p(s: &str) -> Prefix {

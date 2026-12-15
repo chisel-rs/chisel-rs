@@ -6,6 +6,8 @@ use tokio::sync::Notify;
 pub mod admin;
 mod chain;
 pub mod client;
+#[cfg(all(feature = "vpn", target_os = "linux"))]
+mod client_tun;
 pub mod config_file;
 #[cfg(any(unix, windows))]
 pub mod control;
@@ -13,6 +15,10 @@ pub mod control_plane;
 pub mod ext;
 pub mod follow;
 mod headers;
+#[cfg(all(test, feature = "vpn", target_os = "linux"))]
+mod helper_testing;
+#[cfg(all(feature = "vpn", target_os = "linux"))]
+mod helper_tun;
 pub mod invite;
 pub mod join;
 pub mod server;

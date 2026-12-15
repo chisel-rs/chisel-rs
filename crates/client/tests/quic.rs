@@ -64,9 +64,15 @@ impl Default for Setup {
     }
 }
 
-async fn connected(setup: Setup) -> Pair {
+/// The server of `setup`, started on loopback, with its log and authfile.
+async fn quic_server(
+    setup: &Setup,
+) -> (
+    chisel_server::Server,
+    Lines,
+    Option<chisel_test_keys::TempFile>,
+) {
     let (server_sink, server_log) = capture();
-    let (client_sink, client_log) = capture();
     let mut sconfig = chisel_server::Config::default();
     sconfig.key_seed = "quic-test".into();
     sconfig.extended = true;
@@ -86,6 +92,12 @@ async fn connected(setup: Setup) -> Pair {
     sconfig.log = Some(server_sink);
     let server = chisel_server::Server::new(sconfig).unwrap();
     server.start("127.0.0.1", "0").await.unwrap();
+    (server, server_log, authfile)
+}
+
+/// The config of `setup`'s client of `server`, with its log.
+fn client_config(setup: Setup, server: &chisel_server::Server) -> (Config, Lines) {
+    let (client_sink, client_log) = capture();
     let port = server.local_addr().unwrap().port();
     let mut config = Config::default();
     config.server = format!("http://127.0.0.1:{port}");
@@ -100,6 +112,12 @@ async fn connected(setup: Setup) -> Pair {
         config.auth = "user:pass".into();
     }
     config.fingerprint = server.fingerprint().to_owned();
+    (config, client_log)
+}
+
+async fn connected(setup: Setup) -> Pair {
+    let (server, server_log, authfile) = quic_server(&setup).await;
+    let (config, client_log) = client_config(setup, &server);
     let client = Client::new(config).unwrap();
     client.start().await.unwrap();
     assert!(timeout(LONG, client.ready()).await.unwrap());
@@ -631,4 +649,20 @@ async fn a_reverse_socks_connect_and_association_go_over_quic_once_attached() {
         "{:?}",
         p.client_log.lock().unwrap()
     );
+}
+
+/// crs-javd: attaching the QUIC path changes the client's transport addresses (a TUN of its
+/// VPN must keep the QUIC peer out of its routes), and the client says so.
+#[tokio::test]
+async fn attaching_quic_changes_the_transport_addresses() {
+    let (server, _server_log, _authfile) = quic_server(&Setup::default()).await;
+    let (config, _client_log) = client_config(Setup::default(), &server);
+    let client = Client::new(config).unwrap();
+    let changed = client.transport_changed();
+    client.start().await.unwrap();
+    timeout(LONG, changed)
+        .await
+        .expect("the client says when its QUIC path attaches");
+    let addrs = timeout(LONG, client.transport_addrs()).await.unwrap();
+    assert!(addrs.contains(&"127.0.0.1".parse().unwrap()), "{addrs:?}");
 }

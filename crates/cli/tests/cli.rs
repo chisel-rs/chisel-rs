@@ -942,3 +942,18 @@ fn unknown_help_topic_is_a_usage_error_that_lists_the_topics() {
         "{e}"
     );
 }
+
+/// crs-8yvw: a bounded run reads the process's output while it runs. One that writes more than
+/// a pipe holds (a usage text, into a pipe the kernel shrank) must not block until it is
+/// killed.
+#[test]
+fn a_bounded_run_takes_more_output_than_a_pipe_holds() {
+    let o = common::run_bounded(
+        "sh",
+        &["-c", "head -c 1100000 /dev/zero >&2"],
+        &[],
+        Duration::from_secs(10),
+    );
+    assert_eq!(o.status.code(), Some(0), "killed: {:?}", o.status);
+    assert_eq!(o.stderr.len(), 1_100_000);
+}

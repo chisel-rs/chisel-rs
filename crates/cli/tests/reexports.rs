@@ -80,7 +80,7 @@ pins!(
 
 pins!(
     #[cfg(feature = "client")]
-    chisel_rs_client_vpn_keeps_its_names: chisel_rs::client::vpn => DeviceEnd, L3Mode, L3Preference, Offer, OfferError, OfferStatus, PacketDevice, RefusedOffer, Route, RouteError, VpnConfig, VpnError, VpnSetup, VpnStream, VpnUpdates
+    chisel_rs_client_vpn_keeps_its_names: chisel_rs::client::vpn => DeviceEnd, L3Mode, L3Preference, Offer, OfferError, OfferStatus, PacketDevice, RefusedOffer, Route, RouteError, TunPlan, TunPlanError, VpnConfig, VpnError, VpnSetup, VpnStream, VpnUpdates
 );
 
 pins!(
@@ -100,7 +100,7 @@ pin_fns!(
 
 pin_fns!(
     #[cfg(feature = "client")]
-    chisel_rs_client_vpn_keeps_its_functions: chisel_rs::client::vpn => packet_device
+    chisel_rs_client_vpn_keeps_its_functions: chisel_rs::client::vpn => packet_device, tun_plan
 );
 
 pins!(

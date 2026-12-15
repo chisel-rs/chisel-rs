@@ -120,9 +120,9 @@ pub struct ServerArgs {
     /// Accept network offers from VPN clients (decision 0013); requires --vpn.
     #[arg(long)]
     pub vpn_offer: bool,
-    /// Offer the L3 packet mode to VPN clients (decision 0019); an identity also needs
-    /// `"l3": true` in its `vpn` entry, and the client `--vpn-l3`. Negotiation only for now: no
-    /// packet is carried in the mode. Requires --vpn.
+    /// Offer the L3 packet mode to VPN clients (decision 0019): raw IPv6 and IPv4 packets in
+    /// QUIC datagrams. An identity also needs `"l3": true` in its `vpn` entry, and the client
+    /// `--vpn-l3`. Requires --vpn.
     #[arg(long)]
     pub vpn_l3: bool,
     /// The L3 mode's device: the descriptor of an open TUN (without packet information) that
@@ -806,8 +806,7 @@ const L3_TUN_MTU: usize = 1500;
 /// and rules (they go when it closes), and the tasks that carry its packets.
 #[cfg(all(feature = "vpn", target_os = "linux"))]
 pub struct L3Helper<T = chisel_rs::client::vpn::TunTasks> {
-    helper: chisel_rs::client::vpn::TunHelper,
-    _tasks: T,
+    tun: super::helper_tun::HelperTun<T>,
 }
 
 #[cfg(all(feature = "vpn", target_os = "linux"))]
@@ -827,36 +826,20 @@ impl<T> L3Helper<T> {
     /// Open the L3 device through `helper`, and `adopt` the descriptor it hands over: the
     /// packet device, and what carries its packets for as long as the server runs.
     fn open_with(
-        mut helper: chisel_rs::client::vpn::TunHelper,
+        helper: chisel_rs::client::vpn::TunHelper,
         adopt: impl FnOnce(
             std::os::fd::OwnedFd,
         ) -> std::io::Result<(chisel_rs::server::PacketDevice, T)>,
     ) -> Result<(L3Helper<T>, chisel_rs::server::PacketDevice), String> {
-        let fd = helper.open_tun(L3_TUN, L3_TUN_MTU).map_err(helper_failed)?;
-        let (device, tasks) = adopt(fd).map_err(helper_failed)?;
-        let l3 = L3Helper {
-            helper,
-            _tasks: tasks,
-        };
-        Ok((l3, device))
+        let (tun, device) =
+            super::helper_tun::HelperTun::open_with(helper, L3_TUN, L3_TUN_MTU, adopt)?;
+        Ok((L3Helper { tun }, device))
     }
 
-    /// Resolves, with the server's error, once the helper's connection closes (start it after
-    /// [`L3Helper::egress`]).
+    /// Resolves, with the server's error, once the helper's connection closes.
     fn lost(&self) -> impl std::future::Future<Output = String> + use<T> {
-        let closed = self.helper.closed();
-        async move {
-            match closed {
-                Ok(closed) => closed.await,
-                Err(e) => {
-                    return helper_failed(format!("cannot watch the helper's connection: {e}"));
-                }
-            }
-            helper_failed(
-                "the TUN helper's connection closed: stopping, since the helper no longer guards \
-                 the L3 device's forwarding",
-            )
-        }
+        self.tun
+            .lost("stopping, since the helper no longer guards the L3 device's forwarding")
     }
 
     /// Route the pool into the device and, with `--vpn-l3-nat`, have the helper forward the
@@ -866,7 +849,7 @@ impl<T> L3Helper<T> {
         pool: &chisel_core::vpn::pool::Pool,
         nat: Option<&str>,
     ) -> Result<(), String> {
-        let helper = &mut self.helper;
+        let helper = self.tun.helper();
         helper.add_route(L3_TUN, pool.v4).map_err(helper_failed)?;
         helper.add_route(L3_TUN, pool.v6).map_err(helper_failed)?;
         if let Some(oif) = nat {
@@ -877,11 +860,8 @@ impl<T> L3Helper<T> {
     }
 }
 
-/// A `--vpn-helper` step's failure, as the server reports it.
 #[cfg(all(feature = "vpn", target_os = "linux"))]
-fn helper_failed(e: impl std::fmt::Display) -> String {
-    format!("--vpn-helper: {e}")
-}
+use super::helper_tun::helper_failed;
 
 /// `--vpn-helper` needs Linux and a build with the `vpn` feature: without them there is never
 /// one.
@@ -956,94 +936,14 @@ fn tun_device(fd: Option<i32>, _config: &mut Config) -> Result<Option<()>, Strin
 
 #[cfg(all(test, feature = "vpn", target_os = "linux"))]
 mod helper_tests {
+    use super::super::helper_testing::served;
     use super::*;
     use chisel_core::vpn::pool::Pool;
     use chisel_rs::client::vpn::TunHelper;
     use chisel_rs::server::{DeviceEnd, PacketDevice, packet_device};
-    use chisel_tun_helper::nat::{Host, Rules};
-    use chisel_tun_helper::protocol::{Cidr, Frames};
-    use chisel_tun_helper::server::{Backend, Policy, serve_connection};
-    use std::io;
-    use std::net::IpAddr;
     use std::os::fd::OwnedFd;
-    use std::os::unix::fs::MetadataExt;
     use std::os::unix::net::{UnixDatagram, UnixStream};
-    use std::sync::{Arc, Mutex};
     use std::thread;
-
-    /// A helper backend that records what it is asked, and hands out one end of a socketpair
-    /// as the TUN.
-    #[derive(Clone, Default)]
-    struct Recorded {
-        calls: Arc<Mutex<Vec<String>>>,
-        tuns: Arc<Mutex<Vec<UnixDatagram>>>,
-    }
-
-    impl Recorded {
-        fn push(&self, call: String) -> io::Result<()> {
-            self.calls.lock().unwrap().push(call);
-            Ok(())
-        }
-        fn calls(&self) -> Vec<String> {
-            self.calls.lock().unwrap().clone()
-        }
-    }
-
-    impl Backend for Recorded {
-        fn open_tun(&mut self, name: &str, mtu: u32, _frames: Frames) -> io::Result<OwnedFd> {
-            self.push(format!("open-tun {name} {mtu}"))?;
-            let (kernel, ours) = UnixDatagram::pair()?;
-            self.tuns.lock().unwrap().push(kernel);
-            Ok(ours.into())
-        }
-        fn add_addr(&mut self, name: &str, addr: IpAddr, len: u8) -> io::Result<()> {
-            self.push(format!("addr {name} {addr}/{len}"))
-        }
-        fn add_route(&mut self, name: &str, prefix: Cidr) -> io::Result<()> {
-            self.push(format!("route-add {name} {prefix}"))
-        }
-        fn del_route(&mut self, name: &str, prefix: Cidr) -> io::Result<()> {
-            self.push(format!("route-del {name} {prefix}"))
-        }
-        fn forwarding(&mut self, _name: &str) -> io::Result<bool> {
-            Ok(false)
-        }
-        fn set_forwarding(&mut self, name: &str, on: bool) -> io::Result<()> {
-            self.push(format!(
-                "forwarding {name} {}",
-                if on { "on" } else { "off" }
-            ))
-        }
-        fn apply_nat(&mut self, rules: &Rules) -> io::Result<()> {
-            let entries: Vec<String> = rules
-                .entries
-                .iter()
-                .map(|e| format!("nat {} {} {}", e.tun, e.prefix, e.oif))
-                .chain(rules.forwarded.iter().map(|tun| format!("hold {tun}")))
-                .collect();
-            match entries.is_empty() {
-                true => self.push("nat none".into()),
-                false => self.push(entries.join(", ")),
-            }
-        }
-    }
-
-    /// A helper connection served under a policy that allows NAT or not.
-    fn served(allow_nat: bool) -> (TunHelper, Recorded, thread::JoinHandle<()>) {
-        let (client, server) = UnixStream::pair().unwrap();
-        let me = std::fs::metadata("/proc/self").unwrap().uid();
-        let mut policy = Policy::new(vec![me]);
-        if allow_nat {
-            policy.allow_nat = vec!["100.64.0.0/10".parse().unwrap()];
-            policy.nat_out = vec!["eth0".into()];
-        }
-        let recorded = Recorded::default();
-        let mut backend = recorded.clone();
-        let done = thread::spawn(move || {
-            let _ = serve_connection(server, &policy, &Host::default(), &mut backend);
-        });
-        (TunHelper::from_stream(client), recorded, done)
-    }
 
     /// Open through `helper`, adopting its descriptor as a stand-in device: the test's
     /// descriptor is no TUN, which `Tun::from_fd` would refuse.

@@ -42,6 +42,11 @@
     chisel server --extended --extension-domain example.org --vpn --vpn-l3 --quic \
       --identities identities.json --vpn-pool 100.64.0.0/16 --vpn-pool fd12:3456::/64 \
       --vpn-helper /run/chisel-tun-helper/helper.sock --vpn-l3-nat eth0
+  and the client's: its TUN (chisel-vpn) takes the addresses and routes the server
+  grants, never the path to the server itself, and chisel needs no root:
+    chisel client --extended --extension-domain example.org --quic --vpn-l3 auto \
+      --identity ~/.chisel/id_ed25519 \
+      --vpn-helper /run/chisel-tun-helper/helper.sock http://server.example.com:8080
   In L3 mode every address of the server is off limits unless "allow" names it
   exactly (for example "fd12:3456::1/128:53/udp"). The server's network starts a
   flow to a client only by an "inbound" entry in that client's entry ("reach" never

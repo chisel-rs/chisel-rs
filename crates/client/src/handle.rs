@@ -1043,6 +1043,56 @@ impl Client {
         Some(self.prepared.vpn.as_ref()?.updates())
     }
 
+    /// Resolves once the QUIC path's peer changes from what it is now: a path attaches, goes,
+    /// or is replaced. Then [`Client::transport_addrs`] has changed. Never resolves without
+    /// [`Config::quic`].
+    pub fn transport_changed(&self) -> impl std::future::Future<Output = ()> + use<> {
+        let mut link = self.prepared.quic_link.subscribe();
+        let peer = |state: &crate::quic::State| state.path().map(|p| p.conn.remote_address());
+        let now = peer(&link.borrow());
+        async move {
+            loop {
+                if link.changed().await.is_err() {
+                    return std::future::pending().await;
+                }
+                if peer(&link.borrow_and_update()) != now {
+                    return;
+                }
+            }
+        }
+    }
+
+    /// The addresses this client's own transports use: each hop's server and the proxy, as
+    /// they resolve now, and the QUIC path's peer while one is attached. A TUN of the client's
+    /// VPN routes none of them (crs-javd), so the session's packets never enter the TUN they
+    /// carry. A name that does not resolve within a few seconds adds nothing.
+    pub async fn transport_addrs(&self) -> Vec<std::net::IpAddr> {
+        /// How long one name may take to resolve.
+        const RESOLVE: Duration = Duration::from_secs(5);
+        let p = &self.prepared;
+        let mut targets: Vec<&str> = p
+            .chain
+            .iter()
+            .chain(std::iter::once(&p.last))
+            .map(|hop| hop.server.host_port.as_str())
+            .collect();
+        targets.extend(p.proxy.as_ref().map(|proxy| proxy.host_port()));
+        let mut addrs = Vec::new();
+        for target in targets {
+            if let Ok(Ok(found)) =
+                tokio::time::timeout(RESOLVE, tokio::net::lookup_host(target)).await
+            {
+                addrs.extend(found.map(|a| a.ip().to_canonical()));
+            }
+        }
+        if let Some(path) = p.quic_link.borrow().path() {
+            addrs.push(path.conn.remote_address().ip().to_canonical());
+        }
+        addrs.sort();
+        addrs.dedup();
+        addrs
+    }
+
     /// The limits of dynamic mappings on the current connection (decision 0011 §8); `None`
     /// when `mappings` is not agreed (not connected, a server without it, or an identity
     /// without a mappings permission), when a mapping change needs a reconnect instead.

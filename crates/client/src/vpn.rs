@@ -99,6 +99,8 @@ mod socks;
 mod tun;
 #[cfg(all(feature = "vpn", target_os = "linux"))]
 pub use tun::{Tun, TunError, TunTasks};
+mod tun_plan;
+pub use tun_plan::{TunPlan, TunPlanError, tun_plan};
 #[cfg(all(feature = "vpn", target_os = "linux"))]
 mod tun_helper;
 #[cfg(all(feature = "vpn", target_os = "linux"))]
@@ -144,7 +146,7 @@ pub struct VpnConfig {
     /// asks, so a Go-compatible server sees nothing new; `auto` asks when a QUIC connection is
     /// attached and falls back to the stream mode with a log line; `strict` fails the VPN
     /// setup instead of falling back. Needs a server started with `--vpn-l3` and an identity
-    /// with `vpn.l3`. Slice L1 negotiates the mode and carries no packets in it.
+    /// with `vpn.l3`. The mode carries IPv6 and IPv4 packets in QUIC datagrams.
     pub l3: L3Preference,
 }
 
@@ -245,6 +247,11 @@ impl Route {
     pub fn contains(&self, ip: IpAddr) -> bool {
         self.0.contains(ip)
     }
+
+    /// The network as a prefix, as the TUN helper routes it.
+    pub fn prefix(&self) -> Prefix {
+        self.0
+    }
 }
 
 impl FromStr for Route {
@@ -298,6 +305,13 @@ pub struct VpnSetup {
 }
 
 impl VpnSetup {
+    /// The client's granted addresses on the VPN, IPv4 first.
+    pub fn addresses(&self) -> impl Iterator<Item = IpAddr> + use<> {
+        [self.address4.map(IpAddr::V4), self.address6.map(IpAddr::V6)]
+            .into_iter()
+            .flatten()
+    }
+
     /// The resolvers to ask for `host`: those of the longest `split` suffix it is at or under,
     /// else `dns`.
     pub fn resolvers_for(&self, host: &str) -> &[IpAddr] {
@@ -584,13 +598,7 @@ impl Vpn {
             Ok(setup) => setup,
             Err(e) => return fail(e),
         };
-        let addresses: Vec<IpAddr> = [
-            setup.address4.map(IpAddr::V4),
-            setup.address6.map(IpAddr::V6),
-        ]
-        .into_iter()
-        .flatten()
-        .collect();
+        let addresses: Vec<IpAddr> = setup.addresses().collect();
         if !addresses.is_empty() {
             info!(self.log, "VPN: addresses {}", list(&addresses));
         }

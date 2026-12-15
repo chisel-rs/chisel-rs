@@ -34,7 +34,8 @@ without packet information (the helper's and `ip tuntap` devices are).
   descriptor 3 open and inherited. No remote is needed. `--vpn-route` narrows the networks
   asked for; `--vpn-socks` and `--vpn-http` cannot be combined with it (a device and the
   userspace proxies are two ways to carry the VPN). It is an extension flag (`--extended`), and
-  needs Linux and a build with the `vpn` cargo feature: `cargo build --release --features vpn`.
+  needs Linux and a build with the `vpn` cargo feature, as the Linux release archives are (from
+  v0.5); from source, `cargo build --release --features vpn`.
   Anything else is refused at start-up, before connecting, with the descriptor named.
 - Embedders: `Tun::from_fd(name, mtu, fd)` takes an `OwnedFd` (what the helper's `open_tun`
   returns), and `Tun::from_inherited_fd(raw)` adopts a number a launcher passed down, asking the

@@ -38,13 +38,32 @@ use tokio::task::JoinHandle;
 
 use super::gso::{self, VNET_HDR_LEN, VnetHdr};
 
-/// Receive up to `buf.len()` bytes from `socket` and the descriptor that came with them, if
-/// any (`SCM_RIGHTS`): how the TUN helper hands a TUN over ([`super::TunHelper`]). Every
-/// descriptor that came is taken, so none leaks; the first is kept.
+/// Waits until the peer of `socket` closes its end, or the socket fails, without reading
+/// anything it sends (`poll` for `POLLRDHUP`): how the TUN helper's connection is watched while
+/// its replies go to the commands ([`super::TunHelper::closed`]). An interrupt is an
+/// [`io::ErrorKind::Interrupted`] error, to wait again.
+pub(super) fn hang_up(socket: &UnixStream) -> io::Result<()> {
+    let mut watched = libc::pollfd {
+        fd: socket.as_raw_fd(),
+        events: libc::POLLRDHUP,
+        revents: 0,
+    };
+    // SAFETY: `watched` is one initialised `pollfd`, valid through the call, for a descriptor
+    // `socket` keeps open; `poll` only writes its `revents`.
+    if unsafe { libc::poll(&mut watched, 1, -1) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Receive up to `buf.len()` bytes from `socket` and the descriptors that came with them
+/// (`SCM_RIGHTS`): how the TUN helper hands a TUN over ([`super::TunHelper`]). Every
+/// descriptor that came is taken into an `OwnedFd`, so none leaks, and the caller decides how
+/// many it accepts.
 pub(super) fn recv_with_fd(
     socket: &UnixStream,
     buf: &mut [u8],
-) -> io::Result<(usize, Option<OwnedFd>)> {
+) -> io::Result<(usize, Vec<OwnedFd>)> {
     let mut control = [0u64; 16];
     let mut iov = libc::iovec {
         iov_base: buf.as_mut_ptr().cast(),
@@ -67,7 +86,7 @@ pub(super) fn recv_with_fd(
             return Err(error);
         }
     };
-    let mut first = None;
+    let mut fds = Vec::new();
     // SAFETY: the kernel filled `control` with the headers CMSG_NXTHDR walks, and each SCM_RIGHTS descriptor is new and owned by this process, taken once.
     unsafe {
         let mut cmsg = libc::CMSG_FIRSTHDR(&msg);
@@ -76,8 +95,7 @@ pub(super) fn recv_with_fd(
                 let bytes = (*cmsg).cmsg_len as usize - libc::CMSG_LEN(0) as usize;
                 let data = libc::CMSG_DATA(cmsg).cast::<RawFd>();
                 for i in 0..bytes / std::mem::size_of::<RawFd>() {
-                    let fd = OwnedFd::from_raw_fd(std::ptr::read_unaligned(data.add(i)));
-                    first.get_or_insert(fd);
+                    fds.push(OwnedFd::from_raw_fd(std::ptr::read_unaligned(data.add(i))));
                 }
             }
             cmsg = libc::CMSG_NXTHDR(&msg, cmsg);
@@ -86,7 +104,45 @@ pub(super) fn recv_with_fd(
     if msg.msg_flags & libc::MSG_CTRUNC != 0 {
         return Err(io::Error::other("descriptors were truncated"));
     }
-    Ok((n, first))
+    Ok((n, fds))
+}
+/// Send `bytes` on `socket` with `fds` as one `SCM_RIGHTS` message: a test's stand-in for the
+/// TUN helper's side.
+#[cfg(test)]
+pub(super) fn send_with_fds(socket: &UnixStream, bytes: &[u8], fds: &[RawFd]) -> io::Result<()> {
+    let mut control = vec![0u64; 64 + fds.len()];
+    let mut iov = libc::iovec {
+        iov_base: bytes.as_ptr() as *mut libc::c_void,
+        iov_len: bytes.len(),
+    };
+    // SAFETY: an all-zero msghdr is valid (integers and null pointers).
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_iov = &mut iov;
+    msg.msg_iovlen = 1;
+    if !fds.is_empty() {
+        let len = std::mem::size_of_val(fds) as u32;
+        msg.msg_control = control.as_mut_ptr().cast();
+        // SAFETY: CMSG_SPACE only computes a size.
+        msg.msg_controllen = unsafe { libc::CMSG_SPACE(len) } as _;
+        // SAFETY: `control` is larger than CMSG_SPACE(len) and aligned for cmsghdr; the header
+        // and its data are written inside it.
+        unsafe {
+            let cmsg = libc::CMSG_FIRSTHDR(&msg);
+            (*cmsg).cmsg_level = libc::SOL_SOCKET;
+            (*cmsg).cmsg_type = libc::SCM_RIGHTS;
+            (*cmsg).cmsg_len = libc::CMSG_LEN(len) as _;
+            std::ptr::copy_nonoverlapping(
+                fds.as_ptr(),
+                libc::CMSG_DATA(cmsg).cast::<RawFd>(),
+                fds.len(),
+            );
+        }
+    }
+    // SAFETY: `msg` points at `iov` and `control`, both live through the call.
+    match unsafe { libc::sendmsg(socket.as_raw_fd(), &msg, 0) } {
+        n if n >= 0 => Ok(()),
+        _ => Err(io::Error::last_os_error()),
+    }
 }
 use super::{DeviceEnd, PacketDevice, VpnSetup, packet_device};
 

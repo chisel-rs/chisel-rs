@@ -54,13 +54,24 @@ fn fake_ui(path: &Path, record: &Path, code: i32, mode: u32) {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
 }
 
+/// Runs `chisel`. Tests run in parallel, and one that forks while another still has a copied
+/// binary or script open for writing hands that descriptor to its child until the child's
+/// exec: the binary is "busy" for that moment, so a spawn that meets it tries again.
 fn run(chisel: &Path, args: &[&str], path_env: Option<&Path>) -> Output {
     let mut command = Command::new(chisel);
     command.args(args);
     if let Some(dir) = path_env {
         command.env("PATH", dir);
     }
-    command.output().unwrap()
+    for _ in 0..100 {
+        match command.output() {
+            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            output => return output.unwrap(),
+        }
+    }
+    panic!("{} stayed busy for a second", chisel.display());
 }
 
 fn stderr(output: &Output) -> String {

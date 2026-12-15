@@ -396,8 +396,9 @@ session.
 - **TCP, UDP and ICMPv6** (the allowed types), with `allow` judged per packet.
 - **One session per identity** (per address); a second one gets the stream mode, and so does a client
   that reconnects before the server has dropped its old session.
-- **Linux**, with a binary built with the `vpn` feature (`cargo build --release -p chisel-rs
-  --features vpn`; the release archives are built without it).
+- **Linux**, with a binary built with the `vpn` feature: the Linux release archives are (from
+  v0.5), the macOS and Windows ones are not; from source, `cargo build --release -p chisel-rs
+  --features vpn`.
 
 ### Turning it on
 
@@ -408,62 +409,47 @@ Three places opt in, and any one missing gives the stream mode:
    ([vpn-helper.md](vpn-helper.md#the-servers-l3-device---vpn-helper)).
 2. **The identity** has `"l3": true` in its `vpn` entry, and an `allow` entry for a network of a
    family it has an address of.
-3. **The client** runs `--vpn-l3 auto` or `--vpn-l3 strict`, with `--quic` and its own device
-   (`--vpn-tun-fd`).
+3. **The client** runs `--vpn-l3 auto` or `--vpn-l3 strict`, with `--quic` and its own device:
+   `--vpn-helper`, which opens it through the helper and gives it what the server granted
+   ([vpn-helper.md](vpn-helper.md#the-client-side)), or `--vpn-tun-fd` from a launcher of your own.
 
-`--vpn-tun-fd` takes the descriptor of an open TUN without packet information. No launcher that opens
-one for you ships yet, so use your own, for example this `tunfd` script.
-
-> **Not yet run end to end.** The script and the commands below are written from the flags and from
-> what the Bench-VPN harness does; they have not been run as written here.
-
-```python
-#!/usr/bin/env python3
-"""tunfd DEVICE COMMAND...: open the TUN on descriptor 3 and become COMMAND."""
-import fcntl, os, struct, sys
-
-fd = os.open("/dev/net/tun", os.O_RDWR)
-# TUNSETIFF with IFF_TUN | IFF_NO_PI
-fcntl.ioctl(fd, 0x400454CA, struct.pack("16sH22x", sys.argv[1].encode(), 0x1001))
-os.dup2(fd, 3)
-os.set_inheritable(3, True)
-os.execvp(sys.argv[2], sys.argv[2:])
-```
-
-An example with a pool of `fd64::/64`, a server whose own address `fd98::1` the client may reach, and
-a client at `fd64::2`. The identities file:
+With `chisel-tun-helper` installed and running on both hosts ([vpn-helper.md](vpn-helper.md#install-linux-systemd),
+its `--allow-user` naming the account that runs chisel), one command brings up each end, and neither
+needs root. An example with a pool of `100.64.0.0/16` and `fd64::/64`, and a client that may reach
+`198.51.100.1`, an address of the server host. The identities file:
 
 ```json
 {
   "alice": {
     "keys": ["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA… alice@laptop"],
-    "vpn": { "allow": ["fd98::1/128"], "address6": "fd64::2", "l3": true }
+    "vpn": { "allow": ["198.51.100.1/32"], "l3": true }
   }
 }
 ```
 
-On the server (the device and its route are made once, as root; `$USER` then opens it unprivileged):
+On the server:
 
 ```sh
-sudo ip tuntap add dev chisel0 mode tun user "$USER"
-sudo ip link set dev chisel0 mtu 1400 up
-sudo ip addr add fd98::1/128 dev lo nodad
-sudo ip route add fd64::/64 dev chisel0
-./tunfd chisel0 chisel server --extended --extension-domain example.org --quic \
-  --vpn --vpn-l3 --vpn-tun-fd 3 --vpn-pool fd64::/64 --identities ./identities.json --port 8080
+chisel server --extended --extension-domain example.org --quic --vpn --vpn-l3 \
+  --vpn-pool 100.64.0.0/16 --vpn-pool fd64::/64 --identities ./identities.json --port 8080 \
+  --vpn-helper /run/chisel-tun-helper/helper.sock
 ```
 
 On the client:
 
 ```sh
-sudo ip tuntap add dev chisel0 mode tun user "$USER"
-sudo ip link set dev chisel0 mtu 1400 up
-sudo ip addr add fd64::2/128 dev chisel0 nodad
-sudo ip route add fd98::1/128 dev chisel0
-./tunfd chisel0 chisel client --extended --extension-domain example.org --quic \
-  --identity ~/.chisel/id_ed25519 --vpn-l3 strict --vpn-tun-fd 3 server.example.com:8080
-ping fd98::1
+chisel client --extended --extension-domain example.org --quic --vpn-l3 strict \
+  --identity ~/.chisel/id_ed25519 \
+  --vpn-helper /run/chisel-tun-helper/helper.sock server.example.com:8080
+ping 198.51.100.1
 ```
+
+The server's TUN, `chisel-l3`, takes the pool's routes; the client's, `chisel-vpn`, takes its
+granted addresses and routes (here `198.51.100.1/32`), never the route to the server itself, and
+logs `VPN: TUN chisel-vpn: …` once it has them. This is what `crates/cli/tests/real_l3.rs` runs in
+CI, each end in a network namespace of its own. To reach a network behind the server rather than the
+server host, route the pool back to the server there, or add `--vpn-l3-nat IFACE` on the server
+([vpn-helper.md](vpn-helper.md#forwarding-and-nat---allow-nat-crs-rqvn)).
 
 The MTU of the mode is fixed when it is granted: the smaller of what one QUIC datagram carries and
 the server device's MTU, never below 1280. A larger packet is answered with ICMPv6 "packet too big"
