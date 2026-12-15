@@ -115,7 +115,7 @@ pin_fns!(
 
 pins!(
     #[cfg(feature = "ext")]
-    chisel_rs_ext_keeps_its_names: chisel_rs::ext => AuditEvent, AuditOutcome, AuthMethod, Capability, Counter, Decision, Error, ExtChannel, Principal, Refusal, RefusalCode, Reply, SessionCtx, SessionFacts, PolicyView, Section, SectionSpec, ExtensionInfo, OnDisable, Role
+    chisel_rs_ext_keeps_its_names: chisel_rs::ext => AuditEvent, AuditOutcome, AuthMethod, Capability, Counter, Decision, Error, ExtChannel, Principal, Refusal, RefusalCode, Reply, SessionCtx, SessionFacts, PolicyView, Section, SectionSpec, ExtensionInfo, OnDisable, Role, Flag, FlagKind
 );
 
 pin_future_aliases!(
