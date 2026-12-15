@@ -175,6 +175,23 @@ func TestExtApiSettingsReachTheExtension(t *testing.T) {
 	srv.WaitLog(t, "extension example not agreed for a session without a key: closed for maintenance", 5*time.Second)
 }
 
+// An extension's own flag reaches it as its settings do (amendment A13): `--example-decline`
+// sets the example's `decline`, over the settings file's, and the server logs its reason.
+func TestExtApiOwnFlagReachesTheExtension(t *testing.T) {
+	harness.RequireCombo(t, "rust", "rust")
+	harness.UseExample(t)
+	settings := settingsFile(t, `{"example":{"decline":"from the file"}}`)
+	srv := exampleServer(t, "--extension", "example", "--extension-settings", settings,
+		"--example-decline", "closed by a flag")
+	sc := harness.DialSSH(t, srv.Port, "", "")
+	defer sc.Close()
+	ok, answer := sc.TrySendConfigRaw(t, exampleOffer(""))
+	if !ok || strings.Contains(answer, "example") || strings.Contains(answer, "flag") {
+		t.Fatalf("a declining example: accepted=%v answer %q", ok, answer)
+	}
+	srv.WaitLog(t, "extension example not agreed for a session without a key: closed by a flag", 5*time.Second)
+}
+
 // Three panics within ten minutes disable the extension for good (§5): each one closes its
 // session, the third is logged as the reason, and later sessions do not agree it.
 func TestExtApiPanicsDisableTheExtension(t *testing.T) {

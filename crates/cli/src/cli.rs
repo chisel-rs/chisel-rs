@@ -12,7 +12,7 @@ use crate::cmd::follow::{Refused, checked, expand, follow};
 use crate::cmd::server::ServerArgs;
 use crate::{argv, cmd, help};
 use chisel_core::BUILD_VERSION;
-use clap::{CommandFactory, Parser, Subcommand};
+use clap::{FromArgMatches, Parser, Subcommand};
 
 /// The extensions a binary built on [`run_with`] registers; `--extension NAME` enables one.
 #[cfg(feature = "ext")]
@@ -88,25 +88,37 @@ fn main_with(registry: &Extensions) -> ExitCode {
     if raw.first().is_some_and(|command| command == "ui") {
         return cmd::ui::run(&raw[1..]);
     }
+    // A binary that registers clashing flags is refused before anything else.
+    #[cfg(feature = "ext")]
+    if let Err(msg) = registry.check_flags() {
+        chisel_core::log::print_stamped(&msg);
+        return ExitCode::from(1);
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
-    if let Some(text) = help::for_args(&args, BUILD_VERSION) {
+    if let Some(text) = help::for_args(&args, BUILD_VERSION, registry) {
         print!("{text}");
         return ExitCode::SUCCESS;
     }
     if let Some(message) = help::unknown_topic(&args) {
-        eprint!("{}", help::usage_error(&[], BUILD_VERSION, Some(&message)));
+        eprint!(
+            "{}",
+            help::usage_error(&[], BUILD_VERSION, registry, Some(&message))
+        );
         return ExitCode::from(1);
+    }
+    for warning in cmd::ext::secret_warnings(&args, registry) {
+        chisel_core::log::print_stamped(&warning);
     }
     // A reload runs the command again, with the config file read afresh.
     loop {
-        let expanded = match expand(&args) {
+        let expanded = match expand(&args, registry) {
             Ok(expanded) => expanded,
             Err(msg) => {
                 chisel_core::log::print_stamped(&msg);
                 return ExitCode::from(1);
             }
         };
-        let cli = match checked(&expanded.args) {
+        let cli = match checked(&expanded.args, registry) {
             Ok(cli) => cli,
             Err(Refused::Parse(e)) if !e.use_stderr() => e.exit(),
             Err(refused) => {
@@ -116,14 +128,20 @@ fn main_with(registry: &Extensions) -> ExitCode {
                 };
                 eprint!(
                     "{}",
-                    help::usage_error(&args, BUILD_VERSION, message.as_deref())
+                    help::usage_error(&args, BUILD_VERSION, registry, message.as_deref())
                 );
                 return ExitCode::from(1);
             }
         };
         let changed = Arc::new(AtomicBool::new(false));
         if let Some(file) = expanded.file.clone() {
-            follow(file, args.clone(), expanded.args, changed.clone());
+            follow(
+                file,
+                args.clone(),
+                expanded.args,
+                registry.clone(),
+                changed.clone(),
+            );
         }
         let cli = match cli {
             Cli {
@@ -163,11 +181,21 @@ impl Command {
     }
 }
 
-/// Parse `args` (without `argv[0]`) after Go-style flag normalization.
-pub(crate) fn parse(args: &[String]) -> Result<Cli, clap::Error> {
-    let argv =
-        std::iter::once("chisel".to_string()).chain(argv::normalize_args(args, &Cli::command()));
-    Cli::try_parse_from(argv)
+/// Parse `args` (without `argv[0]`) after Go-style flag normalization, with `registry`'s
+/// extensions' own flags on `server` and `client` (amendment A13).
+pub(crate) fn parse(args: &[String], registry: &Extensions) -> Result<Cli, clap::Error> {
+    let command = cmd::ext::command_with(registry);
+    let argv = std::iter::once("chisel".to_string()).chain(argv::normalize_args(args, &command));
+    let matches = command.try_get_matches_from(argv)?;
+    let mut cli = Cli::from_arg_matches(&matches)?;
+    if let Some((_, sub)) = matches.subcommand() {
+        match &mut cli.command {
+            Some(Command::Server(a)) => a.ext.own = cmd::ext::own_values(registry, sub),
+            Some(Command::Client(a)) => a.ext.own = cmd::ext::own_values(registry, sub),
+            _ => {}
+        }
+    }
+    Ok(cli)
 }
 
 fn dispatch(cli: Cli, registry: &Extensions) -> Result<(), String> {
@@ -194,11 +222,12 @@ fn dispatch(cli: Cli, registry: &Extensions) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clap::CommandFactory;
 
     /// What `chisel <args>` prints when `args` asks for help.
     fn help_text(args: &[&str]) -> Option<String> {
         let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
-        help::for_args(&args, "v")
+        help::for_args(&args, "v", &Extensions::default())
     }
 
     /// The command lines of every topic screen, `\\` continuations joined.
@@ -223,7 +252,8 @@ mod tests {
     fn every_help_example_is_a_valid_command_line() {
         for line in examples() {
             let args: Vec<String> = line.split_whitespace().map(str::to_string).collect();
-            let cli = parse(&args).unwrap_or_else(|e| panic!("chisel {line}: {e}"));
+            let cli = parse(&args, &Extensions::default())
+                .unwrap_or_else(|e| panic!("chisel {line}: {e}"));
             let command = cli.command.expect("a subcommand");
             assert_eq!(command.check_extension_flags(), Ok(()), "chisel {line}");
         }

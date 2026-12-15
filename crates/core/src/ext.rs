@@ -476,6 +476,88 @@ const VPN_KEYS: [&str; 8] = [
     "allow", "offer", "reach", "deny", "address4", "address6", "dns", "l3",
 ];
 
+/// One of an extension's own command-line flags (decision 0016 §8, amendment A13): `chisel
+/// server` and `chisel client` offer it as `--<capability>-<name>`, valid with `--extended`
+/// and the extension enabled. Its value reaches [`Extension::init`] as the settings object's
+/// key `name`, over the settings file's: text as a string, a switch as `true`, a list as an
+/// array of strings.
+///
+/// A flag that takes a secret is marked [`secret`](Flag::secret): its value is never shown in
+/// an error, the command line warns about it (`ps` shows it to every user of the machine), and
+/// it can be set from the environment instead, as `CHISEL_EXT_<CAPABILITY>_<NAME>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Flag {
+    name: &'static str,
+    help: &'static str,
+    kind: FlagKind,
+    secret: bool,
+}
+
+/// What a [`Flag`] takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum FlagKind {
+    /// One value: the settings key holds a string.
+    Text,
+    /// No value: given, the settings key holds `true`.
+    Switch,
+    /// One value each time it is given: the settings key holds an array of strings.
+    List,
+}
+
+impl Flag {
+    fn new(name: &'static str, help: &'static str, kind: FlagKind) -> Flag {
+        Flag {
+            name,
+            help,
+            kind,
+            secret: false,
+        }
+    }
+
+    /// A flag that takes one value. `name` is a short lowercase identifier.
+    pub fn text(name: &'static str, help: &'static str) -> Flag {
+        Flag::new(name, help, FlagKind::Text)
+    }
+
+    /// A flag that takes no value: it turns its setting on.
+    pub fn switch(name: &'static str, help: &'static str) -> Flag {
+        Flag::new(name, help, FlagKind::Switch)
+    }
+
+    /// A flag that may be given many times, one value each time.
+    pub fn list(name: &'static str, help: &'static str) -> Flag {
+        Flag::new(name, help, FlagKind::List)
+    }
+
+    /// This flag takes a secret (see [`Flag`]).
+    #[must_use]
+    pub fn secret(mut self) -> Flag {
+        self.secret = true;
+        self
+    }
+
+    /// The name after the capability's: `taps` of `--vpn-l2-taps`.
+    pub fn name(&self) -> &'static str {
+        self.name
+    }
+
+    /// The help line.
+    pub fn help(&self) -> &'static str {
+        self.help
+    }
+
+    /// What it takes.
+    pub fn kind(&self) -> FlagKind {
+        self.kind
+    }
+
+    /// Whether it takes a secret.
+    pub fn is_secret(&self) -> bool {
+        self.secret
+    }
+}
+
 /// Where an extension's section sits in an identity (0016 §6): `["vpn", "l2"]` is a sub-key of
 /// the `vpn` object, the one built-in that reserves slots for extensions; `["<name>"]` is an
 /// identity-level field named after the extension's capability.
@@ -930,6 +1012,13 @@ pub trait Extension: Send + Sync + 'static {
     /// Called once at `Server::new` if the extension is enabled, with its settings object
     /// (`{}` when none were given). An error refuses the start.
     fn init(&self, settings: &serde_json::Value) -> Result<(), Error>;
+
+    /// Its own command-line flags (amendment A13), each `--<capability>-<name>` on `chisel
+    /// server` and `chisel client`; a value given reaches [`init`](Extension::init) in the
+    /// settings object. The default declares none.
+    fn flags(&self) -> Vec<Flag> {
+        Vec::new()
+    }
 
     /// Called per session when its client offered this capability and shares a version with
     /// it, after authentication: agree one of `offered` (the versions both sides implement,

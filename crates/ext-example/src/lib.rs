@@ -11,7 +11,8 @@
 //! request, `{"panic": true}` panics on a request or channel open whose payload is `panic`,
 //! `{"panic_accept": true}` panics in `accept`, `{"keep_session": true}` keeps its sessions
 //! when it is disabled, and `{"close_in_accept": true}` calls `close_session` from `accept`,
-//! before the session agreed it, and keeps the result.
+//! before the session agreed it, and keeps the result. Its own flag `--example-decline REASON`
+//! sets `decline` over the settings file (amendment A13).
 #![forbid(unsafe_code)]
 #![cfg(feature = "ext")]
 
@@ -19,7 +20,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use chisel_core::ext::{
-    AuditEvent, AuditOutcome, BoxFuture, Capability, Decision, Error, ExtChannel, Extension,
+    AuditEvent, AuditOutcome, BoxFuture, Capability, Decision, Error, ExtChannel, Extension, Flag,
     OnDisable, Refusal, RefusalCode, Reply, SessionCtx,
 };
 use serde_json::{Value, json};
@@ -96,7 +97,11 @@ impl Extension for Example {
     }
 
     fn init(&self, settings: &Value) -> Result<(), Error> {
-        *self.decline.lock().unwrap() = settings["decline"].as_str().map(str::to_owned);
+        *self.decline.lock().unwrap() = match &settings["decline"] {
+            Value::Null => None,
+            Value::String(reason) => Some(reason.clone()),
+            _ => return Err(Error::Config("decline must be text".into())),
+        };
         for (flag, name) in [
             (&self.hang, "hang"),
             (&self.panic, "panic"),
@@ -107,6 +112,13 @@ impl Extension for Example {
             flag.store(settings[name].as_bool().unwrap_or(false), Ordering::Relaxed);
         }
         Ok(())
+    }
+
+    fn flags(&self) -> Vec<Flag> {
+        vec![Flag::text(
+            "decline",
+            "Decline every session with this reason, as the settings' decline (for tests)",
+        )]
     }
 
     fn accept<'a>(&'a self, ctx: &'a SessionCtx, offered: &'a [u32]) -> BoxFuture<'a, Decision> {

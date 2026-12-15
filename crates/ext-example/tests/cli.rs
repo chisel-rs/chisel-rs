@@ -74,21 +74,79 @@ fn settings_reach_the_library_on_both_commands() {
 #[test]
 fn the_server_starts_with_the_example_enabled() {
     let path = temp_file("good.json", r#"{"example": {"decline": "not today"}}"#);
+    let seen = server_log_until_listening(&[
+        "server",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "0",
+        "--extended",
+        "--extension-domain",
+        "example.org",
+        "--extension",
+        "example",
+        "--extension-settings",
+        &path,
+    ]);
+    let _ = std::fs::remove_file(path);
+    assert!(seen.iter().any(|l| l.contains("Listening on")), "{seen:#?}");
+    assert!(!seen.iter().any(|l| l.contains("not today")), "{seen:#?}");
+}
+
+// crs-ljgs: the example's own flag reaches it on both commands, through the settings object
+// `init` reads, and wins over the settings file: a `decline` that is not text fails the start,
+// unless `--example-decline` replaces it. Its help lists it.
+#[test]
+fn the_examples_own_flag_reaches_it_and_wins_over_the_settings_file() {
+    let path = temp_file("bad-decline.json", r#"{"example": {"decline": 5}}"#);
+    let flags = [
+        "--extended",
+        "--extension-domain",
+        "example.org",
+        "--extension",
+        "example",
+        "--extension-settings",
+        &path,
+    ];
+    let with = |extra: &[&'static str]| -> (Vec<String>, String) {
+        let mut flags: Vec<&str> = flags.to_vec();
+        flags.extend_from_slice(extra);
+        let mut server = vec!["server", "--host", "127.0.0.1", "--port", "0"];
+        server.extend_from_slice(&flags);
+        let mut client = vec!["client", "--max-retry-count", "0"];
+        client.extend_from_slice(&flags);
+        client.extend_from_slice(&["http://127.0.0.1:1", "3000"]);
+        (server_log_until_listening(&server), err(&example(&client)))
+    };
+    let refused = |text: &str| {
+        text.contains(r#"extension "example": init failed"#)
+            && text.contains("decline must be text")
+    };
+    let (server, client) = with(&[]);
+    assert!(server.iter().any(|l| refused(l)), "server: {server:#?}");
+    assert!(refused(&client), "client: {client}");
+    let (server, client) = with(&["--example-decline", "not today"]);
+    assert!(
+        server.iter().any(|l| l.contains("Listening on")),
+        "server: {server:#?}"
+    );
+    assert!(
+        !refused(&client) && !client.contains("--example-decline"),
+        "client: {client}"
+    );
+    let _ = std::fs::remove_file(path);
+    for cmd in ["server", "client"] {
+        let help = example(&[cmd, "--help"]);
+        let text = String::from_utf8_lossy(&help.stdout);
+        assert!(text.contains("--example-decline"), "{cmd}:\n{text}");
+    }
+}
+
+/// The log lines of `chisel-ext-example <args>` up to "Listening on" (or its end, or 30 s);
+/// then it is stopped.
+fn server_log_until_listening(args: &[&str]) -> Vec<String> {
     let mut child = Command::new(env!("CARGO_BIN_EXE_chisel-ext-example"))
-        .args([
-            "server",
-            "--host",
-            "127.0.0.1",
-            "--port",
-            "0",
-            "--extended",
-            "--extension-domain",
-            "example.org",
-            "--extension",
-            "example",
-            "--extension-settings",
-            &path,
-        ])
+        .args(args)
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
@@ -116,7 +174,5 @@ fn the_server_starts_with_the_example_enabled() {
     }
     let _ = child.kill();
     let _ = child.wait();
-    let _ = std::fs::remove_file(path);
-    assert!(seen.iter().any(|l| l.contains("Listening on")), "{seen:#?}");
-    assert!(!seen.iter().any(|l| l.contains("not today")), "{seen:#?}");
+    seen
 }

@@ -20,6 +20,13 @@
   {"example": {"decline": "not today"}}. It is read once at start, at most
   1 MiB, and warned about if others can read it.
 
+  An extension may add its own flags, named after it: --example-decline
+  for the example. chisel server --help and chisel client --help list
+  them. Each needs --extended and its --extension; its value goes into
+  the extension's settings, over the file's. A flag that takes a secret
+  warns on the command line, where ps shows it: set it from its
+  CHISEL_EXT_ variable, the settings file or the config file instead.
+
   Security: an extension runs inside chisel with all of its privileges. Turn
   on only one you would trust as a dependency of the binary.
 

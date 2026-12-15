@@ -146,6 +146,7 @@ impl ClientArgs {
     pub fn usage_errors(&self) -> Result<(), String> {
         super::require_extended(self.extended, &self.extension_flags())
             .and_then(|()| self.ext.usage_errors())
+            .and_then(|()| self.ext.own_flag_errors(self.extended))
             .and_then(|()| self.vpn_flags_need_vpn_socks())
             .and_then(|()| self.admin_listen_needs_an_admin_target())
     }
