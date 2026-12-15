@@ -29,19 +29,9 @@ pub fn run_bounded(
     env: &[(&str, &str)],
     within: Duration,
 ) -> Output {
-    let mut child = Command::new(bin)
-        .args(args)
-        .envs(env.iter().copied())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("run the binary");
-    let deadline = Instant::now() + within;
-    while child.try_wait().expect("poll the binary").is_none() && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    let _ = child.kill();
-    child.wait_with_output().expect("collect the output")
+    let mut command = Command::new(bin);
+    command.args(args).envs(env.iter().copied());
+    chisel_test_keys::output_within(&mut command, None, within).unwrap_or_else(|killed| killed)
 }
 
 /// A port the kernel just handed out and released. Only as good as the next `bind`: whoever
