@@ -1,5 +1,5 @@
 //! The `chisel` command line, as a library: [`run`] is the stock `chisel` binary's `main`;
-//! [`run_with`] is the same command line with the binary's own extensions registered
+//! `run_with` is the same command line with the binary's own extensions registered
 //! (decision 0016 §8; feature `ext`), for a binary built on it.
 
 use std::process::ExitCode;
