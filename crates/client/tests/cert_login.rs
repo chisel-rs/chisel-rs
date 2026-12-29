@@ -3,31 +3,15 @@
 //! certificate lets it in; with a key as well both factors are used; an unbound certificate
 //! falls back to the password as before.
 
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+#[allow(dead_code)]
+mod common;
+use common::{LONG, Lines, capture, said};
 
 use chisel_client::{Client, Config};
 use chisel_core::identities::PeerCert;
-use chisel_core::log::LogSink;
 use chisel_test_keys::TempFile;
 use rcgen::{BasicConstraints, CertificateParams, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair};
 use tokio::time::timeout;
-
-const LONG: Duration = Duration::from_secs(10);
-type Lines = Arc<Mutex<Vec<String>>>;
-
-fn capture() -> (LogSink, Lines) {
-    let lines: Lines = Arc::default();
-    let to = lines.clone();
-    (
-        LogSink::new(move |r| to.lock().unwrap().push(r.line())),
-        lines,
-    )
-}
-
-fn said(lines: &Lines, text: &str) -> bool {
-    lines.lock().unwrap().iter().any(|l| l.contains(text))
-}
 
 /// A CA, a server certificate for `localhost`, and client certificates the CA issues.
 struct Pki {
