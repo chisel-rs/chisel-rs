@@ -54,7 +54,9 @@ impl ExtPolicy {
         chisel_core::identities::parse_identities(content).map(|identities| (identities, Staged))
     }
 
-    fn publish(&self, _: Staged) {}
+    fn publish(&self, _: Staged) -> Vec<String> {
+        Vec::new()
+    }
 
     /// The policy file's `"ext"` object names extensions this build cannot run.
     fn parse_global(&self, ext: Option<Value>) -> Result<Globals, String> {
@@ -399,7 +401,9 @@ impl Identities {
             content,
             joined,
         };
-        self.ext.publish(staged.with_global(global, globals));
+        for panic in self.ext.publish(staged.with_global(global, globals)) {
+            info!(self.log, "identities: {panic}; the reload stands");
+        }
         self.generation.send_modify(|g| *g += 1);
         Ok(())
     }
