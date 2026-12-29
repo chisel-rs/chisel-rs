@@ -11,7 +11,8 @@
 //! request, `{"panic": true}` panics on a request or channel open whose payload is `panic`,
 //! `{"panic_accept": true}` panics in `accept`, `{"keep_session": true}` keeps its sessions
 //! when it is disabled, and `{"close_in_accept": true}` calls `close_session` from `accept`,
-//! before the session agreed it, and keeps the result.
+//! before the session agreed it, and keeps the result. A request whose payload is `log:<text>`
+//! logs `<text>` through `ctx.log()` at info and warn, and `detail: <text>` at debug.
 #![forbid(unsafe_code)]
 #![cfg(feature = "ext")]
 
@@ -181,6 +182,12 @@ impl Extension for Example {
                 std::future::pending::<()>().await;
             }
             self.misbehave(payload);
+            if let Some(message) = payload.strip_prefix(b"log:") {
+                let message = String::from_utf8_lossy(message);
+                ctx.log().info(&message);
+                ctx.log().warn(&message);
+                ctx.log().debug(format_args!("detail: {message}"));
+            }
             ctx.counter("echoes").add(1);
             ctx.audit(
                 AuditEvent::new("echo", AuditOutcome::Ok)
