@@ -607,6 +607,14 @@ class Workflow(unittest.TestCase):
         self.assertIn("--headscale", self.TEXT)
         self.assertIn("--tailscale-dir", self.TEXT)
 
+    def test_it_installs_a_pinned_boringtun_from_its_lockfile(self):
+        install = self.TEXT.split("Install the contenders")[1].split("- name:")[0]
+        self.assertRegex(install, r"cargo install --locked boringtun-cli --version \d+\.\d+\.\d+")
+
+    def test_it_installs_iperf3_for_the_udp_rows(self):
+        install = self.TEXT.split("Install the contenders")[1].split("- name:")[0]
+        self.assertIn("iperf3", install)
+
     def test_it_runs_as_root_on_a_hosted_runner_and_keeps_the_results(self):
         self.assertIn("runs-on: ubuntu-24.04", self.TEXT)
         self.assertIn("sudo", self.TEXT)
@@ -628,6 +636,205 @@ class Docs(unittest.TestCase):
         self.assertIn("\n| chisel-rs vpn-l3 |", (self.ROOT / "docs" / "vpn-bench.md").read_text())
         results = (self.ROOT / "docs" / "bench" / "vpn-compare.md").read_text()
         self.assertIn("**`vpn-l3`", results.split(vb.START)[0])
+
+
+
+class LinkTypes(unittest.TestCase):
+    """crs-y8to: every kind of chisel link has a row: reverse remotes, TLS, as well as the
+    forwarded port and SOCKS remote."""
+
+    def commands(self, kind, binary="chisel", **kw):
+        return vb.chisel_commands(binary, kind, "10.99.0.1", "bench.example.org", **kw)
+
+    def test_the_reverse_and_tls_links_have_rows_for_both_chisels(self):
+        names = [c.name for c in vb.contenders()]
+        for want in (
+            "chisel-rs reverse ws", "chisel-rs reverse socks", "chisel-rs wss",
+            "go chisel reverse ws", "go chisel wss",
+        ):
+            self.assertIn(want, names)
+        self.assertEqual(len(names), len(set(names)))
+
+    def test_a_reverse_forward_listens_on_the_server_and_dials_from_the_client(self):
+        server, client = self.commands("reverse-ws")
+        self.assertIn("--reverse", server)
+        self.assertEqual(
+            client[-2:], ["http://10.99.0.1:8080", f"R:127.0.0.1:{vb.REVERSE_PORT}:127.0.0.1:7000"]
+        )
+
+    def test_a_reverse_socks_remote_serves_socks_from_the_client(self):
+        server, client = self.commands("reverse-socks")
+        self.assertIn("--reverse", server)
+        self.assertNotIn("--socks5", server)
+        self.assertEqual(client[-1], f"R:127.0.0.1:{vb.REVERSE_SOCKS_PORT}:socks")
+
+    def test_a_tls_link_serves_https_and_the_client_trusts_only_its_certificate(self):
+        server, client = self.commands("wss", tls=("/x/tls.key", "/x/tls.crt"))
+        self.assertEqual(server[server.index("--tls-key") + 1], "/x/tls.key")
+        self.assertEqual(server[server.index("--tls-cert") + 1], "/x/tls.crt")
+        self.assertEqual(client[client.index("--tls-ca") + 1], "/x/tls.crt")
+        self.assertIn("https://10.99.0.1:8080", client)
+        self.assertEqual(client[-1], "127.0.0.1:7001:10.99.0.1:7000")
+        with self.assertRaises(ValueError):
+            self.commands("wss")
+
+    def test_a_reverse_link_is_measured_from_the_server_side(self):
+        # The reverse listener is on the server, and the peer it reaches beside the client, so
+        # the link is crossed once, as for the forward rows.
+        self.assertEqual(vb.MEASURED_FROM.get("reverse-ws"), vb.NS_SERVER)
+        self.assertEqual(vb.MEASURED_FROM.get("reverse-socks"), vb.NS_SERVER)
+        self.assertNotIn("ws", vb.MEASURED_FROM)
+        tunnel = vb.Tunnel(("direct", None), ("127.0.0.1", 7002), 0.0, ns=vb.NS_SERVER)
+        seen = []
+
+        def fake(*argv, **kw):
+            seen.append(argv)
+            return SimpleNamespace(returncode=0, stdout="{}", stderr="")
+
+        with mock.patch.object(vb, "run", fake):
+            vb.in_ns(tunnel, "measure", [], "failed")
+        self.assertEqual(seen[0][:5], ("ip", "netns", "exec", vb.NS_SERVER, sys.executable))
+
+    def test_each_side_has_a_peer(self):
+        spawned = [ns for ns, _ in vb.peer_spawns()]
+        self.assertEqual(sorted(spawned), sorted([vb.NS_SERVER, vb.NS_CLIENT]))
+
+
+
+def iperf3_report(bits, lost_percent, jitter_ms, received_bits=None):
+    """An iperf3 -u -J report: `end.sum` as every version writes it, and `end.sum_received`
+    as newer ones add."""
+    end = {"sum": {"bits_per_second": bits, "lost_percent": lost_percent, "jitter_ms": jitter_ms}}
+    if received_bits is not None:
+        end["sum_received"] = {"bits_per_second": received_bits}
+    return json.dumps({"start": {}, "intervals": [], "end": end})
+
+
+class Udp(unittest.TestCase):
+    """crs-y8to: UDP links (chisel's /udp remotes, over SSH and QUIC) measured with a paced
+    offered load, beside the carriers that take UDP natively, in a table of their own."""
+
+    UDP_ROWS = (
+        "chisel-rs udp", "chisel-rs quic udp", "go chisel udp", "chisel-rs vpn-tun udp",
+        "chisel-rs vpn-l3 udp", "wireguard (kernel) udp", "tailscale kernel udp",
+    )
+
+    def test_the_udp_rows_exist_and_are_measured_as_udp(self):
+        by_name = {c.name: c for c in vb.contenders()}
+        for name in self.UDP_ROWS:
+            self.assertEqual(by_name[name].measure, "udp", name)
+            self.assertIn("iperf3", by_name[name].needs, name)
+        self.assertEqual(by_name["chisel-rs ws"].measure, "tcp")
+
+    def test_a_udp_remote_forwards_iperf3s_control_and_its_datagrams(self):
+        for kind in ("udp", "quic-udp"):
+            server, client = vb.chisel_commands("chisel", kind, "10.99.0.1", "bench.example.org")
+            port = vb.IPERF_PORT
+            self.assertEqual(
+                client[-2:],
+                [f"127.0.0.1:{port}:10.99.0.1:{port}", f"127.0.0.1:{port}:10.99.0.1:{port}/udp"],
+            )
+            self.assertEqual("--quic" in server and "--quic" in client, kind == "quic-udp")
+
+    def test_the_offered_load_is_the_link_rate_or_a_high_fixed_one(self):
+        self.assertEqual(vb.UDP_OFFERED_MBIT, {"lan": 2000, "wan": 100, "lossy": 100})
+        self.assertEqual(set(vb.UDP_OFFERED_MBIT), set(vb.PROFILES))
+
+    def test_iperf3_is_paced_and_sized_to_fit_every_tunnel(self):
+        argv = vb.iperf3_argv("10.98.0.1", 100, 5, reverse=False)
+        self.assertEqual(
+            argv,
+            ["iperf3", "-c", "10.98.0.1", "-p", str(vb.IPERF_PORT), "-u", "-b", "100M", "-t", "5",
+             "-l", "1200", "-J"],
+        )
+        self.assertEqual(vb.iperf3_argv("fd98::1", 2000, 5, reverse=True)[-1], "-R")
+
+    def test_the_delivered_rate_and_the_loss_are_read_from_its_report(self):
+        got = vb.parse_iperf3(iperf3_report(100e6, 10.0, 0.5, received_bits=90e6))
+        self.assertEqual(got, {"mbit": 90.0, "loss_pct": 10.0, "jitter_ms": 0.5})
+        # An older iperf3 gives the sender's rate only: delivered is that less what was lost.
+        got = vb.parse_iperf3(iperf3_report(100e6, 25.0, 1.0))
+        self.assertEqual(got, {"mbit": 75.0, "loss_pct": 25.0, "jitter_ms": 1.0})
+
+    def test_an_iperf3_error_is_the_rows_error(self):
+        with self.assertRaisesRegex(RuntimeError, "unable to connect"):
+            vb.parse_iperf3(json.dumps({"error": "unable to connect to server"}))
+
+    def test_the_udp_rows_have_their_own_table_and_say_what_was_offered(self):
+        tcp = {"connect_ms": 1, "latency": {"median": 1, "p95": 1, "jitter": 0}, "down_mbit": 1,
+               "up_mbit": 1, "cpu_s": 1, "rss_mb": 1}
+        udp = {"udp": True, "offered_mbit": 100, "down_mbit": 90.0, "down_loss_pct": 10.0,
+               "up_mbit": 80.0, "up_loss_pct": 20.0, "jitter_ms": 0.5, "cpu_s": 2.0, "rss_mb": 3.0}
+        md = vb.render_markdown({"wan": {"chisel-rs ws": tcp, "chisel-rs udp": udp}})
+        tcp_table, udp_table = md.split("| UDP contender |")
+        self.assertIn("| chisel-rs ws |", tcp_table)
+        self.assertNotIn("chisel-rs udp", tcp_table)
+        self.assertIn("| chisel-rs udp | 90.0 | 10.0 | 80.0 | 20.0 | 0.5 | 2.0 | 3.0 |", udp_table)
+        self.assertIn("100 Mbit/s offered", md)
+        self.assertIn("download loss %", udp_table.splitlines()[0])
+
+    def test_iperf3s_server_runs_behind_the_server(self):
+        self.assertIn((vb.NS_SERVER, ["iperf3", "-s", "-p", str(vb.IPERF_PORT)]),
+                      vb.peer_spawns(iperf3=True))
+        self.assertNotIn("iperf3", str(vb.peer_spawns()))
+
+
+
+class OtherModels(unittest.TestCase):
+    """crs-y8to: the reverse VPN (an offered network reached through the hub), WireGuard in
+    userspace, IPsec and ssh -w."""
+
+    def test_the_rows_exist(self):
+        names = [c.name for c in vb.contenders()]
+        for want in (
+            "chisel-rs vpn-offer", "wireguard (boringtun userspace)",
+            "ipsec esp (static keys)", "ssh tun",
+        ):
+            self.assertIn(want, names)
+        self.assertEqual(len(names), len(set(names)))
+        # --only takes a comma-separated list of names.
+        self.assertFalse([n for n in names if "," in n])
+
+    def test_the_offerer_offers_the_peer_and_the_consumer_reaches_it_through_the_hub(self):
+        ids = vb.offer_identities("ssh-ed25519 LAB", "ssh-ed25519 ME", vb.VPN_PEER_IP)
+        self.assertEqual(ids["lab"]["vpn"]["offer"], [{"to": f"{vb.VPN_PEER_IP}/32"}])
+        self.assertEqual(
+            ids["bench"]["vpn"]["reach"], [{"from": "lab", "to": f"{vb.VPN_PEER_IP}/32"}]
+        )
+        server, offerer, consumer = vb.offer_commands(
+            "chisel", "10.99.0.1", "bench.example.org", "/x/ids.json", "/x/lab", "/x/me"
+        )
+        for flag in ("--vpn", "--vpn-offer", "--extended"):
+            self.assertIn(flag, server)
+        self.assertEqual(offerer[offerer.index("--vpn-offer") + 1], f"{vb.VPN_PEER_IP}/32")
+        self.assertEqual(offerer[offerer.index("--identity") + 1], "/x/lab")
+        self.assertEqual(consumer[consumer.index("--identity") + 1], "/x/me")
+        self.assertIn("--vpn-socks", consumer)
+        self.assertNotIn("--vpn-offer", consumer)
+
+    def test_boringtun_runs_in_the_foreground_as_root(self):
+        self.assertEqual(
+            vb.boringtun_argv("wgbc"),
+            ["boringtun-cli", "--foreground", "--disable-drop-privileges", "wgbc"],
+        )
+
+    def test_ipsec_is_esp_in_tunnel_mode_with_aes_gcm_both_ways(self):
+        cmds = vb.ipsec_commands("10.99.0.2", "10.99.0.1", "10.103.0.2", "10.103.0.1", "ab" * 20)
+        text = [" ".join(c) for c in cmds]
+        states = [t for t in text if " xfrm state add " in f" {t} "]
+        policies = [t for t in text if " xfrm policy add " in f" {t} "]
+        self.assertEqual(len(states), 2)
+        self.assertEqual({p.split(" dir ")[1].split()[0] for p in policies}, {"out", "in"})
+        for state in states:
+            self.assertIn("proto esp", state)
+            self.assertIn("mode tunnel", state)
+            self.assertIn("rfc4106(gcm(aes))", state)
+
+    def test_ssh_tun_asks_for_a_point_to_point_tunnel_the_server_allows(self):
+        self.assertIn("PermitTunnel=point-to-point", " ".join(vb.sshd_argv("/x/host", "/x/keys")))
+        client = vb.ssh_tun_argv("/x/key", "me")
+        self.assertEqual(client[client.index("-w") + 1], "0:0")
+        self.assertIn("Tunnel=point-to-point", client)
 
 
 if __name__ == "__main__":

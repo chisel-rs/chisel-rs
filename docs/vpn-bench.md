@@ -27,12 +27,18 @@ Delays and rates apply to each direction, so the round trip is twice the delay.
 | chisel-rs vpn-tun | **the VPN**: a real TUN device in the client namespace with an address and routes for every program, so it is the like-for-like row with WireGuard and Tailscale kernel. `--vpn-tun-fd`, a build with the `vpn` feature |
 | chisel-rs vpn-l3 | **the VPN in its L3 packet mode** ([vpn.md](vpn.md#10-the-l3-packet-mode)): a TUN at each end and IPv6 packets over QUIC datagrams, routed with no NAT, so it differs from vpn-tun in more than the transport. `--extended --quic --vpn --vpn-l3 --vpn-tun-fd` on the server, `--vpn-l3 strict --vpn-tun-fd` on the client, so a row never falls back to stream mode. `+offload` opens both devices with `IFF_VNET_HDR` |
 | chisel-rs quic ws, quic socks | the QUIC data path (`--extended --quic`); a row that fell back to the websocket path is a failure |
+| chisel-rs reverse ws, reverse socks | reverse remotes (`R:127.0.0.1:7002:127.0.0.1:7000`, `R:127.0.0.1:1082:socks`, the server with `--reverse`): the server listens and the client dials a peer beside it, so these rows are measured from the server's namespace; the link is crossed once, as for the forward rows. Their client is on the far side, so they report connect time but no fresh-start handshake |
+| chisel-rs wss | the forwarded port over TLS: the server has a certificate for its address (`--tls-key`, `--tls-cert`) and the client trusts only that (`--tls-ca`) |
+| chisel-rs vpn-offer | **the reverse VPN** ([vpn.md](vpn.md)): an offering client beside the peer offers its `/32` (`--vpn-offer`); the measured client reaches it through the server's hub with `--vpn-socks`, under a `reach` rule only |
 | tailscale userspace, kernel | two `tailscaled` joined to a headscale in the server namespace, userspace networking (reached through its SOCKS5 server) or a TUN device; the path must be direct |
 | tailscale userspace derp, kernel derp | the same with UDP dropped, so traffic goes through headscale's embedded DERP relay |
-| go chisel ws, go chisel socks | the same two, with the Go reference |
+| go chisel ws, socks, reverse ws, wss | the same, with the Go reference |
 | wireguard (kernel) | a routed address, `wg0` in each namespace |
+| wireguard (boringtun userspace) | the same with boringtun, a userspace WireGuard, at each end (pinned, `cargo install --locked`), set up with `wg` |
+| ipsec esp (static keys) | kernel ESP in tunnel mode, AES-GCM, with keys set by `ip xfrm`: the data path an IKE daemon such as strongSwan programs, without the IKE exchange, so its connect time has no handshake in it |
 | openvpn udp, openvpn tcp | a routed address, a point-to-point tun, TLS with self-signed certificates, no data-channel offload |
 | ssh socks | `ssh -D`, against an `sshd` in the server namespace |
+| ssh tun | `ssh -w`: a point-to-point TUN at each end (`PermitTunnel`), with a routed address |
 
 Tailscale and headscale are pinned releases, checked against their SHA-256 before use. No external
 coordination service, no account, and nothing leaves the runner: headscale serves its own relay
@@ -67,6 +73,23 @@ only the tunnel differs. The extension domain and every key are made up for each
 | download, upload Mbit/s | ↑ higher | one connection, bulk data for a fixed time (5 s by default) |
 | host CPU s | ↓ lower | the whole host's busy time while the throughput ran; the only figure a kernel tunnel has |
 | tunnel RSS MB | ↓ lower | peak resident memory of the tunnel's processes; n/a for kernel WireGuard |
+
+### UDP
+
+The rows marked `udp` carry UDP, and each profile gives them a table of their own: chisel's `/udp`
+remotes (`chisel-rs udp`, over SSH; `chisel-rs quic udp`, over QUIC datagrams; `go chisel udp`), and
+for comparison the carriers that take UDP natively (chisel-rs vpn-tun and vpn-l3, WireGuard kernel,
+Tailscale kernel). `iperf3 -u` sends 1200-byte datagrams, so that every tunnel carries them whole,
+at a fixed offered load, upload then download (`-R`): the link's rate on `wan` and `lossy`
+(100 Mbit/s) and 2 Gbit/s on `lan`. An unpaced sender would only measure how fast its socket fills.
+The chisel remotes carry iperf3's TCP control connection beside its datagrams, on the same port.
+
+| Metric | Better | How |
+|---|---|---|
+| download, upload Mbit/s | ↑ higher | what arrived, at the offered load |
+| download, upload loss % | ↓ lower | the share of datagrams sent that did not arrive |
+| jitter ms | ↓ lower | iperf3's, on the download |
+| host CPU s, tunnel RSS MB | ↓ lower | as above |
 
 Loss shows the TCP-over-TCP penalty: a tunnel that carries TCP over a TCP connection (chisel,
 OpenVPN over TCP, ssh) retransmits twice, and the `lossy` rows show what it costs.
@@ -120,4 +143,8 @@ updated on each push. Pull requests from forks are not measured.
 
 ## Not covered yet
 
-Userspace WireGuard (boringtun), `ssh -w` and IPsec (strongSwan) are follow-on contenders.
+- **IKE.** The IPsec row runs ESP with static keys. strongSwan's daemon keeps a fixed pid file and
+  control socket under `/run`, so two of them on one host need a mount namespace each, which the
+  harness does not set up yet. The data path measured is the same kernel ESP it would program.
+- **Post-quantum variants of the new rows.** The reverse, TLS, UDP and reverse VPN rows run as
+  they come, with no `+require-pq` or `+classical` twin.
