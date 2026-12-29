@@ -1646,6 +1646,54 @@
         "user_addr": "ho/st:80"
       },
       "note": "quirk: isHost is url.Parse('//'+s) succeeding; a '/' is accepted. Rust must reproduce this acceptance, not validate hostnames properly"
+    },
+    {
+      "name": "local-host-ending-in-a-protocol",
+      "input": "8080/tcp/tcp::\u003c0/tcp::80/tcp",
+      "parsed": {
+        "local_host": "8080/tcp",
+        "local_port": "80",
+        "local_proto": "tcp",
+        "remote_host": "\u003c0",
+        "remote_port": "80",
+        "remote_proto": "tcp",
+        "socks": false,
+        "udpsocks": false,
+        "reverse": false,
+        "stdio": false
+      },
+      "derived": {
+        "encode": "8080/tcp:80:\u003c0:80",
+        "string": "8080/tcp:80=\u003e\u003c0:80",
+        "local": "8080/tcp:80",
+        "remote": "\u003c0:80",
+        "user_addr": "\u003c0:80"
+      },
+      "note": "fuzz find (crs-1ojn): the trailing /tcp is the remote's protocol and the leading 8080/tcp is a host, so the local side is host '8080/tcp' port 80; its encode form does not read back as the same remote (next case)"
+    },
+    {
+      "name": "local-host-ending-in-a-protocol-wire-form",
+      "input": "8080/tcp:80:\u003c0:80",
+      "parsed": {
+        "local_host": "0.0.0.0",
+        "local_port": "8080",
+        "local_proto": "tcp",
+        "remote_host": "\u003c0",
+        "remote_port": "80",
+        "remote_proto": "tcp",
+        "socks": false,
+        "udpsocks": false,
+        "reverse": false,
+        "stdio": false
+      },
+      "derived": {
+        "encode": "0.0.0.0:8080:\u003c0:80",
+        "string": "8080=\u003e\u003c0:80",
+        "local": "0.0.0.0:8080",
+        "remote": "\u003c0:80",
+        "user_addr": "\u003c0:80"
+      },
+      "note": "the encode form of local-host-ending-in-a-protocol: the bare 8080/tcp token now reads as port and protocol, so Go cannot round-trip that remote and Rust must not either"
     }
   ],
   "schema": "chisel-rs/remotes/v1"

@@ -9,7 +9,7 @@ crate has one [cargo-fuzz](https://github.com/rust-fuzz/cargo-fuzz) (libFuzzer) 
 
 | Target | Input | What must hold |
 |---|---|---|
-| `remote` | a remote string | never panics; a parsed remote's wire form (`Remote::encode`) parses back to the same remote, except the cases where Go's wire form does not round-trip either (listed on `remote()` in `fuzz/src/lib.rs`, each with its input in `fuzz/regressions/remote/`) |
+| `remote` | a remote string | never panics; a parsed remote's wire form (`Remote::encode`) parses back to the same remote, except the cases where Go's wire form does not round-trip either (listed on `go_cannot_round_trip` in `fuzz/src/lib.rs`, each with its input in `fuzz/regressions/remote/`) |
 | `config` | `config` request JSON | never panics; a decoded config survives `encode` then `decode` unchanged |
 | `udp_frames` | a UDP channel's gob stream | never panics; the packets read re-encode to a stream that decodes to the same packets |
 | `http_head` | first byte: bytes per read (`0` reads as `1`); the rest: what a client sent | never panics; the head ends at the first blank line, and every byte after it reaches the WebSocket layer unchanged, whatever the read size (the reader from PR 105) |

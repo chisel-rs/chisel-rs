@@ -288,6 +288,21 @@ fn a_profile_without_its_secrets_does_not_become_a_config() {
     );
 }
 
+/// Whether Go reads `case`'s encode form back as a different remote: the fixtures hold Go's
+/// reading of that string, and it is not this case's (crs-1ojn,
+/// `local-host-ending-in-a-protocol`). The same rule as the core's `encode_round_trips`.
+fn go_cannot_round_trip(case: &Value) -> bool {
+    let wire = &case["derived"]["encode"];
+    REMOTES["remotes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|w| &w["input"] == wire && w.get("parsed") != case.get("parsed"))
+}
+
+/// Every remote Go accepts is a mapping that becomes its golden wire string, except one whose
+/// wire string Go reads back as another remote: a profile refuses that mapping rather than
+/// send something that changes on the way.
 #[test]
 fn every_remote_becomes_its_golden_string() {
     for case in REMOTES["remotes"].as_array().unwrap() {
@@ -303,6 +318,14 @@ fn every_remote_becomes_its_golden_string() {
         );
         let mut profile = Profile::new("p", "P", "http://localhost:8080");
         profile.remotes = vec![mapping];
+        if go_cannot_round_trip(case) {
+            let err = profile.to_client_config(&[]).unwrap_err();
+            assert!(
+                matches!(err, ProfileError::Invalid(ref why) if why.contains("is not a valid remote")),
+                "{name}: expected an invalid-remote refusal"
+            );
+            continue;
+        }
         let config = profile.to_client_config(&[]).unwrap();
         assert_eq!(
             config.remotes,
